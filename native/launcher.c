@@ -185,7 +185,7 @@ void mainCRTStartup(void) {
         if (guarded) {
             SetEnvironmentVariableW(L"PYTHONPATH", app);
             scpy(prog, py);
-            scpy(cmd, L"\""); scat(cmd, py); scat(cmd, L"\" -m stile.guard.shim --real \"");
+            scpy(cmd, L"\""); scat(cmd, py); scat(cmd, L"\" -P -m stile.guard.shim --real \"");
             scat(cmd, real); scat(cmd, L"\" --"); scat(cmd, tail);
         } else {
             scpy(prog, real);
@@ -196,7 +196,7 @@ void mainCRTStartup(void) {
         if (GetEnvironmentVariableW(L"STILE_PYTHON", ov, MAXC) && ov[0]) scpy(py, ov);
         SetEnvironmentVariableW(L"PYTHONPATH", app);
         scpy(prog, py);
-        scpy(cmd, L"\""); scat(cmd, py); scat(cmd, L"\" -m stile"); scat(cmd, tail);
+        scpy(cmd, L"\""); scat(cmd, py); scat(cmd, L"\" -P -m stile"); scat(cmd, tail);
     }
     code = run(cmd, prog);
     ExitProcess((UINT)code);
