@@ -1,0 +1,87 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": "main",
+   "detached_unique": 0,
+   "dirty": 0,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "keep": null,
+   "last_activity": null,
+   "locked": null,
+   "main_checkout": true,
+   "own_placement": true,
+   "path": "<TMP>/windows/r",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "main-checkout",
+      "detail": "<TMP>/windows/r is the main checkout of r, not a linked worktree",
+      "overridable": false
+     }
+    ],
+    "may_remove": false
+   }
+  },
+  {
+   "branch": "clean",
+   "detached_unique": 0,
+   "dirty": 0,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "keep": null,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/clean",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [],
+    "may_remove": true
+   }
+  },
+  {
+   "branch": "dirty",
+   "detached_unique": 0,
+   "dirty": 1,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "keep": null,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/dirty",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "dirty",
+      "detail": "<TMP>/windows/r.worktrees/dirty has 1 uncommitted change(s); use --force to remove it anyway",
+      "overridable": true
+     }
+    ],
+    "may_remove": false
+   }
+  }
+ ]
+}

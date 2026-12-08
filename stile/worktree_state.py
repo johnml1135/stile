@@ -6,6 +6,7 @@ closed: it blocks removal (overridable with force when only the safety of the wo
 """
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import subprocess
@@ -24,6 +25,7 @@ KEEP_ROOT_FILE = ".herdr-keep-build"  # same markers herdr's buildout.py defines
 KEEP_FILE = ".keep"
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
+HEAVY_BUILD_NAMES = {"node_modules", ".venv", "target", "bin", "obj", "dist"}  # checked for .keep, never entered
 RESCUE_PREFIX = "refs/stile/rescue/"
 
 
@@ -60,47 +62,67 @@ class Holder:
 
 
 class ProcSnapshot:
-    """A point-in-time view of /proc (or a fake dir in tests): which processes hold a path. Each `holders` call reads
-    the directory afresh, so a snapshot is as old as its last call; callers that wait take a new one each poll."""
+    """A view of /proc (or a fake dir in tests): which processes hold a path. By default each `holders` call reads the
+    directory afresh, so callers that wait take a new look each poll. With once=True the first call reads /proc and every
+    later call answers from that one scan (a survey of many worktrees); `scans` counts the reads."""
 
-    def __init__(self, root: str = "/proc"):
+    def __init__(self, root: str = "/proc", *, once: bool = False):
         self.root = root
+        self.once = once
+        self.scans = 0
+        self._index: list[tuple[str, str, str]] | None = None
 
-    def holders(self, path: str) -> tuple[Holder, ...]:
-        base = worktrees._norm(path).rstrip(os.sep) + os.sep
-        found: list[Holder] = []
+    def _scan(self) -> list[tuple[str, str, str]]:
+        """Every (path, pid, kind) any process holds, sorted by path, so one path's holders are a prefix range."""
+        self.scans += 1
+        out: list[tuple[str, str, str]] = []
         try:
             entries = os.listdir(self.root)
         except OSError:
-            return ()
-
-        def under(p: str) -> bool:
-            return worktrees._norm(p.removesuffix(" (deleted)")).startswith(base)
+            return out
         for pid in entries:
             if not pid.isdigit() or int(pid) == os.getpid():
                 continue
             d = os.path.join(self.root, pid)
             try:  # exe, then maps: unreadable ones (other users', non-dumpable) are skipped, as in herdr's procs.py
-                if under(os.readlink(os.path.join(d, "exe"))):
-                    found.append(Holder(pid, "exe"))
-                    continue
+                out.append((worktrees._norm(os.readlink(os.path.join(d, "exe")).removesuffix(" (deleted)")), pid, "exe"))
             except OSError:
                 pass
             try:
                 with open(os.path.join(d, "maps"), errors="replace") as f:
-                    if any(len(parts) == 6 and parts[5].startswith("/") and under(parts[5])
-                           for parts in (line.rstrip("\n").split(None, 5) for line in f)):
-                        found.append(Holder(pid, "map"))
-                        continue
+                    seen = set()
+                    for line in f:
+                        parts = line.rstrip("\n").split(None, 5)
+                        if len(parts) == 6 and parts[5].startswith("/") and parts[5] not in seen:
+                            seen.add(parts[5])
+                            out.append((worktrees._norm(parts[5].removesuffix(" (deleted)")), pid, "map"))
             except OSError:
                 pass
             try:
                 cwd = os.readlink(os.path.join(d, "cwd")).removeprefix("\\\\?\\")
             except OSError:
                 continue
-            if (worktrees._norm(cwd).rstrip(os.sep) + os.sep).startswith(base):
-                found.append(Holder(pid, "cwd"))
-        return tuple(found)
+            out.append((worktrees._norm(cwd).rstrip(os.sep) + os.sep, pid, "cwd"))
+        out.sort()
+        return out
+
+    def holders(self, path: str) -> tuple[Holder, ...]:
+        base = worktrees._norm(path).rstrip(os.sep) + os.sep
+        if self.once:
+            if self._index is None:
+                self._index = self._scan()
+            index = self._index
+        else:
+            index = self._scan()
+        rank = {"exe": 0, "map": 1, "cwd": 2}
+        best: dict[str, str] = {}
+        for i in range(bisect.bisect_left(index, (base,)), len(index)):
+            p_, pid, kind = index[i]
+            if not p_.startswith(base):
+                break
+            if pid not in best or rank[kind] < rank[best[pid]]:
+                best[pid] = kind
+        return tuple(Holder(pid, kind) for pid, kind in best.items())
 
 
 class _Procs(Protocol):
@@ -156,6 +178,8 @@ def _keep_marker(path: str, depth: int = 6) -> str | None:
                 continue
             if e.name in BUILD_NAMES and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
                 return e.path
+            if e.name in HEAVY_BUILD_NAMES:
+                continue
             if level < depth and (hit := walk(e.path, level + 1)):
                 return hit
         return None
@@ -212,49 +236,96 @@ def _last_activity(path: str) -> float | None:
     return max(times) if times else None
 
 
+class Survey:
+    """One run's view of the machine: each repo's worktree list and ref tips are read once and shared by every state asked
+    for, and one /proc snapshot (when `procs` is a once-snapshot) answers every holder question. Use one Survey per run;
+    its caches are never refreshed, so `remove` surveys afresh instead."""
+
+    def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None):
+        self.m, self.p, self.procs = m, p, procs
+        self._regs: dict[str, list | None] = {}
+        self._tips: dict[str, frozenset[str] | None] = {}
+
+    def repos(self) -> list:
+        return [f for f in self.m.repos if self.p in f.placements and os.path.isdir(f.clone(self.m, self.p))]
+
+    def regs(self, f) -> list | None:
+        """The clone's worktree rows, read once; None when git could not list them."""
+        if f.name not in self._regs:
+            try:
+                self._regs[f.name] = worktrees.registrations(self.m, self.p, f)
+            except GitError:
+                self._regs[f.name] = None
+        return self._regs[f.name]
+
+    def tips(self, f) -> frozenset[str] | None:
+        """Every commit a branch, tag, remote or stile ref points at, from one for-each-ref."""
+        if f.name not in self._tips:
+            r = _git(self.m, self.p, f.clone(self.m, self.p), "for-each-ref", "--format=%(objectname)",
+                     "refs/heads", "refs/tags", "refs/remotes", "refs/stile")
+            self._tips[f.name] = None if r is None else frozenset(r.out.split())
+        return self._tips[f.name]
+
+    def state(self, path: str, *, work: bool = True, holders_waited_s: float = 0.0) -> WorktreeState:
+        m, p = self.m, self.p
+        if not placement.own_fs(path, p):
+            return WorktreeState(path, p, own_placement=False)
+        found = None
+        listed = True
+        for f in self.repos():
+            regs = self.regs(f)
+            if regs is None:
+                listed = False
+                continue
+            for i, r in enumerate(regs):
+                if worktrees._norm(r.path) == worktrees._norm(path):
+                    found = (f, r, i == 0)
+        if found is None:
+            return WorktreeState(path, p, registered=False if listed else None)
+        f, row, is_main = found
+        exists = os.path.isdir(path)
+        if row.branch is not None:
+            detached = 0
+        elif not row.head:
+            detached = None
+        elif (tips := self.tips(f)) is not None and row.head in tips:
+            detached = 0  # some ref already holds this commit; no rev-list needed
+        else:
+            detached = _count(_git(m, p, f.clone(m, p), "rev-list", "--count", row.head, "--not", "--branches",
+                                   "--tags", "--remotes", "--glob=refs/stile/*"))
+        dirty = subs = None
+        if work and exists:
+            subs = _submodules(m, p, path)
+            dirty = worktrees._count_dirty(m, p, path)
+        elif not exists:
+            dirty, subs = 0, ()
+        return WorktreeState(
+            path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
+            self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
+            _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached)
+
+    def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
+        """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
+        out = []
+        for f in self.repos():
+            if repo is not None and f.name != repo:
+                continue
+            regs = self.regs(f)
+            if regs is None:
+                raise Refused(f"{f.name}: could not list the worktrees of its clone on the {self.p} placement")
+            out.extend((f.name, r.path) for r in regs)
+        return out
+
+
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    if not placement.own_fs(path, p):
-        return WorktreeState(path, p, own_placement=False)
-    found = None
-    listed = True
-    for f in m.repos:
-        if p not in f.placements or not os.path.isdir(f.clone(m, p)):
-            continue
-        try:
-            regs = worktrees.registrations(m, p, f)
-        except GitError:
-            listed = False
-            continue
-        for i, r in enumerate(regs):
-            if worktrees._norm(r.path) == worktrees._norm(path):
-                found = (f, r, i == 0)
-    if found is None:
-        return WorktreeState(path, p, registered=False if listed else None)
-    f, row, is_main = found
-    exists = os.path.isdir(path)
-    detached = None
-    if row.branch is None:
-        if row.head:
-            n = _count(_git(m, p, f.clone(m, p), "rev-list", "--count", row.head, "--not", "--branches", "--tags",
-                            "--remotes", "--glob=refs/stile/*"))
-            detached = n
-        else:
-            detached = None
-    else:
-        detached = 0
-    dirty = subs = None
-    if work and exists:
-        subs = _submodules(m, p, path)
-        dirty = worktrees._count_dirty(m, p, path)
-    elif not exists:
-        dirty, subs = 0, ()
-    return WorktreeState(
-        path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
-        procs.holders(path) if procs is not None else (), holders_waited_s,
-        _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached)
+    return Survey(m, p, procs).state(path, work=work, holders_waited_s=holders_waited_s)
+
+
+def state_json(state: WorktreeState, v: Verdict) -> dict:
+    return {**state.to_json(), "verdict": v.to_json()}
 
 
 def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False) -> Verdict:

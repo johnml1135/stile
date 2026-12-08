@@ -59,7 +59,7 @@ _Avoid_: Soft mode, dry run
 **Worktree state**:
 The facts `stile/worktree_state.py` gathers about one worktree: registration, uncommitted work, submodules (dirty, unpushed,
 stashed), processes holding it, keep reasons, last activity, and commits on a detached HEAD that no branch, tag, remote or
-`refs/stile/` ref holds. A fact git could not give is unknown, never assumed fine.
+`refs/stile/` ref holds. A fact git could not give is unknown, never assumed fine. `stile worktree state --json` publishes it (docs/worktree-state.md).
 _Avoid_: Status (that is `git status`), health
 
 **Removal verdict**:

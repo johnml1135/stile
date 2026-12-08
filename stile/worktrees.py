@@ -546,6 +546,39 @@ def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> d
     return out
 
 
+def _state_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("paths", nargs="*", metavar="path")
+    sub.add_argument("--repo", help="every worktree of this repo")
+    sub.add_argument("--all", action="store_true", help="every worktree of every repo with a clone on this placement")
+    sub.add_argument("--base", help="not available yet: landing facts are not gathered")
+    sub.add_argument("--action", choices=("remove", "remove-branch"), default="remove")
+
+
+def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    from . import worktree_state
+    if args.base is not None or args.action != "remove":
+        raise Usage("--base and --action remove-branch need landing facts, which stile does not gather yet")
+    if sum(map(bool, (args.paths, args.repo, args.all))) != 1:
+        raise Usage("give paths, or --repo R, or --all (one of them)")
+    procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
+    sv = worktree_state.Survey(m, p, procs)
+    if args.paths:
+        paths = [resolve_user_path(p, x) for x in args.paths]
+    else:
+        if args.repo and args.repo not in {f.name for f in m.repos}:
+            raise Usage(f"unknown repo {args.repo!r}")
+        paths = [path for _, path in sv.all_paths(args.repo)]
+    rows = [worktree_state.state_json(st, worktree_state.verdict(st))
+            for st in (sv.state(path) for path in paths)]
+    payload: dict = {"schema": 1, "worktrees": rows}
+    if not args.json:
+        payload["text"] = "".join(
+            f"{r['path']}\t{'may-remove' if r['verdict']['may_remove'] else 'blocked'}\t"
+            f"{','.join(b['code'] for b in r['verdict']['blockers'])}\n" for r in rows)
+    return payload
+
+
+cli.register("worktree state", _state_args, cmd_worktree_state, read_only=True)
 cli.register("worktree new", _new_args, cmd_worktree_new)
 cli.register("worktree list", _list_args, cmd_worktree_list, read_only=True)
 cli.register("worktree remove", _remove_args, cmd_worktree_remove)
