@@ -252,7 +252,7 @@ def render_static_stile(m: Machine, paths: Paths) -> str:
             f"U={gen_shim._quote_sh(user)}\n"
             '[ -x "$U" ] && exec "$U" "$@"\n'  # the user copy, when it is installed
             f"HOME={gen_shim._quote_sh(paths.home)} PYTHONPATH={gen_shim._quote_sh(paths.app + '/current')} "
-            f'exec {gen_shim._quote_sh(m.placements["wsl"].python)} -m stile "$@"\n')  # else python, args untouched
+            f'exec {gen_shim._quote_sh(m.placements["wsl"].python)} -P -m stile "$@"\n')  # else python, args untouched
 
 
 def render_static_git(m: Machine, paths: Paths) -> str:

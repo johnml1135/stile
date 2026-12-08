@@ -41,7 +41,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>@@PYTHONW@@</Command>
-      <Arguments>-m stile bridge-serve</Arguments>
+      <Arguments>-P -m stile bridge-serve</Arguments>
       <WorkingDirectory>@@APP@@</WorkingDirectory>
     </Exec>
   </Actions>

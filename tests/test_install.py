@@ -537,7 +537,7 @@ class BridgeTest(TmpCase):
         self.assertEqual(root.find("t:Principals/t:Principal/t:LogonType", ns).text, "InteractiveToken")
         self.assertEqual(root.find("t:Actions/t:Exec/t:Command", ns).text,
                          "C:\\Users\\you\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe")
-        self.assertEqual(root.find("t:Actions/t:Exec/t:Arguments", ns).text, "-m stile bridge-serve")
+        self.assertEqual(root.find("t:Actions/t:Exec/t:Arguments", ns).text, "-P -m stile bridge-serve")
         self.assertEqual(root.find("t:Actions/t:Exec/t:WorkingDirectory", ns).text, paths.app + "\\current")
         data = install.Out("task.xml", text, enc="utf-16").data
         self.assertEqual(data[:2], b"\xff\xfe")
@@ -579,7 +579,7 @@ class LauncherTest(TmpCase):
     def test_static_stile_execs_python_with_the_arguments_untouched(self):
         text = install.render_static_stile(M, wsl_paths(self.tmp))
         self.assertIn('exec ', text)
-        self.assertTrue(text.rstrip().endswith('-m stile "$@"'))
+        self.assertTrue(text.rstrip().endswith('-P -m stile "$@"'))
         self.assertNotIn("eval", text)
         self.assertNotIn("sh -c", text)
         self.assertIn(".local/share/stile/bin/stile", text)  # what doctor D-L4 looks for
@@ -621,7 +621,7 @@ class LauncherTest(TmpCase):
                 "/usr/bin/python3", fake))
         os.chmod(launcher, 0o755)
         evil = ["a b", "$(touch pwned)", "x;y", "`id`", "-c", "it's", "", "*"]
-        want = "[-m][stile]" + "".join(f"[{a}]" for a in evil)
+        want = "[-P][-m][stile]" + "".join(f"[{a}]" for a in evil)
         # no user copy yet: the static file execs python itself
         out = subprocess.run([launcher, *evil], capture_output=True, text=True, cwd=self.tmp, env=env).stdout
         self.assertEqual(out, want)
@@ -638,7 +638,7 @@ class LauncherTest(TmpCase):
     def test_stile_cmd_and_static_git(self):
         cmd = install.render_stile_cmd(M, win_paths(self.tmp))
         self.assertIn('set "PYTHONPATH=%LOCALAPPDATA%\\stile\\app\\current"', cmd)
-        self.assertIn('-m stile %*', cmd)
+        self.assertIn('-P -m stile %*', cmd)
         git = install.render_static_git(M, wsl_paths(self.tmp))
         self.assertIn("git-guard", git)
         self.assertIn("exec /usr/bin/git", git)  # what doctor D-L4 looks for

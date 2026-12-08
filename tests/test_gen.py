@@ -99,7 +99,7 @@ class ShimTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(f"{self.dir}/py-args") as f:
             got = f.read().strip()
-        self.assertIn("-m stile.guard.shim --real " + gen_shim._unix_view(real, P) + " -- -C /some dir worktree prune $(touch pwned)", got)
+        self.assertIn("-P -m stile.guard.shim --real " + gen_shim._unix_view(real, P) + " -- -C /some dir worktree prune $(touch pwned)", got)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "pwned")))
         # a missing python fails open to real git
         _, path = self.shim(real, f"{self.dir}/nope")

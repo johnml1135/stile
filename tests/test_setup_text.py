@@ -105,8 +105,8 @@ class LauncherTest(unittest.TestCase):
 
     def test_launchers_exec_python_m_stile(self):
         self.assertTrue(self.sh.startswith("#!/bin/sh\n"))
-        self.assertGreaterEqual(self.sh.count('-m stile "$@"'), 2)  # the WSL branch and the Git Bash branch
-        self.assertIn("-m stile %*", self.cmd)
+        self.assertGreaterEqual(self.sh.count('-P -m stile "$@"'), 2)  # the WSL branch and the Git Bash branch
+        self.assertIn("-P -m stile %*", self.cmd)
         for text in (self.sh, self.cmd):
             self.assertNotRegex(text, r"\beval\b")
             self.assertNotIn("sh -c", text)

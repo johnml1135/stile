@@ -16,6 +16,6 @@ case "$sub" in
   @@SUBS@@)  # slow path: generated from the shim-enforced rules' argv
     [ -x "$PY" ] || exec "$REAL" "$@"
     [ -f "$APP/stile/__init__.py" ] || { echo "stile: the app copy is missing, so this git call ran unguarded" >&2; exec "$REAL" "$@"; }
-    exec env PYTHONPATH="$APP" "$PY" -m stile.guard.shim --real "$REAL" -- "$@" ;;
+    exec env PYTHONPATH="$APP" "$PY" -P -m stile.guard.shim --real "$REAL" -- "$@" ;;
 esac
 exec "$REAL" "$@"
