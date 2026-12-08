@@ -2,6 +2,7 @@
 import dataclasses
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -585,10 +586,18 @@ class RoundTest(unittest.TestCase):
         self.assertEqual((res["result"], seen), ("deferred", []))
 
     def test_seed_priority_keeps_the_grant_interval(self):
+        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])  # a live holder of our own
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+
         def just_granted(state):  # another holder was granted a start a second ago
-            admit.write_lease(state, admit.Lease(pid=os.getppid(), start=admit.process_start(os.getppid()), jobs=1,
+            admit.write_lease(state, admit.Lease(pid=holder.pid, start=admit.process_start(holder.pid), jobs=1,
                                                  repo="x", cwd="/", time=time.time() - 1))
-        res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, pre=just_granted)
+        # the round retries against a fake clock but admission reads the wall clock; freeze it so the one-second-old
+        # grant cannot age past the 15 s interval while the real git fixtures run
+        frozen = time.time()
+        with mock.patch("time.time", return_value=frozen):
+            res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, pre=just_granted)
         self.assertEqual((res["result"], seen), ("deferred", []))
 
     def test_seed_priority_respects_the_memory_floor(self):
