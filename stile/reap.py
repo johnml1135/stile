@@ -50,6 +50,7 @@ class Proc:
     cwd: str
     argv: list[str]
     comm: str
+    state: str = ""  # /proc state letter: R, S, D, T (stopped), t, Z (zombie)
 
 
 def read_proc(pid: int) -> Proc | None:
@@ -59,6 +60,7 @@ def read_proc(pid: int) -> Proc | None:
         with open(f"{base}/stat", encoding="utf-8", errors="replace") as f:
             stat = f.read()
         rest = stat[stat.rindex(")") + 2:].split()  # fields from 3 (state) onward
+        state = rest[0]
         ppid, sid, start_ticks = int(rest[1]), int(rest[3]), int(rest[19])
         with open(f"{base}/status", encoding="utf-8", errors="replace") as f:
             status = f.read()
@@ -80,7 +82,7 @@ def read_proc(pid: int) -> Proc | None:
         user = pwd.getpwuid(uid).pw_name
     except (ImportError, KeyError):
         user = str(uid)
-    return Proc(pid, ppid, sid, uid, user, btime + start_ticks / os.sysconf("SC_CLK_TCK"), cwd, argv, comm)
+    return Proc(pid, ppid, sid, uid, user, btime + start_ticks / os.sysconf("SC_CLK_TCK"), cwd, argv, comm, state)
 
 
 def inside(path: str, root: str) -> bool:
@@ -328,7 +330,44 @@ def log_results(p: Placement, results: list[dict], signal_name: str, dry: bool, 
         pass  # a log failure must not stop a kill that was already allowed
 
 
-def reap(pids: list[int], c: Caller, signal_name: str, dry: bool, *, reader=read_proc, killer=os.kill) -> list[dict]:
+GRACE_S = 5.0  # how long a signalled process gets to exit before SIGKILL (and again after it)
+STOPPED = frozenset("Tt")
+
+
+def _gone(pid: int, reader) -> str | None:
+    """None when the process is gone (a zombie counts: it is dead, only its parent has yet to collect it), else its state."""
+    pr = reader(pid)
+    if pr is None or pr.state == "Z":
+        return None
+    return pr.state or "?"
+
+
+def _wait_gone(pid: int, reader, timeout: float) -> str | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _gone(pid, reader)
+        if state is None or time.monotonic() >= deadline:
+            return state
+        time.sleep(0.05)
+
+
+def _terminate(pid: int, pr: Proc, signal_name: str, reader, killer, grace: float) -> str | None:
+    """Signal a judged process until it is gone: SIGCONT first when stopped (a stopped process never acts on SIGTERM),
+    then the requested signal, then SIGKILL after the grace period. Returns the survivor's state, or None when gone."""
+    sigcont = getattr(_signal, "SIGCONT", None)
+    if signal_name == "TERM" and pr.state in STOPPED and sigcont is not None:
+        killer(pid, sigcont)
+    killer(pid, _SIGNALS[signal_name])
+    state = _wait_gone(pid, reader, grace)
+    sigkill = _SIGNALS["KILL"]
+    if state is not None and signal_name != "KILL" and sigkill is not None:
+        killer(pid, sigkill)
+        state = _wait_gone(pid, reader, grace)
+    return state
+
+
+def reap(pids: list[int], c: Caller, signal_name: str, dry: bool, *, reader=read_proc, killer=os.kill,
+         grace: float = GRACE_S) -> list[dict]:
     if _SIGNALS[signal_name] is None:
         raise Usage(f"--signal {signal_name} is not available on this platform")
     results: list[dict] = []
@@ -346,8 +385,12 @@ def reap(pids: list[int], c: Caller, signal_name: str, dry: bool, *, reader=read
             results.append({**rec, "status": "would-reap", "via": via})
             continue
         try:
-            killer(pid, _SIGNALS[signal_name])
-            results.append({**rec, "status": "reaped", "via": via, "signal": signal_name})
+            left = _terminate(pid, pr, signal_name, reader, killer, grace)
+            if left is None:
+                results.append({**rec, "status": "reaped", "via": via, "signal": signal_name})
+            else:
+                results.append({**rec, "status": "survived", "via": via, "signal": signal_name, "state": left,
+                                "message": f"still running in state {left} after SIGTERM/SIGKILL"})
         except ProcessLookupError:
             results.append({**rec, "status": "gone", "via": via, "message": "exited before the signal"})
         except PermissionError as e:
@@ -358,7 +401,8 @@ def reap(pids: list[int], c: Caller, signal_name: str, dry: bool, *, reader=read
 def _configure(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("pids", nargs="+", type=int, metavar="pid")
     sub.add_argument("--signal", default="TERM", choices=sorted(_SIGNALS), type=str.upper,
-                     help="TERM (default) or KILL; never escalates by itself")
+                     help="TERM (default; a stopped process is continued first, and SIGKILL follows after a grace "
+                     "period) or KILL")
     sub.add_argument("--dry-run", action="store_true", help="judge and print, signal nothing")
     sub.add_argument("--pid-file", help="a pid file inside your lane root that lists the pid")
 
@@ -370,6 +414,8 @@ def _text(results: list[dict]) -> str:
         who = f" [{o['user']}, cwd {o['cwd']}, started {o['start']}, `{o['cmdline'][:200]}`]" if o else ""
         if r["status"] == "refused":
             lines.append(f"refused {r['pid']}{who}: " + "; ".join(r["failed"]))
+        elif r["status"] == "survived":
+            lines.append(f"survived {r['pid']} via {r['via']}{who}: {r['message']}")
         elif r["status"] == "gone":
             lines.append(f"gone {r['pid']}: {r['message']}")
         else:
@@ -385,11 +431,17 @@ def cmd_reap(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     results = reap(args.pids, c, args.signal, args.dry_run)
     log_results(p, results, args.signal, args.dry_run, c)
     refused = [r for r in results if r["status"] == "refused"]
+    survived = [r for r in results if r["status"] == "survived"]
     payload: dict = {"results": results, "text": _text(results)}
     if refused:
         payload["ok"] = False
         payload["error"] = {"kind": Refused.kind,
                             "message": f"refused {len(refused)} of {len(results)}: " + _text(refused).strip()}
+        payload["_exit"] = Refused.exit_code
+    elif survived:
+        payload["ok"] = False
+        payload["error"] = {"kind": Refused.kind, "message": "not gone: " + "; ".join(
+            f"pid {r['pid']} still in state {r['state']}" for r in survived)}
         payload["_exit"] = Refused.exit_code
     return payload
 

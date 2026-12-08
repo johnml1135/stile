@@ -536,9 +536,22 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None) 
     from . import admit
 
     d = state_dir or admit._admit_dir(p)
-    _, dead = admit.read_leases(d, prune=not dry)
-    return [_act("*", "admit-lease", "would" if dry else "fixed", f"{'would remove' if dry else 'removed'} dead lease {os.path.basename(x)}")
+    live, dead = admit.read_leases(d, prune=not dry)
+    acts = [_act("*", "admit-lease", "would" if dry else "fixed", f"{'would remove' if dry else 'removed'} dead lease {os.path.basename(x)}")
             for x in dead]
+    for lease in live:  # the holder exists but can never release: a stopped or zombie process
+        why = admit.stuck_reason(lease)
+        if not why:
+            continue
+        path = admit._lease_path(d, lease.pid)
+        if not dry:
+            try:
+                os.remove(path)
+            except OSError:
+                continue
+        acts.append(_act("*", "admit-lease", "would" if dry else "fixed",
+                         f"{'would release' if dry else 'released'} lease {os.path.basename(path)}: holder pid {lease.pid} is {why}"))
+    return acts
 
 
 def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -> list[dict]:

@@ -399,6 +399,22 @@ def lease_alive(lease: Lease, *, start_of: Callable[[int], str | None] | None = 
     return now == lease.start
 
 
+STUCK_STATES = {"T": "stopped", "t": "stopped", "Z": "a zombie"}
+
+
+def process_state(pid: int) -> str | None:
+    """The /proc state letter of `pid` (Linux), or None when unreadable or not Linux."""
+    try:
+        return _read(f"/proc/{pid}/stat").rpartition(")")[2].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def stuck_reason(lease: Lease, *, state_of: Callable[[int], str | None] | None = None) -> str | None:
+    """Why a lease whose holder still exists can never be released by it: "stopped" or "a zombie"; else None."""
+    return STUCK_STATES.get((state_of or process_state)(lease.pid) or "")
+
+
 def parse_lease(text: str) -> Lease | None:
     try:
         d = json.loads(text)

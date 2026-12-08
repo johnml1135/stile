@@ -85,6 +85,13 @@ class AdmitLeaseDoctor(unittest.TestCase):
     def test_old_lease_warns(self):
         self.assertEqual(self.check({"lease.1.json": self.lease(1, 9)}).status, "warn")
 
+    def test_old_lease_shows_a_stopped_holder(self):
+        with mock.patch("stile.admit.process_state", return_value="T"):
+            r = self.check({"lease.1.json": self.lease(1, 9)})
+        self.assertEqual(r.status, "warn")
+        self.assertIn("(stopped)", r.summary)
+        self.assertEqual(r.detail["leases"][0]["state"], "stopped")
+
     def test_dead_lease_warns_with_heal_fix(self):
         r = self.check({"lease.2.json": self.lease(2, 1)})
         self.assertEqual((r.status, r.fix), ("warn", "stile heal"))

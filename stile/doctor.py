@@ -479,11 +479,13 @@ def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
             dead.append(name)
             continue
         hours = (ctx.now() - lease.time) / 3600
-        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1)})
+        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1),
+                     "state": admit.STUCK_STATES.get(admit.process_state(lease.pid) or "", "")})
         if hours > admit.LEASE_WARN_HOURS:
             old.append(lease)
     total = sum(x["jobs"] for x in live)
-    held = "; ".join(f"pid {x['pid']} {x['jobs']} jobs {x['repo']} {x['hours']} h" for x in live)
+    held = "; ".join(f"pid {x['pid']} {x['jobs']} jobs {x['repo']} {x['hours']} h"
+                     + (f" ({x['state']})" if x["state"] else "") for x in live)
     detail = {"leases": live, "dead": dead, "jobs": total}
     if dead:
         return _res("D-X11", p, "warn", f"{len(dead)} dead admit lease(s) still on disk", "stile heal", **detail)
