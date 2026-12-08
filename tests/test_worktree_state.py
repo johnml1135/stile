@@ -209,6 +209,65 @@ class WorktreeStateTest(unittest.TestCase):
         with mock.patch.object(ws, "survey", dirty_then_survey):
             self.remove_refused(r.path)
 
+    def test_a_commit_made_between_survey_and_remove_is_refused_and_unlocked(self):
+        r = self.new("race")
+        real, calls = ws.survey, []
+        def survey_then_commit(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:  # the re-check after the lock
+                Path(r.path, "n.txt").write_text("n")
+                git("add", "-A", cwd=r.path)
+                git("commit", "-q", "-m", "late", cwd=r.path)
+            return real(*a, **kw)
+        for force in (False, True):
+            calls.clear()
+            with mock.patch.object(ws, "survey", survey_then_commit):
+                with self.assertRaises(Refused) as cm:
+                    ws.remove(self.m, "windows", r.path, force=force)
+            self.assertIn("HEAD moved", str(cm.exception))
+            self.assertEqual([x.locked for x in worktrees.registrations(self.m, "windows", self.m.repo("r"))
+                              if x.path.endswith("race")], [None])
+            git("reset", "-q", "--hard", "HEAD~1", cwd=r.path)
+
+    def test_rescue_ref_name_is_made_safe_and_failure_after_rescue_names_the_ref(self):
+        path = os.path.join(self.tmp.name, "windows", "r.worktrees", "we ird~^:name")
+        r = worktrees.new_worktree(self.m, "windows", "r", None, start=None, detach=git("rev-parse", "main", cwd=self.win), path=path)
+        Path(r.path, "x.txt").write_text("x")
+        git("add", "-A", cwd=r.path)
+        git("commit", "-q", "-m", "only here", cwd=r.path)
+        sha = git("rev-parse", "HEAD", cwd=r.path)
+        real = gitx.run_git
+        def fail_remove(m, p, cwd, *args, **kw):
+            if args[:2] == ("worktree", "remove"):
+                raise GitError(gitx.GitResult(("git",) + args, 1, "", "boom", False))
+            return real(m, p, cwd, *args, **kw)
+        with mock.patch("stile.gitx.run_git", fail_remove), self.assertRaises(Refused) as cm:
+            ws.remove(self.m, "windows", r.path, rescue=True)
+        self.assertIn(f"refs/stile/rescue/we-ird-name-{sha[:12]}", str(cm.exception))
+        self.assertTrue(os.path.exists(r.path))
+        self.assertIsNone(next(x.locked for x in worktrees.registrations(self.m, "windows", self.m.repo("r"))
+                               if x.path.endswith("name")))
+        out = ws.remove(self.m, "windows", r.path, rescue=True)
+        self.assertIsNone(out.rescued)  # already saved, so nothing is unique to it any more
+        self.assertEqual(git("rev-parse", f"refs/stile/rescue/we-ird-name-{sha[:12]}", cwd=self.win), sha)
+
+    def test_unknown_detached_does_not_suggest_rescue(self):
+        r = self.new("ud")
+        st = ws.survey(self.m, "windows", r.path)
+        st = ws.WorktreeState(**{**{f: getattr(st, f) for f in st.__slots__}, "branch": None, "detached_unique": None})
+        v = ws.verdict(st, rescue=True)
+        self.assertEqual([b.code for b in v.blockers], ["unknown-detached"])
+        self.assertNotIn("--rescue", v.blockers[0].detail)
+
+    def test_a_surviving_unpushed_branch_is_named_in_the_result(self):
+        r = self.new("up")
+        Path(r.path, "x.txt").write_text("x")
+        git("add", "-A", cwd=r.path)
+        git("commit", "-q", "-m", "local", cwd=r.path)
+        out = ws.remove(self.m, "windows", r.path).to_json()
+        self.assertEqual(out["branch_unpushed"], 1)
+        self.assertEqual(out["branch_note"], "branch up kept: 1 commit not on any remote")
+
     def test_multiple_blockers_are_all_listed(self):
         r = self.new("many")
         Path(r.path, "u.txt").write_text("u")

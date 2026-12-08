@@ -447,6 +447,7 @@ def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_
                                 sleep=sleep, clock=clock)
     out = res.to_json()
     if delete_branch:
+        out.pop("branch_note", None)
         if res.branch is None:
             out.update(branch_kept=None, branch_reason="detached worktree; there is no branch")
         else:
@@ -540,6 +541,8 @@ def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> d
         else:
             note = f"kept branch {out['branch_kept']}: {out['branch_reason']}"
         out["text"] = f"removed: {out['removed']}\n{note}\n"
+    elif out.get("branch_note") and not args.json:
+        out["text"] = f"removed: {out['removed']}\n{out['branch_note']}\n"
     return out
 
 

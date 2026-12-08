@@ -7,9 +7,10 @@ closed: it blocks removal (overridable with force when only the safety of the wo
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
 from . import gitx, placement, worktrees
@@ -322,7 +323,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         add("dirty", f"{path} has {state.dirty} uncommitted change(s); use --force to remove it anyway")
     if state.branch is None and state.detached_unique is None:
         add("unknown-detached", f"{path}: could not tell whether its detached HEAD holds commits that are on no "
-            "branch; use --rescue to save it first", False)
+            "branch", False)
     elif state.branch is None and state.detached_unique and not rescue:
         add("detached-unique", f"{path} is detached with {worktrees._n(state.detached_unique)} on no branch, tag or "
             "remote; removing it loses them; use --rescue to keep them under refs/stile/rescue/", False)
@@ -337,30 +338,46 @@ class Removed:
     branch: str | None
     head: str | None
     rescued: str | None = None
+    branch_unpushed: int | None = None  # commits on the surviving branch that no remote has
 
     def to_json(self) -> dict:
         out = {"removed": self.path, "branch": self.branch, "head": self.head}
+        if self.branch_unpushed:
+            out["branch_unpushed"] = self.branch_unpushed
+            out["branch_note"] = (f"branch {self.branch} kept: {worktrees._n(self.branch_unpushed)} "
+                                  "not on any remote")
         if self.rescued:
             out["rescued"] = self.rescued
         return out
 
 
-def _rescue_ref(state: WorktreeState) -> str:
-    name = os.path.basename(state.path.rstrip("/\\")) or "worktree"
-    return f"{RESCUE_PREFIX}{name}-{(state.head or '')[:12]}"
+def _rescue_ref(m: Machine, p: Placement, clone: str, state: WorktreeState) -> str:
+    """refs/stile/rescue/<name>-<sha12> with the worktree's name made safe for a ref; the sha alone if even that fails."""
+    sha = (state.head or "")[:12]
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(state.path.rstrip("/\\")))
+    name = re.sub(r"\.{2,}", ".", name).strip(".-")
+    if name.endswith(".lock"):
+        name = name[:-5].rstrip(".-")
+    for ref in ((f"{RESCUE_PREFIX}{name}-{sha}",) if name else ()) + (f"{RESCUE_PREFIX}{sha}",):
+        if _git(m, p, clone, "check-ref-format", ref) is not None:
+            return ref
+    raise Refused(f"{state.path}: could not make a rescue ref name for {sha}")
+
+
+LOCK_REASON = "stile: removing this worktree"
 
 
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None) -> Removed:
-    """Remove the worktree at `path` if its verdict allows. Facts are read again after any wait for holders, right
-    before acting; a blocker raises RemovalRefused and nothing is touched."""
+    """Remove the worktree at `path` if its verdict allows. Facts are read again after any wait for holders; then the
+    worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
+    the work still clean unless forced) before acting. A blocker raises RemovalRefused and nothing is touched."""
     if procs is None and p == "wsl":
         procs = ProcSnapshot(proc_root or "/proc")
     waited = 0.0
     if procs is not None:
-        start = clock()
-        deadline = start + busy_wait_s
+        deadline = clock() + busy_wait_s
         held = procs.holders(path)
         while held and clock() < deadline:
             sleep(0.5)
@@ -371,12 +388,39 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     if not v.may_remove:
         raise RemovalRefused(v)
     clone = m.repo(state.repo).clone(m, p)
+    gitx.run_git(m, p, clone, "worktree", "lock", "--reason", LOCK_REASON, path)
     rescued = None
-    if rescue and state.branch is None and state.detached_unique:
-        ref = _rescue_ref(state)
-        gitx.run_git(m, p, clone, "update-ref", ref, state.head)
-        rescued = ref
-    # git refuses any worktree holding a submodule without --force; the checks above already proved it clean.
-    has_subs = bool(state.submodules)
-    gitx.run_git(m, p, clone, "worktree", "remove", *(("--force",) if force or has_subs else ()), path)
-    return Removed(path, state.repo, state.branch, state.head, rescued)
+    try:
+        again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited)
+        if again.locked == LOCK_REASON:
+            again = replace(again, locked=None)  # our own lock
+        v = verdict(again, force=force, rescue=rescue)
+        if not v.may_remove:
+            raise RemovalRefused(v)
+        if again.head != state.head:
+            raise Refused(f"{path}: its HEAD moved from {(state.head or '')[:12]} to {(again.head or '')[:12]} while "
+                          "it was being checked; nothing was removed")
+        if rescue and again.branch is None and again.detached_unique:
+            rescued = _rescue_ref(m, p, clone, again)
+            gitx.run_git(m, p, clone, "update-ref", rescued, again.head)
+        # Locked and checked: git's own dirty check is not needed, and a locked worktree takes two --force.
+        gitx.run_git(m, p, clone, "worktree", "remove", "--force", "--force", path)
+    except GitError as e:
+        _unlock(m, p, clone, path)
+        if rescued:
+            raise Refused(f"{e}; the commits were saved first at {rescued}") from e
+        raise
+    except BaseException:
+        _unlock(m, p, clone, path)
+        raise
+    unpushed = None
+    if state.branch:
+        unpushed = _count(_git(m, p, clone, "rev-list", "--count", f"refs/heads/{state.branch}", "--not", "--remotes"))
+    return Removed(path, state.repo, state.branch, state.head, rescued, unpushed or None)
+
+
+def _unlock(m: Machine, p: Placement, clone: str, path: str) -> None:
+    try:
+        gitx.run_git(m, p, clone, "worktree", "unlock", path, check=False)
+    except GitError:
+        pass
