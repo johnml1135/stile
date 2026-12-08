@@ -55,3 +55,26 @@ _Avoid_: Kill (plain `kill` is for PIDs you started in this shell), pkill
 The rollout state in which guardrail rules only warn. It lasts one agent-hour of use and ends after the controller reviews
 the warnings.
 _Avoid_: Soft mode, dry run
+
+**Worktree state**:
+The facts `stile/worktree_state.py` gathers about one worktree: registration, uncommitted work, submodules (dirty, unpushed,
+stashed), processes holding it, keep reasons, last activity, and commits on a detached HEAD that no branch, tag, remote or
+`refs/stile/` ref holds. A fact git could not give is unknown, never assumed fine.
+_Avoid_: Status (that is `git status`), health
+
+**Removal verdict**:
+The answer `verdict(state, "remove", force, rescue)` gives: may the worktree be removed, and the list of blockers if not.
+`stile worktree remove` reads the facts again right before acting and refuses with the verdict when it says no.
+_Avoid_: Check, safety check
+
+**Blocker**:
+One reason a worktree may not be removed, with a stable code (`dirty`, `submodule-dirty`, `submodule-unpushed`,
+`submodule-stash`, `detached-unique`, `locked`, `busy`, `keep`, `unknown-*` and so on), a sentence naming it, and whether
+`--force` overrides it. `--force` never overrides busy, keep, locked, an unregistered path or detached-unique;
+`--rescue` resolves detached-unique by writing `refs/stile/rescue/<name>-<sha12>` first.
+_Avoid_: Warning, error
+
+**Keep reason**:
+Why a worktree's files must stay whole: a `.herdr-keep-build` marker at its root, or a `.keep` file inside a build
+directory under it. It is a blocker that nothing overrides until the marker is deleted.
+_Avoid_: Pin, lock (a git worktree lock is its own blocker)

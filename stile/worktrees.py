@@ -407,127 +407,6 @@ def _busy(path: str, proc_root: str, *, git_only: bool = False) -> list[str]:
     return found
 
 
-KEEP_ROOT_FILE = ".herdr-keep-build"  # same markers herdr's buildout.py defines; stile cannot import herdr
-KEEP_FILE = ".keep"
-BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
-               "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
-
-
-def _keep_marker(path: str, depth: int = 6) -> str | None:
-    """Why `path` must not be removed whole: .herdr-keep-build at its root, or .keep in a build dir under it."""
-    if os.path.lexists(os.path.join(path, KEEP_ROOT_FILE)):
-        return f"a {KEEP_ROOT_FILE} marker at its root"
-
-    def walk(d: str, level: int) -> str | None:
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            return None
-        for e in entries:
-            if e.name == ".git" or not e.is_dir(follow_symlinks=False):
-                continue
-            if e.name in BUILD_NAMES and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
-                return e.path
-            if level < depth and (hit := walk(e.path, level + 1)):
-                return hit
-        return None
-    hit = walk(path, 1)
-    return f"a {KEEP_FILE} marker in its build dir {hit}" if hit else None
-
-
-def _files_in_use(path: str, proc_root: str) -> list[str]:
-    """Pids whose running exe or mapped file lies under `path` (a binary in bin/ with its cwd elsewhere). Processes
-    whose exe/maps cannot be read (other users', non-dumpable) are skipped, as in herdr's procs.py."""
-    base = _norm(path).rstrip(os.sep) + os.sep
-    found = []
-    try:
-        entries = os.listdir(proc_root)
-    except OSError:
-        return found
-
-    def under(p: str) -> bool:
-        p = p.removesuffix(" (deleted)")
-        return _norm(p).startswith(base)
-    for pid in entries:
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
-        try:
-            if under(os.readlink(os.path.join(proc_root, pid, "exe"))):
-                found.append(pid)
-                continue
-        except OSError:
-            pass
-        try:
-            with open(os.path.join(proc_root, pid, "maps"), errors="replace") as f:
-                if any(len(parts) == 6 and parts[5].startswith("/") and under(parts[5])
-                       for parts in (line.rstrip("\n").split(None, 5) for line in f)):
-                    found.append(pid)
-        except OSError:
-            pass
-    return found
-
-
-BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; wait for it before refusing
-
-
-def _wait_not_busy(path: str, proc_root: str, wait_s: float, sleep, clock) -> list[str]:
-    """Pids still inside `path` after waiting up to `wait_s` for them to leave (polling every half second)."""
-    deadline = clock() + wait_s
-    pids = _busy(path, proc_root)
-    while pids and clock() < deadline:
-        sleep(0.5)
-        pids = _busy(path, proc_root)
-    return pids
-
-
-def _wait_files_free(path: str, proc_root: str, wait_s: float, sleep, clock) -> list[str]:
-    deadline = clock() + wait_s
-    pids = _files_in_use(path, proc_root)
-    while pids and clock() < deadline:
-        sleep(0.5)
-        pids = _files_in_use(path, proc_root)
-    return pids
-
-
-def _submodule_paths(m: Machine, p: Placement, path: str) -> list[str] | None:
-    """Initialised submodules under the worktree (recursive), relative to it; None when git could not say."""
-    try:
-        r = gitx.run_git(m, p, path, "submodule", "status", "--recursive", timeout_s=_DIRTY_TIMEOUT_S, check=False)
-    except (GitError, subprocess.TimeoutExpired):
-        return None
-    if r.timed_out or r.code != 0:
-        return None
-    paths = []
-    for line in r.out.splitlines():
-        if not line.strip() or line[0] == "-":  # "-" is registered but not initialised: nothing there to lose
-            continue
-        fields = line[1:].split(" ", 2)
-        if len(fields) >= 2:
-            paths.append(fields[1])
-    return paths
-
-
-def _submodule_unsafe(m: Machine, p: Placement, path: str, subs: list[str]) -> str | None:
-    """The first submodule with uncommitted or unpushed work, as a refusal reason; None when all are clean."""
-    for sub in subs:
-        d = _count_dirty(m, p, os.path.join(path, sub))
-        if d is None:
-            return f"submodule {sub} of {path}: could not tell whether it is dirty; use --force to remove it anyway"
-        if d:
-            return f"submodule {sub} of {path} has {d} uncommitted change(s); use --force to remove it anyway"
-        try:
-            r = gitx.run_git(m, p, os.path.join(path, sub), "rev-list", "--count", "HEAD", "--branches", "--not",
-                             "--remotes", timeout_s=_DIRTY_TIMEOUT_S, check=False)
-        except (GitError, subprocess.TimeoutExpired):
-            r = None
-        if r is None or r.timed_out or r.code != 0 or not r.out.strip().isdigit():
-            return f"submodule {sub} of {path}: could not tell whether it has unpushed commits; use --force to remove it anyway"
-        if int(r.out.strip()):
-            return (f"submodule {sub} of {path} has {r.out.strip()} unpushed commit(s) (on no remote); "
-                    "push them or use --force to remove it anyway")
-    return None
-
-
 def _delete_merged_branch(m: Machine, p: Placement, f: RepoFacts, branch: str) -> dict:
     """git branch -d semantics (never -D): delete only a branch fully merged into main; else say why and keep it."""
     clone = f.clone(m, p)
@@ -556,57 +435,22 @@ def _delete_merged_branch(m: Machine, p: Placement, f: RepoFacts, branch: str) -
     return {"branch_deleted": branch}
 
 
-def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, proc_root: str = "/proc",
-                    busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep, clock=time.monotonic) -> dict:
-    if not placement.own_fs(path, p):
-        peer = placement.other(p)
-        raise Refused(f"{path} belongs to the {peer} placement; run this on {peer}")
-    found = None
-    for f in m.repos:
-        if p not in f.placements or not os.path.isdir(f.clone(m, p)):
-            continue
-        for r in registrations(m, p, f):
-            if _norm(r.path) == _norm(path):
-                found = (f, r)
-    if found is None:
-        raise Refused(f"{path} is not registered in any {p} clone")
-    f, row = found
-    marker = _keep_marker(path)
-    if marker:
-        raise Refused(f"{path} has {marker} (its build output is meant to stay); delete the marker first to remove it")
-    if p == "wsl":
-        pids = _wait_files_free(path, proc_root, busy_wait_s, sleep, clock)
-        if pids:
-            raise Refused(f"{path} is busy: process {', '.join(pids[:5])} is running an executable or mapped file "
-                          f"under it (still there after {busy_wait_s:g} s)")
-        pids = _wait_not_busy(path, proc_root, busy_wait_s, sleep, clock)
-        if pids:
-            raise Refused(f"{path} is busy: process {', '.join(pids[:5])} has its cwd inside it "
-                          f"(still there after {busy_wait_s:g} s)")
-    has_subs = False
-    if not force and os.path.isdir(path):
-        subs = _submodule_paths(m, p, path)
-        if subs is None:
-            raise Refused(f"{path}: could not list its submodules; use --force to remove it anyway")
-        why = _submodule_unsafe(m, p, path, subs)
-        if why:
-            raise Refused(why)
-        has_subs = bool(subs)
-    if not force:
-        d = _count_dirty(m, p, path) if os.path.isdir(path) else 0
-        if d is None:
-            raise Refused(f"{path}: could not tell whether it is dirty; use --force to remove it anyway")
-        if d:
-            raise Refused(f"{path} has {d} uncommitted change(s); use --force to remove it anyway")
-    # git refuses any worktree holding a submodule without --force; the checks above already proved it clean.
-    args = ("worktree", "remove", *(("--force",) if force or has_subs else ()), path)
-    gitx.run_git(m, p, f.clone(m, p), *args)
-    out = {"removed": path, "branch": row.branch, "head": row.head}
+BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; wait for it before refusing
+
+
+def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, rescue: bool = False,
+                    proc_root: str = "/proc", busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
+                    clock=time.monotonic) -> dict:
+    """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch if merged."""
+    from . import worktree_state
+    res = worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
+                                sleep=sleep, clock=clock)
+    out = res.to_json()
     if delete_branch:
-        if row.branch is None:
+        if res.branch is None:
             out.update(branch_kept=None, branch_reason="detached worktree; there is no branch")
         else:
-            out.update(_delete_merged_branch(m, p, f, row.branch))
+            out.update(_delete_merged_branch(m, p, m.repo(res.repo), res.branch))
     return out
 
 
@@ -672,6 +516,9 @@ def cmd_worktree_list(m: Machine, p: Placement, args: argparse.Namespace) -> dic
 def _remove_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("path")
     sub.add_argument("--force", action="store_true")
+    sub.add_argument("--rescue", action="store_true",
+                     help="a detached worktree holding commits on no branch, tag or remote: save them under "
+                          "refs/stile/rescue/<name>-<sha12> before removing it")
     sub.add_argument("--delete-branch", action="store_true", dest="delete_branch",
                      help="after removing, delete the branch only if fully merged into main (git branch -d)")
 
@@ -685,7 +532,8 @@ def resolve_user_path(p: Placement, path: str) -> str:
 
 
 def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    out = remove_worktree(m, p, resolve_user_path(p, args.path), force=bool(args.force), delete_branch=bool(args.delete_branch))
+    out = remove_worktree(m, p, resolve_user_path(p, args.path), force=bool(args.force), delete_branch=bool(args.delete_branch),
+                          rescue=bool(args.rescue))
     if args.delete_branch and not args.json:
         if "branch_deleted" in out:
             note = f"deleted branch {out['branch_deleted']} ({out.get('branch_note', 'fully merged into main')})"
