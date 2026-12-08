@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/stile-logo.png" alt="stile logo" width="160"></p>
+
 # stile
 
 Windows + WSL guardrails for local agentic development with herdr (the agent-session, pane and worktree orchestrator stile is built to run beside).
