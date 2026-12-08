@@ -84,6 +84,7 @@ class PlacementFacts(_Json):
     admit: AdmitFacts
     defender_exclusions: tuple[str, ...] = ()  # windows only
     machine_source: str | None = None  # windows only: the tracked copy of this machine file, so doctor D-X2 can compare it
+    shared_dirs: tuple[str, ...] = ()  # wsl only: top-level folders of repos_root that are never a lane, beside the built-in shared names (tmp, accum-bin, .orphans, _briefs)
     herdr_dir: str | None = None  # wsl only: a herdr checkout, so `stile heal` can run its deployment audit
     distro: str | None = None  # wsl only from here
     user: str | None = None
@@ -235,6 +236,7 @@ def load(path: str | None = None) -> Machine:
 # ---------------------------------------------------------------- validation
 
 _NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_FOLDER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 _FOLLOW_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RULE_ID = re.compile(r"^G-[A-Z0-9-]+$")
@@ -250,7 +252,7 @@ _REQUIRED = object()
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "herdr_dir", "disks", "build", "admit", "reclaim"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "herdr_dir", "shared_dirs", "disks", "build", "admit", "reclaim"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -474,6 +476,9 @@ class _Validator:
             return v
 
         posix = lambda v, key: self.posix_abs(v, key, user)
+
+        def folder(v, key):
+            return self.str_(v, key, _FOLDER, "a folder name, not a path")
         build, admit = self.common(t, "wsl", k, user)
         rt = self.table(t.get("reclaim", {}), f"{k}.reclaim", {"floor_mb", "min_excess_mb", "interval_s"})
         rk = f"{k}.reclaim"
@@ -521,7 +526,8 @@ class _Validator:
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
             work_label=work_label,
             networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
-            herdr_dir=self.get(t, "herdr_dir", k, posix, None))
+            herdr_dir=self.get(t, "herdr_dir", k, posix, None),
+            shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 
     # -- repos
     def repos(self, v, placements: Mapping[str, PlacementFacts]) -> tuple[RepoFacts, ...]:

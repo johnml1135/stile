@@ -98,6 +98,14 @@ class LoadTest(unittest.TestCase):
         bad(self, lambda r: r["placements"]["wsl"].update(herdr_dir="herdr"), needle="herdr_dir")
         bad(self, lambda r: r["placements"]["wsl"].update(machine_source="D:\\x.toml"), needle="machine_source")
 
+    def test_shared_dirs_key(self):
+        self.assertEqual(machine_from_raw(min_raw()).placements["wsl"].shared_dirs, ())
+        raw = min_raw()
+        raw["placements"]["wsl"]["shared_dirs"] = ["Cache", "tools"]
+        self.assertEqual(machine_from_raw(raw).placements["wsl"].shared_dirs, ("Cache", "tools"))
+        bad(self, lambda r: r["placements"]["wsl"].update(shared_dirs=["a/b"]), needle="shared_dirs[0]")
+        bad(self, lambda r: r["placements"]["wsl"].update(shared_dirs="Cache"), needle="shared_dirs")
+
     def test_adopt_keep(self):
         m = load(str(ROOT / "tests" / "data" / "machine.toml"))
         self.assertEqual(m.adopt_keep, ())

@@ -126,9 +126,9 @@ def _holds_checkout(folder: str) -> bool:
 _SHARED_PATTERNS = ("bin", "lib", "*-bin", "bin-*", "*-data", "*-build", "*.worktrees", "*-lanes", ".*")
 
 
-def _container_rule(name: str, folder: str) -> str | None:
+def _container_rule(name: str, folder: str, extra: tuple[str, ...] = ()) -> str | None:
     """The shared/container rule that makes this top-level folder never a lane, or None."""
-    if name in _SHARED_DIRS:
+    if name in _SHARED_DIRS or name in extra:
         return f"{name} is a shared folder"
     for pat in _SHARED_PATTERNS:
         if fnmatch.fnmatchcase(name, pat):
@@ -138,8 +138,8 @@ def _container_rule(name: str, folder: str) -> str | None:
     return None
 
 
-def lane_check(cwd: str, work_root: str) -> tuple[str | None, str]:
-    """(lane root, reason there is none). See lane_of."""
+def lane_check(cwd: str, work_root: str, shared_dirs: tuple[str, ...] = ()) -> tuple[str | None, str]:
+    """(lane root, reason there is none). See lane_of. `shared_dirs` adds machine-file folder names to the built-in shared ones."""
     top = tree_of(cwd, work_root)
     if top:
         return top, ""
@@ -154,7 +154,7 @@ def lane_check(cwd: str, work_root: str) -> tuple[str | None, str]:
     lane = os.path.join(root, first)
     if not os.path.isdir(lane):
         return None, f"{lane} is not a directory"
-    rule = _container_rule(first, lane)
+    rule = _container_rule(first, lane, shared_dirs)
     return (None, f"{lane} is not a lane: {rule}") if rule else (lane, "")
 
 
@@ -232,11 +232,12 @@ class Caller:
     pid_file_mtime: float = 0.0
 
 
-def make_caller(pid_file: str | None, work_root: str, cwd: str | None = None) -> Caller:
+def make_caller(pid_file: str | None, work_root: str, cwd: str | None = None,
+                shared_dirs: tuple[str, ...] = ()) -> Caller:
     cwd = os.path.realpath(cwd or os.getcwd())
     me = read_proc(os.getpid())
     c = Caller(os.getpid(), os.getppid(), me.sid if me else os.getsid(0), os.getuid(), cwd, None, work_root)
-    c.tree, c.lane_reason = lane_check(cwd, work_root)
+    c.tree, c.lane_reason = lane_check(cwd, work_root, shared_dirs)
     if pid_file:
         path = os.path.realpath(os.path.join(cwd, pid_file))
         c.pid_file = path
@@ -380,7 +381,7 @@ def cmd_reap(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if p != "wsl":
         raise Usage("stile reap works on WSL only (it reads /proc)")
     work_root = m.placements["wsl"].repos_root
-    c = make_caller(args.pid_file, work_root)
+    c = make_caller(args.pid_file, work_root, shared_dirs=m.placements["wsl"].shared_dirs)
     results = reap(args.pids, c, args.signal, args.dry_run)
     log_results(p, results, args.signal, args.dry_run, c)
     refused = [r for r in results if r["status"] == "refused"]

@@ -267,6 +267,11 @@ class ReapTest(unittest.TestCase):
             lane, why = reap.lane_check(mk(name, "x"), self.work)
             self.assertIsNone(lane, name)
             self.assertIn("not a lane", why)
+        extra = mk("Cache", "x")
+        self.assertEqual(reap.lane_check(extra, self.work)[0], os.path.join(self.work, "Cache"))  # a plain folder is a lane...
+        lane, why = reap.lane_check(extra, self.work, ("Cache",))  # ...until the machine file names it shared
+        self.assertIsNone(lane)
+        self.assertIn("Cache is a shared folder", why)
         self.assertIn("-lanes", reap.lane_check(os.path.join(self.work, "sw-lanes"), self.work)[1])
         self.assertIn("checkouts", reap.lane_check(deep, self.work)[1])
         # a plain folder, and one whose own .git is a stub (stub style), still qualify
@@ -335,7 +340,7 @@ class ReapTest(unittest.TestCase):
         os.kill(pid, 0)
 
     def test_command_logs_and_reports_refusal(self):
-        m = SimpleNamespace(placements={"wsl": SimpleNamespace(repos_root=self.work)})
+        m = SimpleNamespace(placements={"wsl": SimpleNamespace(repos_root=self.work, shared_dirs=())})
         pid = self.orphan(os.path.join(self.lane_b, "sub"))
         state = os.path.join(self.work, "home")
         args = Namespace(pids=[pid], signal="TERM", dry_run=False, pid_file=None)

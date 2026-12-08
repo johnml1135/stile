@@ -130,6 +130,7 @@ Otherwise it refuses, naming the process's user, cwd, command line and start tim
 It never signals init, system services, earlyoom, herdr, an agent's own CLI (`claude`, `codex`) or another user's
 process. The signal is TERM unless you pass `--signal KILL`; it never escalates by itself. Every call is appended to
 `<state>/reap/reap.jsonl` (`~/.local/state/stile/reap/reap.jsonl`). `--dry-run` judges and prints without signalling.
+Extra shared folders (never a lane) beyond the built-in ones come from `placements.wsl.shared_dirs` in the machine file.
 It reads `/proc`, so it works on WSL only.
 
 ### Native launchers (Windows)

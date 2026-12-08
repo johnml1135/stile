@@ -27,6 +27,7 @@ load_per_core = 2.5
 [placements.wsl]
 distro = "Ubuntu"
 user = "you"
+# shared_dirs = ["Cache"]   # optional: extra folders under repos_root that are shared, never a lane for `stile reap` (built in: tmp, accum-bin, .orphans, _briefs)
 # herdr_dir = "/home/you/.claude/skills/herdr"   # optional: a herdr checkout; stile heal runs its deployment audit
 repos_root = "/home/you/work"
 python = "/usr/bin/python3"
