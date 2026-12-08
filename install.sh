@@ -55,6 +55,13 @@ install -D -m 0755 "$repo/bin/stile" "$share/bin/stile"                         
 if [ -n "$machine_src" ]; then install -D -m 0644 "$machine_src" "$conf"; fi         # L3
 "$share/bin/stile" install --placement wsl --user --json                             # L4
 # L5: root through wsl.exe -u root needs no sudo password
-wsl_exe=$(command -v wsl.exe || echo /mnt/c/Windows/System32/wsl.exe)
-"$wsl_exe" -d "${WSL_DISTRO_NAME:-}" -u root --exec "$HOME/.local/share/stile/bin/stile" install --placement wsl --system --json
+wsl_exe=$(command -v wsl.exe || true)
+[ -n "$wsl_exe" ] || [ ! -x /mnt/c/Windows/System32/wsl.exe ] || wsl_exe=/mnt/c/Windows/System32/wsl.exe
+if [ -z "$wsl_exe" ]; then
+  echo "install.sh: wsl.exe not found; run this from WSL with Windows interop enabled (see [interop] in /etc/wsl.conf)" >&2
+  exit 1
+fi
+distro_args=()
+if [ -n "${WSL_DISTRO_NAME:-}" ]; then distro_args=(-d "$WSL_DISTRO_NAME"); fi
+"$wsl_exe" ${distro_args[@]+"${distro_args[@]}"} -u root --exec "$HOME/.local/share/stile/bin/stile" install --placement wsl --system --json
 echo "stile $sha installed"

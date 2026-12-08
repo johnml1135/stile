@@ -17,7 +17,7 @@ none) in the environment (the value is exactly `1`; example-app reads unset/empt
 - compile everything a restored worktree will use, test projects included;
 - skip non-compile gates that CI already runs on main (hygiene, formatting, goldens);
 - never modify the tree (a seed is saved only from a clean tree at origin/main);
-- print per-step timings (example-app's format, example-app PR #1426: `seed-step <slug> <seconds>`, `seed-step <slug> skipped`, `seed-step total <seconds>`; follow-main does not parse them, the unit journal keeps the lines and status `timings` holds only sync/admit/build);
+- print per-step timings (example-app's format: `seed-step <slug> <seconds>`, `seed-step <slug> skipped`, `seed-step total <seconds>`; follow-main does not parse them, the unit journal keeps the lines and status `timings` holds only sync/admit/build);
 - exit non-zero on failure (follow-main records it, alerts once, waits for the next move; no silent fallback).
 `producer_admits = true` is for scripts that admit each heavy step themselves; exit 30 then means "admission timed out, retry".
 

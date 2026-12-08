@@ -1,6 +1,6 @@
 # stile
 
-Jumping between Windows and WSL for local agentic development using herdr.
+Windows + WSL guardrails for local agentic development with herdr (the agent-session, pane and worktree orchestrator stile is built to run beside).
 
 stile is the kit for a Windows machine that runs WSL. It is one standard-library Python package (Python 3.13 or later, no
 dependencies) that runs on both placements (the Windows side and the WSL side) and holds the machine's facts, profile,
@@ -8,8 +8,8 @@ guardrails, git bridge and worktree commands. It is a tool, not a skill: agents 
 renders. Terms are in [GLOSSARY.md](GLOSSARY.md); the warm-build design is in [docs/build-seeds.md](docs/build-seeds.md).
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
-started through herdr or any agent CLI that honours the hooks stile installs. herdr is optional for stile itself;
-two features use it: `heal` runs herdr's deployment audit when `STILE_HERDR_DIR` names a herdr checkout, and
+started through herdr or any agent CLI that honours the hooks stile installs. stile assumes herdr is installed on the
+machine: `stile doctor` check D-L11 expects herdr's `herdr-wsl-cleanup.timer` to be active. Beyond that, two features use herdr: `heal` runs herdr's deployment audit when `STILE_HERDR_DIR` names a herdr checkout, and
 `follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
 
 ## Install
@@ -32,8 +32,6 @@ and say what to do. Re-run them after pulling to update; omit the machine option
 Environment: `STILE_MACHINE_FILE` (the machine file for the install scripts), `STILE_HERDR_DIR` (a herdr checkout, for
 `stile heal`; unset skips herdr, set to a wrong path fails loudly), `STILE_MACHINE_SOURCE` (Windows only: the file you
 install from, so `stile doctor` D-X2 can compare it with the installed copies).
-
-Tests: `python tests/run.py` (the suite uses `tests/data/machine.toml`, a full fictional machine).
 
 ## Commands
 
@@ -73,8 +71,16 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `follow_main` keys beyond the table below: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`.
 
 A repo opts in with `follow_main = { worktree = "seed-main", command = [...], jobs = 4 }` in its `[[repos]]` table in
-machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL only). A repo without it is
-unaffected. The units are declared state: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo with `follow_main`, and disables and stops the instance of a repo that lost it; `stile doctor` checks them (D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep marker) and `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one). To stop seeding on purpose, run `stile follow-main pause <repo> [--reason ...]`: it writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit (so a reboot does not restart it; a paused round exits at once as a second guard); `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused), and doctor shows one WARN (D-F1) with the reason and the resume command. `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h. Do not mask or hand-stop the unit: that is what pause is for. `stile heal` also restarts a git bridge that does not accept connections (the Windows `\\stile\\bridge` task or `stile-bridge.service`), and while the bridge is down `stile worktree new` and `stile land` follow origin/main (only as a fast-forward) and say so on stderr and in the JSON `note`. To stop a bridge on purpose, `touch ~/.local/state/stile/bridge.paused` first (heal then skips bridges); remove the file to let heal restart it. `stile follow-main <repo>` runs one round and exits (the systemd user unit `stile-follow-main@<repo>` restarts it):
+machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL only). A repo without it is unaffected.
+
+- Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo with `follow_main`, and disables and stops the instance of a repo that lost it.
+- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep marker. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
+- Heal: `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one).
+- Pause: `stile follow-main pause <repo> [--reason ...]` writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit, so a reboot does not restart it (a paused round also exits at once). `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused) and doctor shows one WARN (D-F1) with the reason and the resume command.
+- Resume: `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). Do not mask or hand-stop the unit: that is what pause is for.
+- Bridge: `stile heal` also restarts a git bridge that does not accept connections (the Windows `\\stile\\bridge` task or `stile-bridge.service`). While the bridge is down, `stile worktree new` and `stile land` follow origin/main (only as a fast-forward) and say so on stderr and in the JSON `note`. To stop a bridge on purpose, `touch ~/.local/state/stile/bridge.paused` first (heal then skips bridges); remove the file to let heal restart it.
+
+`stile follow-main <repo>` runs one round and exits (the systemd user unit `stile-follow-main@<repo>` restarts it):
 wait for the GitHub tip to move (`wait-main`), sync local main as `stile worktree new` does (rechecking every 60 s for up
 to 10 min until it reaches the tip, then seeding whatever local main is), create the detached worktree or fast-forward
 it (a dirty one is refused, alerted through a profile notice, and left alone), write `.herdr-keep-build` there (git-ignored
@@ -133,8 +139,9 @@ After editing `launcher.c`, run `native\build.cmd` (needs the Visual Studio C++ 
 
 ## Tests
 
+From the repo root (the suite uses `tests/data/machine.toml`, a full fictional machine):
+
 ```
-cd stile
 python tests/run.py [-j N] [test_module ...]
 ```
 

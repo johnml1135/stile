@@ -727,7 +727,7 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         raise Usage("--jobs must be at least 1")
     blocker = args.release_blocker
     if blocker is not None and not blocker.strip():
-        raise Usage("--release-blocker needs a non-empty reason, e.g. \"example-app#515 blocks the release\"")
+        raise Usage("--release-blocker needs a non-empty reason, e.g. \"the login bug blocks the release\"")
     if args.release:
         holder = _holder(args)
         gone = release_lease(p, holder)

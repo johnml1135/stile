@@ -90,10 +90,11 @@ class InstallShTest(unittest.TestCase):
     def test_wsl_distro_name_is_guarded_under_set_u(self):
         self.assertIn("set -euo pipefail", self.text)
         self.assertIn('"${WSL_DISTRO_NAME:-}"', self.text)
-        self.assertNotIn('"$WSL_DISTRO_NAME"', self.text)
+        self.assertIn('-d "$WSL_DISTRO_NAME"', self.text)  # only inside the set-check
+        self.assertNotIn('-d ""', self.text)
 
     def test_system_install_uses_the_root_wsl_exe_and_the_user_launcher(self):
-        self.assertRegex(self.text, r'"\$wsl_exe" -d "\$\{WSL_DISTRO_NAME:-\}" -u root --exec "\$HOME/\.local/share/stile/bin/stile" '
+        self.assertRegex(self.text, r'"\$wsl_exe" \$\{distro_args\[@\]\+"\$\{distro_args\[@\]\}"\} -u root --exec "\$HOME/\.local/share/stile/bin/stile" '
                                     r'install --placement wsl --system --json')
 
 

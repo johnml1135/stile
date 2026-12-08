@@ -1,6 +1,6 @@
 [project]
 name = "stile"
 version = "0.1.0"
-description = "The kit for this Windows and WSL machine."
+description = "Windows + WSL guardrails for local agentic development with herdr"
 requires-python = ">=3.13"
 dependencies = []
