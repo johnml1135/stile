@@ -1,0 +1,12 @@
+[Unit]
+Description=stile bridge: read-only git daemon for @@BASE@@ on 127.0.0.1:@@PORT@@
+After=network.target
+[Service]
+User=@@USER@@
+ExecStart=/usr/bin/git daemon --base-path=@@BASE@@ --export-all --reuseaddr --listen=127.0.0.1 --port=@@PORT@@ \
+  --disable=receive-pack --disable=upload-archive --forbid-override=receive-pack --max-connections=32 --timeout=60 --init-timeout=10
+Restart=always
+RestartSec=5
+Nice=5
+[Install]
+WantedBy=multi-user.target

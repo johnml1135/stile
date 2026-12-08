@@ -1,0 +1,19 @@
+# managed by stile: `stile install --user` writes this and enables one instance per repo with follow_main (stile-follow-main@example-app.service).
+# Each run is one follow-main round (wait for main to move, seed it, exit); Restart=always starts the next.
+# A failed round alerts once and waits for the next move, so the 5 minute RestartSec only bounds a hard failure
+# (gh logged out, a dirty seed worktree); it is not a retry loop.
+[Unit]
+Description=stile follow-main for %i (keep a warm build at the tip of main)
+
+[Service]
+Type=simple
+Environment=PATH=%h/.dotnet:%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DOTNET_ROOT=%h/.dotnet
+ExecStart=@@STILE@@ follow-main %i
+Restart=always
+RestartSec=300
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

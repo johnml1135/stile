@@ -1,0 +1,6 @@
+[project]
+name = "stile"
+version = "0.1.0"
+description = "The kit for this Windows and WSL machine."
+requires-python = ">=3.13"
+dependencies = []

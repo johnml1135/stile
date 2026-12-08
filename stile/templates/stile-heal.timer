@@ -1,0 +1,11 @@
+# managed by stile
+[Unit]
+Description=Run stile heal every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,482 @@
+import dataclasses
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from stile import clones, heal
+from stile.doctor import Proc
+from tests.fixtures import git, two_clones
+from tests.test_doctor_hosts import machine_digested
+
+
+def _commit(clone, name):
+    Path(clone, name).write_text("x\n")
+    git("add", name, cwd=clone)
+    git("commit", "-m", name, cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+class HealTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, m = two_clones(self.tmp.name, self)
+        self.m = dataclasses.replace(m, repos=(dataclasses.replace(m.repos[0], merge="windows"),))
+        log = os.path.join(self.tmp.name, "state", "heal.jsonl")
+        patcher = mock.patch("stile.heal._log", lambda p: log)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # never touch the real herdr deployment under the test user's HOME
+        nowhere = mock.patch("stile.heal.herdr_audit_script", lambda env: None)
+        nowhere.start()
+        self.addCleanup(nowhere.stop)
+        # nor the test user's sccache server
+        no_sccache = mock.patch("stile.heal.heal_sccache", lambda *a, **k: [])
+        no_sccache.start()
+        self.addCleanup(no_sccache.stop)
+        # nor the test user's bridges
+        no_bridge = mock.patch("stile.heal.heal_bridge", lambda *a, **k: [])
+        no_bridge.start()
+        self.addCleanup(no_bridge.stop)
+        # nor the test user's dotnet tool cache
+        no_cache = mock.patch("stile.heal.dotnet_tool_cache_dir", lambda env=None: os.path.join(self.tmp.name, "no-cache"))
+        no_cache.start()
+        self.addCleanup(no_cache.stop)
+
+        # heal compares lock-file ages with the boot time; pin it so the suite does not depend on how long this
+        # machine has been up (a lock 31 minutes old counts as "from before boot" when uptime is under 31 minutes)
+        booted = mock.patch("stile.heal.boot_time", lambda p: time.time() - 30 * 86400)
+        booted.start()
+        self.addCleanup(booted.stop)
+
+    def run_heal(self, dry=False, busy=False):
+        with mock.patch("stile.heal.git_running", lambda p: busy):
+            return heal.heal(self.m, "wsl", dry=dry)
+
+    def lock_of(self, name):
+        f = Path(self.wsl, ".git", "worktrees", name, "locked")
+        return f.read_text().strip() if f.exists() else None
+
+    def kinds(self, acts, status="fixed"):
+        return sorted(a["kind"] for a in acts if a["status"] == status)
+
+    def test_a_healthy_clone_needs_nothing(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        self.assertEqual([], self.run_heal())
+
+    def test_diverged_main_is_resynced_with_a_backup(self):
+        theirs = _commit(self.win, "b.txt")
+        mine = _commit(self.wsl, "mine.txt")
+        acts = self.run_heal()
+        self.assertIn("main", self.kinds(acts))
+        self.assertEqual(git("rev-parse", "refs/heads/main", cwd=self.wsl), theirs)
+        self.assertEqual(git("rev-parse", "refs/heads/" + clones.BACKUP_PREFIX + mine[:12], cwd=self.wsl), mine)
+
+    def test_main_ahead_of_origin_is_left_alone(self):
+        self.m = dataclasses.replace(self.m, repos=(dataclasses.replace(self.m.repos[0], merge="pr"),))
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        mine = _commit(self.wsl, "upstream-only.txt")  # e.g. main follows upstream, origin is a stale fork
+        self.assertEqual([], self.run_heal())
+        self.assertEqual(git("rev-parse", "refs/heads/main", cwd=self.wsl), mine)
+        self.assertEqual("", git("for-each-ref", "refs/heads/" + clones.BACKUP_PREFIX, cwd=self.wsl))
+
+    def test_main_ahead_of_the_bridge_is_resynced(self):
+        mine = _commit(self.wsl, "on-main-here.txt")  # a commit made on a follow-only main
+        acts = self.run_heal()
+        self.assertIn("main", self.kinds(acts))
+        self.assertEqual(git("rev-parse", "refs/heads/" + clones.BACKUP_PREFIX + mine[:12], cwd=self.wsl), mine)
+
+    def test_behind_main_is_fast_forwarded(self):
+        theirs = _commit(self.win, "b.txt")
+        git("checkout", "--detach", cwd=self.wsl)
+        acts = self.run_heal()
+        self.assertTrue(any(a["kind"] == "main" and "fast-forwarded" in a["detail"] for a in acts))
+        self.assertEqual(git("rev-parse", "refs/heads/main", cwd=self.wsl), theirs)
+
+    def test_placement_locks_and_prune_expiry_are_lifted(self):
+        wt = os.path.join(self.tmp.name, "wsl", "r.worktrees", "lane")
+        git("worktree", "add", "-q", "--lock", "--reason", "wsl", wt, "-b", "lane", cwd=self.wsl)
+        keep = os.path.join(self.tmp.name, "wsl", "r.worktrees", "keep")
+        git("worktree", "add", "-q", "--lock", "--reason", "owner says keep", keep, "-b", "keep", cwd=self.wsl)
+        git("config", "gc.worktreePruneExpire", "never", cwd=self.wsl)
+        dry = self.run_heal(dry=True)
+        self.assertEqual(["config", "config", "unlock"], self.kinds(dry, "would"))
+        self.assertEqual("wsl", self.lock_of("lane"))
+        acts = self.run_heal()
+        self.assertEqual(["config", "config", "unlock"], self.kinds(acts))
+        self.assertIsNone(self.lock_of("lane"))
+        self.assertEqual("owner says keep", self.lock_of("keep"))
+        self.assertEqual("only", git("config", "--get", "pull.ff", cwd=self.wsl))
+
+    def test_a_lock_on_a_missing_folder_is_kept(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        wt = os.path.join(self.tmp.name, "wsl", "r.worktrees", "gone")
+        git("worktree", "add", "-q", "--lock", "--reason", "wsl", wt, "-b", "gone", cwd=self.wsl)
+        shutil.rmtree(wt)
+        acts = self.run_heal()
+        self.assertEqual(["unlock"], self.kinds(acts, "skipped"))
+        self.assertEqual("wsl", self.lock_of("gone"))
+
+    def test_old_lock_files_go_only_when_no_git_runs(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        old = Path(self.wsl, ".git", "index.lock")
+        old.write_text("")
+        past = time.time() - heal.STALE_LOCK_S - 60
+        os.utime(old, (past, past))
+        fresh = Path(self.wsl, ".git", "HEAD.lock")
+        fresh.write_text("")
+        acts = self.run_heal(busy=True)
+        self.assertEqual(["lock-file"], self.kinds(acts, "skipped"))
+        self.assertTrue(old.exists())
+        acts = self.run_heal()
+        self.assertEqual(["lock-file"], self.kinds(acts))
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_a_lock_file_from_before_boot_goes_even_while_git_runs(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        old = Path(self.wsl, ".git", "index.lock")
+        old.write_text("")
+        past = time.time() - 3 * 86400
+        os.utime(old, (past, past))
+        with mock.patch("stile.heal.boot_time", lambda p: time.time() - 86400):
+            acts = self.run_heal(busy=True)
+        self.assertEqual(["lock-file"], self.kinds(acts))
+        self.assertFalse(old.exists())
+
+    def test_an_inherited_worktree_config_is_given_its_own_copy(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        git("config", "extensions.worktreeConfig", "true", cwd=self.wsl)
+        admins = Path(self.wsl, ".git", "worktrees")
+        for name in ("parent", "child"):
+            git("worktree", "add", "-q", os.path.join(self.tmp.name, "wsl", "r.worktrees", name), "-b", name,
+                cwd=self.wsl)
+        parent_ex = admins / "parent" / "stile-exclude"
+        parent_ex.write_text("*.cache\n")
+        for name in ("parent", "child"):  # git worktree add inside parent copied its config.worktree into child
+            cw = str(admins / name / "config.worktree")
+            git("config", "--file", cw, "core.ignorecase", "true", cwd=self.wsl)
+            git("config", "--file", cw, "core.excludesFile", parent_ex.as_posix(), cwd=self.wsl)
+            git("config", "--file", cw, "stile.parityFor", "parent", cwd=self.wsl)
+        dry = self.run_heal(dry=True)
+        self.assertEqual(["worktree-config"], self.kinds(dry, "would"))
+        acts = self.run_heal()
+        self.assertEqual(["worktree-config"], self.kinds(acts))
+        cw = str(admins / "child" / "config.worktree")
+        own = admins / "child" / "stile-exclude"
+        self.assertEqual("*.cache\n", own.read_text())
+        self.assertEqual(own.as_posix(), git("config", "--file", cw, "core.excludesFile", cwd=self.wsl))
+        self.assertEqual("child", git("config", "--file", cw, "stile.parityFor", cwd=self.wsl))
+        self.assertEqual("true", git("config", "--file", cw, "core.ignorecase", cwd=self.wsl))  # parity kept
+        self.assertEqual([], self.run_heal())  # settled
+
+    def test_find_strays_sees_only_worktrees_attached_to_a_windows_clone(self):
+        root = Path(self.tmp.name, "work")
+        def wt(rel, gitdir):
+            d = root / rel
+            d.mkdir(parents=True)
+            (d / ".git").write_text("gitdir: " + gitdir)
+            return d
+        stray = wt("example-app.worktrees/a", "/mnt/d/repos/example-app/.git/worktrees/a")
+        loose = wt("review-x", "/mnt/d/repos/example-app/.git/worktrees/review-x")
+        wt("example-app.worktrees/b", "/home/j/work/example-app/.git/worktrees/b")
+        wt("example-app.worktrees/a/nested", "/mnt/d/x")  # inside a checkout: never looked at
+        (root / "example-app" / ".git").mkdir(parents=True)  # a clone
+        self.assertEqual(sorted([str(stray), str(loose)]), heal.find_strays(str(root)))
+
+    def test_digest_lists_repairs_and_each_problem_once(self):
+        now = time.time()
+        problem = heal._act("r", "main", "failed", "dirty root")
+        heal.record("wsl", [problem], now - 7200)
+        heal.record("wsl", [problem, heal._act("r", "config", "fixed", "pull.ff unset -> only")], now - 60)
+        heal.record("wsl", [heal._act("r", "unlock", "fixed", "/old")], now - 3 * 86400)
+        d = heal.digest("wsl", now)
+        self.assertEqual(1, len(d["problems"]))
+        self.assertEqual(["config"], [a["kind"] for a in d["fixed"]])
+
+
+class HerdrDeploymentTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.script = os.path.join(self.tmp.name, "audit-deployment.sh")
+        Path(self.script).write_text("#!/bin/bash\n")
+        self.calls = []
+
+    def fake(self, stdout, code=0):
+        def run(argv, **kw):
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, code, stdout, "")
+        return run
+
+    def test_fixed_copies_are_reported(self):
+        acts = heal.heal_herdr_deployment("wsl", False, script=self.script, run=self.fake(
+            "FIXED /h/.codex/herdr-launch/jail.sh (was DRIFT)\nMATCH /h/work/bin/dotnet\n3 generated launchers\n"))
+        self.assertEqual([("deployment", "fixed")], [(a["kind"], a["status"]) for a in acts])
+        self.assertEqual(["bash", self.script, "--fix"], self.calls[0])
+
+    def test_dry_run_reads_only(self):
+        acts = heal.heal_herdr_deployment("wsl", True, script=self.script, run=self.fake(
+            "DRIFT /h/.codex/herdr-wsl-agent-state.sh\nMISSING /h/work/bin/dotnet\n", 1))
+        self.assertEqual(["would", "would"], [a["status"] for a in acts])
+        self.assertEqual(["bash", self.script], self.calls[0])
+
+    def test_windows_or_no_herdr_does_nothing(self):
+        self.assertEqual([], heal.heal_herdr_deployment("windows", False, script=self.script, run=self.fake("")))
+        self.assertEqual([], heal.heal_herdr_deployment("wsl", False, script=self.script + ".none",
+                                                        run=self.fake("")))
+        self.assertEqual([], self.calls)
+
+    def test_unset_herdr_dir_is_a_skip_and_a_wrong_one_is_a_loud_failure(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STILE_HERDR_DIR", None)
+            self.assertEqual([], heal.heal_herdr_deployment("wsl", False, run=self.fake("")))
+        self.assertIsNone(heal.herdr_audit_script({}))
+        self.assertEqual(os.path.join("/x", "wsl", "audit-deployment.sh"), heal.herdr_audit_script({"STILE_HERDR_DIR": "/x"}))
+        with mock.patch.dict(os.environ, {"STILE_HERDR_DIR": os.path.join(self.tmp.name, "nope")}):
+            acts = heal.heal_herdr_deployment("wsl", False, run=self.fake(""))
+        self.assertEqual([("deployment", "failed")], [(a["kind"], a["status"]) for a in acts])
+        self.assertIn("STILE_HERDR_DIR", acts[0]["detail"] if "detail" in acts[0] else str(acts[0]))
+        self.assertEqual([], self.calls)
+
+
+class DotnetToolCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "toolResolverCache")
+        os.makedirs(os.path.join(self.cache, "1"))
+        self.dll = os.path.join(self.tmp.name, "CSharpier.dll")
+        Path(self.dll).write_text("")
+
+    def entry(self, path, tfm="net10.0"):
+        return {"Version": "1.2.6", "TargetFramework": tfm, "RuntimeIdentifier": "any", "Name": "csharpier",
+                "Runner": "dotnet", "PathToExecutable": path}
+
+    def write(self, name, entries):
+        f = os.path.join(self.cache, "1", name)
+        Path(f).write_text(json.dumps(entries), encoding="utf-8")
+        return f
+
+    def test_lookups_to_missing_files_are_dropped_and_live_ones_kept(self):
+        f = self.write("csharpier", [self.entry(os.path.join(self.tmp.name, "moved", "CSharpier.dll"), "net9.0"),
+                                     self.entry(self.dll)])
+        acts = heal.heal_dotnet_tool_cache(False, cache_dir=self.cache)
+        self.assertEqual([("tool-cache", "fixed")], [(a["kind"], a["status"]) for a in acts])
+        self.assertEqual([self.entry(self.dll)], json.loads(Path(f).read_text(encoding="utf-8")))
+
+    def test_a_file_with_no_live_lookup_is_removed(self):
+        f = self.write("dotnet-coverage", [self.entry(os.path.join(self.tmp.name, "gone.dll"))])
+        heal.heal_dotnet_tool_cache(False, cache_dir=self.cache)
+        self.assertFalse(os.path.exists(f))
+
+    def test_dry_run_and_healthy_cache_change_nothing(self):
+        live = self.write("csharpier", [self.entry(self.dll)])
+        stale = self.write("other", [self.entry(os.path.join(self.tmp.name, "gone.dll"))])
+        acts = heal.heal_dotnet_tool_cache(True, cache_dir=self.cache)
+        self.assertEqual([("other: 1 lookup(s) to missing files", "would")], [(a["detail"], a["status"]) for a in acts])
+        self.assertTrue(os.path.exists(stale) and os.path.exists(live))
+
+    def test_no_cache_does_nothing(self):
+        self.assertEqual([], heal.heal_dotnet_tool_cache(False, cache_dir=os.path.join(self.tmp.name, "none")))
+
+
+class SccacheHealTest(unittest.TestCase):
+    """heal_sccache restarts the server only when --show-stats fails (example-direct sccache incident)."""
+    M = machine_digested()
+    BROKEN = Proc(1, "", "Failed to send data to or receive data from server\nCaused by: failed to fill whole buffer")
+
+    def script(self, stats):
+        calls, queue = [], list(stats)
+
+        def run(argv, timeout_s=60.0):
+            calls.append(argv[1])
+            if argv[1] == "--version":
+                return Proc(0, "sccache 0.20.1\n", "")
+            if argv[1] == "--show-stats":
+                return queue.pop(0) if len(queue) > 1 else queue[0]
+            return Proc(0, "", "")
+        return run, calls
+
+    def heal(self, stats, dry=False):
+        run, calls = self.script(stats)
+        return heal.heal_sccache(self.M, "windows", dry, run=run, env={}), calls
+
+    def test_healthy_server_is_never_restarted(self):
+        acts, calls = self.heal([Proc(0, "Compile requests 1\n", "")])
+        self.assertEqual([], acts)
+        self.assertNotIn("--stop-server", calls)
+
+    def test_broken_server_is_restarted_and_rechecked(self):
+        acts, calls = self.heal([self.BROKEN, Proc(0, "Compile requests 0\n", "")])
+        self.assertEqual(["fixed"], [a["status"] for a in acts])
+        self.assertEqual(["--stop-server", "--start-server"], [c for c in calls if c.endswith("-server")])
+
+    def test_restart_that_does_not_help_is_reported_failed(self):
+        acts, _ = self.heal([self.BROKEN])
+        self.assertEqual(["failed"], [a["status"] for a in acts])
+
+    def test_timeout_is_confirmed_then_restarted(self):
+        timeout = Proc(-1, "", "timed out")
+        acts, calls = self.heal([timeout, timeout, Proc(0, "ok\n", "")])
+        self.assertEqual(["fixed"], [a["status"] for a in acts])
+        self.assertEqual(1, calls.count("--stop-server"))
+
+    def test_one_slow_answer_is_not_restarted(self):
+        acts, calls = self.heal([Proc(-1, "", "timed out"), Proc(0, "ok\n", "")])
+        self.assertEqual([], acts)
+        self.assertNotIn("--stop-server", calls)
+
+    def test_dry_run_only_reports(self):
+        acts, calls = self.heal([self.BROKEN], dry=True)
+        self.assertEqual(["would"], [a["status"] for a in acts])
+        self.assertNotIn("--stop-server", calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class WorkDiskHealTest(unittest.TestCase):
+    """heal_work_disk: re-attach and mount the declared work volume; fail closed; mount nothing undeclared."""
+
+    MOUNT = "/home/you/work"
+    VHDX = "D:\\WSL\\work\\work.vhdx"
+
+    def setUp(self):
+        raw = __import__("tests.fixtures", fromlist=["min_raw"]).min_raw()
+        raw["placements"]["wsl"].update(work_vhdx=self.VHDX, work_gb=550)
+        from stile.machine import validate
+        self.m = validate(raw, source="t", digest="0" * 64)
+        self.calls = []
+        self.mounted = False
+        self.device = False
+        self.unit = False
+
+    def fake_run(self, argv, **kw):
+        self.calls.append(argv)
+        if argv[-1] == self.MOUNT and "mount" in argv:
+            ok = self.device and self.mount_works
+            self.mounted = ok
+            return subprocess.CompletedProcess(argv, 0 if ok else 32, "", "" if ok else "mount: special device does not exist")
+        if "wsl.exe" in argv[0] or argv[:3] == ["sudo", "-n", "systemctl"] or argv[:2] == ["systemctl", "restart"]:
+            self.device = self.attach_works
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    mount_works = True
+    attach_works = True
+
+    def heal(self, dry=False, euid=1000, m=None):
+        return heal.heal_work_disk(
+            m or self.m, "wsl", dry, run=self.fake_run, is_mounted=lambda path: self.mounted,
+            exists=lambda path: self.device if path.startswith("/dev/disk/by-label/") else self.unit,
+            unit_file="/unit", euid=euid, wait_s=0, sleep=lambda s: None)
+
+    def test_nothing_to_do_when_mounted_or_undeclared_or_windows(self):
+        self.mounted = True
+        self.assertEqual(self.heal(), [])
+        self.mounted = False
+        raw = __import__("tests.fixtures", fromlist=["min_raw"]).min_raw()
+        from stile.machine import validate
+        undeclared = validate(raw, source="t", digest="0" * 64)
+        self.assertEqual(self.heal(m=undeclared), [])
+        self.assertEqual(heal.heal_work_disk(self.m, "windows", False, run=self.fake_run), [])
+        self.assertEqual(self.calls, [])
+
+    def test_dry_run_changes_nothing(self):
+        acts = self.heal(dry=True)
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("mount", "would")])
+        self.assertEqual(self.calls, [])
+
+    def test_without_the_service_it_runs_wsl_exe_then_mounts(self):
+        acts = self.heal()
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("mount", "fixed")])
+        self.assertEqual(self.calls, [[heal.WSL_EXE, "--mount", "--vhd", self.VHDX, "--bare"],
+                                      ["sudo", "-n", "mount", self.MOUNT]])
+
+    def test_with_the_service_it_restarts_the_service_as_root(self):
+        self.unit = True
+        acts = self.heal(euid=0)
+        self.assertEqual(acts[0]["status"], "fixed")
+        self.assertEqual(self.calls, [["systemctl", "restart", "work-attach.service"], ["mount", self.MOUNT]])
+
+    def test_an_attached_disk_is_only_mounted(self):
+        self.device = True
+        self.heal()
+        self.assertEqual(self.calls, [["sudo", "-n", "mount", self.MOUNT]])
+
+    def test_fails_closed_when_the_disk_does_not_appear(self):
+        self.attach_works = False
+        acts = self.heal()
+        self.assertEqual(acts[0]["status"], "failed")
+        self.assertIn("did not appear", acts[0]["detail"])
+        self.assertFalse(any("mount" == c[-2] for c in self.calls))  # never mounted
+
+    def test_fails_closed_when_mount_fails(self):
+        self.mount_works = False
+        acts = self.heal()
+        self.assertEqual(acts[0]["status"], "failed")
+        self.assertIn("Nothing was written there", acts[0]["detail"])
+        self.assertIn("special device", acts[0]["detail"])
+
+    def test_a_failed_work_disk_stops_the_other_repairs(self):
+        self.mount_works = False
+        failed = self.heal()
+        with mock.patch("stile.heal.heal_work_disk", lambda m, p, dry: failed), \
+                mock.patch("stile.heal.heal_strays", side_effect=AssertionError("must not run")):
+            acts = heal.heal(self.m, "wsl", dry=False)
+        self.assertEqual([a["status"] for a in acts], ["failed"])
+
+
+class BridgeHealTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        _, _, self.m = two_clones(self.tmp.name, self)
+        self.calls = []
+        sleep = mock.patch("stile.heal.time.sleep", lambda s: None)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def run_fake(self, argv, **kw):
+        self.calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def test_a_dead_windows_bridge_is_ended_and_run_again_from_wsl(self):
+        win_port = self.m.placements["windows"].bridge_port
+        state = {"up": False}
+
+        def probe(host, port):
+            return port != win_port or state["up"]
+
+        def run(argv, **kw):
+            self.calls.append(argv)
+            state["up"] = argv[1] == "/Run"
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        acts = heal.heal_bridge(self.m, "wsl", False, probe=probe, run=run)
+        self.assertEqual([("bridge", "fixed")], [(a["kind"], a["status"]) for a in acts])
+        self.assertEqual(["/End", "/Run"], [c[1] for c in self.calls])
+
+    def test_answering_bridges_are_left_alone_and_dry_run_only_reports(self):
+        self.assertEqual([], heal.heal_bridge(self.m, "wsl", False, probe=lambda h, p: True, run=self.run_fake))
+        acts = heal.heal_bridge(self.m, "wsl", True, probe=lambda h, p: False, run=self.run_fake)
+        self.assertEqual(["would", "would"], [a["status"] for a in acts])
+        self.assertEqual([], self.calls)
+
+    def test_a_bridge_that_stays_down_is_reported_failed(self):
+        acts = heal.heal_bridge(self.m, "wsl", False, probe=lambda h, p: False, run=self.run_fake)
+        self.assertEqual({"failed"}, {a["status"] for a in acts})
+
+    def test_a_paused_bridge_is_left_stopped(self):
+        marker = heal.bridge_pause_file(self.tmp.name)
+        Path(marker).write_text("")
+        acts = heal.heal_bridge(self.m, "wsl", False, probe=lambda h, p: False, run=self.run_fake, state=self.tmp.name)
+        self.assertEqual([], acts)
+        self.assertEqual([], self.calls)

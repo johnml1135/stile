@@ -1,0 +1,10 @@
+# managed by stile
+[Unit]
+Description=stile heal: apply lossless repairs (diverged main, stale locks, drifted config)
+
+[Service]
+Type=oneshot
+User=@@USER@@
+ExecStart=@@STILE@@ heal --json
+Nice=10
+IOSchedulingClass=idle

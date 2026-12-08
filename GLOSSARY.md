@@ -1,0 +1,57 @@
+# stile glossary
+
+**stile**:
+The kit for this Windows and WSL machine: one standard-library Python package on both placements that holds the machine's
+facts, profile, guardrails, bridge and worktree commands. It serves every agent, however it was started.
+_Avoid_: Herdr plugin, machine skill
+
+**Machine profile**:
+The short text (40–60 lines) that tells an agent, at startup, where it is and what this placement allows. It covers
+machine-level actions only; repo work follows the repo's own AGENTS.md.
+_Avoid_: MACHINE.md (that is its rendered name), system prompt
+
+**Bridge**:
+The read-only, localhost-only `git daemon` on each placement through which the other placement fetches. Nothing ever
+pushes over it.
+_Avoid_: Mirror, sync
+
+**Placement clone**:
+A repo's clone on one placement: on H: for Windows, under `/home/you/work` for WSL. It registers only worktrees on its
+own placement.
+_Avoid_: Mirror, copy, WSL repo
+
+**Adopt**:
+Moving a worktree's registration from another clone into this placement's clone, without touching its files, index,
+HEAD or branch.
+_Avoid_: Migrate, rehome, repair
+
+**Merge placement**:
+The placement that runs `stile land` for a repo and owns its main. stile's `machine.toml` holds it (`merge` per repo).
+
+**Direct route**:
+A repo with `merge = "direct"` in `machine.toml`: agents on either placement commit on main (or fast-forward a branch
+into it) and `git push origin main`; local main comes from origin, the guard does not block `git commit` on its main,
+and `stile heal` fast-forwards main from origin but never resets away unpushed local commits. Nothing is landed with
+`stile land`. An optional per-repo `note` (one line, at most 300 characters) is shown beside the repo in the profile.
+_Avoid_: Merge placement (a direct repo has none)
+
+**Land**:
+Moving the merge placement's main forward to a reviewed branch with `stile land`, by fast-forward only: never a merge
+commit, a rebase or a push.
+_Avoid_: Merge (for this act), promote
+
+**Guardrail rule**:
+One entry of the rules list in `machine.toml`: a forbidden command and the stile command to use instead, from which the
+git shim, the Claude hook and the Codex rules are generated.
+_Avoid_: Policy, block list
+
+**Reap**:
+Killing a process with `stile reap <pid>`, which signals it only when the caller can prove ownership: a pid file in its
+lane root, a descendant of its shell, or a cwd or absolute path argument (its own, never a parent's) inside its
+lane root (its git top level, else the top-level folder under the work root holding its cwd). Sharing a session is not ownership.
+_Avoid_: Kill (plain `kill` is for PIDs you started in this shell), pkill
+
+**Warn period**:
+The rollout state in which guardrail rules only warn. It lasts one agent-hour of use and ends after the controller reviews
+the warnings.
+_Avoid_: Soft mode, dry run

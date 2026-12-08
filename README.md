@@ -1,0 +1,151 @@
+# stile
+
+Jumping between Windows and WSL for local agentic development using herdr.
+
+stile is the kit for a Windows machine that runs WSL. It is one standard-library Python package (Python 3.13 or later, no
+dependencies) that runs on both placements (the Windows side and the WSL side) and holds the machine's facts, profile,
+guardrails, git bridge and worktree commands. It is a tool, not a skill: agents learn it from the machine profile it
+renders. Terms are in [GLOSSARY.md](GLOSSARY.md); the warm-build design is in [docs/build-seeds.md](docs/build-seeds.md).
+
+Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
+started through herdr or any agent CLI that honours the hooks stile installs. herdr is optional for stile itself;
+two features use it: `heal` runs herdr's deployment audit when `STILE_HERDR_DIR` names a herdr checkout, and
+`follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
+
+## Install
+
+stile needs a machine file describing your two placements. Copy [examples/machine.example.toml](examples/machine.example.toml),
+edit it, then install on each placement with the same file:
+
+```
+# WSL (from a clone of this repo)
+./install.sh --machine /path/to/machine.toml
+# Windows (PowerShell, from the Windows clone)
+.\install.ps1 -Machine C:\path\to\machine.toml
+```
+
+Each script copies the package to a versioned per-user app folder (`~/.local/share/stile/app` on WSL,
+`%LOCALAPPDATA%\stile\app` on Windows), writes a launcher, stores the machine file (`~/.config/stile/machine.toml`,
+`%APPDATA%\stile\machine.toml`) and runs `stile install` for that placement. Without a machine file the scripts refuse
+and say what to do. Re-run them after pulling to update; omit the machine option to keep the installed file.
+
+Environment: `STILE_MACHINE_FILE` (the machine file for the install scripts), `STILE_HERDR_DIR` (a herdr checkout, for
+`stile heal`; unset skips herdr, set to a wrong path fails loudly), `STILE_MACHINE_SOURCE` (Windows only: the file you
+install from, so `stile doctor` D-X2 can compare it with the installed copies).
+
+Tests: `python tests/run.py` (the suite uses `tests/data/machine.toml`, a full fictional machine).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `profile` | Render the machine profile (`--hook` for the session-start hook). |
+| `doctor` | Check both placements. |
+| `worktree new\|list\|remove\|adopt` | Create, list, remove and adopt worktrees. |
+| `fetch-other` | Fetch refs from the other placement's bridge. |
+| `build-env` | Print the build environment. |
+| `admit` | Decide whether a build may start; `--lease` reserves the jobs until the holder exits. |
+| `twin new\|remove` | Create and remove a twin worktree. |
+| `land` | Fast-forward the merge placement's main to a reviewed branch (refused for `direct` repos). |
+| `install` | Install launchers, hooks, shim and rules for a placement. |
+| `guard status\|events\|review\|block\|fix\|check` | Manage guardrail rules. |
+| `hook session-start\|pre-tool-use` | Agent hook entry points. |
+| `notice set\|clear` | Set or clear the profile notice. |
+| `wait-main <repo>` | Poll GitHub (conditional `gh api`) until the repo's default branch tip moves; print the sha, exit 124 on timeout. |
+| `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo that sets `follow_main` (WSL only). |
+| `reap <pid>...` | Kill a process you can prove you own (WSL only). |
+
+### Creating worktrees
+
+Agents create worktrees with `stile worktree new <repo> <branch>`, never with `git worktree add` run from inside a
+worktree. git copies the current worktree's `config.worktree` into the new one. For a worktree adopted from Windows,
+that copy carries the Windows clone's settings (`core.autocrlf`, `core.symlinks`, `core.filemode`) and a
+`core.excludesFile` that lives in the other worktree's admin directory. `stile worktree new` runs in the clone root, so
+nothing is copied. A repo can declare `.stile/on-worktree-new`; on a POSIX placement `stile worktree new` runs the copy committed on the repo's default branch (never the new worktree's branch) with `sh` in the
+new worktree (a non-zero exit or a 300 s timeout (the hook runs in its own process group, which is killed) is a failure: the worktree is kept and its path printed last, `stile worktree new` prints the hook's last output lines and a `FAILED` line and exits 1; with `--json` the result keeps its fields with `ok: false`, `error`, `hook_failed` and `hook_output`; the `hook` field says how it ended).
+`stile twin new` treats a failed hook on either side as a twin failure and rolls both sides back.
+`stile doctor` (D-X8) and `stile worktree adopt` list such copies.
+
+If the branch already exists, `stile worktree new` says so (`reused existing branch <b> at <sha8>, N commits behind main, M commits not on main`; JSON `reuse`). A leftover (N > 0, M == 0) is refused: use a new name, or pass `--reset-to-main` to fast-forward it (refused when M > 0). A branch with its own commits (M > 0) is reused as a resume. `stile worktree remove <path> --delete-branch` also deletes the branch, only when fully merged into main (`git branch -d`); otherwise it reports why and keeps it.
+
+### Following main (warm build seeds)
+
+Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `follow_main` keys beyond the table below: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`.
+
+A repo opts in with `follow_main = { worktree = "seed-main", command = [...], jobs = 4 }` in its `[[repos]]` table in
+machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL only). A repo without it is
+unaffected. The units are declared state: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo with `follow_main`, and disables and stops the instance of a repo that lost it; `stile doctor` checks them (D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep marker) and `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one). To stop seeding on purpose, run `stile follow-main pause <repo> [--reason ...]`: it writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit (so a reboot does not restart it; a paused round exits at once as a second guard); `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused), and doctor shows one WARN (D-F1) with the reason and the resume command. `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h. Do not mask or hand-stop the unit: that is what pause is for. `stile heal` also restarts a git bridge that does not accept connections (the Windows `\\stile\\bridge` task or `stile-bridge.service`), and while the bridge is down `stile worktree new` and `stile land` follow origin/main (only as a fast-forward) and say so on stderr and in the JSON `note`. To stop a bridge on purpose, `touch ~/.local/state/stile/bridge.paused` first (heal then skips bridges); remove the file to let heal restart it. `stile follow-main <repo>` runs one round and exits (the systemd user unit `stile-follow-main@<repo>` restarts it):
+wait for the GitHub tip to move (`wait-main`), sync local main as `stile worktree new` does (rechecking every 60 s for up
+to 10 min until it reaches the tip, then seeding whatever local main is), create the detached worktree or fast-forward
+it (a dirty one is refused, alerted through a profile notice, and left alone), write `.herdr-keep-build` there (git-ignored
+through the clone's `info/exclude`) so herdr-wsl-cleanup keeps it, and run the command under nice and ionice once
+`stile admit --jobs N` says start (follow-main leases its jobs to its own process for the build and releases them after). When admit says wait it queues nothing: it backs off (30 s doubling to 10 min), re-reads
+the tip and builds only the newest. A failed round records the tip as attempted, alerts once per distinct message and waits
+for the next move. `stile follow-main status [repo]` prints `~/.local/state/stile/follow-main/<repo>.json`. `--now` seeds the
+current tip without waiting and `--command` replaces the command (dry runs).
+
+For a repo whose main comes from the Windows placement (`merge = "windows"`, like example-app) each round first runs
+`git fetch origin main:main` on the Windows clone through `herdr-x run win` (fast-forward only, no working-tree change;
+git refuses it when main is checked out there or the move is not a fast-forward). A refusal alerts loudly, is recorded
+as `windows_ff` in the status file, and the round seeds whatever Windows main is, never the GitHub tip. The bridge fetch
+then moves WSL main, rechecked every 10 s for up to 60 s. The build runs with the placement's `stile build-env` variables
+plus a PATH holding `~/.dotnet`, `~/.local/bin` and `/usr/bin`, and without `CI`. If admit defers for 6 h the tip is kept
+as `pending_tip` and the next round retries it at once.
+
+**The seed worktree is nobody's working tree.** To remove it, delete `<worktree>/.herdr-keep-build` first:
+`stile worktree remove` refuses while the marker exists. Agents never work, edit, commit or check out a branch in
+`<repo>.worktrees/seed-main`; the profile says so for every opted-in repo. No commit guard enforces it: the guard has no
+per-path marker today, so this is documentation only.
+
+### Killing processes
+
+Agents run under a permission classifier that denies plain `kill`. `stile reap <pid>... [--signal TERM|KILL]
+[--dry-run] [--pid-file <path>] [--json]` is the one narrow command to allow instead. It signals a PID only when one
+check proves the caller owns it:
+
+- (a) the PID is listed in the `--pid-file`, which must lie inside the caller's lane root, and the process started no
+  later than the file was last written (a process newer than the file means the PID was reused);
+- (b) the process descends from the caller or its parent shell (sharing a session does not count: lanes share one);
+- (c) the process's cwd, or any absolute path in its command line (`--root`, `--project`, `--wake-project`, `--x=/abs`,
+  a bare `/abs` argument; its own command line only, never a parent's) is inside the caller's lane root (this covers an orphaned
+  `Example.App.Worker --root <lane dir>` whose binary is in a shared bin directory; that directory alone proves nothing).
+
+The lane root is the git top level of the current directory when it lies below the WSL `repos_root`; outside a git tree
+it is the top-level folder directly under `repos_root` that holds the current directory (for example
+`~/work/lane-20261116`). `repos_root` itself, home and `/` are never a lane root, and the folder fallback refuses shared folders: dot-dirs, `*.worktrees`, `*-lanes`, `tmp`, `accum-bin`, `.orphans`,
+`_briefs`, `bin`, `lib`, `*-bin`, `bin-*`, `*-data`, `*-build`, and any folder holding a git checkout one or two
+levels down (it contains lanes; run from inside one that is a git tree). The refusal names the rule that matched.
+
+Otherwise it refuses, naming the process's user, cwd, command line and start time, each check that failed and what would satisfy it (exit 1).
+It never signals init, system services, earlyoom, herdr, an agent's own CLI (`claude`, `codex`) or another user's
+process. The signal is TERM unless you pass `--signal KILL`; it never escalates by itself. Every call is appended to
+`<state>/reap/reap.jsonl` (`~/.local/state/stile/reap/reap.jsonl`). `--dry-run` judges and prints without signalling.
+It reads `/proc`, so it works on WSL only.
+
+### Native launchers (Windows)
+
+Git Bash's `~\bin` holds real executables, `git.exe` and `stile.exe`, not sh scripts: Windows runs a file by its
+extension, so an extensionless `git` shows "How do you want to open this file?". Both are copies of
+`bin/stile-launcher.exe`, built from `native/launcher.c` (C, kernel32 only, no runtime), with a `<name>.exe.stile` text
+file beside each that `stile install` writes (machine.toml digest, real git, python, app copy, guarded subcommands).
+After editing `launcher.c`, run `native\build.cmd` (needs the Visual Studio C++ tools) and commit the rebuilt exe and
+`native/launcher.sha256`; a test fails when they disagree. Install and heal delete the old extensionless scripts.
+
+## Tests
+
+```
+cd stile
+python tests/run.py [-j N] [test_module ...]
+```
+
+## Admit leases
+
+`stile admit --jobs N` alone is a point-in-time check and reserves nothing. `stile admit --jobs N --lease [--hold-pid PID]` also
+records `{pid, start time, jobs, repo, cwd, time}` in `<state>/admit/lease.<pid>.json` when it says start. PID is the long-lived process
+running the work (the script or shell: `$$` in bash, `$PID` in pwsh); the default is the parent of `stile admit`, which is only right when
+that parent is the script itself. A lease ends when that process exits (a pid reused by another process, seen by its start time, does not
+count), or on `stile admit --release [--hold-pid PID]`. One lease per holder: asking again replaces it, and a holder never competes with its
+own lease. Every admit (leased or not) counts `N + sum over live holders of max(lease jobs, busy jobs in that holder's process tree) + busy jobs under no holder <= max_jobs` (where trees cannot be read, Windows, `max(busy, leased)`) and refuses for `grant_interval_s` (admit key,
+default 15) after a new holder's grant (a holder asking again keeps its first grant time; `--release-blocker` is exempt), so a burst cannot all pass one idle snapshot; load, memory and disk floors and
+`--release-blocker` are unchanged. Dead leases are pruned on each admit and by `stile heal`; `stile doctor` (D-X11) lists the live ones
+and warns on a lease older than 8 h or a dead one. Ask for what the run really uses (a ExampleApp `test.ps1` run is about 12 processes).

@@ -1,0 +1,17 @@
+#!/bin/sh
+# managed by stile (adopted from the proven /usr/local/sbin/wsl-cache-trim; only the header and the knobs changed)
+# Trim Linux file cache above a floor so WSL hands the memory back to Windows.
+# memory.reclaim frees the least recently used pages first; swappiness=0 leaves program memory alone.
+# Floor and minimum excess: /etc/default/wsl-cache-trim (FLOOR_MB, MIN_EXCESS_MB).
+# MEMINFO, RECLAIM and DEFAULTS exist so the tests can point the script at fake files; the unit never sets them.
+FLOOR_MB=6144
+MIN_EXCESS_MB=256
+DEFAULTS=${DEFAULTS:-/etc/default/wsl-cache-trim}
+[ -r "$DEFAULTS" ] && . "$DEFAULTS"
+MEMINFO=${MEMINFO:-/proc/meminfo}
+RECLAIM=${RECLAIM:-/sys/fs/cgroup/memory.reclaim}
+file_kb=$(awk '/^(Active|Inactive)\(file\):/ {s += $2} END {print s + 0}' "$MEMINFO")
+excess_kb=$((file_kb - FLOOR_MB * 1024))
+[ "$excess_kb" -gt $((${MIN_EXCESS_MB:-256} * 1024)) ] || exit 0   # ignore anything under the minimum excess
+# Reclaim can come up short (EAGAIN) when pages are busy; the next run catches up.
+echo "${excess_kb}K swappiness=0" > "$RECLAIM" 2>/dev/null || true

@@ -1,0 +1,18 @@
+*.sh text eol=lf
+*.py text eol=lf
+install.ps1 text eol=crlf
+stile/templates/*.md text eol=lf
+tests/golden/*.md text eol=lf
+stile/templates/*.service text eol=lf
+stile/templates/*.timer text eol=lf
+stile/templates/wsl-cache-trim text eol=lf
+bin/stile text eol=lf
+bin/stile.cmd text eol=crlf
+stile/templates/* text eol=lf
+stile/templates/*.ps1 text eol=crlf
+stile/templates/*.xml text eol=crlf
+native/*.c text eol=lf
+native/launcher.sha256 text eol=lf
+native/build.cmd text eol=crlf
+*.exe binary
+*.toml text eol=lf

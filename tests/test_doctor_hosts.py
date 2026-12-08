@@ -1,0 +1,557 @@
+"""stile doctor host checks (D-W1..D-W12, D-L1..D-L12) against injected fakes: no real registry, .wslconfig,
+systemd, VHDX or port is ever read."""
+import dataclasses
+import json
+import unittest
+from unittest import mock
+
+from stile import doctor
+from stile.doctor import Proc
+from stile.machine import validate
+from tests.fixtures import min_raw
+from tests.test_doctor_repo import NOW, Fake, ok
+
+GIB = 2 ** 30
+W_ENV = {"USERPROFILE": "C:\\Users\\you", "LOCALAPPDATA": "C:\\Users\\you\\AppData\\Local",
+         "APPDATA": "C:\\Users\\you\\AppData\\Roaming", "COMPUTERNAME": "TEST-PC"}
+L_ENV = {"HOME": "/home/you", "COMPUTERNAME": "TEST-PC"}
+L_BUS = {**L_ENV, "XDG_RUNTIME_DIR": "/run/user/1000"}
+BIN = "C:\\Users\\you\\AppData\\Local\\stile\\bin"
+APP = "C:\\Users\\you\\AppData\\Local\\stile\\app"
+PY = "C:\\Users\\tester\\Python313\\python.exe"
+VHDX = "D:\\WSL\\Ubuntu\\ext4.vhdx"
+WORK_VHDX = "D:\\WSL\\work\\work.vhdx"
+GIT_W = "C:\\Program Files\\Git\\cmd\\git.exe"
+GIT_L = "/usr/bin/git"
+
+
+def machine_digested():
+    """machine_from_raw gives digest ''; the checks need real hex digits, so build with one."""
+    return validate(_raw(), source="test", digest="a1b2c3d4" + "0" * 56)
+
+
+def _raw():
+    raw = min_raw()
+    w, l = raw["placements"]["windows"], raw["placements"]["wsl"]
+    w["python"] = PY
+    w["defender_exclusions"] = ["D:\\WSL", "D:\\repos"]
+    w["disks"] = {"h": {"path": "D:\\", "warn_gb": 100, "block_gb": 50}}
+    l["reclaim"] = {"floor_mb": 6144, "interval_s": 60}
+    l.update(work_vhdx=WORK_VHDX, work_gb=550)
+    return raw
+
+
+M = machine_digested()
+D8 = "a1b2c3d4"
+
+
+class Host:
+    """A scripted host: each map answers one fake; anything unscripted is empty/False."""
+
+    def __init__(self, env, files=None, ps=None, sysd=None, ports=(), run=None, registry=None, exists=(), guard=None, codex="codex"):
+        self.f = Fake(answers=run or {}, files={k: v if isinstance(v, bytes) else v.encode() for k, v in (files or {}).items()})
+        self.env, self.ps, self.sysd, self.ports = env, ps or {}, sysd or {}, set(ports)
+        self.queries = []
+        self.reg, self.exist, self.guard, self.codex = registry, set(exists), guard, codex
+
+    def powershell(self, cmd):
+        self.queries.append(cmd)
+        for key, val in self.ps.items():
+            if key in cmd:
+                if isinstance(val, Exception):
+                    raise val
+                return val
+        return ""
+
+    def systemctl(self, args):
+        return self.sysd.get(" ".join(args), "")
+
+    def ctx(self):
+        return self.f.ctx(env=self.env, powershell=self.powershell, systemctl=self.systemctl,
+                          probe=lambda host, port: (host, port) in self.ports,
+                          registry=lambda key: self.reg,
+                          exists=lambda path: path in self.exist or path in self.f.files,
+                          guard_status=lambda: self.guard)
+
+
+def result(host, p, id):
+    m = host_machine
+    with mock.patch("stile.doctor_hosts.shutil.which", return_value=host.codex):
+        out = doctor.run_checks(m, p, host.ctx(), {id})
+    assert len(out) == 1, out
+    return out[0]
+
+
+host_machine = M
+
+
+# ---- Windows -------------------------------------------------------------------------------------------------
+
+def w_bridge(**kw):
+    ps = {"Get-ScheduledTask -TaskPath": "Running",
+          "Win32_Process": "git.exe daemon --listen=127.0.0.1 --port=9418 --disable=receive-pack --base-path=D:\\repos"}
+    ps.update(kw.pop("ps", {}))
+    run = {"ls-remote git://127.0.0.1:9418/r": ok("abc\tHEAD\n")}
+    run.update(kw.pop("run", {}))
+    return Host(W_ENV, ps=ps, ports=kw.pop("ports", {("127.0.0.1", 9418)}), run=run, **kw)
+
+
+class WindowsChecks(unittest.TestCase):
+    def test_dw1_ok(self):
+        self.assertEqual(result(w_bridge(), "windows", "D-W1").status, "ok")
+
+    def test_dw1_filters_on_the_git_daemon_process(self):
+        h = w_bridge()
+        result(h, "windows", "D-W1")
+        self.assertIn("Name='git.exe'", " ".join(h.queries))
+
+    def test_dw1_fail(self):
+        bad = {"not running": w_bridge(ps={"Get-ScheduledTask -TaskPath": "Ready"}),
+               "port closed": w_bridge(ports=set()),
+               "ls-remote fails": w_bridge(run={"ls-remote git://127.0.0.1:9418/r": Proc(128, "", "x")}),
+               "receive-pack on": w_bridge(ps={"Win32_Process": "git daemon --listen=127.0.0.1"}),
+               "listens everywhere": w_bridge(ps={"Win32_Process": "git daemon --disable=receive-pack"})}
+        for name, h in bad.items():
+            self.assertEqual(result(h, "windows", "D-W1").status, "fail", name)
+
+    def w2(self, py_out="Python 3.13.1", app=True):
+        files = {APP + "\\current\\stile\\__init__.py": "x"} if app else {}
+        return Host(W_ENV, files=files, exists={PY}, run={"--version": ok(py_out + "\n")})
+
+    def test_dw2_ok(self):
+        self.assertEqual(result(self.w2(), "windows", "D-W2").status, "ok")
+
+    def test_dw2_fail(self):
+        # the relay execs python directly and imports stile from the app copy; stile.cmd is not consulted
+        for h in (self.w2(py_out="Python 3.12.4"), self.w2(app=False), Host(W_ENV)):
+            self.assertEqual(result(h, "windows", "D-W2").status, "fail")
+
+    def w3(self, **over):
+        pp = "C:\\Users\\you\\"
+        files = {pp + "bin\\git.exe": "MZ", pp + "bin\\git.exe.stile": f"# generated by stile 1 from machine.toml {D8}; do not edit\n",
+                 pp + "Documents\\PowerShell\\profile.ps1": f"# BEGIN stile machine.toml {D8}\nfunction git {{}}\n# END stile\n"}
+        files.update(over.pop("files", {}))
+        return Host(W_ENV, files=files, ps={"GetEnvironmentVariable": f"C:\\x;{BIN};C:\\y"},
+                    run={"guard check -- git worktree prune": ok("verdict: block\nG-PRUNE: a hand prune drops registrations\n"), **over.pop("run", {})}, **over)
+
+    def test_dw3_ok_block_and_warn_mode(self):
+        self.assertEqual(result(self.w3(), "windows", "D-W3").status, "ok")
+        h = self.w3(run={"guard check -- git worktree prune": ok("verdict: warn\nG-PRUNE: a hand prune drops registrations\n")}, guard={"mode": "warn"})
+        self.assertEqual(result(h, "windows", "D-W3").status, "ok")
+
+    def test_dw3_ignores_blank_user_path_entries_and_trailing_newline(self):
+        # PowerShell ends its output with a newline, so the last entry arrives as "<bin>\n"
+        for tail in ("\n", ";", ";\n", ";;\r\n"):
+            h = self.w3()
+            h.ps["GetEnvironmentVariable"] = f"C:\\x;;{BIN}{tail}"
+            self.assertEqual(result(h, "windows", "D-W3").status, "ok", repr(tail))
+
+    def test_dw3_fail(self):
+        self.assertEqual(result(self.w3(files={"C:\\Users\\you\\bin\\git.exe.stile": "from machine.toml deadbeef"}), "windows", "D-W3").status, "fail")
+        # the native launcher is missing, or the old extensionless sh shim (which Windows cannot run) is still there
+        h = self.w3()
+        del h.f.files["C:\\Users\\you\\bin\\git.exe"]
+        self.assertEqual(result(h, "windows", "D-W3").status, "fail")
+        h = self.w3(files={"C:\\Users\\you\\bin\\git": f"#!/bin/sh\n# generated by stile 1 from machine.toml {D8}\n"})
+        r = result(h, "windows", "D-W3")
+        self.assertEqual(r.status, "fail")
+        self.assertIn("extensionless", r.summary)
+        self.assertEqual(result(self.w3(run={"guard check -- git worktree prune": ok("verdict: allow\n")}), "windows", "D-W3").status, "fail")
+        # only the standalone verdict line counts: prose that says block or warn does not
+        for text in ("this would block\n", "pass\nwarn: G-PRUNE\n", "verdict: blocked\n", "note verdict: block\n"):
+            h = self.w3(run={"guard check -- git worktree prune": ok(text)})
+            self.assertEqual(result(h, "windows", "D-W3").status, "fail", text)
+        h = self.w3()
+        h.ps["GetEnvironmentVariable"] = "C:\\x"
+        self.assertEqual(result(h, "windows", "D-W3").status, "fail")
+
+    def lxss(self, **vals):
+        v = {"DistributionName": "Ubuntu", "BasePath": "\\\\?\\D:\\WSL\\Ubuntu", "Version": 2}
+        v.update(vals)
+        return {"{guid}": v}
+
+    def test_dw4_ok(self):
+        self.assertEqual(result(Host(W_ENV, registry=self.lxss(), exists={VHDX}), "windows", "D-W4").status, "ok")
+
+    def test_dw4_fail(self):
+        for h in (Host(W_ENV, registry=self.lxss(BasePath="C:\\Users\\you\\AppData\\Local\\Ubuntu"), exists={VHDX}),
+                  Host(W_ENV, registry=self.lxss(Version=1), exists={VHDX}),
+                  Host(W_ENV, registry=self.lxss()),
+                  Host(W_ENV, registry={})):
+            self.assertEqual(result(h, "windows", "D-W4").status, "fail")
+
+    def w5(self, size_gib, free=300 * GIB):
+        return Host(W_ENV, ps={"Get-Item": str(int(size_gib * GIB)), "Get-PSDrive": str(free)})
+
+    def test_dw5_fixed_ok(self):
+        self.assertEqual(result(self.w5(700), "windows", "D-W5").status, "ok")
+
+    def test_dw5_dynamic_vhdx_fails(self):
+        self.assertEqual(result(self.w5(0.99 * 700 - 1), "windows", "D-W5").status, "fail")
+        self.assertEqual(result(self.w5(120), "windows", "D-W5").status, "fail")
+
+    def test_dw5_sizes_the_work_vhdx_too(self):
+        def host(work_gib):
+            return Host(W_ENV, ps={WORK_VHDX: str(int(work_gib * GIB)), "Get-Item": str(700 * GIB), "Get-PSDrive": str(300 * GIB)})
+        ok_ = result(host(550), "windows", "D-W5")
+        self.assertEqual(ok_.status, "ok")
+        self.assertIn("work.vhdx", ok_.summary)
+        self.assertIn("ext4.vhdx", ok_.summary)
+        bad_ = result(host(200), "windows", "D-W5")
+        self.assertEqual(bad_.status, "fail")
+        self.assertIn("work.vhdx", bad_.summary)
+        self.assertNotIn("ext4.vhdx is", bad_.summary)
+
+    def test_dw6_ok_and_missing(self):
+        h = Host(W_ENV, ps={"Get-MpPreference": "d:\\wsl\nD:\\repos\\\nC:\\other"})
+        self.assertEqual(result(h, "windows", "D-W6").status, "ok")
+        h = Host(W_ENV, ps={"Get-MpPreference": "D:\\WSL"})
+        self.assertEqual(result(h, "windows", "D-W6").status, "fail")
+
+    def test_dw6_a_path_that_says_administrator_is_not_an_elevation_error(self):
+        wide = Host(W_ENV, ps={"Get-MpPreference": "D:\\WSL\nD:\\repos\nC:\\Users\\Administrator\\x"})
+        self.assertEqual(result(wide, "windows", "D-W6").status, "ok")
+
+    def test_dw6_unknown_when_not_elevated(self):
+        h = Host(W_ENV, ps={"Get-MpPreference": PermissionError("Get-MpPreference needs admin")})
+        r = result(h, "windows", "D-W6")
+        self.assertEqual(r.status, "unknown")
+        h = Host(W_ENV, ps={"Get-MpPreference": "N/A: Must be an administrator to view exclusions"})
+        self.assertEqual(result(h, "windows", "D-W6").status, "unknown")
+
+    def test_dw7_wslconfig_keys(self):
+        path = "C:\\Users\\you\\.wslconfig"
+        good = "[wsl2]\nmemory=24GB\nnetworkingMode=mirrored\nsparseVhd=false\n[experimental]\nautoMemoryReclaim=disabled\n"
+        self.assertEqual(result(Host(W_ENV, files={path: good}), "windows", "D-W7").status, "ok")
+        absent = "[wsl2]\nnetworkingMode=Mirrored\n"
+        self.assertEqual(result(Host(W_ENV, files={path: absent}), "windows", "D-W7").status, "ok")
+        for bad in ("[wsl2]\nnetworkingMode=nat\n", "[wsl2]\nnetworkingMode=mirrored\n[experimental]\nautoMemoryReclaim=gradual\n",
+                    "[wsl2]\nnetworkingMode=mirrored\nsparseVhd=true\n"):
+            self.assertEqual(result(Host(W_ENV, files={path: bad}), "windows", "D-W7").status, "fail", bad)
+        self.assertEqual(result(Host(W_ENV), "windows", "D-W7").status, "fail")
+
+    def test_dw9(self):
+        self.assertEqual(result(Host(W_ENV, ps={"Get-PSDrive": str(300 * GIB)}), "windows", "D-W9").status, "ok")
+        self.assertEqual(result(Host(W_ENV, ps={"Get-PSDrive": str(80 * GIB)}), "windows", "D-W9").status, "warn")
+        self.assertEqual(result(Host(W_ENV, ps={"Get-PSDrive": str(10 * GIB)}), "windows", "D-W9").status, "fail")
+
+    def agent_files(self, p, **over):
+        if p == "windows":
+            base, codex = "C:\\Users\\you\\", "C:\\Users\\you\\.codex\\"
+            pre, match = f'"{BIN}\\stile.cmd" hook pre-tool-use', "Bash|PowerShell"
+            sess = f'"{BIN}\\stile.cmd" hook session-start'
+            sep = "\\"
+        else:
+            base, codex = "/home/you/", "/home/you/.codex/"
+            pre, match, sess, sep = "/usr/local/bin/stile hook pre-tool-use", "Bash", "/usr/local/bin/stile hook session-start", "/"
+        settings = json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": match, "hooks": [{"type": "command", "command": pre}]},
+                           {"matcher": "x", "hooks": [{"type": "command", "command": "herdr thing"}]}],
+            "SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": [{"type": "command", "command": sess}]}]}})
+        files = {base + ".claude" + sep + "settings.json": settings, base + ".claude-personal" + sep + "settings.json": settings,
+                 codex + "AGENTS.md": f"<!-- generated from machine.toml {D8} -->\n",
+                 codex + "rules" + sep + "default.rules": f"# BEGIN stile (generated from machine.toml {D8}; do not edit)\nprefix_rule()\n# END stile\n"}
+        files.update(over)
+        return files, codex + "rules" + sep + "default.rules"
+
+    def test_dw10_ok(self):
+        files, rules = self.agent_files("windows")
+        h = Host(W_ENV, files=files, run={f"execpolicy check --rules {rules} git worktree prune": ok('{"decision":"forbidden"}')})
+        self.assertEqual(result(h, "windows", "D-W10").status, "ok")
+
+    def test_dw10_fail(self):
+        files, rules = self.agent_files("windows")
+        allowed = {f"execpolicy check --rules {rules} git worktree prune": ok('{"decision":"allow"}')}
+        self.assertEqual(result(Host(W_ENV, files=files, run=allowed), "windows", "D-W10").status, "fail")
+        ok_run = {f"execpolicy check --rules {rules} git worktree prune": ok("forbidden")}
+        stale, _ = self.agent_files("windows", **{"C:\\Users\\you\\.codex\\AGENTS.md": "machine.toml 11111111"})
+        self.assertEqual(result(Host(W_ENV, files=stale, run=ok_run), "windows", "D-W10").status, "fail")
+        old, _ = self.agent_files("windows", **{"C:\\Users\\you\\.claude\\settings.json": json.dumps({"hooks": {}})})
+        self.assertEqual(result(Host(W_ENV, files=old, run=ok_run), "windows", "D-W10").status, "fail")
+
+    def test_dw10_codex_not_found_is_unknown_not_fail(self):
+        files, rules = self.agent_files("windows")
+        h = Host(W_ENV, files=files, codex=None)
+        r = result(h, "windows", "D-W10")
+        self.assertEqual(r.status, "unknown")
+        self.assertIn("codex not found", r.summary)
+        # a real fault still wins over the missing codex
+        stale, _ = self.agent_files("windows", **{"C:\\Users\\you\\.codex\\AGENTS.md": "machine.toml 11111111"})
+        self.assertEqual(result(Host(W_ENV, files=stale, codex=None), "windows", "D-W10").status, "fail")
+
+    def test_dw10_runs_the_codex_that_which_finds(self):
+        files, rules = self.agent_files("windows")
+        h = Host(W_ENV, files=files, codex="C:\\npm\\codex.cmd",
+                 run={f"execpolicy check --rules {rules} git worktree prune": ok("forbidden")})
+        self.assertEqual(result(h, "windows", "D-W10").status, "ok")
+        self.assertEqual(h.f.calls[-1][0], "C:\\npm\\codex.cmd")
+
+    def test_dw10_warn_mode_needs_no_codex(self):
+        files, rules = self.agent_files("windows")
+        h = Host(W_ENV, files=files, codex=None, guard={"mode": "warn"})
+        self.assertEqual(result(h, "windows", "D-W10").status, "ok")
+
+    def test_dw11(self):
+        self.assertEqual(result(Host(W_ENV), "windows", "D-W11").status, "ok")
+        self.assertEqual(result(Host(W_ENV, ps={"HerdrDiskGuard": "Ready"}), "windows", "D-W11").status, "warn")
+
+
+# ---- WSL -----------------------------------------------------------------------------------------------------
+
+def timers(unit, last_s_ago):
+    return json.dumps([{"unit": unit, "last": int((NOW - last_s_ago) * 1e6), "next": 1}])
+
+
+class WslChecks(unittest.TestCase):
+    def test_dl1(self):
+        run = {"ls-remote git://127.0.0.1:9419/r": ok("abc\tHEAD\n")}
+        good = Host(L_ENV, sysd={"is-active stile-bridge.service": "active\n"}, ports={("127.0.0.1", 9419)}, run=run)
+        self.assertEqual(result(good, "wsl", "D-L1").status, "ok")
+        for h in (Host(L_ENV, sysd={"is-active stile-bridge.service": "inactive\n"}, ports={("127.0.0.1", 9419)}, run=run),
+                  Host(L_ENV, sysd={"is-active stile-bridge.service": "active\n"}, run=run),
+                  Host(L_ENV, sysd={"is-active stile-bridge.service": "active\n"}, ports={("127.0.0.1", 9419)})):
+            self.assertEqual(result(h, "wsl", "D-L1").status, "fail")
+
+    def test_dl2(self):
+        self.assertEqual(result(Host(L_ENV, run={"ls-remote git://127.0.0.1:9418/r": ok("x")}), "wsl", "D-L2").status, "ok")
+        self.assertEqual(result(Host(L_ENV), "wsl", "D-L2").status, "fail")
+
+    def l3(self, ago=60, floor="FLOOR_MB=6144\n", cache_kb=6_000_000, active="active\n"):
+        mem = f"Active(file):   {cache_kb // 2} kB\nInactive(file): {cache_kb // 2} kB\n"
+        return Host(L_ENV, files={"/etc/default/wsl-cache-trim": floor, "/proc/meminfo": mem},
+                    sysd={"is-active wsl-cache-trim.timer": active,
+                          "list-timers --all --output=json": timers("wsl-cache-trim.timer", ago)})
+
+    def test_dl3_last_trigger_and_cache_band(self):
+        self.assertEqual(result(self.l3(), "wsl", "D-L3").status, "ok")
+        self.assertEqual(result(self.l3(ago=119), "wsl", "D-L3").status, "ok")
+        self.assertEqual(result(self.l3(ago=121), "wsl", "D-L3").status, "fail")
+        self.assertEqual(result(self.l3(active="inactive\n"), "wsl", "D-L3").status, "fail")
+        self.assertEqual(result(self.l3(floor="FLOOR_MB=4096\n"), "wsl", "D-L3").status, "fail")
+        edge = (6144 + 2048) * 1024
+        self.assertEqual(result(self.l3(cache_kb=edge), "wsl", "D-L3").status, "ok")
+        self.assertEqual(result(self.l3(cache_kb=edge + 2048), "wsl", "D-L3").status, "warn")
+
+    def l4(self, **over):
+        files = {"/usr/local/bin/git": '#!/bin/sh\ng=/home/you/.local/share/stile/bin/git-guard\n[ -x "$g" ] && exec "$g" "$@"\nexec /usr/bin/git "$@"\n',
+                 "/usr/local/bin/stile": "#!/bin/sh\nexec /home/you/.local/share/stile/bin/stile \"$@\"\n",
+                 "/home/you/.local/share/stile/bin/git-guard": f"# generated by stile 1 from machine.toml {D8}; do not edit\n"}
+        files.update(over.pop("files", {}))
+        run = {"-c command -v git": ok("/usr/local/bin/git\n")}
+        run.update(over.pop("run", {}))
+        return Host(L_ENV, files=files, run=run)
+
+    def test_dl4(self):
+        self.assertEqual(result(self.l4(), "wsl", "D-L4").status, "ok")
+        for h in (self.l4(files={"/usr/local/bin/git": "#!/bin/sh\nexec /usr/bin/git\n"}),
+                  self.l4(files={"/home/you/.local/share/stile/bin/git-guard": "machine.toml 11111111"}),
+                  self.l4(run={"-c command -v git": ok("/usr/bin/git\n")}),
+                  self.l4(files={"/usr/local/bin/stile": "python3 -m stile"})):
+            self.assertEqual(result(h, "wsl", "D-L4").status, "fail")
+
+    def test_dl5(self):
+        good = "[boot]\nsystemd=true\n[interop]\nappendWindowsPath=false\n"
+        for state in ("running\n", "degraded\n"):
+            h = Host(L_ENV, files={"/etc/wsl.conf": good}, sysd={"is-system-running": state})
+            self.assertEqual(result(h, "wsl", "D-L5").status, "ok")
+        for conf, state in ((good, "starting\n"), ("[boot]\nsystemd=true\n", "running\n"), ("[interop]\nappendWindowsPath=false\n", "running\n")):
+            h = Host(L_ENV, files={"/etc/wsl.conf": conf}, sysd={"is-system-running": state})
+            self.assertEqual(result(h, "wsl", "D-L5").status, "fail")
+
+    def test_dl6(self):
+        self.assertEqual(result(Host(L_ENV, sysd={"is-active earlyoom.service": "active\n"}), "wsl", "D-L6").status, "ok")
+        self.assertEqual(result(Host(L_ENV), "wsl", "D-L6").status, "warn")
+
+    def test_dl7(self):
+        sd = {"is-enabled tmp.mount": "masked\n"}
+        self.assertEqual(result(Host(L_ENV, sysd=sd, run={"-n -o FSTYPE -T /tmp": ok("ext4\n")}), "wsl", "D-L7").status, "ok")
+        self.assertEqual(result(Host(L_ENV, sysd=sd, run={"-n -o FSTYPE -T /tmp": ok("tmpfs\n")}), "wsl", "D-L7").status, "warn")
+        self.assertEqual(result(Host(L_ENV, run={"-n -o FSTYPE -T /tmp": ok("ext4\n")}), "wsl", "D-L7").status, "warn")
+
+    def test_dl8(self):
+        self.assertEqual(result(Host(L_ENV, sysd={"is-active fstrim.timer": "active\n"}), "wsl", "D-L8").status, "ok")
+        self.assertEqual(result(Host(L_ENV), "wsl", "D-L8").status, "warn")
+
+    def df(self, size_gib, free_gib):
+        return {"-B1 --output=size,avail /": ok(f"     1B-blocks       Avail\n{int(size_gib * GIB)} {int(free_gib * GIB)}\n")}
+
+    def test_dl9(self):
+        self.assertEqual(result(Host(L_ENV, run=self.df(690, 400)), "wsl", "D-L9").status, "ok")
+        self.assertEqual(result(Host(L_ENV, run=self.df(690, 60)), "wsl", "D-L9").status, "warn")
+        self.assertEqual(result(Host(L_ENV, run=self.df(690, 10)), "wsl", "D-L9").status, "fail")
+        self.assertEqual(result(Host(L_ENV, run=self.df(300, 200)), "wsl", "D-L9").status, "fail")
+        self.assertEqual(result(Host(L_ENV), "wsl", "D-L9").status, "unknown")
+
+    WORK = "/home/you/work"
+
+    @staticmethod
+    def usage(unalloc_gib=79.0, meta=(5 * GIB, 3.6 * GIB), reserve_used=0):
+        """`btrfs filesystem usage -b` output (as seen without root, with its warning line)."""
+        return ("WARNING: cannot read detailed chunk info, per-device usage will not be shown, run as root\n"
+                "Overall:\n    Device size:\t\t      590558003200\n"
+                f"    Device unallocated:\t\t       {int(unalloc_gib * GIB)}\n    Metadata ratio:\t\t              2.00\n"
+                f"    Global reserve:\t\t         536870912\t(used: {reserve_used})\n\n"
+                "Data,single: Size:495003369472, Used:461516705792 (93.24%)\n\n"
+                f"Metadata,DUP: Size:{int(meta[0])}, Used:{int(meta[1])} ({100 * meta[1] / meta[0]:.2f}%)\n\n"
+                "System,DUP: Size:8388608, Used:81920 (0.98%)\n")
+
+    def l13(self, findmnt="btrfs /home/you/work work\n", size_gib=550, **kw):
+        run = {f"-n -o FSTYPE,TARGET,LABEL -T {self.WORK}": ok(findmnt),
+               f"-B1 --output=size,avail {self.WORK}": ok(f"1B-blocks Avail\n{int(size_gib * GIB)} {150 * GIB}\n"),
+               f"filesystem usage -b {self.WORK}": ok(self.usage(**kw))}
+        return result(Host(L_ENV, run=run), "wsl", "D-L13")
+
+    def test_dl13_work_volume(self):
+        self.assertEqual(self.l13().status, "ok")
+        self.assertEqual(self.l13("ext4 / \n").status, "fail")  # not mounted: the folder is just a directory on /
+        r = self.l13("btrfs /home/you/work work\n", size_gib=300)
+        self.assertEqual(r.status, "fail")
+        self.assertIn("work_gb", r.summary)
+        self.assertEqual(self.l13("ext4 /home/you/work work\n").status, "fail")
+        self.assertEqual(self.l13("btrfs /home/you/work other\n").status, "fail")
+        self.assertEqual(self.l13("").status, "unknown")
+
+    def test_dl13_metadata_that_can_still_grow_is_not_a_problem(self):
+        # 95% of the allocated chunks used, but 158 GiB unallocated to grow into: the false alarm this replaces
+        r = self.l13(unalloc_gib=158, meta=(3 * GIB, 2.86 * GIB))
+        self.assertEqual(r.status, "ok")
+        self.assertIn("unallocated", r.summary)
+
+    def test_dl13_metadata_that_cannot_grow(self):
+        low = self.l13(unalloc_gib=1.5, meta=(5 * GIB, 3 * GIB))  # nothing to grow into, but room in the chunks
+        self.assertEqual(low.status, "warn")
+        self.assertIn("cannot grow", low.summary)
+        full = self.l13(unalloc_gib=1.5, meta=(3 * GIB, 2.8 * GIB))
+        self.assertEqual(full.status, "fail")
+        self.assertEqual(self.l13(unalloc_gib=2.5, meta=(3 * GIB, 2.9 * GIB)).status, "ok")
+
+    def test_dl13_unreadable_usage_output_is_unknown(self):
+        run = {f"-n -o FSTYPE,TARGET,LABEL -T {self.WORK}": ok("btrfs /home/you/work work\n"),
+               f"-B1 --output=size,avail {self.WORK}": ok(f"1B-blocks Avail\n{550 * GIB} {150 * GIB}\n"),
+               f"filesystem usage -b {self.WORK}": ok("ERROR: cannot access\n")}
+        self.assertEqual(result(Host(L_ENV, run=run), "wsl", "D-L13").status, "unknown")
+
+    def test_dl13_fails_when_the_global_reserve_is_in_use(self):
+        r = self.l13(unalloc_gib=100, reserve_used=4096)
+        self.assertEqual(r.status, "fail")
+        self.assertIn("global reserve", r.summary)
+
+    def test_dl13_absent_without_a_declared_work_volume(self):
+        raw = _raw()
+        for k in ("work_vhdx", "work_gb"):
+            raw["placements"]["wsl"].pop(k)
+        m = validate(raw, source="t", digest="a1b2c3d4" + "0" * 56)
+        with mock.patch("stile.doctor_hosts.shutil.which", return_value="codex"):
+            self.assertEqual(doctor.run_checks(m, "wsl", Host(L_ENV).ctx(), {"D-L13"}), [])
+
+    def l10(self, config=None, **over):
+        files, rules = WindowsChecks().agent_files("wsl", **over)
+        files["/home/you/.codex/config.toml"] = config if config is not None else \
+            "# BEGIN stile workspace roots\nworkspace_roots = [\"/home/you/work\"]\n# END stile workspace roots\n"
+        return Host(L_ENV, files=files, run={f"execpolicy check --rules {rules} git worktree prune": ok("forbidden")})
+
+    def test_dl10_ok(self):
+        self.assertEqual(result(self.l10(), "wsl", "D-L10").status, "ok")
+
+    def test_dl10_reads_the_permission_profile_table_stile_writes(self):
+        from stile import install
+        cfg = install.codex_roots_block('default_permissions = "herdr-development"\n', "/home/you/work", "/home/you")
+        self.assertEqual(result(self.l10(config=cfg), "wsl", "D-L10").status, "ok")
+        bad = cfg.replace('"/home/you/work" = true', '"/home/you/work" = true\n"/mnt/d/repos" = true')
+        self.assertEqual(result(self.l10(config=bad), "wsl", "D-L10").status, "fail")
+
+    def test_dl10_codex_workspace_roots_exact(self):
+        for cfg in ('workspace_roots = ["/home/you/work", "/mnt/d/repos"]\n', 'workspace_roots = ["/home/you/work2"]\n',
+                    "", 'workspace_roots = ["/home/you/work"]\n# BEGIN Herdr development folder defaults\n'):
+            self.assertEqual(result(self.l10(config=cfg), "wsl", "D-L10").status, "fail", cfg)
+        mnt = '[projects."/mnt/d/repos"]\ntrust_level = "trusted"\nworkspace_roots = ["/home/you/work"]\n'
+        self.assertEqual(result(self.l10(config=mnt), "wsl", "D-L10").status, "fail")
+        nested = '[sandbox_workspace_write]\nworkspace_roots = ["/home/you/work"]\n'
+        self.assertEqual(result(self.l10(config=nested), "wsl", "D-L10").status, "ok")
+        self.assertEqual(result(Host(L_ENV, files={k: v for k, v in self.l10().f.files.items()
+                                                   if not k.endswith("config.toml")}), "wsl", "D-L10").status, "fail")
+
+    def l11(self, linger="Linger=yes\n", units=("herdr-wsl-cleanup.timer",), nxt=2, env=None):
+        rows = json.dumps([{"unit": u, "last": 1, "next": nxt} for u in units])
+        return Host(env or L_BUS, sysd={"--user list-timers --output=json": rows},
+                    run={"show-user you --property=Linger": ok(linger)})
+
+    def test_dl11_reads_systemctl_json_only(self):
+        ctx = self.l11().ctx()
+        calls = []
+
+        def no_files(path):
+            calls.append(path)
+            return None
+        ctx = dataclasses.replace(ctx, read_file=no_files)
+        out = doctor.run_checks(M, "wsl", ctx, {"D-L11"})
+        self.assertEqual(out[0].status, "ok")
+        self.assertEqual(calls, [])
+        self.assertEqual(result(self.l11(units=("other-disk-tracker.timer", "other-disk-cleanup.timer")), "wsl", "D-L11").status, "warn")
+        self.assertEqual(result(self.l11(linger="Linger=no\n"), "wsl", "D-L11").status, "warn")
+
+    def test_dl11_stopped_timer_is_not_active(self):
+        # `list-timers --all` lists loaded but stopped timers, with no next elapse
+        self.assertEqual(result(self.l11(nxt=0), "wsl", "D-L11").status, "warn")
+        self.assertEqual(result(self.l11(nxt=None), "wsl", "D-L11").status, "warn")
+
+    def test_dl11_without_a_user_bus_sets_xdg_runtime_dir(self):
+        # the W-to-L relay (wsl.exe --exec) has no user session env: doctor supplies it from the uid
+        key = "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user list-timers --output=json"
+        rows = json.dumps([{"unit": u, "next": 5} for u in ("herdr-wsl-cleanup.timer",)])
+        h = Host(L_ENV, run={"-u": ok("1000\n"), key: ok(rows), "show-user you --property=Linger": ok("Linger=yes\n")})
+        self.assertEqual(result(h, "wsl", "D-L11").status, "ok")
+
+    def test_dl11_no_user_bus_is_unknown_not_not_active(self):
+        err = "Failed to connect to bus: No medium found"
+        key = "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user list-timers --output=json"
+        h = Host(L_ENV, run={"-u": ok("1000\n"), key: Proc(1, "", err), "show-user you --property=Linger": ok("Linger=yes\n")})
+        r = result(h, "wsl", "D-L11")
+        self.assertEqual(r.status, "unknown")
+        h2 = Host(L_BUS, sysd={"--user list-timers --output=json": err}, run={"show-user you --property=Linger": ok("Linger=yes\n")})
+        self.assertEqual(result(h2, "wsl", "D-L11").status, "unknown")
+
+    def test_scopes_run_only_on_their_placement(self):
+        ids = lambda p: {r.id for r in doctor.run_checks(M, p, Host(W_ENV if p == "windows" else L_ENV).ctx(),
+                                                         {f"D-{c}{i}" for c in "WL" for i in range(1, 12)})}
+        self.assertTrue(all(i.startswith("D-W") for i in ids("windows")))
+        self.assertTrue(all(i.startswith("D-L") for i in ids("wsl")))
+        self.assertEqual(len(ids("windows")), 10)
+        self.assertEqual(len(ids("wsl")), 11)
+
+
+class SccacheServerChecks(unittest.TestCase):
+    """D-W12 / D-L12: the sccache server answers --show-stats (it failed every compile with "failed to fill whole buffer")."""
+    BROKEN = Proc(1, "", "Failed to send data to or receive data from server\nCaused by: failed to fill whole buffer")
+
+    def status(self, stats, placement="windows", env=None, version=True):
+        answers = {"--version": ok("sccache 0.20.1\n")} if version else {}
+        if stats is not None:
+            answers["--show-stats"] = stats
+        h = Host(W_ENV if placement == "windows" else L_ENV, run=answers)
+        ctx = h.ctx()
+        if env:
+            ctx = dataclasses.replace(ctx, env={**ctx.env, **env})
+        id = "D-W12" if placement == "windows" else "D-L12"
+        return doctor.run_checks(M, placement, ctx, {id})[0]
+
+    def test_healthy(self):
+        for p in ("windows", "wsl"):
+            self.assertEqual("ok", self.status(ok("Compile requests 3\n"), p).status)
+
+    def test_broken_server_fails_with_a_fix(self):
+        for p in ("windows", "wsl"):
+            r = self.status(self.BROKEN, p)
+            self.assertEqual("fail", r.status)
+            self.assertIn("stile heal", r.fix)
+
+    def test_timeout_fails(self):
+        self.assertEqual("fail", self.status(Proc(-1, "", "timed out")).status)
+
+    def test_not_installed_is_ok_unless_configured_as_the_wrapper(self):
+        self.assertEqual("ok", self.status(None, version=False).status)
+        self.assertEqual("fail", self.status(None, version=False, env={"RUSTC_WRAPPER": "C:\\bin\\sccache.exe"}).status)
+
+
+if __name__ == "__main__":
+    unittest.main()

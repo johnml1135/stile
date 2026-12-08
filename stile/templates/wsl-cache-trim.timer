@@ -1,0 +1,11 @@
+# managed by stile
+[Unit]
+Description=Trim WSL file cache every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=@@INTERVAL@@s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

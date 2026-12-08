@@ -1,0 +1,182 @@
+"""Generators for the git shim (spec 4.6.3): the sh file for L and Git Bash, and the PowerShell function block.
+
+Both carry a fast path that decides from the subcommand alone whether Python is needed. The set of subcommands that
+need it is read from the rules the shim enforces, so a rule edit in machine.toml changes the shim on the next
+`stile install`. Neither generated file evaluates its arguments: the slow path execs Python with the arguments as-is.
+"""
+from __future__ import annotations
+
+import codecs
+import ntpath
+import os
+import re
+from typing import TYPE_CHECKING
+
+from .. import __version__
+from ..errors import Refused
+from ..placement import _W_STUB
+
+if TYPE_CHECKING:
+    from ..machine import Machine, Placement
+    from ..paths import Paths
+
+_TEMPLATES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
+_DRIVE = re.compile(r"^([A-Za-z]):[\\/]")
+
+
+def template(name: str) -> str:
+    with open(os.path.join(_TEMPLATES, name), "rb") as f:
+        return f.read().decode("utf-8").replace("\r\n", "\n")
+
+
+def begin_line(m: Machine) -> str:
+    return f"# BEGIN stile (generated from machine.toml {m.digest[:8]}; do not edit inside this block)"
+
+
+END_LINE = "# END stile"
+
+
+def managed_block(text: str, begin: str, end: str, body: str) -> str:
+    """Replace the block that starts with `begin` (compared up to its ` (` digest part) and ends with `end`, or
+    append one. Everything outside the block is kept, in its own line-ending style."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    marker = begin.split(" (")[0].strip()
+    block = [begin, *body.rstrip("\n").replace("\r\n", "\n").split("\n"), end] if body.strip("\n") else [begin, end]
+    lines = text.splitlines(keepends=True)
+    first = next((i for i, ln in enumerate(lines) if ln.strip() == marker or ln.strip().startswith(marker + " (")),
+                 None)
+    if first is None:
+        out = text if (not text or text.endswith("\n")) else text + nl
+        return out + "".join(ln + nl for ln in block)
+    last = next((i for i in range(first + 1, len(lines)) if lines[i].strip() == end.strip()), None)
+    if last is None:
+        raise Refused(f"a '{marker}' block has no '{end}' line; fix the file by hand")
+    return "".join(lines[:first]) + "".join(ln + nl for ln in block) + "".join(lines[last + 1:])
+
+
+def install_pwsh(text: str, block: str) -> str:
+    """`text` (a profile.ps1) with `block` (from render_pwsh_block) in place of any earlier stile block."""
+    lines = block.rstrip("\n").split("\n")
+    return managed_block(text, lines[0], lines[-1], "\n".join(lines[1:-1]))
+
+
+def _quote_sh(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def _quote_ps(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _unix_view(path: str, p: Placement) -> str:
+    """A path as Git Bash reads it (/c/...); L paths are untouched."""
+    d = _DRIVE.match(path)
+    if p != "windows" or not d:
+        return path
+    return "/" + d.group(1).lower() + "/" + path[3:].replace("\\", "/")
+
+
+def shim_subcommands(m: Machine) -> list[str]:
+    """The git subcommands the shim-enforced rules name (the second token of each argv prefix), in rule order."""
+    subs: list[str] = []
+    for rule in m.guardrails.rules:
+        if "shim" not in rule.enforcers:
+            continue
+        mt = rule.match
+        for argv in ([mt.argv] if mt.argv else []) + list(mt.argv_any):
+            if len(argv) > 1 and argv[0] == "git" and argv[1] not in subs:
+                subs.append(argv[1])
+    return subs
+
+
+def live_app(p: Placement, paths: Paths) -> str:
+    """The app copy stile runs from: setup keeps it behind `current` (a junction on W, a symlink on L)."""
+    return ntpath.join(paths.app, "current") if p == "windows" else paths.app + "/current"
+
+
+def render_sh(m: Machine, p: Placement, paths: Paths) -> str:
+    """git-guard (L) or %USERPROFILE%\\bin\\git (Git Bash on W): POSIX sh, no Python on the fast path."""
+    pf = m.placements[p]
+    subs = shim_subcommands(m)
+    if not subs:  # no rule needs the shim: every call is the fast path
+        subs = ["stile-no-such-subcommand"]
+    app = live_app(p, paths).replace("\\", "/")
+    out = (template("git-shim.sh")
+           .replace("@@VERSION@@", __version__).replace("@@DIGEST@@", m.digest[:8])
+           .replace("@@REAL@@", _quote_sh(_unix_view(pf.git, p))).replace("@@PY@@", _quote_sh(_unix_view(pf.python, p)))
+           .replace("@@APP@@", _quote_sh(app)).replace("@@SUBS@@", "|".join(subs)))
+    return out
+
+
+def render_native_config(m: Machine, paths: Paths, mode: str) -> str:
+    """The `<exe>.stile` file the native launcher (native/launcher.c) reads: the Windows twin of git-shim.sh's header.
+
+    mode is "git" (guard the shim-enforced subcommands, else run the real git) or "stile" (python -m stile)."""
+    pf = m.placements["windows"]
+    lines = [f"# generated by stile {__version__} from machine.toml {m.digest[:8]}; do not edit",
+             f"mode={mode}", f"python={pf.python}", f"app={live_app('windows', paths)}"]
+    if mode == "git":
+        subs = shim_subcommands(m) or ["stile-no-such-subcommand"]
+        lines += [f"real={pf.git}", f"subs={'|'.join(subs)}"]
+    return "\n".join(lines) + "\n"
+
+
+def render_pwsh_block(m: Machine, paths: Paths) -> str:
+    """The managed block for profile.ps1: `function git`, which runs Python only for the shim-enforced subcommands.
+
+    The slow path runs the Windows python directly with the same stub as the L-to-W relay (placement.py), so no
+    cmd.exe parses the arguments."""
+    pf = m.placements["windows"]
+    subs = ", ".join(_quote_ps(s) for s in shim_subcommands(m)) or "'stile-no-such-subcommand'"
+    body = (template("pwsh-git.ps1")
+            .replace("@@SUBS@@", subs).replace("@@STUB@@", _quote_ps(_W_STUB))
+            .replace("@@PY@@", _quote_ps(pf.python)).replace("@@GIT@@", _quote_ps(pf.git))
+            .replace("@@APP@@", _quote_ps(live_app("windows", paths))))
+    return "\n".join([begin_line(m), *body.rstrip("\n").split("\n"), END_LINE]) + "\n"
+
+
+def _write(path: str, text: str, *, mode: int | None = None) -> bool:
+    try:
+        with open(path, "rb") as f:
+            if f.read().decode("utf-8") == text:
+                return False
+    except (OSError, UnicodeDecodeError):
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(text.encode("utf-8"))
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return True
+
+
+def write_shims(m: Machine, p: Placement, paths: Paths) -> list[str]:
+    """Write this placement's shim files; returns the paths that changed. Used by `stile install --user`."""
+    changed: list[str] = []
+    if p == "wsl":
+        sh = os.path.join(paths.bin, "git-guard")
+        if _write(sh, render_sh(m, p, paths), mode=0o755):
+            changed.append(sh)
+    else:  # Git Bash on W: a native git.exe with its config; the extensionless sh script it replaces goes
+        from .. import install  # (install imports this module, so the import waits until the call)
+        gb = paths.git_bash_bin or ""
+        outs = install.native_outs(m, paths, "git", ntpath.join(gb, "git.exe"))
+        for out in outs:
+            if install.put([out], False)[0]:
+                changed.append(out.path)
+        if install.remove_stale([ntpath.join(gb, "git")], ("generated by stile",), False)[0]:
+            changed.append(ntpath.join(gb, "git"))
+    if p == "windows" and paths.pwsh_profile:
+        try:
+            with open(paths.pwsh_profile, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            raw = b""
+        bom = raw.startswith(codecs.BOM_UTF8)  # Windows PowerShell 5.1 needs the BOM kept for non-ASCII text
+        old = raw.decode("utf-8-sig")
+        new = install_pwsh(old, render_pwsh_block(m, paths))
+        if new != old and _write(paths.pwsh_profile, (codecs.BOM_UTF8.decode("utf-8") if bom else "") + new):
+            changed.append(paths.pwsh_profile)
+    return changed

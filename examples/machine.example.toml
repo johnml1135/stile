@@ -1,0 +1,84 @@
+# Example stile machine file. Copy it, edit the placeholders, and install it with
+#   ./install.sh --machine <file>        (WSL)      .\install.ps1 -Machine <file>      (Windows)
+# Both placements must hold the same file: Windows at %APPDATA%\stile\machine.toml, WSL at ~/.config/stile/machine.toml.
+schema = 1
+machine = "EXAMPLE-PC"
+
+[placements.windows]
+repos_root = 'D:\repos'
+python = 'C:\Users\you\AppData\Local\Programs\Python\Python313\python.exe'
+git = 'C:\Program Files\Git\cmd\git.exe'
+gh = 'C:\Program Files\GitHub CLI\gh.exe'
+bridge_port = 9418
+defender_exclusions = ['D:\repos', 'D:\WSL']
+disks = { d = { path = 'D:\', warn_gb = 150, block_gb = 25 }, c = { path = 'C:\', warn_gb = 60, block_gb = 15 } }
+
+[placements.windows.build]
+max_build_jobs = 8
+env = { DOTNET_NOLOGO = "1" }
+
+[placements.windows.admit]
+reserve_mem_gb = 6.0
+per_job_mem_mb = 500
+max_jobs = 30
+load_per_core = 2.5
+
+[placements.wsl]
+distro = "Ubuntu"
+user = "you"
+repos_root = "/home/you/work"
+python = "/usr/bin/python3"
+git = "/usr/bin/git"
+gh = "/usr/bin/gh"
+bridge_port = 9419
+vhdx = 'D:\WSL\Ubuntu\ext4.vhdx'   # the distro's fixed root disk
+disk_gb = 150
+networking = "mirrored"
+disks = { root = { path = "/", warn_gb = 40, block_gb = 15 }, work = { path = "/home/you/work", warn_gb = 75, block_gb = 25 } }
+
+[placements.wsl.build]
+nice = 10
+ionice_class = 3
+max_build_jobs = 12
+env = { DOTNET_NOLOGO = "1" }
+
+[placements.wsl.admit]
+reserve_mem_gb = 6.0
+per_job_mem_mb = 500
+max_jobs = 30
+load_per_core = 2.5
+
+[placements.wsl.reclaim]
+floor_mb = 6144
+min_excess_mb = 256
+interval_s = 60
+
+# A repo whose main is merged on Windows and that keeps a warm build at the tip of main (WSL only).
+[[repos]]
+name = "example-app"
+merge = "windows"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-app"
+# ignore_paths: a bump touching only these builds nothing. quiet_seconds / max_stale_seconds: build once main has been
+# still 5 min, never later than 20 min after the first unseeded tip. See docs/build-seeds.md.
+follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "./build.ps1"], jobs = 4, ignore_paths = ["docs/**", "*.md", ".github/**"], quiet_seconds = 300, max_stale_seconds = 1200 }
+
+# A repo landed through pull requests.
+[[repos]]
+name = "example-lib"
+merge = "pr"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-lib.git"
+
+[guardrails]
+agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"]
+warn_hours = 1.0
+idle_gap_s = 300
+
+# Rules: see the full list in tests/data/machine.toml; each names the enforcers (shim, claude, codex) that apply it.
+[[guardrails.rules]]
+id = "G-PRUNE"
+match = { argv = ["git", "worktree", "prune"] }
+enforcers = ["shim", "claude", "codex"]
+use = "stile worktree remove <path> for a finished worktree; never prune"
+why = "A hand prune drops registrations whose folders only look missing."

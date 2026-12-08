@@ -1,0 +1,237 @@
+"""The Claude hook and the git shim: output contracts, fail-open, and the exec seam (spec 4.4.16 and 4.6.3)."""
+import io
+import json
+import os
+import tempfile
+import tomllib
+import unittest
+from unittest import mock
+
+from stile import cli
+from stile.errors import MachineError
+from stile.guard import hook, shim, state
+from stile.machine import validate
+from stile.paths import paths_for
+
+HERE = os.path.dirname(__file__)
+with open(os.path.join(HERE, "data", "machine.toml"), "rb") as _f:
+    M = validate(tomllib.loads(_f.read().decode("utf-8")), source="machine.toml", digest="0" * 64)
+P = "windows" if os.name == "nt" else "wsl"
+CWD = "D:\\repos\\proj" if P == "windows" else "/home/you/work/proj"
+
+
+class Exec(Exception):
+    def __init__(self, real, argv):
+        super().__init__(real)
+        self.real, self.argv = real, argv
+
+
+def fake_execv(real, argv):
+    raise Exec(real, list(argv))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {"HOME": self.tmp.name, "USERPROFILE": self.tmp.name, "LOCALAPPDATA": self.tmp.name,
+               "APPDATA": self.tmp.name}
+        self.env = env
+        self.paths = paths_for(P, env)
+
+    def set_block(self):
+        def change(s):
+            s.mode = "block"
+        state.update(self.paths, change)
+
+    def errors(self):
+        path = os.path.join(self.paths.state, "guard", "errors.log")
+        if not os.path.exists(path):
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+
+def hook_json(command, tool="Bash"):
+    return json.dumps({"tool_name": tool, "tool_input": {"command": command}, "cwd": CWD, "session_id": "sess1"})
+
+
+class PreToolUseTest(Base):
+    def run_hook(self, stdin, **kw):
+        return hook.pre_tool_use(stdin, m=M, p=P, paths=self.paths, now=1000.0, **kw)
+
+    def test_pre_tool_use_pass_warn_block_outputs(self):
+        self.assertEqual(self.run_hook(hook_json("git status")), ("", 0))
+        out, code = self.run_hook(hook_json("git worktree prune"))
+        self.assertEqual(code, 0)
+        obj = json.loads(out)
+        self.assertEqual(set(obj), {"systemMessage"})
+        self.assertTrue(obj["systemMessage"].startswith("stile: warning [G-PRUNE] "), obj)
+        self.assertEqual(obj["systemMessage"].count("G-PRUNE"), 1)
+        self.set_block()
+        out, code = self.run_hook(hook_json("git worktree prune"))
+        self.assertEqual(code, 0)
+        obj = json.loads(out)
+        self.assertEqual(set(obj), {"hookSpecificOutput"})
+        inner = obj["hookSpecificOutput"]
+        self.assertEqual(set(inner), {"hookEventName", "permissionDecision", "permissionDecisionReason"})
+        self.assertEqual((inner["hookEventName"], inner["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("[G-PRUNE]", inner["permissionDecisionReason"])
+        events = state.read_jsonl(os.path.join(self.paths.state, "guard", "events.jsonl"))
+        self.assertEqual([e["action"] for e in events], ["warn", "block"])
+
+    def test_hook_other_tools_pass_and_powershell_is_evaluated(self):
+        self.assertEqual(self.run_hook(json.dumps({"tool_name": "Read", "tool_input": {"file_path": "x"}})), ("", 0))
+        out, _ = self.run_hook(hook_json("git worktree prune", tool="PowerShell"))
+        self.assertIn("G-PRUNE", out)
+
+    def test_hook_fails_open_on_bad_machine_and_bad_stdin(self):
+        with mock.patch.object(hook, "load", side_effect=MachineError("machine", "load", "gone")):
+            self.assertEqual(hook.pre_tool_use(hook_json("git worktree prune"), p=P, paths=self.paths), ("", 0))
+        self.assertIn("MachineError", self.errors())
+        before = self.errors()
+        for bad in ("not json", "[1]", json.dumps({"tool_name": "Bash", "tool_input": "x"})):
+            self.assertEqual(self.run_hook(bad), ("", 0))
+        self.assertGreater(len(self.errors()), len(before))
+
+    def test_main_pre_tool_use_prints_nothing_on_any_error_and_session_start_prints_empty_object(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", io.StringIO("junk")), \
+                mock.patch("sys.stdout", out), mock.patch("stile.guard.hook.detect", return_value=P), \
+                mock.patch("stile.guard.hook.load", side_effect=MachineError("machine", "load", "gone")):
+            code = cli.main(["hook", "pre-tool-use"])
+        self.assertEqual((code, out.getvalue()), (0, ""))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", io.StringIO("{}")), \
+                mock.patch("sys.stdout", out), mock.patch("stile.guard.hook.detect", return_value=P), \
+                mock.patch("stile.guard.hook.load", side_effect=MachineError("machine", "load", "gone")):
+            code = cli.main(["hook", "session-start"])
+        self.assertEqual((code, out.getvalue().strip()), (0, "{}"))
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = cli.main(["hook", "pre-tool-use", "--bogus"])
+        self.assertEqual((code, out.getvalue()), (0, ""))
+
+    def test_bookkeeping_failure_never_changes_the_verdict(self):
+        with mock.patch.object(state, "append_event", side_effect=OSError("disk full")):
+            out, code = self.run_hook(hook_json("git worktree prune"))
+            self.assertIn("systemMessage", json.loads(out))
+            self.set_block()
+            out, code = self.run_hook(hook_json("git worktree prune"))
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("disk full", self.errors())
+
+    def test_stdin_read_failure_is_logged_and_prints_nothing(self):
+        class Bad:
+            def read(self):
+                raise OSError("pipe closed")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", Bad()), mock.patch("sys.stdout", out),                 mock.patch("stile.guard.hook.detect", return_value=P):
+            code = cli.main(["hook", "pre-tool-use"])
+        self.assertEqual((code, out.getvalue()), (0, ""))
+        self.assertIn("pipe closed", self.errors())
+
+    def test_agent_time_is_recorded(self):
+        self.run_hook(hook_json("git status"))
+        hook.pre_tool_use(hook_json("git status"), m=M, p=P, paths=self.paths, now=1100.0)
+        self.assertEqual(state.load(self.paths).agent_seconds, 100.0)
+
+
+class SessionStartTest(Base):
+    def test_session_start_prints_profile_in_hook_form(self):
+        out = hook.session_start("{}", m=M, p=P, paths=self.paths, now=1000.0)
+        obj = json.loads(out)
+        inner = obj["hookSpecificOutput"]
+        self.assertEqual(inner["hookEventName"], "SessionStart")
+        self.assertTrue(inner["additionalContext"].startswith("# Machine profile: EXAMPLE-PC"))
+
+
+class ShimTest(Base):
+    def run_shim(self, *args, **kw):
+        err = io.StringIO()
+        kw.setdefault("env", {"CLAUDECODE": "1"})
+        with self.assertRaises((Exec, SystemExit)) as cm:
+            shim.main(["--real", "/real/git", "--", *args], execv=fake_execv, m=M, p=P, paths=self.paths,
+                      cwd=CWD, stderr=err, **kw)
+        return cm.exception, err.getvalue()
+
+    def test_shim_execs_real_git_on_pass_and_warn(self):
+        e, err = self.run_shim("status")
+        self.assertEqual((e.real, e.argv, err), ("/real/git", ["/real/git", "status"], ""))
+        e, err = self.run_shim("worktree", "prune")
+        self.assertEqual(e.argv, ["/real/git", "worktree", "prune"])
+        self.assertIn("[G-PRUNE]", err)
+        self.assertIn("warning", err)
+
+    def test_shim_block_exit_1(self):
+        self.set_block()
+        e, err = self.run_shim("worktree", "prune")
+        self.assertIsInstance(e, SystemExit)
+        self.assertEqual(e.code, 1)
+        self.assertIn("blocked [G-PRUNE]", err)
+
+    def test_shim_owner_allow_execs(self):
+        e, err = self.run_shim("worktree", "prune", env={"STILE_ALLOW": "1"})
+        self.assertEqual(e.argv, ["/real/git", "worktree", "prune"])
+
+    def test_shim_execs_real_git_when_machine_missing(self):
+        with mock.patch.object(shim, "load", side_effect=MachineError("machine", "load", "gone")):
+            err = io.StringIO()
+            with self.assertRaises(Exec) as cm:
+                shim.main(["--real", "/real/git", "--", "worktree", "prune"], execv=fake_execv, p=P,
+                          paths=self.paths, cwd=CWD, stderr=err, env={})
+        self.assertEqual(cm.exception.argv, ["/real/git", "worktree", "prune"])
+        self.assertIn("MachineError", self.errors())
+
+    def test_shim_bookkeeping_failure_keeps_block_and_warn(self):
+        with mock.patch.object(state, "append_event", side_effect=OSError("disk full")):
+            e, err = self.run_shim("worktree", "prune")
+            self.assertIsInstance(e, Exec)
+            self.assertIn("warning [G-PRUNE]", err)
+            self.set_block()
+            e, err = self.run_shim("worktree", "prune")
+        self.assertEqual(getattr(e, "code", None), 1)
+        self.assertIn("disk full", self.errors())
+
+    def test_shim_requires_real_and_reports_a_failing_execv(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm:
+            shim.main(["--", "status"], execv=fake_execv, m=M, p=P, paths=self.paths, cwd=CWD, stderr=err, env={})
+        self.assertEqual(cm.exception.code, 127)
+        self.assertIn("--real", err.getvalue())
+
+        def gone(real, argv):
+            raise FileNotFoundError(real)
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm:
+            shim.main(["--real", "/nope/git", "--", "status"], execv=gone, m=M, p=P, paths=self.paths, cwd=CWD,
+                      stderr=err, env={})
+        self.assertEqual(cm.exception.code, 127)
+        self.assertIn("/nope/git", err.getvalue())
+
+    def test_shim_ctrl_c_exits_130(self):
+        def interrupted(real, argv):
+            raise KeyboardInterrupt
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm:
+            shim.main(["--real", "/real/git", "--", "status"], execv=interrupted, m=M, p=P, paths=self.paths,
+                      cwd=CWD, stderr=err, env={})
+        self.assertEqual(cm.exception.code, 130)
+
+    def test_guard_shim_subcommand_runs_the_shim(self):
+        seen = []
+        with mock.patch.object(shim, "main", side_effect=lambda argv, **kw: seen.append(argv) or (_ for _ in ()).throw(SystemExit(7))):
+            code = cli.main(["guard", "shim", "--real", "/real/git", "--", "commit", "-m", "x"])
+        self.assertEqual((code, seen), (7, [["--real", "/real/git", "--", "commit", "-m", "x"]]))
+
+    def test_shim_internal_error_execs_real_git_once(self):
+        with mock.patch.object(shim, "evaluate", side_effect=RuntimeError("boom")):
+            with self.assertRaises(Exec) as cm:
+                shim.main(["--real", "/real/git", "--", "status"], execv=fake_execv, m=M, p=P,
+                          paths=self.paths, cwd=CWD, stderr=io.StringIO(), env={})
+        self.assertEqual(cm.exception.argv, ["/real/git", "status"])
+        self.assertIn("RuntimeError", self.errors())
+
+
+if __name__ == "__main__":
+    unittest.main()

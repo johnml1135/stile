@@ -1,0 +1,285 @@
+"""stile profile: the 40-to-60-line machine profile for one placement (spec 4.5 and 4.4.3).
+
+The template is stile/templates/profile.md (string.Template fields, `@{windows}`/`@{wsl}` blocks). Each `$field` is
+a pure function `f_<field>(m, p, ctx) -> str`. A field line that renders empty leaves no blank line.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from string import Template
+
+from . import __version__, cli
+from .machine import Machine, Placement, RepoFacts
+from .notice import Notice, read as read_notice
+from .paths import Paths, paths_for
+from .guard.state import GuardState, load as load_guard_state, review_due
+from .placement import other
+
+SEE_LIVE = "see `stile profile`"
+
+# The rules most relevant to agents, per placement: the right-hand sides are the spec's examples (4.5.2, 4.5.3),
+# not the rules' `use` text.
+GUARD_LINES: dict[Placement, tuple[str, ...]] = {
+    "windows": (
+        "- `git worktree prune` → `stile worktree remove <path>` for a finished worktree; never prune",
+        "- `git worktree add` into a WSL path or clone → `stile worktree new <repo> <branch>` on WSL",
+        "- `git commit` on main (except direct-route ones) → `stile worktree new <repo> <branch>`",
+        "- commit on a `wsl/...` branch → `stile twin new <repo> wsl/<branch>` for a read-only copy",
+        "- `wsl --shutdown` → owner only",
+    ),
+    "wsl": (
+        "- `git worktree prune` → `stile worktree remove <path>` for a finished worktree; never prune",
+        "- `git worktree add` into `/mnt/...` or a Windows clone → `stile worktree new <repo> <branch>`",
+        "- builds under `/mnt/<drive>` → `stile worktree new <repo> <branch>` (builds land on the repos root, never `/mnt/<drive>`)",
+        "- `git commit` on main (except direct-route ones) → `stile worktree new <repo> <branch>`",
+        "- `pkill -f` → `stile reap <pid>`; plain `kill` only for PIDs you started in this shell",
+    ),
+}
+
+# Owner, 2026-11-14 (WSL) and 2026-11-16 (both placements): a rebased branch may be rewritten with
+# --force-with-lease, never a plain --force.
+_PR = ("- `pr` repos ({names}): push your branch (after a rebase, `git push --force-with-lease`; never a plain "
+       "`--force`) and open a draft PR unless `gh pr list --head <branch>` shows one; never merge it.")
+_LANDING: dict[Placement, dict[str, str]] = {
+    "windows": {
+        "windows": "- `windows` repos ({names}): the director lands them here with `stile land <repo> <branch>`; "
+                   "to ask for a landing, file a GitHub issue (`gh issue create -R <owner/repo>`).",
+        "wsl": "- `wsl` repos ({names}): landed on WSL with `stile land`; your Windows branch is fetched from WSL, "
+               "never pushed there.",
+        "pr": _PR,
+        "direct": "- `direct` repos ({names}): work here on either placement; commit on main (or on a branch "
+                  "fast-forwarded into main) and `git push origin main`; never force-push. Local main follows origin.",
+    },
+    "wsl": {
+        "windows": "- `windows` repos ({names}): landed on Windows by the director with `stile land`; to ask for a "
+                   "landing, file a GitHub issue (`gh issue create -R <owner/repo>`); your WSL branch is fetched "
+                   "over the bridge, never pushed.",
+        "wsl": "- `wsl` repos ({names}): land here with `stile land <repo> <branch>` (the director's or the owner's "
+               "call).",
+        "pr": _PR,
+        "direct": "- `direct` repos ({names}): work here on either placement; commit on main (or on a branch "
+                  "fast-forwarded into main) and `git push origin main`; never force-push. Local main follows origin.",
+    },
+}
+
+
+def read_guard_state(paths: Paths) -> GuardState:
+    """This placement's guard/state.json; warn-mode defaults when it is absent or unreadable."""
+    return load_guard_state(paths)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileCtx:
+    notice: Notice | None
+    guard: GuardState
+    now: float
+    free_gb: Callable = shutil.disk_usage
+    live: bool = True  # False: Codex's AGENTS.md, whose live fields read "see `stile profile`"
+    version: str = ""
+    heal_problems: int = 0  # problems `stile heal` reported in the last day
+
+
+def _g(x: float) -> str:
+    return f"{x:g}"
+
+
+# ---------------------------------------------------------------- fields
+
+def f_machine(m, p, ctx): return m.machine
+def f_placement(m, p, ctx): return p
+def f_other(m, p, ctx): return other(p)
+def f_version(m, p, ctx): return ctx.version
+def f_digest8(m, p, ctx): return m.digest[:8]
+def f_repos_root(m, p, ctx): return m.placements[p].repos_root
+def f_sep(m, p, ctx): return "\\" if p == "windows" else "/"
+
+
+def f_notice(m, p, ctx):
+    if not ctx.live:
+        return f"> **Notice:** {SEE_LIVE}"
+    n = ctx.notice
+    if n is None or n.until <= ctx.now:
+        return ""
+    return f"> **Notice (until {datetime.fromtimestamp(n.until):%H:%M}):** {n.text}"
+
+
+def f_heal_note(m, p, ctx):
+    if not ctx.live or not ctx.heal_problems:
+        return ""
+    return (f"> **stile heal:** {ctx.heal_problems} problem(s) it could not repair in the last 24 h; "
+            "`stile heal --digest` lists them for the owner.")
+
+
+def _repos(m: Machine, p: Placement) -> list[RepoFacts]:
+    return [r for r in m.repos if p in r.placements]
+
+
+def f_repo_rows(m, p, ctx):
+    return "\n".join(f"| {r.name} | {r.merge} | {r.main_source(p)} |" for r in _repos(m, p))
+
+
+def _route(r: RepoFacts) -> str:
+    return r.merge
+
+
+def f_landing_lines(m, p, ctx):
+    repos = _repos(m, p)
+    lines = []
+    for route, text in _LANDING[p].items():
+        names = [r.name for r in repos if _route(r) == route]
+        if names:
+            lines.append(text.format(names=", ".join(names)))
+    lines += [f"- {r.name}: {r.note}" for r in repos if r.note]
+    if p == "wsl":
+        lines += [f"- {r.name}: the worktree `{r.follow_main.worktree}` under its worktree root is a build-seed worktree kept at "
+                  f"the tip of {r.main} by `stile follow-main`. It is nobody's working tree: never work, edit, commit or "
+                  f"check out a branch there. To remove it, delete its `.herdr-keep-build` file first." for r in repos if r.follow_main]
+        seeded = [r for r in repos if r.follow_main]
+        if seeded:
+            lines.append(f"- New worktrees of {', '.join(r.name for r in seeded)} restore a build seed automatically; do nothing, except set "
+                         + " / ".join(f"{r.name.upper()}_BUILD_SEED=0" for r in seeded) + " for a throwaway build. "
+                         "To stop seeding on purpose run `stile follow-main pause <repo> --reason ...` (undo: `stile follow-main resume <repo>`); "
+                         "never stop, disable or mask the unit by hand, install and heal would undo it.")
+    return "\n".join(lines)
+
+
+def f_build_lines(m, p, ctx):
+    b = m.placements[p].build
+    lines = [f"- Build env: `stile build-env --shell` (max_build_jobs={b.max_build_jobs})."]
+    if p == "wsl" and b.nice is not None:
+        wrap = f"nice -n {b.nice}"
+        if b.ionice_class is not None:
+            wrap += f" ionice -c {b.ionice_class}"
+        lines.append(f"- Wrap long builds: `{wrap} <cmd>`.")
+    return "\n".join(lines)
+
+
+def f_admit_line(m, p, ctx):
+    a = m.placements[p].admit
+    text = f"reserve {_g(a.reserve_mem_gb)} GB RAM, {a.per_job_mem_mb} MB per job, at most {a.max_jobs} build jobs"
+    if p == "wsl":  # load is not known on W
+        text += f", load ≤ {_g(a.load_per_core)} per core"
+    return text
+
+
+def _free(path: str, ctx: ProfileCtx) -> str:
+    if not ctx.live:
+        return SEE_LIVE
+    try:
+        return f"{round(ctx.free_gb(path).free / 1024 ** 3)} GB free"
+    except (OSError, ValueError, AttributeError):
+        return "unavailable"
+
+
+def f_disk_lines(m, p, ctx):
+    return "\n".join(
+        f"- {d.path}: block under {_g(d.block_gb)} GB, warn under {_g(d.warn_gb)} GB (measured now: {_free(d.path, ctx)})"
+        for d in m.placements[p].disks)
+
+
+def f_guard_mode(m, p, ctx):
+    g = ctx.guard
+    if g.mode == "block":
+        return "blocking"
+    if g.review_due or review_due(g.agent_seconds, m.guardrails.warn_hours):
+        return "warn mode: warn period complete; awaiting controller review"
+    return "warn mode: violations are logged and shown"
+
+
+def f_guard_lines(m, p, ctx): return "\n".join(GUARD_LINES[p])
+def f_floor_gb(m, p, ctx): return _g(m.placements[p].reclaim.floor_mb / 1024)
+def f_interval_s(m, p, ctx): return str(m.placements[p].reclaim.interval_s)
+
+
+def f_work_volume(m, p, ctx):
+    pf = m.placements[p]
+    if p != "wsl" or not pf.work_vhdx:
+        return f"repos and builds live under `{pf.repos_root}`"
+    return (f"`/` is ext4 (OS, home, caches, `/tmp`); repos and builds live under `{pf.repos_root}`, "
+            f"{pf.work_fstype} (copy-on-write, reflink-capable) on its own {pf.work_gb} GiB disk")
+
+
+def f_other_fs_example(m, p, ctx):
+    if p == "windows":
+        return "`\\\\wsl.localhost\\...`"
+    drive = re.match(r"([A-Za-z]):", m.placements["windows"].repos_root)
+    return f"`/mnt/{drive.group(1).lower() if drive else 'c'}/...`"
+
+
+FIELDS: dict[str, Callable[[Machine, Placement, ProfileCtx], str]] = {
+    name[2:]: fn for name, fn in globals().items() if name.startswith("f_") and callable(fn)}
+
+# ---------------------------------------------------------------- rendering
+
+_TEMPLATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "profile.md")
+_FIELD_ONLY = re.compile(r"^\$(\w+)$")
+_BLOCK = re.compile(r"^@\{(windows|wsl|end)\}$")
+
+
+def _template_lines() -> list[str]:
+    with open(_TEMPLATE_FILE, "rb") as f:
+        return f.read().decode("utf-8").replace("\r\n", "\n").split("\n")
+
+
+class _Lazy(dict):
+    def __init__(self, m, p, ctx) -> None:
+        super().__init__()
+        self.args = (m, p, ctx)
+
+    def __missing__(self, name: str) -> str:
+        value = self[name] = FIELDS[name](*self.args)
+        return value
+
+
+def render_profile(m: Machine, p: Placement, *, notice: Notice | None, guard: GuardState, now: float,
+                   free_gb: Callable = shutil.disk_usage, live: bool = True, heal_problems: int = 0) -> str:
+    ctx = ProfileCtx(notice, guard, now, free_gb, live, __version__, heal_problems)
+    values = _Lazy(m, p, ctx)  # a field is computed only when a shown line uses it (reclaim is L-only)
+    out: list[str] = []
+    shown = True
+    for line in _template_lines():
+        block = _BLOCK.match(line)
+        if block:
+            shown = block.group(1) in ("end", p)
+            continue
+        if not shown or (line == "" and not out):
+            continue
+        text = Template(line).substitute(values)
+        if text == "" and _FIELD_ONLY.match(line):
+            continue  # an empty field leaves no blank line
+        out.append(text)
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- command
+
+def _args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--hook", action="store_true", help="print Claude Code's SessionStart hook output")
+
+
+def cmd_profile(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    paths = paths_for(p, os.environ)
+    now = time.time()
+    try:
+        from . import heal
+        problems = len(heal.digest(p, now)["problems"])
+    except Exception:  # noqa: BLE001 - the profile never fails over the digest
+        problems = 0
+    text = render_profile(m, p, notice=read_notice(paths, now), guard=read_guard_state(paths), now=now,
+                          heal_problems=problems)
+    if args.hook:
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+    return {"text": text, "lines": len(text.splitlines()), "digest": "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
+cli.register("profile", _args, cmd_profile, read_only=True)

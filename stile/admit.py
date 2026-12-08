@@ -1,0 +1,803 @@
+"""stile admit: may a build start on this placement (spec 4.4.12). `decide` is pure; `gather` reads through
+injectable readers, so tests never touch /proc, the disks or the process list."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import json
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+
+from . import cli, spawn
+from .errors import Usage
+from .machine import AdmitFacts, DiskFact, Machine, Placement
+from .paths import paths_for
+
+_GIB = 1024 ** 3
+_L_JOBS = frozenset(n.lower() for n in ("dotnet", "MSBuild", "cargo", "rustc", "cc1", "cc1plus", "ld", "node", "npm"))
+_W_JOBS = frozenset(n.lower() for n in ("MSBuild.exe", "dotnet.exe", "cargo.exe", "rustc.exe", "cl.exe", "link.exe",
+                                        "node.exe"))
+
+
+@dataclass(frozen=True, slots=True)
+class AdmitReading:
+    mem_available_gb: float
+    mem_total_gb: float
+    load1: float | None
+    cores: int
+    disks_free_gb: Mapping[str, float | None]
+    build_jobs: int
+    readonly_root: bool
+    holders: tuple[tuple[int, str], ...] = ()  # (pid, name) of the counted build jobs, busiest first
+    leased_jobs: int = 0  # jobs held by live leases (other holders)
+    busy_pids: tuple[int, ...] = ()  # every counted busy job (holders is only the top few), for attributing them to leases
+    committed_jobs: int | None = None  # jobs counted against max_jobs once leases are known; None: no lease data, build_jobs
+    since_grant_s: float | None = None  # seconds since the newest live lease was granted; None when there is none
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AdmitVerdict:
+    start: bool
+    reason: str
+    reading: AdmitReading
+
+
+@dataclass(frozen=True, slots=True)
+class AdmitReaders:
+    meminfo: Callable[[], tuple[float, float]]  # (available GB, total GB)
+    loadavg: Callable[[], float | None]
+    disk_usage: Callable[[str], float | None]  # free GB of a path
+    process_names: Callable[[], list[str]]
+    mounts: Callable[[], bool]  # is the filesystem the build writes to (the working directory) read-only (L only)
+    holders: Callable[[], list[tuple[int, str]]] | None = None  # (pid, name) of busy jobs, busiest first; wins over process_names
+
+
+def parse_meminfo(text: str) -> tuple[float, float]:
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            values[key] = int(parts[0])
+    return values["MemAvailable"] / 1024 ** 2, values["MemTotal"] / 1024 ** 2
+
+
+def root_readonly(text: str) -> bool:
+    readonly = False
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 4 and f[1] == "/":
+            readonly = "ro" in f[3].split(",")  # the last "/" entry wins
+    return readonly
+
+
+def cwd_readonly(path: str | None = None) -> bool:
+    """True when the filesystem holding `path` (default: the working directory, where the build writes) is mounted
+    read-only. A sandbox that mounts / read-only but binds the worktree writable is not refused; WSL's root disk gone
+    read-only after an error still is, since the worktree is on it."""
+    try:
+        return bool(os.statvfs(path or os.getcwd()).f_flag & os.ST_RDONLY)
+    except (OSError, AttributeError):
+        return False
+
+
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _windows_meminfo() -> tuple[float, float]:
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    status = MemoryStatus()
+    status.dwLength = ctypes.sizeof(MemoryStatus)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+        raise OSError("GlobalMemoryStatusEx failed")
+    return status.ullAvailPhys / _GIB, status.ullTotalPhys / _GIB
+
+
+def _windows_tasklist() -> list[tuple[int, str]]:
+    """Every process by (pid, image name), CPU unknown: the fallback when the CPU sample cannot be taken."""
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30,
+                         check=False, stdin=subprocess.DEVNULL, **spawn.kw()).stdout
+    procs = []
+    for line in out.splitlines():
+        cells = line.strip().strip('"').split('","')
+        if len(cells) >= 2 and cells[1].isdigit():
+            procs.append((int(cells[1]), cells[0]))
+    return procs
+
+
+def _windows_processes() -> list[str]:
+    return [name for _, name in _windows_tasklist()]
+
+
+_W_PS_NAMES = ("msbuild", "dotnet", "cargo", "rustc", "cl", "link", "node")
+_W_PS_SCRIPT = (
+    "$n=" + ",".join(f"'{x}'" for x in _W_PS_NAMES) + ";"
+    "function s{Get-Process -Name $n -ErrorAction SilentlyContinue|ForEach-Object{"
+    "'{0},{1},{2}' -f $_.Id,$_.ProcessName,[int64]$_.TotalProcessorTime.TotalMilliseconds}};"
+    "s;'--';Start-Sleep -Milliseconds 500;s")
+
+
+def parse_ps_samples(text: str) -> tuple[dict[int, tuple[str, int]], dict[int, tuple[str, int]]] | None:
+    """The two `id,name,cpu_ms` samples a PowerShell run printed, split by a `--` line, names with `.exe`;
+    None when the separator is missing (the run did not complete)."""
+    samples: list[dict[int, tuple[str, int]]] = [{}, {}]
+    which = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "--":
+            which = 1
+            continue
+        cells = line.split(",")
+        if len(cells) == 3 and cells[0].isdigit():
+            try:
+                samples[which][int(cells[0])] = (cells[1] + ".exe", int(cells[2]))
+            except ValueError:
+                continue
+    return (samples[0], samples[1]) if which == 1 else None
+
+
+def _windows_holders() -> list[tuple[int, str]]:
+    """Build-tool processes that are busy (CPU grew over a 0.5 s sample), not merely resident: idle dotnet and
+    MSBuild node-reuse workers and finished testhosts stay in the process list and must not count against max_jobs.
+    If PowerShell cannot take the sample, every resident build tool counts (the old, over-counting behaviour)."""
+    samples = None
+    try:
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _W_PS_SCRIPT],
+                              capture_output=True, text=True, timeout=30, check=False, stdin=subprocess.DEVNULL,
+                              **spawn.kw())
+        samples = parse_ps_samples(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if samples is None:
+        return [(pid, n) for pid, n in _windows_tasklist() if n.lower() in _W_JOBS]
+    return busy_holders(samples[0], samples[1], _SAMPLE_SECONDS, 1000)  # ticks are milliseconds here
+
+
+# A process counts as a running build job only while it burns CPU. Idle MSBuild node-reuse workers and finished test
+# hosts stay resident at ~0% and used to push the count past the limit (65 vs 30). Sampled twice over a short window;
+# 5% of one core separates real work (compilers and test runs use tens of percent or more) from housekeeping wakeups
+# (idle .NET hosts use well under 1%). Idle processes still weigh on the memory check, which is unchanged.
+_SAMPLE_SECONDS = 0.5
+_TOP_HOLDERS = 5
+_BUSY_CORE_FRACTION = 0.05
+
+
+def parse_stat(text: str) -> tuple[str, int]:
+    """(comm, utime+stime in clock ticks) from /proc/<pid>/stat; comm may hold spaces and parentheses."""
+    head, _, rest = text.rpartition(")")
+    fields = rest.split()
+    return head.partition("(")[2], int(fields[11]) + int(fields[12])
+
+
+def busy_holders(before: Mapping[int, tuple[str, int]], after: Mapping[int, tuple[str, int]], seconds: float,
+                 clk_tck: int) -> list[tuple[int, str]]:
+    """(pid, name) of processes seen in both samples whose CPU ticks grew by at least _BUSY_CORE_FRACTION of a core,
+    the one that grew most first."""
+    need = _BUSY_CORE_FRACTION * seconds * clk_tck
+    grown = [(ticks - before[pid][1], pid, name) for pid, (name, ticks) in after.items()
+             if pid in before and ticks - before[pid][1] >= need]
+    return [(pid, name) for _, pid, name in sorted(grown, key=lambda g: (-g[0], g[1]))]
+
+
+def busy_names(before: Mapping[int, tuple[str, int]], after: Mapping[int, tuple[str, int]], seconds: float,
+               clk_tck: int) -> list[str]:
+    """Names of processes seen in both samples whose CPU ticks grew by at least _BUSY_CORE_FRACTION of a core."""
+    return [name for _, name in busy_holders(before, after, seconds, clk_tck)]
+
+
+def _sample_job_stats() -> dict[int, tuple[str, int]]:
+    stats: dict[int, tuple[str, int]] = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                name, ticks = parse_stat(_read(f"/proc/{entry}/stat"))
+            except (OSError, ValueError, IndexError):
+                continue
+            if name.lower() in _L_JOBS:
+                stats[int(entry)] = (name, ticks)
+    return stats
+
+
+def _linux_holders() -> list[tuple[int, str]]:
+    """(pid, name) of build-tool processes that are busy, not merely resident."""
+    before = _sample_job_stats()
+    if not before:
+        return []
+    time.sleep(_SAMPLE_SECONDS)
+    return busy_holders(before, _sample_job_stats(), _SAMPLE_SECONDS, os.sysconf("SC_CLK_TCK"))
+
+
+def _linux_processes() -> list[str]:
+    return [name for _, name in _linux_holders()]
+
+
+def _disk_free(path: str) -> float | None:
+    try:
+        return shutil.disk_usage(path).free / _GIB
+    except OSError:
+        return None
+
+
+def _load1() -> float | None:
+    try:
+        return float(_read("/proc/loadavg").split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def default_readers(p: Placement) -> AdmitReaders:
+    if p == "windows":
+        return AdmitReaders(meminfo=_windows_meminfo, loadavg=lambda: None, disk_usage=_disk_free,
+                            process_names=_windows_processes, mounts=lambda: False,
+                            holders=_windows_holders)
+    return AdmitReaders(meminfo=lambda: parse_meminfo(_read("/proc/meminfo")), loadavg=_load1,
+                        disk_usage=_disk_free, process_names=_linux_processes,
+                        mounts=cwd_readonly, holders=_linux_holders)
+
+
+def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> AdmitReading:
+    readers = readers or default_readers(p)
+    avail, total = readers.meminfo()
+    names = _W_JOBS if p == "windows" else _L_JOBS
+    procs = readers.holders() if readers.holders else [(0, n) for n in readers.process_names()]
+    counted = [(pid, n) for pid, n in procs if n.lower() in names]
+    jobs = len(counted)
+    return AdmitReading(
+        mem_available_gb=avail, mem_total_gb=total, load1=readers.loadavg(), cores=os.cpu_count() or 1,
+        disks_free_gb={d.name: readers.disk_usage(d.path) for d in m.placements[p].disks},
+        build_jobs=jobs, readonly_root=readers.mounts() if p == "wsl" else False,
+        holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
+
+
+RELEASE_LOAD_FACTOR = 2.0  # --release-blocker raises only the load ceiling, by this factor
+LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
+
+
+def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int,
+           load_factor: float = 1.0, *, burst: bool = True, ignore_jobs_cap: bool = False) -> AdmitVerdict:
+    def no(reason: str) -> AdmitVerdict:
+        return AdmitVerdict(False, reason, r)
+    if r.readonly_root:
+        return no("the working directory is read-only here: a read-only sandbox (a worker started with "
+                  "--sandbox read-only cannot build; use workspace-write) or a WSL disk remounted read-only")
+    warnings = []
+    for d in disks:
+        free = r.disks_free_gb.get(d.name)
+        if free is None:
+            continue
+        if free <= d.block_gb:
+            return no(f"disk {d.name} has {free:g} GB free, at or below its {d.block_gb:g} GB limit")
+        if free < d.warn_gb:
+            warnings.append(f"disk {d.name} has {free:g} GB free (warn below {d.warn_gb:g} GB)")
+    need = jobs * f.per_job_mem_mb / 1024
+    if r.mem_available_gb - f.reserve_mem_gb < need:
+        return no(f"memory {r.mem_available_gb:.1f} GB free < {f.reserve_mem_gb:g} GB reserve + "
+                  f"{jobs}x{f.per_job_mem_mb:g} MB")
+    counted = r.build_jobs if r.committed_jobs is None else r.committed_jobs
+    if counted + jobs > f.max_jobs and not ignore_jobs_cap:  # only a follow-main seed (admit_seed_priority) skips the cap
+        held = ", ".join(f"{pid} {name}" if pid else name for pid, name in r.holders)
+        what = f"{r.build_jobs} busy" if not r.leased_jobs else f"{r.build_jobs} busy, {r.leased_jobs} leased"
+        return no(f"build jobs {counted + jobs}/{f.max_jobs} ({what} + {jobs} new"
+                  + (f"; top holders: {held}" if held else "") + ")")
+    per_core = f.load_per_core * load_factor
+    if r.load1 is not None and r.load1 > per_core * r.cores:
+        return no(f"load {r.load1:g} > {per_core:g} x {r.cores} cores = {per_core * r.cores:g}")
+    if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < f.grant_interval_s:
+        return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {f.grant_interval_s - r.since_grant_s:.0f} s "
+                  f"for its load to show up (grant interval {f.grant_interval_s:g} s)")
+    return AdmitVerdict(True, "; ".join(warnings) or "ok", r)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True,
+                                 text=True, timeout=30, check=False, stdin=subprocess.DEVNULL, **spawn.kw()).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True  # cannot tell: the time bound still ends the lease
+        return f'"{pid}"' in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def _admit_dir(p: Placement) -> str:
+    return os.path.join(paths_for(p, os.environ).state, "admit")
+
+
+def repo_of(cwd: str) -> str:
+    """The repo a caller works in: the git toplevel of `cwd` (else `cwd` itself), by its directory name; a worktree
+    under `<repo>.worktrees/` maps to `<repo>`."""
+    top = cwd
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             timeout=30, check=False, stdin=subprocess.DEVNULL, **spawn.kw()).stdout.strip()
+        top = out or cwd
+    except (OSError, subprocess.SubprocessError):
+        pass
+    parts = [x for x in top.replace("\\", "/").split("/") if x]
+    name = parts[-1] if parts else "unknown"
+    if len(parts) >= 2 and parts[-2].endswith(".worktrees") and len(parts[-2]) > len(".worktrees"):
+        name = parts[-2][:-len(".worktrees")]
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "unknown"
+
+
+# ---------------------------------------------------------------- leases (jobs reserved by a live caller)
+
+LEASE_WARN_HOURS = 8  # `stile doctor` warns on a live lease older than this
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    pid: int  # the long-lived caller (a script or shell), never the short-lived `stile admit` process
+    start: str | None  # that process's start identity, so a reused pid is not counted; None when unreadable
+    jobs: int
+    repo: str
+    cwd: str
+    time: float
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+
+def process_start(pid: int) -> str | None:
+    """An identity that changes when `pid` is reused: the process start time (Linux clock ticks since boot, Windows
+    creation FILETIME); None when the process does not exist or cannot be read."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        k.OpenProcess.restype = wintypes.HANDLE
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            c, e, kt, ut = (wintypes.FILETIME() for _ in range(4))
+            if not k.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            return str((c.dwHighDateTime << 32) | c.dwLowDateTime)
+        finally:
+            k.CloseHandle(h)
+    try:
+        text = _read(f"/proc/{pid}/stat")
+        return text.rpartition(")")[2].split()[19]  # field 22: starttime
+    except (OSError, IndexError):
+        return None
+
+
+def lease_alive(lease: Lease, *, start_of: Callable[[int], str | None] | None = None) -> bool:
+    """Live while its pid runs with the start time recorded at the grant. A lease written without a start time (the
+    process could not be read then) falls back to the pid alone."""
+    now = (start_of or process_start)(lease.pid)
+    if lease.start is None:
+        return now is not None or _pid_alive(lease.pid)
+    return now == lease.start
+
+
+def parse_lease(text: str) -> Lease | None:
+    try:
+        d = json.loads(text)
+        start = d.get("start")
+        return Lease(pid=int(d["pid"]), start=None if start is None else str(start), jobs=int(d["jobs"]),
+                     repo=str(d.get("repo", "")), cwd=str(d.get("cwd", "")), time=float(d["time"]))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _lease_path(d: str, pid: int) -> str:
+    return os.path.join(d, f"lease.{pid}.json")
+
+
+def read_leases(d: str, *, alive: Callable[[Lease], bool] | None = None, prune: bool = True,
+                ) -> tuple[list[Lease], list[str]]:
+    """(live leases, paths of dead or unreadable ones); with `prune` the dead files are removed."""
+    live: list[Lease] = []
+    dead: list[str] = []
+    try:
+        listing = os.listdir(d)
+    except OSError:
+        return live, dead
+    for n in listing:  # a crash between write and rename leaves lease.<pid>.json.<pid>.tmp
+        if n.startswith("lease.") and n.endswith(".tmp"):
+            path = os.path.join(d, n)
+            try:
+                if time.time() - os.path.getmtime(path) > 60:
+                    dead.append(path)
+                    if prune:
+                        os.remove(path)
+            except OSError:
+                pass
+    names = sorted(n for n in listing if n.startswith("lease.") and n.endswith(".json"))
+    for n in names:
+        path = os.path.join(d, n)
+        try:
+            lease = parse_lease(_read(path))
+        except OSError:
+            continue  # raced with a release
+        if lease is not None and (alive or lease_alive)(lease):
+            live.append(lease)
+            continue
+        dead.append(path)
+        if prune:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    return live, dead
+
+
+class LockBusy(Exception):
+    """The lease lock stayed held too long (Windows locking gives up after about 10 s): the answer is wait."""
+
+
+@contextlib.contextmanager
+def _state_lock(d: str):
+    """One writer at a time over the lease directory: admission is decided and recorded as one step."""
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "admit.lock"), "a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+            except OSError as e:
+                raise LockBusy(str(e)) from e
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _ppid_linux(pid: int) -> int | None:
+    try:
+        return int(_read(f"/proc/{pid}/stat").rpartition(")")[2].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def default_ppid() -> Callable[[int], int | None] | None:
+    """Parent-pid reader where process trees can be read (Linux); None elsewhere (Windows), which counts with max()."""
+    return _ppid_linux if os.name != "nt" else None
+
+
+def _holder_of(pid: int, holders: set[int], ppid_of: Callable[[int], int | None]) -> int | None:
+    seen = 0
+    while pid and pid > 1 and seen < 64:
+        if pid in holders:
+            return pid
+        nxt = ppid_of(pid)
+        if nxt is None or nxt == pid:
+            return None
+        pid, seen = nxt, seen + 1
+    return None
+
+
+def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid: int | None = None,
+                ppid_of: Callable[[int], int | None] | None = None) -> AdmitReading:
+    """`r` plus the live leases. `exclude_pid`'s own lease is left out (a holder asking again replaces it) and so are
+    its busy jobs. Jobs counted: per other holder max(lease jobs, busy jobs under that holder's process tree), plus busy
+    jobs under no live holder. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
+    others = [x for x in leases if x.pid != exclude_pid]
+    leased = sum(x.jobs for x in others)
+    since = (now - max(x.time for x in others)) if others else None
+    if not leases:
+        return dataclasses.replace(r, leased_jobs=0, since_grant_s=None)
+    ppid_of = ppid_of or default_ppid()
+    if ppid_of is None or len(r.busy_pids) < r.build_jobs:
+        committed = max(r.build_jobs, leased)
+    else:
+        mine = {x.pid for x in others}
+        every = {x.pid for x in leases}
+        under: dict[int, int] = {}
+        free = 0
+        for pid in r.busy_pids:
+            h = _holder_of(pid, every, ppid_of)
+            if h is None:
+                free += 1
+            elif h in mine:
+                under[h] = under.get(h, 0) + 1
+        committed = free + sum(max(x.jobs, under.get(x.pid, 0)) for x in others)
+    return dataclasses.replace(r, leased_jobs=leased, since_grant_s=since, committed_jobs=committed)
+
+
+def write_lease(d: str, lease: Lease) -> None:
+    os.makedirs(d, exist_ok=True)
+    path = _lease_path(d, lease.pid)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(lease.to_json(), f)
+    os.replace(tmp, path)
+
+
+def release_lease(p: Placement, pid: int, *, state_dir: str | None = None) -> bool:
+    """Drop `pid`'s lease; False when it held none."""
+    try:
+        os.remove(_lease_path(state_dir or _admit_dir(p), pid))
+        return True
+    except OSError:
+        return False
+
+
+def grant_lease(p: Placement, holder: int, jobs: int, now: float, cwd: str, *, state_dir: str | None = None,
+                start_of: Callable[[int], str | None] | None = None) -> Lease:
+    d = state_dir or _admit_dir(p)
+    start = (start_of or process_start)(holder)
+    try:
+        old = parse_lease(_read(_lease_path(d, holder)))
+    except OSError:
+        old = None
+    if old is not None and old.start == start:
+        now = old.time  # the same holder asking again keeps its first grant time: re-asking must not restart the interval
+    lease = Lease(pid=holder, start=start, jobs=jobs, repo=repo_of(cwd), cwd=cwd, time=now)
+    write_lease(d, lease)
+    return lease
+
+
+def admit_decision(m: Machine, p: Placement, jobs: int, *, holder: int | None = None, load_factor: float = 1.0,
+                   now: float | None = None, reading: AdmitReading | None = None,
+                   state_dir: str | None = None) -> AdmitVerdict:
+    """gather + the live leases + decide; the caller keeps the state lock when it will record a lease."""
+    facts = m.placements[p]
+    now = time.time() if now is None else now
+    leases, _ = read_leases(state_dir or _admit_dir(p))
+    r = with_leases(reading or gather(m, p), leases, now, exclude_pid=holder)
+    return decide(r, facts.admit, facts.disks, jobs, load_factor)
+
+
+
+SEED_LEASE_KIND = "seed-priority"  # follow-main seeds hold their own elevated slot, so they never take a real release blocker's
+
+
+def claim_release_lease(p: Placement, repo: str, holder: int, reason: str, now: float, *,
+                        alive: Callable[[int], bool] = _pid_alive, state_dir: str | None = None,
+                        kind: str = "release-blocker") -> bool:
+    """Take `repo`'s one release-blocker lease, `<state>/admit/release-blocker.<repo>.lease` (JSON: pid, reason, start).
+    Other repos hold their own. Held while its pid (the process that ran `stile admit`) is alive and for at most LEASE_SECONDS; a dead or expired
+    lease is taken over. Creation is O_EXCL, so two racing claims cannot both win."""
+    d = state_dir or _admit_dir(p)
+    path = os.path.join(d, f"{kind}.{repo}.lease")
+    os.makedirs(d, exist_ok=True)
+    body = json.dumps({"pid": holder, "reason": reason, "start": now})
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    cur = json.load(f)
+                held = now - float(cur["start"]) < LEASE_SECONDS and alive(int(cur["pid"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                held = False  # unreadable: a torn or foreign file does not hold the lease forever
+            if held:
+                return False
+            try:
+                os.remove(path)
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        return True
+    return False
+
+
+def release_seed_lease(p: Placement, repo: str, holder: int, *, state_dir: str | None = None) -> bool:
+    """Drop `repo`'s seed-priority slot when `holder` owns it."""
+    path = os.path.join(state_dir or _admit_dir(p), f"{SEED_LEASE_KIND}.{repo}.lease")
+    try:
+        with open(path, encoding="utf-8") as f:
+            if int(json.load(f)["pid"]) != holder:
+                return False
+        os.remove(path)
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: int, reason: str, *,
+                        now: float | None = None, state_dir: str | None = None,
+                        grant: bool = True) -> tuple[bool, str, bool]:
+    """Admission for a follow-main seed build with `seed_priority`: the normal rules first; when only the load ceiling
+    says wait, the release-blocker ceiling (2x load; the grant interval still applies) through the repo's own seed slot. The build-jobs cap is skipped (the reason says so); memory, disk,
+    the load ceiling and the one seed slot per repo are unchanged. Returns (start, reason, elevated). Caller holds the state lock."""
+    d = state_dir or _admit_dir(p)
+    facts, now = m.placements[p], time.time() if now is None else now
+    leases, _ = read_leases(d)
+    reading = with_leases(gather(m, p), leases, now, exclude_pid=holder)
+    v = decide(reading, facts.admit, facts.disks, jobs)
+    if v.start:
+        return True, v.reason, False
+    # seeds keep the grant interval; the job-count cap is skipped (every other check stays), and the seed's own lease still
+    # counts in other admits' totals
+    relaxed = decide(reading, facts.admit, facts.disks, jobs, RELEASE_LOAD_FACTOR, ignore_jobs_cap=True)
+    if relaxed.start and claim_release_lease(p, repo, holder, reason, now, state_dir=d, kind=SEED_LEASE_KIND):
+        counted = (reading.build_jobs if reading.committed_jobs is None else reading.committed_jobs) + jobs
+        over = counted > facts.admit.max_jobs
+        log_release_admission(p, {"time": now, "pid": holder, "repo": repo, "reason": reason, "load1": reading.load1,
+                                  "jobs": jobs, "kind": "seed", "jobs_cap_exempt": over}, state_dir=d)
+        if grant:
+            grant_lease(p, holder, jobs, now, os.getcwd(), state_dir=d)
+        ceiling = facts.admit.load_per_core * reading.cores
+        high = reading.load1 is not None and reading.load1 > ceiling
+        if over:
+            load = f"; load {reading.load1 / ceiling:.1f}x ceiling {ceiling:g}" if high else ""
+            return True, f"elevated: seed (job cap exempt: {counted}/{facts.admit.max_jobs}{load}; {reason})", True
+        return True, f"elevated: load ceiling doubled ({reason})", True
+    return False, v.reason, False
+
+
+def log_release_admission(p: Placement, entry: dict, *, state_dir: str | None = None) -> None:
+    d = state_dir or _admit_dir(p)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "release-blocker.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def _args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--jobs", type=int, default=1, help="how many build jobs the caller wants to start")
+    sub.add_argument("--release-blocker", dest="release_blocker", metavar="REASON", default=None,
+                     help="work holding up a release: load ceiling 2x normal, one holder per "
+                          "repo (2 h lease or until the caller exits); memory, disk and jobs unchanged")
+    sub.add_argument("--lease", action="store_true",
+                     help="on start, reserve --jobs for the caller until the --hold-pid process exits or "
+                          "`stile admit --release` runs; later admits count it. One lease per holder: asking again "
+                          "replaces it")
+    sub.add_argument("--hold-pid", dest="hold_pid", type=int, default=None, metavar="PID",
+                     help="the long-lived process that holds the lease (the script or shell running the work); "
+                          "default: the parent of this command")
+    sub.add_argument("--release", action="store_true",
+                     help="drop the lease held by --hold-pid (default: the parent) and exit 0")
+
+
+SEED_ENV = "STILE_SEED_PRODUCER"
+
+
+def seed_env_on(environ=None) -> bool:
+    """STILE_SEED_PRODUCER as ExampleApp reads it: unset, empty or `0` is off, exactly `1` is on, anything else is an error."""
+    v = (os.environ if environ is None else environ).get(SEED_ENV, "")
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise Usage(f"{SEED_ENV} must be unset, empty, 0 or 1; got {v!r}")
+
+
+def seed_producer_repo(m: Machine, p: Placement, cwd: str) -> str | None:
+    """The repo whose follow-main seed this process is producing, or None. Only a process that runs in that repo's
+    follow_main worktree counts, and only when the repo's follow_main has producer_admits (the producer admits its own steps; for a
+    seed_priority repo follow-main itself holds the seed slot under its own pid); the env var alone, set anywhere else, changes nothing."""
+    from . import worktrees
+    name = repo_of(cwd)
+    repo = next((r for r in m.repos if r.name == name), None)
+    cfg = repo.follow_main if repo else None
+    if cfg is None or not cfg.producer_admits:
+        return None
+    root = worktrees._norm(os.path.join(worktrees._worktree_root(m, p, repo), cfg.worktree))
+    return name if _within(root, worktrees._norm(cwd)) else None
+
+
+def _within(root: str, here: str, pm=os.path) -> bool:
+    """`here` is `root` or below it, by the platform's own separators (`pm` is os.path, or ntpath in tests)."""
+    try:
+        return pm.commonpath([root, here]) == root
+    except ValueError:  # different drives, or one path relative
+        return False
+
+
+def _holder(args: argparse.Namespace) -> int:
+    holder = args.hold_pid if args.hold_pid is not None else os.getppid()
+    if holder <= 1:
+        raise Usage("no long-lived caller to hold the lease (the parent is gone); pass --hold-pid <pid>")
+    return holder
+
+
+def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    if args.jobs < 1:
+        raise Usage("--jobs must be at least 1")
+    blocker = args.release_blocker
+    if blocker is not None and not blocker.strip():
+        raise Usage("--release-blocker needs a non-empty reason, e.g. \"example-app#515 blocks the release\"")
+    if args.release:
+        holder = _holder(args)
+        gone = release_lease(p, holder)
+        payload = {"start": True, "reason": "released" if gone else "no lease held", "released": gone,
+                   "hold_pid": holder, "_exit": 0}
+        if not args.json:
+            payload["text"] = f"{payload['reason']}: pid {holder}\n"
+        return payload
+    seed_repo = seed_producer_repo(m, p, os.getcwd()) if seed_env_on() else None
+    holder = _holder(args) if (args.lease or seed_repo) else None
+    d = _admit_dir(p)
+    try:
+        with _state_lock(d) if (args.lease or seed_repo) else contextlib.nullcontext():
+            if seed_repo and blocker is None:
+                return _decide_seed(m, p, args, seed_repo, holder, d)
+            payload = _decide_and_record(m, p, args, blocker, holder, d)
+    except LockBusy:
+        payload = {"start": False, "reason": "another admit holds the lease lock; wait", "_exit": 10}
+        if not args.json:
+            payload["text"] = f"waiting: {payload['reason']}\n"
+    return payload
+
+
+def _decide_seed(m: Machine, p: Placement, args: argparse.Namespace, repo: str, holder: int, d: str) -> dict:
+    """A producer-run admission (STILE_SEED_PRODUCER=1 in the repo's follow_main worktree): the follow-main seed rules of
+    admit_seed_priority. Memory, disk and load floors still apply; the reason and the payload say it was a seed."""
+    why = f"seed producer {repo} (follow_main)"
+    ok, reason, elevated = admit_seed_priority(m, p, repo, args.jobs, holder, why, state_dir=d, grant=bool(args.lease))
+    reading = with_leases(gather(m, p), read_leases(d)[0], time.time(), exclude_pid=holder)
+    payload: dict = {"start": ok, "reason": reason, "reading": reading.to_json(), "_exit": 0 if ok else 10,
+                     "seed_producer": repo, "seed_elevated": elevated}
+    if ok and not elevated:
+        payload["reason"] = f"seed producer {repo}: {reason}"
+    if ok and args.lease:
+        payload["lease"] = grant_lease(p, holder, args.jobs, time.time(), os.getcwd(), state_dir=d).to_json()
+    if not args.json:
+        payload["text"] = f"{'start' if ok else 'waiting'}: {payload['reason']}\n"
+    return payload
+
+
+def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, blocker: str | None,
+                       holder: int | None, d: str) -> dict:
+    facts = m.placements[p]
+    now, cwd = time.time(), os.getcwd()
+    reading = gather(m, p)
+    leases, _ = read_leases(d)
+    reading = with_leases(reading, leases, now, exclude_pid=holder)
+    v = decide(reading, facts.admit, facts.disks, args.jobs)
+    used = False
+    if not v.start and blocker is not None:
+        relaxed = decide(reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False)  # exempt from the grant interval
+        rb_holder = os.getppid()
+        repo = repo_of(cwd)
+        if relaxed.start and claim_release_lease(p, repo, rb_holder, blocker.strip(), now):
+            v, used = relaxed, True
+            log_release_admission(p, {"time": now, "pid": rb_holder, "repo": repo, "cwd": cwd, "reason": blocker.strip(),
+                                      "load1": reading.load1, "jobs": args.jobs})
+    payload: dict = {"start": v.start, "reason": v.reason, "reading": v.reading.to_json(),
+                     "_exit": 0 if v.start else 10}
+    if blocker is not None:
+        payload["release_blocker"] = used
+        payload["release_blocker_reason"] = blocker.strip()
+    if used:
+        payload["reason"] = f"release-blocker: load ceiling doubled ({blocker.strip()})"
+        v = AdmitVerdict(True, payload["reason"], v.reading)
+    if v.start and holder is not None:
+        payload["lease"] = grant_lease(p, holder, args.jobs, now, cwd).to_json()
+    if not args.json:
+        payload["text"] = f"{'start' if v.start else 'waiting'}: {v.reason}\n"
+    return payload
+
+
+cli.register("admit", _args, cmd_admit, read_only=True)

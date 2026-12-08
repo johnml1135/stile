@@ -1,0 +1,650 @@
+"""`stile heal`: apply every repair that cannot lose work, so agents are not stopped by machine drift.
+
+Each repair is lossless: a moved ref is first kept on a backup branch, a removed lock file is empty bookkeeping
+left by a dead git, and config changes restore what stile configured. What heal cannot fix safely it reports.
+Runs on a timer (installed by `stile install`); each run appends to <state>/heal/heal.jsonl, and `stile heal
+--digest` lists the last day's repairs and problems for the owner.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+
+from . import cli, clones, confine, gitx, placement, spawn
+from .errors import StileError
+from .machine import PLACEMENTS, Machine, Placement, RepoFacts
+from .paths import paths_for
+
+STALE_LOCK_S = 30 * 60
+DIGEST_S = 24 * 3600
+LOCK_NAMES = ("index.lock", "HEAD.lock")
+
+
+def git_running(p: Placement) -> bool:
+    """True when any git process runs on this placement (a lock file may then be live)."""
+    if p == "windows":
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq git.exe", "/NH"], capture_output=True, text=True,
+                           timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        return "git.exe" in r.stdout.lower()
+    for comm in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            with open(comm, encoding="utf-8", errors="replace") as f:
+                if f.read().strip() == "git":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def boot_time(p: Placement) -> float | None:
+    """When this placement last booted; a lock file older than that belongs to a dead git."""
+    try:
+        if p == "windows":
+            import ctypes
+            return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000  # type: ignore[attr-defined]
+        with open("/proc/stat", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def _act(repo: str, kind: str, status: str, detail: str) -> dict:
+    return {"repo": repo, "kind": kind, "status": status, "detail": detail}
+
+
+def heal_config(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
+    out = []
+    ff = gitx.run_git(m, p, clone, "config", "--get", "pull.ff", check=False).out.strip()
+    if ff != "only":
+        if not dry:
+            gitx.run_git(m, p, clone, "config", "pull.ff", "only")
+        out.append(_act(repo.name, "config", "would" if dry else "fixed", f"pull.ff {ff or 'unset'} -> only"))
+    expire = gitx.run_git(m, p, clone, "config", "--get-all", "gc.worktreePruneExpire", check=False).out.strip()
+    if expire:
+        if not dry:
+            gitx.run_git(m, p, clone, "config", "--unset-all", "gc.worktreePruneExpire", check=False)
+        out.append(_act(repo.name, "config", "would" if dry else "fixed", f"unset gc.worktreePruneExpire={expire}"))
+    return out
+
+
+def heal_locks(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
+    """Lift worktree locks whose reason is a placement name: the pre-switch side markers, which stile no longer uses."""
+    out = []
+    listing = gitx.run_git(m, p, clone, "worktree", "list", "--porcelain").out
+    for block in listing.split("\n\n"):
+        lines = block.splitlines()
+        path = next((ln[len("worktree "):] for ln in lines if ln.startswith("worktree ")), None)
+        reason = next((ln[len("locked"):].strip() for ln in lines if ln.startswith("locked")), None)
+        if path is None or reason not in PLACEMENTS:
+            continue
+        if not os.path.isdir(path):  # its folder is missing: the lock is all that keeps its registration
+            out.append(_act(repo.name, "unlock", "skipped", f"{path}: folder missing, lock kept"))
+            continue
+        if not dry:
+            r = gitx.run_git(m, p, clone, "worktree", "unlock", path, check=False)
+            if r.code != 0:
+                out.append(_act(repo.name, "unlock", "failed", f"{path}: {r.err.strip()[:200]}"))
+                continue
+        out.append(_act(repo.name, "unlock", "would" if dry else "fixed", path))
+    return out
+
+
+def heal_lock_files(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool, *,
+                    busy: Callable[[Placement], bool] | None = None, now: float | None = None,
+                    booted: float | None = None) -> list[dict]:
+    """Remove index.lock / HEAD.lock files left by a dead git: older than this placement's boot, or older than
+    STALE_LOCK_S while no git runs on this placement."""
+    common = gitx.run_git(m, p, clone, "rev-parse", "--path-format=absolute", "--git-common-dir").out.strip()
+    now = time.time() if now is None else now
+    booted = boot_time(p) if booted is None else booted
+    found, dead = [], []
+    for d in [common, *glob.glob(os.path.join(common, "worktrees", "*"))]:
+        for name in LOCK_NAMES:
+            f = os.path.join(d, name)
+            try:
+                mtime = os.path.getmtime(f)
+            except OSError:
+                continue
+            if booted is not None and mtime < booted:
+                dead.append(f)
+            elif now - mtime >= STALE_LOCK_S:
+                found.append(f)
+    out = []
+    if found and (busy or git_running)(p):
+        out.append(_act(repo.name, "lock-file", "skipped", f"{len(found)} old lock file(s); git is running, next run"))
+        found = []
+    for f in dead + found:
+        if not dry:
+            try:
+                os.remove(f)
+            except OSError as e:
+                out.append(_act(repo.name, "lock-file", "failed", f"{f}: {e}"))
+                continue
+        out.append(_act(repo.name, "lock-file", "would" if dry else "fixed", f))
+    return out
+
+
+def heal_inherited_config(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
+    """A worktree made by `git worktree add` inside an adopted worktree carries that worktree's config.worktree
+    (doctor D-X8). Its parity keys stay as they are, so the checkout's status does not change; heal gives the
+    worktree its own copy of the excludes file and its own stile.parityFor, so removing the other worktree
+    cannot take them away."""
+    from . import adopt
+    out = []
+    for row in adopt.inherited_configs(clone):
+        admin = os.path.join(clone, ".git", "worktrees", row["admin_id"])
+        cw = os.path.join(admin, "config.worktree")
+        what = []
+        src = row.get("excludes_file")
+        if src:
+            own = os.path.join(admin, adopt.EXCLUDE_FILE)
+            what.append(f"core.excludesFile -> {own}")
+            if not dry:
+                try:
+                    with open(src, "rb") as f:
+                        data = f.read()
+                except OSError:
+                    data = b""
+                with open(own, "wb") as f:
+                    f.write(data)
+                gitx.run_git(m, p, clone, "config", "--file", cw, "core.excludesFile", own.replace(os.sep, "/"))
+        if row.get("parity_for"):
+            what.append(f"stile.parityFor {row['parity_for']} -> {row['admin_id']}")
+            if not dry:
+                gitx.run_git(m, p, clone, "config", "--file", cw, adopt.PARITY_MARK, row["admin_id"])
+        out.append(_act(repo.name, "worktree-config", "would" if dry else "fixed",
+                        f"{row['admin_id']}: " + "; ".join(what)))
+    return out
+
+
+def heal_main(m: Machine, p: Placement, repo: RepoFacts, dry: bool) -> list[dict]:
+    """Bring local main up to its source: fast-forward, or (where main only follows the source) resync with a backup."""
+    if dry:
+        return []
+    try:
+        old = gitx.run_git(m, p, repo.clone(m, p), "rev-parse", "--verify", "--quiet", "refs/heads/" + repo.main,
+                           check=False).out.strip()
+        sha, note = clones.sync_main_report(m, p, repo)
+    except StileError as e:
+        return [_act(repo.name, "main", "failed", str(e))]
+    if note == clones.DIRECT_DIVERGED_NOTE:
+        return [_act(repo.name, "main", "failed", note)]
+    if note and note not in (clones.BEHIND_NOTE, clones.AHEAD_NOTE):
+        return [_act(repo.name, "main", "fixed", note)]
+    if old and sha != old:
+        return [_act(repo.name, "main", "fixed", f"fast-forwarded {old[:9]} -> {sha[:9]}")]
+    return []
+
+
+HERDR_DIR_ENV = "STILE_HERDR_DIR"
+
+
+def herdr_audit_script(env: Mapping[str, str]) -> str | None:
+    """herdr's audit-deployment.sh under the checkout named by STILE_HERDR_DIR; None when it is not set (herdr is optional)."""
+    d = env.get(HERDR_DIR_ENV)
+    return os.path.join(d, "wsl", "audit-deployment.sh") if d else None
+
+
+def heal_herdr_deployment(p: Placement, dry: bool, *, script: str | None = None,
+                          run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[dict]:
+    """herdr's installed script copy (the `dotnet` shim) on WSL: herdr's
+    audit-deployment.sh --fix rewrites a stale copy and keeps the old one as <copy>.drift-<stamp>."""
+    if p != "wsl":
+        return []
+    if script is None:
+        script = herdr_audit_script(os.environ)
+        if script is None:
+            return []
+        if not os.path.isfile(script):  # the owner named a herdr checkout: a missing script is a fault, not a skip
+            return [_act("herdr", "deployment", "failed",
+                         f"{HERDR_DIR_ENV} is set but {script} does not exist; fix {HERDR_DIR_ENV} or unset it")]
+    if not os.path.isfile(script):
+        return []
+    try:
+        r = run(["bash", script, *([] if dry else ["--fix"])], capture_output=True, text=True, timeout=120,
+                stdin=subprocess.DEVNULL, **spawn.kw())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [_act("herdr", "deployment", "failed", str(e))]
+    out = []
+    for line in r.stdout.splitlines():
+        word, _, rest = line.partition(" ")
+        if word == "FIXED":
+            out.append(_act("herdr", "deployment", "fixed", rest))
+        elif word in ("DRIFT", "MISSING"):
+            out.append(_act("herdr", "deployment", "would", f"{rest} ({word.lower()})"))
+    if not dry and r.returncode not in (0, 1):
+        out.append(_act("herdr", "deployment", "failed", (r.stderr or r.stdout).strip()[:200]))
+    return out
+
+
+def dotnet_tool_cache_dir(env: dict | None = None) -> str:
+    env = os.environ if env is None else env
+    home = env.get("DOTNET_CLI_HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".dotnet", "toolResolverCache")
+
+
+def heal_dotnet_tool_cache(dry: bool, *, cache_dir: str | None = None) -> list[dict]:
+    """Drop dotnet's local-tool lookups that point at a file that is gone (NUGET_PACKAGES moved, or the
+    worktree they were restored in was removed). `dotnet tool restore` keeps such an entry, so the tool fails
+    with "Run dotnet tool restore" forever; without it, the next restore writes a correct one."""
+    cache_dir = cache_dir or dotnet_tool_cache_dir()
+    out = []
+    for f in sorted(glob.glob(os.path.join(cache_dir, "*", "*"))):
+        try:
+            with open(f, encoding="utf-8-sig") as fh:
+                entries = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        keep = [e for e in entries if not isinstance(e, dict) or os.path.isfile(str(e.get("PathToExecutable", "")))]
+        gone = len(entries) - len(keep)
+        if not gone:
+            continue
+        if not dry:
+            try:
+                if keep:
+                    with open(f, "w", encoding="utf-8") as fh:
+                        json.dump(keep, fh, separators=(",", ":"))
+                else:
+                    os.remove(f)
+            except OSError as e:
+                out.append(_act("dotnet", "tool-cache", "failed", f"{f}: {e}"))
+                continue
+        out.append(_act("dotnet", "tool-cache", "would" if dry else "fixed",
+                        f"{os.path.basename(f)}: {gone} lookup(s) to missing files"))
+    return out
+
+
+STRAY_DEPTH = 4
+
+
+def _gitdir_of(path: str) -> str | None:
+    try:
+        with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
+            line = f.readline().strip()
+    except OSError:
+        return None
+    return line[len("gitdir: "):] if line.startswith("gitdir: ") else None
+
+
+def find_strays(root: str, depth: int = STRAY_DEPTH) -> list[str]:
+    """WSL worktrees under `root` whose .git file still points into a Windows clone (/mnt/...)."""
+    out, todo = [], [(root, 0)]
+    while todo:
+        d, level = todo.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.is_dir(follow_symlinks=False) or e.name.startswith(".") or e.name == "node_modules":
+                continue
+            if os.path.lexists(os.path.join(e.path, ".git")):  # a checkout: never descend into it
+                g = _gitdir_of(e.path)
+                if g and g.startswith("/mnt/"):
+                    out.append(e.path)
+            elif level + 1 < depth:
+                todo.append((e.path, level + 1))
+    return sorted(out)
+
+
+def heal_strays(m: Machine, p: Placement, dry: bool, only: set[str] | None = None) -> list[dict]:
+    """Adopt WSL worktrees that a raw `git worktree add` attached to a Windows clone (stile worktree adopt)."""
+    if p != "wsl":
+        return []
+    from . import adopt as adopt_mod
+    plans = []
+    for path in find_strays(m.placements[p].repos_root):
+        facts = adopt_mod._repo_of_path(m, p, path)
+        if facts is None or (only and facts.name not in only):
+            continue
+        plans.append(adopt_mod.plan(m, p, path, source=adopt_mod._default_source(m, p, facts), repo=facts.name))
+    if not plans:
+        return []
+    res = adopt_mod.adopt(m, p, plans, dry_run=dry, busy_retry=0)
+    repo_of = {pl.worktree: pl.repo for pl in plans}
+
+    def act(entry: dict, status: str, detail: str) -> dict:
+        return _act(repo_of.get(entry.get("worktree", ""), "?"), "adopt", status, detail)
+
+    acts = [act(a, "fixed", a["worktree"]) for a in res["adopted"]]
+    acts += [act(a, "would", a["worktree"]) for a in res.get("planned", [])]
+    acts += [act(a, "skipped", f"{a['worktree']}: {a['reason']}") for a in res["skipped"]]
+    acts += [act(a, "failed", f"{a['worktree']}: {a.get('error', '')}") for a in res["failed"] + res[adopt_mod.STUCK]]
+    return acts
+
+
+def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> list[dict]:
+    """A broken sccache server fails every compile that goes through it (doctor D-W12 / D-L12). Only when the probe
+    fails: stop the server, start it, check `--show-stats` again. A healthy server is never restarted, since that
+    would kill the compiles in flight. A timeout is confirmed once more before acting, as a busy server is slow."""
+    from . import doctor, doctor_hosts as dh
+    run, env = run or doctor._run, os.environ if env is None else env
+    state, detail, exe = dh.sccache_probe(m, p, run, env)
+    if state == "broken" and "timed out" in detail:
+        state, detail, exe = dh.sccache_probe(m, p, run, env)
+    if state != "broken":
+        return []
+    if dry:
+        return [_act("sccache", "server", "would", f"restart: {detail}")]
+    run([exe, "--stop-server"], 60.0)
+    started = run([exe, "--start-server"], 60.0)
+    state, after, _ = dh.sccache_probe(m, p, run, env)
+    if state == "ok":
+        return [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]
+    return [_act("sccache", "server", "failed",
+                 f"restart did not help ({after}; --start-server exit {started.code})")]
+
+
+def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
+                     env: dict | None = None) -> list[dict]:
+    """Bring each follow_main repo's systemd user unit back: re-enable one that is missing or disabled (stile install's step),
+    restart one that is inactive or failed, and let follow-main recreate a missing seed worktree by clearing its wait for the
+    next move and restarting it. One attempt per unit per run, recorded as an act; a seed worktree is never deleted."""
+    from . import follow, followunits, install, worktrees
+    run = run or subprocess.run
+    env = os.environ if env is None else env
+    wanted = followunits.wanted(m, p)
+    if not wanted:
+        return []
+    paths = paths_for(p, env)
+    acts: list[dict] = []
+    uenv = dict(env)
+    runtime = f"/run/user/{os.getuid()}"
+    if "XDG_RUNTIME_DIR" not in uenv and os.path.isdir(runtime):
+        uenv["XDG_RUNTIME_DIR"] = runtime  # the heal timer is a system unit; the user manager's bus lives here
+    base_run = run
+
+    def run(argv, **kw):  # noqa: F811 - every systemctl --user call, and install's step, share this environment
+        return base_run(argv, env=uenv, **kw)
+
+    def sc(*args: str) -> subprocess.CompletedProcess:
+        return run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                   **spawn.kw())
+
+    template = os.path.join(followunits.unit_dir(paths.home), followunits.TEMPLATE)
+    reinstall = not os.path.exists(template)
+    for repo in wanted:
+        unit = followunits.unit_name(repo.name)
+        if os.path.lexists(followunits.pause_file(paths.state, repo.name)):
+            continue  # paused on purpose (or a marker we cannot read: fail safe): never re-enable, restart or reseed it
+        enabled = sc("is-enabled", unit).returncode == 0
+        state = (sc("is-active", unit).stdout or "").strip()
+        restarted = False
+        if reinstall or not enabled:
+            why = "its template unit is missing" if reinstall else "it is not enabled"
+            if dry:
+                acts.append(_act(repo.name, "follow-main", "would", f"install and enable {unit}: {why}"))
+            else:
+                step = install.step_follow_main(m, p, False, paths, run)
+                reinstall = False  # the step converged every repo's instance
+                acts.append(_act(repo.name, "follow-main", "fixed", f"enabled and started {unit}: {why}; {step['detail']}"))
+            restarted = True
+        elif state not in ("active", "activating"):
+            if dry:
+                acts.append(_act(repo.name, "follow-main", "would", f"restart {unit} (it is {state or 'unknown'})"))
+            else:
+                sc("reset-failed", unit)
+                r = sc("restart", unit)
+                after = (sc("is-active", unit).stdout or "").strip()
+                if r.returncode == 0 and after in ("active", "activating"):
+                    acts.append(_act(repo.name, "follow-main", "fixed", f"restarted {unit} (it was {state or 'unknown'}, now {after})"))
+                else:
+                    acts.append(_act(repo.name, "follow-main", "failed", f"restarting {unit} did not help (was {state or 'unknown'}, "
+                                     f"now {after or 'unknown'}): {(r.stderr or '').strip()[:200]}; journalctl --user -u {unit}"))
+            restarted = True
+        path = os.path.join(worktrees._worktree_root(m, p, repo), repo.follow_main.worktree)
+        if os.path.exists(path):
+            continue
+        st = follow.read_status(paths, repo.name)
+        if st.get("state") in ("syncing", "admitting", "building"):
+            continue  # a round is on its way to creating it
+        if dry:
+            acts.append(_act(repo.name, "follow-main", "would", f"recreate {path}: restart {unit} to seed at once"))
+            continue
+        st["pending_tip"] = st.get("last_tip") or "heal"  # a pending tip skips the wait for main to move
+        follow.write_status(paths, repo.name, st)
+        if restarted:
+            acts.append(_act(repo.name, "follow-main", "fixed", f"{path} is missing: the next round recreates it"))
+            continue
+        r = sc("restart", unit)
+        acts.append(_act(repo.name, "follow-main", "fixed" if r.returncode == 0 else "failed",
+                         f"{path} is missing: restarted {unit} so follow-main recreates it"
+                         + ("" if r.returncode == 0 else f" ({(r.stderr or '').strip()[:200]})")))
+    return acts
+
+
+WSL_EXE = "/mnt/c/Windows/System32/wsl.exe"
+WORK_UNIT_FILE = "/etc/systemd/system/work-attach.service"
+ATTACH_WAIT_S = 30.0
+
+
+def heal_work_disk(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
+                   is_mounted: Callable[[str], bool] = os.path.ismount,
+                   exists: Callable[[str], bool] = os.path.exists, unit_file: str = WORK_UNIT_FILE,
+                   euid: int | None = None, wait_s: float = ATTACH_WAIT_S,
+                   sleep: Callable[[float], None] = time.sleep) -> list[dict]:
+    """WSL only: when the declared work volume (machine.toml work_vhdx, mounted at work_mount) is not mounted,
+    attach the VHDX and mount it. Attach through work-attach.service when it is installed, else the same
+    `wsl.exe --mount --vhd <work_vhdx> --bare` the service runs; then `mount <work_mount>` (fstab names the device).
+    Mounts nothing that machine.toml does not declare. Fails closed: with no root and no passwordless sudo, or if
+    the volume still is not mounted, it says so and the caller stops, so nothing is written into the empty folder."""
+    wsl = m.placements.get("wsl")
+    if p != "wsl" or wsl is None or not wsl.work_vhdx or not wsl.work_mount:
+        return []
+    mount, label = wsl.work_mount, wsl.work_label or "work"
+    if is_mounted(mount):
+        return []
+    if dry:
+        return [_act("work-disk", "mount", "would", f"{mount} is not mounted; attach {wsl.work_vhdx} and mount it")]
+    run = run or subprocess.run
+    root = (os.geteuid() == 0 if hasattr(os, "geteuid") else False) if euid is None else euid == 0
+    sudo = [] if root else ["sudo", "-n"]
+    device = f"/dev/disk/by-label/{label}"
+
+    def fail(why: str) -> list[dict]:
+        return [_act("work-disk", "mount", "failed",
+                     f"{mount} is not mounted and stile could not mount it: {why}. Nothing was written there; "
+                     f"attach it by hand (wsl.exe --mount --vhd {wsl.work_vhdx} --bare, then sudo mount {mount})")]
+
+    def do(argv: list[str]) -> subprocess.CompletedProcess | str:
+        try:
+            return run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, **spawn.kw())
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"{argv[0]}: {e}"
+
+    def said(r) -> str:
+        return r if isinstance(r, str) else (r.stderr or r.stdout or f"exit {r.returncode}").strip()[:200]
+
+    if not exists(device):
+        if exists(unit_file):
+            r = do([*sudo, "systemctl", "restart", "work-attach.service"])
+        else:
+            r = do([WSL_EXE, "--mount", "--vhd", wsl.work_vhdx, "--bare"])
+        # a failed attach is not decisive (wsl.exe also fails when the disk is already attached): the device is
+        # what counts, so wait for it.
+        waited = 0.0
+        while not exists(device) and waited < wait_s:
+            sleep(0.5)
+            waited += 0.5
+        if not exists(device):
+            return fail(f"{device} did not appear after attaching ({said(r)})")
+    r = do([*sudo, "mount", mount])
+    if isinstance(r, str) or r.returncode != 0 or not is_mounted(mount):
+        return fail(said(r) if isinstance(r, str) or r.returncode != 0 else "mount ran but the folder is still not a mount point")
+    return [_act("work-disk", "mount", "fixed", f"attached {wsl.work_vhdx} and mounted {mount}")]
+
+
+def bridge_pause_file(state: str) -> str:
+    return os.path.join(state, "bridge.paused")
+
+
+def heal_bridge(m: Machine, p: Placement, dry: bool, *, probe=None, run=None, state: str | None = None) -> list[dict]:
+    """The git bridges (doctor D-W1 / D-L1 / D-L2): one that does not accept connections from here is restarted. The
+    Windows bridge is the \\stile\\bridge scheduled task (ended, then run, since a hung task ignores a second run);
+    the WSL bridge is stile-bridge.service. A bridge that answers is never touched."""
+    import socket
+
+    def tcp(host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                return True
+        except OSError:
+            return False
+
+    probe = probe or tcp
+    run = run or subprocess.run
+    acts: list[dict] = []
+    if os.path.lexists(bridge_pause_file(state or paths_for(p, os.environ).state)):
+        return acts  # stopped on purpose (touch the marker; see the README)
+    for served in ("windows", "wsl"):
+        port = m.placements[served].bridge_port
+        if probe("127.0.0.1", port):
+            continue
+        what = f"bridge {served} 127.0.0.1:{port}"
+        if dry:
+            acts.append(_act("*", "bridge", "would", f"would restart the {what}"))
+            continue
+        if served == "wsl":
+            argv = [["systemctl", "restart", "stile-bridge.service"]] if p == "wsl" else None
+        else:
+            exe = "/mnt/c/Windows/System32/schtasks.exe" if p == "wsl" else "schtasks.exe"
+            argv = [[exe, "/End", "/TN", "\\stile\\bridge"], [exe, "/Run", "/TN", "\\stile\\bridge"]]
+        if argv is None:
+            continue  # the other placement's own heal restarts its own service
+        try:
+            codes = [run(a, capture_output=True, text=True, timeout=60, **spawn.kw()).returncode for a in argv]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            acts.append(_act("*", "bridge", "failed", f"could not restart the {what}: {e}"))
+            continue
+        ok = codes[-1] == 0
+        if ok:
+            time.sleep(2)
+            ok = probe("127.0.0.1", port)
+        acts.append(_act("*", "bridge", "fixed" if ok else "failed",
+                         f"restarted the {what}" if ok else f"restarted the {what} but it still does not accept"))
+    return acts
+
+
+def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None) -> list[dict]:
+    """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs."""
+    from . import admit
+
+    d = state_dir or admit._admit_dir(p)
+    _, dead = admit.read_leases(d, prune=not dry)
+    return [_act("*", "admit-lease", "would" if dry else "fixed", f"{'would remove' if dry else 'removed'} dead lease {os.path.basename(x)}")
+            for x in dead]
+
+
+def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -> list[dict]:
+    acts: list[dict] = heal_work_disk(m, p, dry)
+    if any(a["status"] == "failed" for a in acts):
+        return acts  # fail closed: the work volume is the base of every other repair
+    try:
+        acts += heal_strays(m, p, dry, only)
+    except StileError as e:
+        acts.append(_act("*", "adopt", "failed", str(e)))
+    if not only:
+        acts += heal_herdr_deployment(p, dry)
+        acts += heal_dotnet_tool_cache(dry)
+        acts += heal_sccache(m, p, dry)
+        acts += heal_bridge(m, p, dry)
+        acts += heal_admit_leases(p, dry)
+        try:
+            acts += heal_follow_main(m, p, dry)
+        except StileError as e:
+            acts.append(_act("*", "follow-main", "failed", str(e)))
+    for repo in m.repos:
+        if p not in repo.placements or (only and repo.name not in only):
+            continue
+        clone = repo.clone(m, p)
+        if not os.path.isdir(clone) or not placement.own_fs(clone, p):
+            continue
+        for step in (heal_config, heal_locks, heal_lock_files, heal_inherited_config):
+            try:
+                acts += step(m, p, repo, clone, dry)
+            except StileError as e:
+                acts.append(_act(repo.name, step.__name__[5:], "failed", str(e)))
+        acts += heal_main(m, p, repo, dry)
+    return acts
+
+
+# ---------------------------------------------------------------- the record and the digest
+
+def _log(p: Placement) -> str:
+    return os.path.join(paths_for(p, os.environ).state, "heal", "heal.jsonl")
+
+
+def record(p: Placement, acts: list[dict], now: float) -> None:
+    if not acts:
+        return
+    path = _log(p)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": now, "placement": p, "actions": acts}) + "\n")
+
+
+def digest(p: Placement, now: float, window_s: float = DIGEST_S) -> dict:
+    fixed: list[dict] = []
+    problems: dict[tuple[str, str, str], dict] = {}
+    try:
+        with open(_log(p), encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            run = json.loads(line)
+        except ValueError:
+            continue
+        if run.get("at", 0) < now - window_s:
+            continue
+        for a in run.get("actions", []):
+            if a.get("status") == "fixed":
+                fixed.append(dict(a, at=run["at"]))
+            elif a.get("status") in ("failed", "skipped"):
+                problems[(a["repo"], a["kind"], a["detail"])] = dict(a, at=run["at"])  # latest wins, no repeats
+    return {"placement": p, "since": now - window_s, "fixed": fixed, "problems": list(problems.values())}
+
+
+def _args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--dry-run", action="store_true", dest="dry_run")
+    sub.add_argument("--repo", action="append", default=[], help="only these repos")
+    sub.add_argument("--digest", action="store_true", help="report the last day's repairs and problems; repair nothing")
+
+
+def _lines(acts: list[dict]) -> list[str]:
+    return [f"- {a['repo']} {a['kind']}: {a['status']} {a['detail']}" for a in acts]
+
+
+def cmd_heal(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    now = time.time()
+    if args.digest:
+        d = digest(p, now)
+        text = [f"stile heal on {p}, last 24 h: {len(d['fixed'])} repair(s), {len(d['problems'])} problem(s)"]
+        if d["problems"]:
+            text += ["Needs a look:", *_lines(d["problems"])]
+        if d["fixed"]:
+            text += ["Repaired:", *_lines(d["fixed"])]
+        return dict(d, text="\n".join(text))
+    why = confine.confined(p)
+    if why:
+        return {"placement": p, "confined": why, "actions": [],
+                "text": f"stile heal does not run here ({why}): {confine.HINT}."}
+    acts = heal(m, p, dry=args.dry_run, only=set(args.repo) or None)
+    if not args.dry_run:
+        record(p, acts, now)
+    text = _lines(acts) or ["nothing to repair"]
+    return {"placement": p, "dry_run": args.dry_run, "actions": acts, "text": "\n".join(text)}
+
+
+cli.register("heal", _args, cmd_heal)

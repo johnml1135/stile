@@ -1,0 +1,249 @@
+schema = 1
+machine = "EXAMPLE-PC"
+
+[placements.windows]
+repos_root = 'D:\repos'
+python = 'C:\Users\you\AppData\Local\Programs\Python\Python313\python.exe'
+git = 'C:\Program Files\Git\cmd\git.exe'
+gh = 'C:\Program Files\GitHub CLI\gh.exe'
+bridge_port = 9418
+defender_exclusions = ['D:\repos', 'D:\WSL']
+disks = { h = { path = 'D:\', warn_gb = 150, block_gb = 25 }, c = { path = 'C:\', warn_gb = 60, block_gb = 15 } }
+
+[placements.windows.build]
+max_build_jobs = 8
+env = { MSBUILDDISABLENODEREUSE = "1", UseSharedCompilation = "false", DOTNET_CLI_USE_MSBUILD_SERVER = "0", DOTNET_CLI_TELEMETRY_OPTOUT = "1", DOTNET_NOLOGO = "1" }
+
+[placements.windows.admit]
+reserve_mem_gb = 6.0
+per_job_mem_mb = 500
+max_jobs = 30
+load_per_core = 2.5
+
+[placements.wsl]
+distro = "Ubuntu"
+user = "you"
+repos_root = "/home/you/work"
+python = "/usr/bin/python3"
+git = "/usr/bin/git"
+gh = "/home/you/.local/bin/gh"
+bridge_port = 9419
+vhdx = 'D:\WSL\Ubuntu\ext4.vhdx'   # the distro's fixed root disk
+disk_gb = 150    # GiB: shrunk in place 2026-12-04 (wsl --manage --resize 150GB); fixed, 161,061,273,600 bytes
+networking = "mirrored"
+# repos_root lives on its own fixed 550 GiB btrfs disk (uncompressed). stile doctor checks it (D-W5, D-L9, D-L13),
+# stile heal re-attaches and mounts it, and stile install --system writes work-attach.service from these keys; the
+# fstab line (LABEL=work /home/you/work btrfs ... x-systemd.requires=work-attach.service) stays a one-time owner step.
+# ext4 / keeps only the OS, home, caches and /tmp.
+work_vhdx = 'D:\WSL\work\work.vhdx'
+work_gb = 550
+work_fstype = "btrfs"
+work_mount = "/home/you/work"
+work_label = "work"
+disks = { root = { path = "/", warn_gb = 40, block_gb = 15 }, work = { path = "/home/you/work", warn_gb = 75, block_gb = 25 } }
+
+[placements.wsl.build]
+nice = 10
+ionice_class = 3
+max_build_jobs = 12
+env = { MSBUILDDISABLENODEREUSE = "1", UseSharedCompilation = "false", DOTNET_CLI_USE_MSBUILD_SERVER = "0", DOTNET_CLI_TELEMETRY_OPTOUT = "1", DOTNET_NOLOGO = "1", DOTNET_ROOT = "/home/you/.dotnet", EXAMPLE_APP_ICU_STAGE = "/home/you/work/example-icu/linux-x64", EXAMPLE_APP_TEST_SLOTS = "2", EXAMPLE_APP_TEST_SLOT_DIR = "/tmp/example-app-test-slots" }
+
+[placements.wsl.admit]
+reserve_mem_gb = 6.0
+per_job_mem_mb = 500
+max_jobs = 30
+load_per_core = 2.5
+
+[placements.wsl.reclaim]
+floor_mb = 6144
+min_excess_mb = 256
+interval_s = 60
+
+[[repos]]
+name = "example-app"
+merge = "windows"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-app"
+# seed_priority: the seed build is admitted through the release-blocker path (2x load ceiling, own slot, exempt from the max_jobs count; memory, disk and load floors still apply).
+# Opt in to `stile follow-main example-app`: a warm Debug build (which saves the per-commit build seed) at the tip of main.
+# ignore_paths: a bump touching only these builds nothing (docs/**, the root *.md, .github/**). quiet/max_stale: build once main has been still 5 min, never later than 20 min after the first unseeded tip. See docs/build-seeds.md.
+follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "./build.ps1"], jobs = 4, seed_priority = true, ignore_paths = ["docs/**", "*.md", ".github/**", ".claude/**/*.md"], quiet_seconds = 300, max_stale_seconds = 1200 }
+
+[[repos]]
+name = "example-assistant"
+merge = "windows"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-assistant.git"
+worktrees = { wsl = "/home/you/work/assistant.worktrees" }
+
+[[repos]]
+name = "example-lib"
+merge = "pr"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-lib.git"
+# Opt in to `stile follow-main example-lib`: a producer script that builds and saves the per-commit build seed, at the tip of origin/main.
+# producer_admits: the producer script admits each heavy step itself, so follow-main skips its own `stile admit` and treats the producer exit 30 (admission timeout) as deferred.
+# ignore_paths: NOT docs/** or **/*.md here: the tests of this repo read files under docs/. See docs/build-seeds.md.
+follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "tools/build-seed.ps1", "-Action", "produce"], jobs = 4, producer_admits = true, ignore_paths = [".github/**", "reports/**", "*.md"], quiet_seconds = 300, max_stale_seconds = 1200 }
+
+[[repos]]
+name = "example-ui"
+merge = "pr"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-ui"
+
+[[repos]]
+name = "example-vendor"
+merge = "pr"
+note = "PRs only: push branch, open a draft PR; never merge"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-vendor"
+main = "master"
+
+[[repos]]
+name = "example-conformance"
+merge = "wsl"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-conformance"
+worktrees = { wsl = "/home/you/work/conformance.worktrees" }
+
+[[repos]]
+name = "example-direct"
+merge = "direct"
+note = "tool fixes: commit to main, push origin, then run the installer so every session uses it"
+placements = ["windows", "wsl"]
+origin = "https://github.com/example-org/example-direct.git"
+
+[[repos]]
+name = "example-tool"
+merge = "direct"
+note = "standing authorisation to push, fast-forward and merge reviewed, green work to main without asking"
+placements = ["wsl"]
+origin = "https://github.com/example-org/example-tool.git"
+
+[[repos]]
+name = "Example.TextEditing"
+merge = "windows"
+placements = ["windows"]
+origin = "https://github.com/example-org/Example.TextEditing.git"
+
+[[repos]]
+name = "example-core"
+merge = "pr"
+placements = ["windows"]
+origin = "https://github.com/example-org/example-core.git"
+main = "master"
+
+[guardrails]
+agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"]
+warn_hours = 1.0
+idle_gap_s = 300
+
+# The single rules list (spec 4.6.1). All three enforcers are generated from it.
+
+[[guardrails.rules]]
+id = "G-PRUNE"
+match = { argv = ["git", "worktree", "prune"] }
+enforcers = ["shim", "claude", "codex"]
+use = "stile worktree remove <path> for a finished worktree; never prune"
+why = "A hand prune drops registrations whose folders only look missing."
+
+[[guardrails.rules]]
+id = "G-WT-ADD"
+match = { argv = ["git", "worktree", "add"], repo_on_other_fs = true, dest_on_other_fs = true }
+enforcers = ["shim", "claude"]
+use = "stile worktree new <repo> <branch> on the owning placement"
+why = "Each placement registers only its own worktrees."
+
+[[guardrails.rules]]
+id = "G-WT-OTHER"
+match = { argv_any = [["git", "worktree", "move"], ["git", "worktree", "remove"], ["git", "worktree", "repair"], ["git", "worktree", "lock"], ["git", "worktree", "unlock"]], dest_on_other_fs = true }
+enforcers = ["shim", "claude"]
+use = "stile worktree remove <path>, run on the placement that owns it"
+why = "Only the owning placement operates on its worktrees."
+
+[[guardrails.rules]]
+id = "G-MAIN-COMMIT"
+match = { argv_any = [["git", "commit"], ["git", "merge"], ["git", "cherry-pick"], ["git", "revert"], ["git", "am"], ["git", "rebase"], ["git", "pull"]], flags_none = ["--abort", "--quit", "--ff-only"], git_head_is_main = true }
+enforcers = ["shim", "claude"]
+use = "stile worktree new <repo> <branch>; to land a branch on main, stile land <repo> <branch> (exempt: it runs real git, §4.4.18)"
+why = "Local main only fast-forwards, and only through stile land."
+
+[[guardrails.rules]]
+id = "G-OTHER-BRANCH"
+match = { argv_any = [["git", "commit"], ["git", "merge"], ["git", "cherry-pick"], ["git", "revert"], ["git", "am"], ["git", "rebase"]], flags_none = ["--abort", "--quit"], branch_is_other = true }
+enforcers = ["shim", "claude"]
+use = "stile twin new <repo> <other>/<branch> for a read-only copy, or a new branch of your own"
+why = "The other placement owns that branch."
+blocks = false
+
+[[guardrails.rules]]
+id = "G-FS-CWD"
+match = { cwd_under = "{other_fs}" }
+enforcers = ["claude"]
+use = "stile worktree new <repo> <branch>"
+why = "Agents work only on their own placement's filesystem."
+blocks = false
+
+[[guardrails.rules]]
+id = "G-FS-BUILD"
+placements = ["wsl"]
+match = { regex = '\b(dotnet|msbuild|cargo|npm|pnpm|yarn|make|cmake|pytest|uv|mvn|gradle)\b[^\n]*\s/mnt/[a-z]/' }
+enforcers = ["claude"]
+use = "stile worktree new <repo> <branch> (builds land on the repos root, not /mnt/<drive>)"
+why = "drvfs builds are slow and fill H:."
+blocks = false
+
+[[guardrails.rules]]
+id = "G-FS-UNC"
+placements = ["windows"]
+match = { regex = '\\\\wsl(\.localhost|\$)\\' }
+enforcers = ["claude"]
+use = "run it on WSL (ask for a WSL agent)"
+why = "Windows tools corrupt and slow WSL files."
+blocks = false
+
+[[guardrails.rules]]
+id = "G-PKILL"
+match = { argv_any = [["pkill", "-f"], ["pkill", "--full"], ["killall"]] }
+enforcers = ["claude", "codex"]
+use = "pgrep -a <name>, then `stile reap <pid>`; plain kill only for PIDs you started in this shell"
+why = "A pattern kill takes other agents' processes with it."
+
+[[guardrails.rules]]
+id = "G-WSL-STOP"
+match = { argv_any = [["wsl", "--shutdown"], ["wsl.exe", "--shutdown"], ["wsl", "--terminate"], ["wsl.exe", "--terminate"], ["wsl", "-t"], ["wsl.exe", "-t"]] }
+enforcers = ["claude", "codex"]
+use = "owner only"
+why = "It kills every WSL agent and build."
+
+[[guardrails.rules]]
+id = "G-DROP-CACHES"
+placements = ["wsl"]
+match = { regex = 'drop_caches' }
+enforcers = ["claude"]
+use = "nothing: stile's reclaim timer returns file cache every 60 s"
+why = "Dropping the whole cache evicts hot build files."
+blocks = false
+
+[[guardrails.rules]]
+id = "G-SECRET"
+match = { reads = ["owner.key", "owner.unlock"] }
+enforcers = ["claude"]
+use = "ask the owner"
+why = "These credential files are owner-only."
+
+[[guardrails.rules]]
+id = "G-ALLOW"
+match = { regex = '\bSTILE_ALLOW\s*=' }
+enforcers = ["claude", "codex"]
+use = "ask the owner"
+why = "STILE_ALLOW is owner-only."
+
+[[repos]]
+name = "example-rig"
+merge = "wsl"
+note = "the rig owner owns main; others send a LAND-REQUEST"
+placements = ["wsl"]
+origin = "https://github.com/example-org/example-rig.git"
+worktrees = { wsl = "/home/you/work/example-rig.worktrees" }

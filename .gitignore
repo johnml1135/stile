@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+# local state and machine files stay out of the repo (copy examples/machine.example.toml elsewhere)
+/machine.toml
+*.local.toml

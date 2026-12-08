@@ -1,0 +1,14 @@
+# managed by stile install --system, generated from [placements.wsl] work_* in machine.toml
+[Unit]
+Description=Attach @@WINVHDX@@ to the WSL VM (wsl --shutdown and reboots detach it)
+DefaultDependencies=no
+Before=local-fs.target
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/mnt/c/Windows/System32/wsl.exe --mount --vhd "@@VHDX@@" --bare >/dev/null 2>&1 || true; for i in $(seq 1 60); do [ -e /dev/disk/by-label/@@LABEL@@ ] && exit 0; udevadm settle; sleep 0.5; done; echo "work disk did not appear"; exit 1'
+
+[Install]
+WantedBy=local-fs.target

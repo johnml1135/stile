@@ -1,0 +1,698 @@
+"""machine.toml: the types, load() and the pure validate() (spec 4.2 and 4.3)."""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import ntpath
+import os
+import posixpath
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal
+
+from .errors import MachineError, UnknownRepo
+from .placement import detect, other
+
+Placement = Literal["windows", "wsl"]
+Merge = Literal["pr", "windows", "wsl", "direct"]
+PLACEMENTS: tuple[Placement, ...] = ("windows", "wsl")
+ENFORCERS = ("shim", "claude", "codex")
+
+
+def _jsonable(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _jsonable(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, Mapping):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+class _Json:
+    __slots__ = ()
+
+    def to_json(self) -> dict:
+        return _jsonable(self)
+
+
+@dataclass(frozen=True, slots=True)
+class DiskFact(_Json):
+    name: str
+    path: str
+    warn_gb: float
+    block_gb: float
+
+
+@dataclass(frozen=True, slots=True)
+class BuildFacts(_Json):
+    nice: int | None
+    ionice_class: int | None
+    max_build_jobs: int
+    env: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class AdmitFacts(_Json):
+    reserve_mem_gb: float
+    per_job_mem_mb: int
+    max_jobs: int
+    load_per_core: float
+    grant_interval_s: float = 15.0  # no admit passes this soon after a lease was granted: its load has not shown yet
+
+
+@dataclass(frozen=True, slots=True)
+class ReclaimFacts(_Json):
+    floor_mb: int
+    min_excess_mb: int
+    interval_s: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementFacts(_Json):
+    name: Placement
+    repos_root: str
+    python: str
+    git: str
+    gh: str
+    bridge_port: int
+    disks: tuple[DiskFact, ...]
+    build: BuildFacts
+    admit: AdmitFacts
+    defender_exclusions: tuple[str, ...] = ()  # windows only
+    distro: str | None = None  # wsl only from here
+    user: str | None = None
+    vhdx: str | None = None
+    disk_gb: int | None = None
+    work_vhdx: str | None = None  # the separate disk holding repos_root (all work_* keys are set together)
+    work_gb: int | None = None
+    work_fstype: str | None = None
+    work_mount: str | None = None
+    work_label: str | None = None
+    networking: Literal["mirrored"] | None = None
+    reclaim: ReclaimFacts | None = None
+
+
+def _join(p: Placement, *parts: str) -> str:
+    return (ntpath if p == "windows" else posixpath).join(*parts)
+
+
+def _within(path: str, base: str, p: Placement) -> bool:
+    mod = ntpath if p == "windows" else posixpath
+    norm = lambda s: mod.normcase(mod.normpath(s))
+    path, base = norm(path), norm(base)
+    return path == base or path.startswith(base.rstrip(mod.sep) + mod.sep)
+
+
+@dataclass(frozen=True, slots=True)
+class FollowMain(_Json):
+    """Opt-in for `stile follow-main`: keep a warm build at the tip of the repo's default branch (WSL only)."""
+    worktree: str  # the worktree's name under the repo's WSL worktree root
+    command: tuple[str, ...]  # argv run in that worktree, under nice and ionice
+    jobs: int  # what `stile admit --jobs` is asked for
+    producer_admits: bool = False  # the command admits each heavy step itself (pg.ps1): follow-main skips its own `stile admit` and treats exit 30 as deferred
+    seed_priority: bool = False  # the seed build is admitted through the release-blocker path (2x load ceiling, its own one slot per repo) and is exempt from the max_jobs count; memory, disk and load floors still apply
+    ignore_paths: tuple[str, ...] = ()  # git-style globs (`**` crosses folders): when every file changed since the last seeded sha matches one, the bump is skipped (nothing a build reads changed)
+    quiet_seconds: int = 0  # after the tip moves, wait until it has been still this long before building (0 = build at once)
+    max_stale_seconds: int = 0  # with quiet_seconds, never let the gap since the first unseeded tip exceed this (0 = 4 x quiet_seconds)
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFacts(_Json):
+    name: str
+    merge: Merge
+    placements: tuple[Placement, ...]
+    origin: str
+    main: str
+    worktrees: Mapping[Placement, str]
+    note: str = ""  # optional per-repo instruction shown in the profile
+    follow_main: FollowMain | None = None  # set only for repos that opt in
+
+    def clone(self, m: Machine, p: Placement) -> str:
+        return _join(p, m.placements[p].repos_root, self.name)
+
+    def bridge_url(self, m: Machine, served_by: Placement) -> str:
+        return f"git://127.0.0.1:{m.placements[served_by].bridge_port}/{self.name}"
+
+    def other_remote(self, p: Placement) -> Placement:
+        return other(p)
+
+    def main_source(self, p: Placement) -> str:
+        """Where local main comes from (spec 4.10.1): origin, or the merge placement's bridge remote."""
+        return "origin" if self.merge in ("pr", "direct", p) else self.merge
+
+
+@dataclass(frozen=True, slots=True)
+class Match(_Json):
+    """One rule's match. Every field that is set must hold (AND), with two exceptions: `argv` and `argv_any` are
+    alternatives (any one prefix), and the filesystem predicates `repo_on_other_fs` and `dest_on_other_fs` are
+    alternatives of each other. `dest_on_other_fs` is the first non-option argument after the `git worktree`
+    subcommand (add, move, remove, repair, lock, unlock). `flags_none` negates: none of its options may be present."""
+    argv: tuple[str, ...] | None = None
+    flags_any: tuple[str, ...] = ()
+    cwd_under: str | None = None
+    git_head_is_main: bool = False
+    dest_on_other_fs: bool = False
+    repo_on_other_fs: bool = False
+    branch_is_other: bool = False
+    regex: str | None = None
+    reads: tuple[str, ...] = ()
+    argv_any: tuple[tuple[str, ...], ...] = ()  # several argv prefixes, any of which matches
+    flags_none: tuple[str, ...] = ()  # the rule does not match when any of these options is present (--abort)
+
+
+@dataclass(frozen=True, slots=True)
+class Rule(_Json):
+    id: str
+    placements: tuple[Placement, ...]
+    match: Match
+    use: str
+    why: str
+    enforcers: tuple[Literal["shim", "claude", "codex"], ...]
+    blocks: bool = True  # False: the rule only ever warns, even in block mode (it never stops work)
+
+
+@dataclass(frozen=True, slots=True)
+class GuardFacts(_Json):
+    agent_env: tuple[str, ...]
+    warn_hours: float
+    idle_gap_s: int
+    rules: tuple[Rule, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Machine(_Json):
+    schema: int
+    machine: str
+    placements: Mapping[Placement, PlacementFacts]
+    repos: tuple[RepoFacts, ...]
+    guardrails: GuardFacts
+    source: str
+    digest: str  # sha256 of the file bytes
+    adopt_keep: tuple[str, ...] = ()  # worktree folders adopt classification always keeps (Task 8 fix round 2)
+
+    def repo(self, name: str) -> RepoFacts:
+        for r in self.repos:
+            if r.name == name:
+                return r
+        raise UnknownRepo(f"no repo named {name!r} in {self.source}")
+
+    def repo_at(self, path: str, p: Placement) -> RepoFacts | None:
+        for r in self.repos:
+            if p not in r.placements:
+                continue
+            if _within(path, r.clone(self, p), p) or _within(path, r.worktrees[p], p):
+                return r
+        return None
+
+
+def digest_of(data: bytes) -> str:
+    """sha256 of machine.toml with CRLF folded to LF, so a Windows checkout's copy matches the LF copies."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def load(path: str | None = None) -> Machine:
+    if path is None:
+        from .paths import paths_for
+        path = paths_for(detect(), os.environ).machine_file
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise MachineError(path, "file", f"cannot be read: {e.strerror or e}") from e
+    try:
+        raw = tomllib.loads(data.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise MachineError(path, "file", f"is not valid TOML: {e}") from e
+    return validate(raw, source=path, digest=digest_of(data))
+
+
+# ---------------------------------------------------------------- validation
+
+_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_FOLLOW_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RULE_ID = re.compile(r"^G-[A-Z0-9-]+$")
+_POSIX_USER = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_ROOT = re.compile(r"^[A-Za-z]:[\\/]?$")
+_NOTE = re.compile(r"^[^\x00-\x1f]{1,300}$")
+_BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+_REFUSED_ENV_PREFIX = ("STILE_",)
+_REQUIRED = object()
+
+_W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
+           "defender_exclusions", "disks", "build", "admit"}
+_L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "disks", "build", "admit", "reclaim"}
+_MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
+               "repo_on_other_fs", "branch_is_other", "regex", "reads", "flags_none"}
+_FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
+_GIT_STATE_PREDICATES = ("git_head_is_main", "branch_is_other")
+
+
+def validate(raw: dict, *, source: str, digest: str = "") -> Machine:
+    """Pure: turns a parsed machine.toml into a Machine or raises MachineError. It reads nothing from the
+    environment, so a file loads the same on Windows and on WSL."""
+    return _Validator(source).machine(raw, digest)
+
+
+
+
+class _Validator:
+    def __init__(self, source: str) -> None:
+        self.source = source
+
+    def fail(self, key: str, message: str):
+        raise MachineError(self.source, key, message)
+
+    # -- primitives
+    def table(self, v, key: str, allowed: set[str], required: tuple[str, ...] = ()) -> dict:
+        if not isinstance(v, dict):
+            self.fail(key, "must be a table")
+        for k in v:
+            if k not in allowed:
+                self.fail(f"{key}.{k}" if key else k, "unknown key")
+        for k in required:
+            if k not in v:
+                self.fail(f"{key}.{k}" if key else k, "is required")
+        return v
+
+    def get(self, t: dict, name: str, path: str, check, default=_REQUIRED):
+        key = f"{path}.{name}"
+        if name not in t:
+            if default is _REQUIRED:
+                self.fail(key, "is required")
+            return default
+        return check(t[name], key)
+
+    def str_(self, v, key: str, pattern: re.Pattern | None = None, what: str = "") -> str:
+        if not isinstance(v, str) or not v:
+            self.fail(key, "must be a non-empty string")
+        if pattern is not None and not pattern.match(v):
+            self.fail(key, f"must be {what or pattern.pattern}")
+        return v
+
+    def int_(self, v, key: str, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(v, bool) or not isinstance(v, int):
+            self.fail(key, "must be an integer")
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            self.fail(key, f"must be {self._range(lo, hi)}")
+        return v
+
+    def num(self, v, key: str, lo: float | None = None, lo_open: bool = False) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            self.fail(key, "must be a number")
+        if lo is not None and (v <= lo if lo_open else v < lo):
+            self.fail(key, f"must be {'greater than' if lo_open else 'at least'} {lo}")
+        return float(v)
+
+    def bool_(self, v, key: str) -> bool:
+        if not isinstance(v, bool):
+            self.fail(key, "must be true or false")
+        return v
+
+    def strlist(self, v, key: str, item=None, nonempty: bool = False) -> tuple[str, ...]:
+        if not isinstance(v, list):
+            self.fail(key, "must be a list of strings")
+        if nonempty and not v:
+            self.fail(key, "must not be empty")
+        return tuple((item or self.str_)(x, f"{key}[{i}]") for i, x in enumerate(v))
+
+    @staticmethod
+    def _range(lo, hi) -> str:
+        if lo is not None and hi is not None:
+            return f"between {lo} and {hi}"
+        return f"at least {lo}" if lo is not None else f"at most {hi}"
+
+    # -- path spellings
+    def win_abs(self, v, key: str) -> str:
+        self.str_(v, key)
+        if not _WIN_ABS.match(v):
+            self.fail(key, "must be an absolute Windows path (drive letter)")
+        return v
+
+    def posix_abs(self, v, key: str, user: str | None = None) -> str:
+        self.str_(v, key)
+        if user is not None and (v == "~" or v.startswith("~/")):
+            v = f"/home/{user}" + v[1:]
+        if not v.startswith("/"):
+            self.fail(key, "must be an absolute path")
+        return v
+
+    def any_abs(self, v, key: str) -> str:
+        self.str_(v, key)
+        if not (_WIN_ABS.match(v) or v.startswith("/")):
+            self.fail(key, "must be an absolute path (drive letter or /)")
+        return v
+
+    # -- top level
+    def machine(self, raw: dict, digest: str) -> Machine:
+        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep"},
+                       ("schema", "machine", "placements"))
+        if self.int_(t["schema"], "schema") != 1:
+            self.fail("schema", "must be 1")
+        name = self.str_(t["machine"], "machine", _NAME, "letters, digits, '.', '_' or '-'")
+        pt = self.table(t["placements"], "placements", set(PLACEMENTS), ("windows",))
+        placements = {"windows": self.windows(pt["windows"])}
+        if "wsl" in pt:
+            placements["wsl"] = self.wsl(pt["wsl"])
+            if placements["windows"].bridge_port == placements["wsl"].bridge_port:  # V1
+                self.fail("placements.wsl.bridge_port", "V1: must differ from the windows bridge_port")
+        repos = self.repos(t.get("repos", []), placements)
+        guard = self.guardrails(t.get("guardrails", {}))
+        keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
+        return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
+                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep)
+
+    # -- placements
+    def port(self, v, key: str) -> int:
+        n = self.int_(v, key)
+        if n != 9418 and not 1024 <= n <= 65535:
+            self.fail(key, "must be 1024-65535, or 9418")
+        return n
+
+    def disks(self, v, key: str, p: Placement, user: str | None) -> tuple[DiskFact, ...]:
+        if not isinstance(v, dict):
+            self.fail(key, "must be a table of {name = {path, warn_gb, block_gb}}")
+        out = []
+        for name, d in v.items():
+            k = f"{key}.{name}"
+            self.str_(name, k, _NAME)
+            d = self.table(d, k, {"path", "warn_gb", "block_gb"}, ("path", "warn_gb", "block_gb"))
+            if p == "windows":
+                path = self.str_(d["path"], f"{k}.path", _WIN_ROOT, "a drive root such as 'D:\\'")
+            else:
+                path = self.posix_abs(d["path"], f"{k}.path", user)
+            warn, block = self.num(d["warn_gb"], f"{k}.warn_gb", 0), self.num(d["block_gb"], f"{k}.block_gb", 0)
+            if block >= warn:
+                self.fail(f"{k}.block_gb", "must be below warn_gb")
+            out.append(DiskFact(name, path, warn, block))
+        return tuple(out)
+
+    def build_env(self, v, key: str) -> Mapping[str, str]:
+        if not isinstance(v, dict):
+            self.fail(key, "must be a table of strings")
+        for k, val in v.items():
+            if not _ENV_KEY.match(k):
+                self.fail(f"{key}.{k}", "is not a valid environment variable name")
+            if k.upper() in _REFUSED_ENV or k.upper().startswith(_REFUSED_ENV_PREFIX):
+                self.fail(f"{key}.{k}", "is refused: stile and the agents own this variable")
+            if not isinstance(val, str):
+                self.fail(f"{key}.{k}", "must be a string")
+        return MappingProxyType(dict(v))
+
+    def common(self, t: dict, p: Placement, k: str, user: str | None):
+        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env"})
+        for only_l in ("nice", "ionice_class"):
+            if p == "windows" and only_l in build_t:
+                self.fail(f"{k}.build.{only_l}", "applies to the wsl placement only")
+        bk = f"{k}.build"
+        build = BuildFacts(
+            nice=self.get(build_t, "nice", bk, lambda v, key: self.int_(v, key, 0, 19), 10 if p == "wsl" else None),
+            ionice_class=self.get(build_t, "ionice_class", bk, lambda v, key: self.int_(v, key, 1, 3),
+                                  3 if p == "wsl" else None),
+            max_build_jobs=self.get(build_t, "max_build_jobs", bk, lambda v, key: self.int_(v, key, 1),
+                                    8 if p == "windows" else 12),
+            env=self.get(build_t, "env", bk, self.build_env, MappingProxyType({})))
+        at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "per_job_mem_mb", "max_jobs", "load_per_core", "grant_interval_s"})
+        ak = f"{k}.admit"
+        admit = AdmitFacts(
+            reserve_mem_gb=self.get(at, "reserve_mem_gb", ak, lambda v, key: self.num(v, key, 0), 6.0),
+            per_job_mem_mb=self.get(at, "per_job_mem_mb", ak, lambda v, key: self.int_(v, key, 0), 500),
+            max_jobs=self.get(at, "max_jobs", ak, lambda v, key: self.int_(v, key, 1), 30),
+            load_per_core=self.get(at, "load_per_core", ak, lambda v, key: self.num(v, key, 0, lo_open=True), 2.5),
+            grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 15.0))
+        return build, admit
+
+    def windows(self, t) -> PlacementFacts:
+        k = "placements.windows"
+        t = self.table(t, k, _W_KEYS, ("repos_root", "python"))
+
+        build, admit = self.common(t, "windows", k, None)
+        return PlacementFacts(
+            name="windows",
+            repos_root=self.win_abs(t["repos_root"], f"{k}.repos_root"),
+            python=self.win_abs(t["python"], f"{k}.python"),
+            git=self.get(t, "git", k, self.win_abs, "C:\\Program Files\\Git\\cmd\\git.exe"),
+            gh=self.get(t, "gh", k, self.win_abs, "C:\\Program Files\\GitHub CLI\\gh.exe"),
+            bridge_port=self.get(t, "bridge_port", k, self.port, 9418),
+            disks=self.disks(t.get("disks", {}), f"{k}.disks", "windows", None),
+            build=build, admit=admit,
+            defender_exclusions=self.get(t, "defender_exclusions", k,
+                                         lambda v, key: self.strlist(v, key, self.win_abs), ()))
+
+    def wsl(self, t) -> PlacementFacts:
+        k = "placements.wsl"
+        t = self.table(t, k, _L_KEYS, ("distro", "user", "repos_root", "vhdx", "disk_gb"))
+        distro = self.str_(t["distro"], f"{k}.distro", _NAME, "letters, digits, '.', '_' or '-'")
+        user = self.str_(t["user"], f"{k}.user", _POSIX_USER, "a POSIX user name")
+        home = f"/home/{user}"
+        repos_root = self.posix_abs(t["repos_root"], f"{k}.repos_root", user)
+        if repos_root == "/mnt" or repos_root.startswith("/mnt/"):
+            self.fail(f"{k}.repos_root", "must not be under /mnt/ (drvfs)")
+        if not repos_root.startswith(home + "/"):
+            self.fail(f"{k}.repos_root", f"must be under {home}/")
+
+        def python(v, key):
+            v = self.posix_abs(v, key, user)
+            if v.startswith(home + "/.local/"):
+                self.fail(key, "must not be under ~/.local: non-login and systemd callers lack it")
+            return v
+
+        def git(v, key):
+            v = self.posix_abs(v, key, user)
+            if v == "/usr/local/bin/git":
+                self.fail(key, "must not be /usr/local/bin/git: that is the stile shim")
+            return v
+
+        posix = lambda v, key: self.posix_abs(v, key, user)
+        build, admit = self.common(t, "wsl", k, user)
+        rt = self.table(t.get("reclaim", {}), f"{k}.reclaim", {"floor_mb", "min_excess_mb", "interval_s"})
+        rk = f"{k}.reclaim"
+        reclaim = ReclaimFacts(
+            floor_mb=self.get(rt, "floor_mb", rk, lambda v, key: self.int_(v, key, 1024), 6144),
+            min_excess_mb=self.get(rt, "min_excess_mb", rk, lambda v, key: self.int_(v, key, 0), 256),
+            interval_s=self.get(rt, "interval_s", rk, lambda v, key: self.int_(v, key, 15, 3600), 60))
+        if "disks" in t:
+            disks = self.disks(t["disks"], f"{k}.disks", "wsl", user)
+        else:
+            disks = (DiskFact("root", "/", 75.0, 25.0),)
+
+        def networking(v, key):
+            if v != "mirrored":
+                self.fail(key, "must be \"mirrored\"")
+            return v
+
+        work_vhdx = work_gb = work_fstype = work_mount = work_label = None
+        if "work_vhdx" in t:
+            work_vhdx = self.win_abs(t["work_vhdx"], f"{k}.work_vhdx")
+            work_gb = self.get(t, "work_gb", k, lambda v, key: self.int_(v, key, 64, 16384))
+            work_fstype = self.get(t, "work_fstype", k, lambda v, key: self.str_(v, key, _NAME, "a file system name"),
+                                   "btrfs")
+            work_mount = self.get(t, "work_mount", k, lambda v, key: self.posix_abs(v, key, user), repos_root)
+            work_label = self.get(t, "work_label", k, lambda v, key: self.str_(v, key, _NAME, "a file system label"),
+                                  "work")
+            if work_mount == "/mnt" or work_mount.startswith("/mnt/"):
+                self.fail(f"{k}.work_mount", "must not be under /mnt/ (drvfs)")
+            if not (repos_root == work_mount or repos_root.startswith(work_mount.rstrip("/") + "/")):
+                self.fail(f"{k}.work_mount", "must be repos_root or a folder above it")
+        else:
+            for extra in ("work_gb", "work_fstype", "work_mount", "work_label"):
+                if extra in t:
+                    self.fail(f"{k}.{extra}", "needs work_vhdx")
+
+        return PlacementFacts(
+            name="wsl", repos_root=repos_root,
+            python=self.get(t, "python", k, python, "/usr/bin/python3"),
+            git=self.get(t, "git", k, git, "/usr/bin/git"),
+            gh=self.get(t, "gh", k, posix, "/usr/bin/gh"),
+            bridge_port=self.get(t, "bridge_port", k, self.port, 9419),
+            disks=disks, build=build, admit=admit, distro=distro, user=user,
+            vhdx=self.win_abs(t["vhdx"], f"{k}.vhdx"),
+            disk_gb=self.int_(t["disk_gb"], f"{k}.disk_gb", 64, 4096),
+            work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
+            work_label=work_label,
+            networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim)
+
+    # -- repos
+    def repos(self, v, placements: Mapping[str, PlacementFacts]) -> tuple[RepoFacts, ...]:
+        if not isinstance(v, list):
+            self.fail("repos", "must be an array of tables")
+        out, seen = [], set()
+        for i, t in enumerate(v):
+            k = f"repos[{i}]"
+            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "follow_main"},
+                           ("name", "merge", "placements", "origin"))
+            name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
+            if name in seen:
+                self.fail(f"{k}.name", f"duplicate repo {name!r}")
+            seen.add(name)
+            merge = t["merge"]
+            if merge not in ("pr", "windows", "wsl", "direct"):
+                self.fail(f"{k}.merge", 'must be "pr", "windows", "wsl" or "direct"')
+            listed = self.strlist(t["placements"], f"{k}.placements", nonempty=True)
+            for pl in listed:
+                if pl not in PLACEMENTS:
+                    self.fail(f"{k}.placements", f"{pl!r} is not a placement")
+                if pl not in placements:  # V5
+                    self.fail(f"{k}.placements", f"V5: {pl!r} is listed but [placements.{pl}] is not configured")
+            if len(set(listed)) != len(listed):
+                self.fail(f"{k}.placements", "lists a placement twice")
+            if merge not in ("pr", "direct") and merge not in listed:  # V3
+                self.fail(f"{k}.merge", f"V3: merge = {merge!r} but the repo does not list that placement")
+            origin = self.str_(t["origin"], f"{k}.origin")
+            if not origin.startswith("https://github.com/"):
+                self.fail(f"{k}.origin", "must start with https://github.com/")
+            note = self.get(t, "note", k, lambda v, key: self.str_(v, key, _NOTE, "one line of text, at most 300 characters"), "")
+            main = self.get(t, "main", k, lambda v, key: self.str_(v, key, _BRANCH, "a branch name"), "main")
+            wt = self.table(t.get("worktrees", {}), f"{k}.worktrees", set(PLACEMENTS))
+            worktrees = {}
+            for pl in listed:
+                if pl in wt:
+                    worktrees[pl] = self.worktree_root(wt[pl], f"{k}.worktrees.{pl}", pl, placements[pl])
+                else:
+                    worktrees[pl] = _join(pl, placements[pl].repos_root, f"{name}.worktrees")
+            for pl in wt:
+                if pl not in listed:
+                    self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
+            follow = self.get(t, "follow_main", k, lambda v, key: self.follow_main(v, key, listed)) if "follow_main" in t else None
+            out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
+                                 worktrees=MappingProxyType(worktrees), note=note, follow_main=follow))
+        return tuple(out)
+
+    def follow_main(self, v, key: str, listed: tuple[str, ...]) -> FollowMain:
+        if "wsl" not in listed:
+            self.fail(key, "follow_main runs on the wsl placement, which the repo does not list")
+        t = self.table(v, key, {"worktree", "command", "jobs", "producer_admits", "seed_priority", "ignore_paths", "quiet_seconds", "max_stale_seconds"}, ("command",))
+        worktree = self.get(t, "worktree", key, lambda x, kk: self.str_(x, kk, _FOLLOW_NAME, "a plain folder name"), "seed-main")
+        command = self.strlist(t["command"], f"{key}.command", nonempty=True)
+        jobs = self.get(t, "jobs", key, lambda x, kk: self.int_(x, kk, 1, 64), 4)
+        admits = t.get("producer_admits", False)
+        if not isinstance(admits, bool):
+            self.fail(f"{key}.producer_admits", "must be true or false")
+        prio = t.get("seed_priority", False)
+        if not isinstance(prio, bool):
+            self.fail(f"{key}.seed_priority", "must be true or false")
+        ignore = self.strlist(t["ignore_paths"], f"{key}.ignore_paths") if "ignore_paths" in t else ()
+        quiet = self.get(t, "quiet_seconds", key, lambda x, kk: self.int_(x, kk, 0, 86400), 0)
+        stale = self.get(t, "max_stale_seconds", key, lambda x, kk: self.int_(x, kk, 0, 7 * 86400), 0)
+        for i, g in enumerate(ignore):
+            if not g.strip("*/") or re.search(r"[\[\]{}]", g) or g.startswith("/"):
+                self.fail(f"{key}.ignore_paths[{i}]", "must name a path; only `*`, `?` and `**` work as wildcards (no bare `**`, `[..]`, `{..}`, leading `/`)")
+        if stale and stale < quiet:
+            self.fail(f"{key}.max_stale_seconds", "must be at least quiet_seconds")
+        return FollowMain(worktree=worktree, command=command, jobs=jobs, producer_admits=admits, seed_priority=prio,
+                          ignore_paths=tuple(ignore), quiet_seconds=quiet, max_stale_seconds=stale)
+
+    def worktree_root(self, v, key: str, p: Placement, facts: PlacementFacts) -> str:
+        self.str_(v, key)
+        if p == "wsl" and (v == "/mnt" or v.startswith("/mnt/")):  # V2
+            self.fail(key, "V2: must not be under /mnt/")
+        if p == "windows" and v.lower().startswith("\\\\wsl"):  # V2
+            self.fail(key, "V2: must not be a \\\\wsl path")
+        return self.win_abs(v, key) if p == "windows" else self.posix_abs(v, key, facts.user)
+
+    # -- guardrails
+    def guardrails(self, v) -> GuardFacts:
+        k = "guardrails"
+        t = self.table(v, k, {"agent_env", "warn_hours", "idle_gap_s", "rules"})
+        rules_raw = t.get("rules", [])
+        if not isinstance(rules_raw, list):
+            self.fail(f"{k}.rules", "must be an array of tables")
+        rules, ids = [], set()
+        for i, r in enumerate(rules_raw):
+            rule = self.rule(r, f"{k}.rules[{i}]")
+            if rule.id in ids:  # V4
+                self.fail(f"{k}.rules[{i}].id", f"V4: duplicate rule id {rule.id}")
+            ids.add(rule.id)
+            rules.append(rule)
+        return GuardFacts(
+            agent_env=self.get(t, "agent_env", k, self.strlist,
+                               ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX")),
+            warn_hours=self.get(t, "warn_hours", k, lambda v, key: self.num(v, key, 0, lo_open=True), 1.0),
+            idle_gap_s=self.get(t, "idle_gap_s", k, lambda v, key: self.int_(v, key, 0), 300),
+            rules=tuple(rules))
+
+    def rule(self, t, k: str) -> Rule:
+        t = self.table(t, k, {"id", "placements", "match", "use", "why", "enforcers", "blocks"},
+                       ("id", "match", "use", "why"))
+        rid = self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'")
+        places = self.get(t, "placements", k, lambda v, key: self.subset(v, key, PLACEMENTS), PLACEMENTS)
+        match = self.match(t["match"], f"{k}.match")
+        derived = _derive_enforcers(match)
+        enforcers = self.get(t, "enforcers", k, lambda v, key: self.subset(v, key, ENFORCERS), derived)
+        return Rule(id=rid, placements=places, match=match, use=self.str_(t["use"], f"{k}.use"),
+                    why=self.str_(t["why"], f"{k}.why"), enforcers=enforcers,
+                    blocks=self.get(t, "blocks", k, self.bool_, True))
+
+    def subset(self, v, key: str, universe: tuple[str, ...]) -> tuple[str, ...]:
+        items = self.strlist(v, key, nonempty=True)
+        for x in items:
+            if x not in universe:
+                self.fail(key, f"{x!r} is not one of {', '.join(universe)}")
+        return tuple(x for x in universe if x in items)
+
+    def argv(self, v, key: str) -> tuple[str, ...]:
+        items = self.strlist(v, key)
+        if not items:  # V4
+            self.fail(key, "V4: an argv prefix must not be empty")
+        return items
+
+    def match(self, t, k: str) -> Match:
+        t = self.table(t, k, _MATCH_KEYS)
+        if not t:
+            self.fail(k, "must set a match form")
+        if "argv" in t and "argv_any" in t:
+            self.fail(f"{k}.argv_any", "cannot be combined with argv: list every prefix in argv_any")
+        kw: dict = {}
+        if "argv" in t:
+            kw["argv"] = self.argv(t["argv"], f"{k}.argv")
+        if "argv_any" in t:
+            if not isinstance(t["argv_any"], list) or not t["argv_any"]:
+                self.fail(f"{k}.argv_any", "must be a non-empty list of argv prefixes")
+            kw["argv_any"] = tuple(self.argv(a, f"{k}.argv_any[{i}]") for i, a in enumerate(t["argv_any"]))
+        if "flags_any" in t:
+            kw["flags_any"] = self.strlist(t["flags_any"], f"{k}.flags_any", nonempty=True)
+        if "flags_none" in t:
+            if "argv" not in t and "argv_any" not in t:
+                self.fail(f"{k}.flags_none", "needs argv or argv_any")
+            kw["flags_none"] = self.strlist(t["flags_none"], f"{k}.flags_none", nonempty=True)
+        if "reads" in t:
+            kw["reads"] = self.strlist(t["reads"], f"{k}.reads", nonempty=True)
+        for flag in ("git_head_is_main", "dest_on_other_fs", "repo_on_other_fs", "branch_is_other"):
+            if flag in t:
+                kw[flag] = self.bool_(t[flag], f"{k}.{flag}")
+        if "cwd_under" in t:
+            v = self.str_(t["cwd_under"], f"{k}.cwd_under")
+            if v != "{other_fs}" and not (v.startswith("/") or _WIN_ABS.match(v) or v.startswith("\\\\")):  # V4
+                self.fail(f"{k}.cwd_under", "V4: must be {other_fs} or an absolute path")
+            kw["cwd_under"] = v
+        if "regex" in t:
+            v = self.str_(t["regex"], f"{k}.regex")
+            try:
+                re.compile(v)
+            except re.error as e:
+                self.fail(f"{k}.regex", f"is not a valid regular expression: {e}")
+            kw["regex"] = v
+        return Match(**kw)
+
+
+def _derive_enforcers(m: Match) -> tuple[str, ...]:
+    """Spec 4.6.2: the intersection of what each field of the match allows. The shim evaluates git commands only."""
+    allowed = set(ENFORCERS)
+    argvs = ([m.argv] if m.argv else []) + list(m.argv_any)
+    if argvs:
+        if not all(a[0] == "git" for a in argvs):
+            allowed.discard("shim")
+    elif m.flags_any:
+        allowed.discard("shim")
+    if m.flags_none or any(getattr(m, f) for f in _FS_PREDICATES + _GIT_STATE_PREDICATES):
+        allowed &= {"shim", "claude"}  # codex prefix rules cannot negate
+    if m.cwd_under or m.regex or m.reads:
+        allowed &= {"claude"}
+    return tuple(e for e in ENFORCERS if e in allowed)

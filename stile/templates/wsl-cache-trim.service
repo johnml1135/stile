@@ -1,0 +1,9 @@
+# managed by stile
+[Unit]
+Description=Trim file cache above a floor and return the memory to Windows
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wsl-cache-trim
+Nice=19
+IOSchedulingClass=idle

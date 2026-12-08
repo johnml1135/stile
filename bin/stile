@@ -1,0 +1,17 @@
+#!/bin/sh
+# stile launcher. Canonical bytes: bin/stile in the stile repo. install.sh and install.ps1 copy this file and `stile install`
+# writes the same bytes, so neither rewrites the other. The arguments reach python untouched: nothing re-parses them.
+# STILE_PYTHON overrides the interpreter (tests).
+case "$(uname -s)" in
+Linux)
+    d=$(cd "$(dirname "$0")" && pwd)
+    # as root through wsl.exe -u root, HOME is /root: take the owner's home from where this launcher lives
+    case $d in */.local/share/stile/bin) HOME=${d%/.local/share/stile/bin}; export HOME ;; esac
+    PYTHONPATH="$HOME/.local/share/stile/app/current" exec "${STILE_PYTHON:-/usr/bin/python3}" -m stile "$@"
+    ;;
+*)
+    # Git Bash on Windows: the Windows python, with C:/ paths
+    la=$(cygpath -m "$LOCALAPPDATA")
+    PYTHONPATH="$la/stile/app/current" exec "${STILE_PYTHON:-$la/Programs/Python/Python313/python.exe}" -m stile "$@"
+    ;;
+esac
