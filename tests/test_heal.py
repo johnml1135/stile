@@ -36,6 +36,11 @@ class HealTest(unittest.TestCase):
         nowhere = mock.patch("stile.heal.herdr_audit_script", lambda herdr_dir: None)
         nowhere.start()
         self.addCleanup(nowhere.stop)
+        # the fixture's peer remotes are plain paths, not bridge URLs; only the bridge-remote tests want them wired
+        if not getattr(self, "wire_remote", False):
+            no_remote = mock.patch("stile.heal.heal_bridge_remote", lambda *a, **k: [])
+            no_remote.start()
+            self.addCleanup(no_remote.stop)
         # nor the test user's sccache server
         no_sccache = mock.patch("stile.heal.heal_sccache", lambda *a, **k: [])
         no_sccache.start()
@@ -199,6 +204,43 @@ class HealTest(unittest.TestCase):
         d = heal.digest("wsl", now)
         self.assertEqual(1, len(d["problems"]))
         self.assertEqual(["config"], [a["kind"] for a in d["fixed"]])
+
+
+class BridgeRemoteTest(unittest.TestCase):
+    wire_remote = True
+
+    def setUp(self):
+        HealTest.setUp(self)
+        git("remote", "remove", "windows", cwd=self.wsl)  # a newly registered repo: clone exists, remote does not
+
+    run_heal = HealTest.run_heal
+    kinds = HealTest.kinds
+
+    def remote_state(self):
+        r = subprocess.run(["git", "-C", self.wsl, "config", "--get-regexp", "^remote.windows"],
+                           capture_output=True, text=True)
+        return r.stdout
+
+    def test_heal_adds_the_missing_remote(self):
+        acts = self.run_heal()
+        self.assertIn("bridge-remote", self.kinds(acts))
+        self.assertEqual([], clones.bridge_remote_problems(self.m, "wsl", self.m.repos[0]))
+        self.assertEqual("only", git("config", "--get", "pull.ff", cwd=self.wsl))
+
+    def test_a_second_run_changes_nothing(self):
+        self.run_heal()
+        before = self.remote_state()
+        self.assertEqual([], [a for a in self.run_heal() if a["kind"] in ("bridge-remote", "config")])
+        self.assertEqual(before, self.remote_state())
+
+    def test_dry_run_writes_nothing(self):
+        acts = self.run_heal(dry=True)
+        self.assertIn("bridge-remote", self.kinds(acts, "would"))
+        self.assertEqual("", self.remote_state())
+
+    def test_a_repo_held_on_one_placement_is_left_alone(self):
+        m = dataclasses.replace(self.m, repos=(dataclasses.replace(self.m.repos[0], placements=("wsl",)),))
+        self.assertEqual([], clones.bridge_remote_problems(m, "wsl", m.repos[0]))
 
 
 class HerdrDeploymentTest(unittest.TestCase):

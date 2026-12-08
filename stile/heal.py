@@ -60,6 +60,16 @@ def _act(repo: str, kind: str, status: str, detail: str) -> dict:
     return {"repo": repo, "kind": kind, "status": status, "detail": detail}
 
 
+def heal_bridge_remote(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
+    """Wire a clone the way `stile clone-configure` does when its bridge remote is missing or wrong (D-R4)."""
+    problems = clones.bridge_remote_problems(m, p, repo)
+    if not problems:
+        return []
+    if not dry:
+        clones.configure(m, p, repo)
+    return [_act(repo.name, "bridge-remote", "would" if dry else "fixed", "; ".join(problems))]
+
+
 def heal_config(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
     out = []
     ff = gitx.run_git(m, p, clone, "config", "--get", "pull.ff", check=False).out.strip()
@@ -617,7 +627,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         clone = repo.clone(m, p)
         if not os.path.isdir(clone) or not placement.own_fs(clone, p):
             continue
-        for step in (heal_config, heal_locks, heal_lock_files, heal_inherited_config):
+        for step in (heal_bridge_remote, heal_config, heal_locks, heal_lock_files, heal_inherited_config):
             try:
                 acts += step(m, p, repo, clone, dry)
             except StileError as e:

@@ -21,6 +21,31 @@ def _clone(m: Machine, p: Placement, repo: RepoFacts) -> str:
     return clone
 
 
+def bridge_remote_problems(m: Machine, p: Placement, repo: RepoFacts) -> list[str]:
+    """What is wrong with the clone's other-placement bridge remote (the D-R4 test); empty when it is right.
+
+    A repo held on one placement only has no such remote."""
+    if len(repo.placements) != 2:
+        return []
+    clone = repo.clone(m, p)
+    peer = placement.other(p)
+
+    def get(key: str, all_: bool = False) -> list[str]:
+        r = gitx.run_git(m, p, clone, "config", "--get-all" if all_ else "--get", key, check=False)
+        return [ln.strip() for ln in r.out.splitlines() if ln.strip()] if r.code == 0 else []
+
+    url, push, fetch = get(f"remote.{peer}.url"), get(f"remote.{peer}.pushurl"), get(f"remote.{peer}.fetch", True)
+    want_url, want_spec = repo.bridge_url(m, peer), f"+refs/heads/*:refs/remotes/{peer}/*"
+    problems = []
+    if not url or url[0] != want_url:
+        problems.append(f"url is {url[0] if url else 'unset'}, want {want_url}")
+    if not push or push[0] != NO_PUSH:
+        problems.append(f"pushurl is {push[0] if push else 'unset'}, want {NO_PUSH}")
+    if want_spec not in fetch:
+        problems.append(f"fetch refspec is {fetch or 'unset'}, want {want_spec}")
+    return problems
+
+
 def configure(m: Machine, p: Placement, repo: RepoFacts) -> list[str]:
     """Apply the bridge-remote configuration to the clone and return the git commands applied."""
     clone = _clone(m, p, repo)
