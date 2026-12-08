@@ -138,7 +138,7 @@ class StateJsonTest(unittest.TestCase):
         self.assertIsNone(self.keep(".venv/lib/target", os.path.join(self.tmp.name, "wt2")))
 
     def test_keep_parity_with_the_old_rule_outside_package_trees(self):
-        for i, rel in enumerate(("obj", "src/obj", "a/b/c/bin", "dist/bin", "build/obj",
+        for i, rel in enumerate(("obj", "src/obj", "a/b/c/bin", "dist/bin", "build/obj", "build/foo/bin",
                                  "a/b/c/d/e/obj")):
             with self.subTest(rel=rel):
                 self.assertIsNotNone(self.keep(rel, os.path.join(self.tmp.name, f"p{i}")))

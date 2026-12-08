@@ -168,7 +168,7 @@ def _keep_marker(path: str, depth: int = 6) -> str | None:
     if os.path.lexists(os.path.join(path, KEEP_ROOT_FILE)):
         return f"a {KEEP_ROOT_FILE} marker at its root"
 
-    def walk(d: str, level: int, in_build: bool) -> str | None:
+    def walk(d: str, level: int) -> str | None:
         try:
             entries = list(os.scandir(d))
         except OSError:
@@ -176,15 +176,12 @@ def _keep_marker(path: str, depth: int = 6) -> str | None:
         for e in entries:
             if e.name == ".git" or e.name in PACKAGE_TREES or not e.is_dir(follow_symlinks=False):
                 continue
-            build = e.name in BUILD_NAMES
-            if build and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
+            if e.name in BUILD_NAMES and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
                 return e.path
-            if in_build and not build:
-                continue  # inside a build dir only build-named children are searched
-            if level < depth and (hit := walk(e.path, level + 1, in_build or build)):
+            if level < depth and (hit := walk(e.path, level + 1)):
                 return hit
         return None
-    hit = walk(path, 1, False)
+    hit = walk(path, 1)
     return f"a {KEEP_FILE} marker in its build dir {hit}" if hit else None
 
 
