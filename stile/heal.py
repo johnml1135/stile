@@ -62,12 +62,19 @@ def _act(repo: str, kind: str, status: str, detail: str) -> dict:
 
 def heal_bridge_remote(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
     """Wire a clone the way `stile clone-configure` does when its bridge remote is missing or wrong (D-R4)."""
-    problems = clones.bridge_remote_problems(m, p, repo)
+    try:
+        problems = clones.bridge_remote_problems(m, p, repo)
+    except clones.ConfigReadError as e:  # a broken config is not an unset remote: leave the clone alone and say why
+        return [_act(repo.name, "bridge-remote", "failed", f"{e}; clone left as it is")]
     if not problems:
         return []
+    peer = placement.other(p)
+    detail = "; ".join(problems)
+    detail += (f". Overwrites remote.{peer}.url/pushurl/fetch; also sets remote.{peer}.tagOpt=--no-tags, pull.ff=only,"
+               " worktree.useRelativePaths=false and unsets gc.worktreePruneExpire")
     if not dry:
         clones.configure(m, p, repo)
-    return [_act(repo.name, "bridge-remote", "would" if dry else "fixed", "; ".join(problems))]
+    return [_act(repo.name, "bridge-remote", "would" if dry else "fixed", detail)]
 
 
 def heal_config(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:

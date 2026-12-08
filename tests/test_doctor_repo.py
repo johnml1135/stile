@@ -163,6 +163,13 @@ class RepoChecks(unittest.TestCase):
             r = one(self.run_id(m, "windows", Fake(answers={**answers, key: bad}), "D-R4"), "D-R4")
             self.assertEqual(r.status, "fail", key)
 
+    def test_dr4_unreadable_config_fails_as_an_error_not_unset(self):
+        m = machine()
+        r = one(self.run_id(m, "windows", Fake(answers={"config --get remote.wsl.url": Proc(128, "", "bad config")}),
+                            "D-R4"), "D-R4")
+        self.assertEqual(r.status, "fail")
+        self.assertIn("cannot read git config", r.summary)
+
     def test_dr4_skipped_for_single_placement_repo(self):
         m = machine(placements=["windows"], merge="pr")
         self.assertEqual(self.run_id(m, "windows", Fake(), "D-R4"), [])

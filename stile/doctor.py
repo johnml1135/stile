@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
-from . import __version__, cli, confine, gitx, placement, spawn
+from . import __version__, cli, clones, confine, gitx, placement, spawn
 from .errors import StileError, Usage
 from . import paths as paths_mod
 from .guard import state as guard_state
@@ -310,18 +310,16 @@ def check_dr4(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
         if len(repo.placements) != 2:
             continue
         clone = repo.clone(m, p)
-        want_url = repo.bridge_url(m, peer)
-        want_spec = f"+refs/heads/*:refs/remotes/{peer}/*"
-        url = _config(ctx, m, p, clone, f"remote.{peer}.url")
-        push = _config(ctx, m, p, clone, f"remote.{peer}.pushurl")
-        fetch = _config(ctx, m, p, clone, f"remote.{peer}.fetch", all_=True) or []
-        problems = []
-        if not url or url[0] != want_url:
-            problems.append(f"url is {url[0] if url else 'unset'}, want {want_url}")
-        if not push or push[0] != NO_PUSH:
-            problems.append(f"pushurl is {push[0] if push else 'unset'}, want {NO_PUSH}")
-        if want_spec not in fetch:
-            problems.append(f"fetch refspec is {fetch or 'unset'}, want {want_spec}")
+
+        def run(*args: str, clone=clone) -> tuple[int, str, str]:
+            r = _git(ctx, m, p, clone, *args)
+            return r.code, r.out, r.err
+
+        try:
+            problems = clones.bridge_remote_problems(m, p, repo, run)  # the same test heal acts on
+        except clones.ConfigReadError as e:
+            out.append(_res("D-R4", p, "fail", str(e), repo=repo.name))
+            continue
         if problems:
             out.append(_res("D-R4", p, "fail", f"{repo.name}: remote {peer}: " + "; ".join(problems),
                             f"stile clone-configure {repo.name}", repo=repo.name))

@@ -28,6 +28,12 @@ class HealTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.win, self.wsl, m = two_clones(self.tmp.name, self)
         self.m = dataclasses.replace(m, repos=(dataclasses.replace(m.repos[0], merge="windows"),))
+        # The fixture's peer remote is a plain path, which D-R4 (and so heal) rewrites. Spell it the way a configured
+        # clone does, and let insteadOf send fetches to the real path, so every heal test runs with the
+        # bridge-remote step on and finds nothing to do.
+        bridge = self.m.repos[0].bridge_url(self.m, "windows")
+        git("config", f"url.{self.win}.insteadOf", bridge, cwd=self.wsl)
+        git("config", "remote.windows.url", bridge, cwd=self.wsl)
         log = os.path.join(self.tmp.name, "state", "heal.jsonl")
         patcher = mock.patch("stile.heal._log", lambda p: log)
         patcher.start()
@@ -36,11 +42,6 @@ class HealTest(unittest.TestCase):
         nowhere = mock.patch("stile.heal.herdr_audit_script", lambda herdr_dir: None)
         nowhere.start()
         self.addCleanup(nowhere.stop)
-        # the fixture's peer remotes are plain paths, not bridge URLs; only the bridge-remote tests want them wired
-        if not getattr(self, "wire_remote", False):
-            no_remote = mock.patch("stile.heal.heal_bridge_remote", lambda *a, **k: [])
-            no_remote.start()
-            self.addCleanup(no_remote.stop)
         # nor the test user's sccache server
         no_sccache = mock.patch("stile.heal.heal_sccache", lambda *a, **k: [])
         no_sccache.start()
@@ -207,8 +208,6 @@ class HealTest(unittest.TestCase):
 
 
 class BridgeRemoteTest(unittest.TestCase):
-    wire_remote = True
-
     def setUp(self):
         HealTest.setUp(self)
         git("remote", "remove", "windows", cwd=self.wsl)  # a newly registered repo: clone exists, remote does not
@@ -226,6 +225,36 @@ class BridgeRemoteTest(unittest.TestCase):
         self.assertIn("bridge-remote", self.kinds(acts))
         self.assertEqual([], clones.bridge_remote_problems(self.m, "wsl", self.m.repos[0]))
         self.assertEqual("only", git("config", "--get", "pull.ff", cwd=self.wsl))
+
+    def test_a_plain_path_remote_is_rewritten_and_the_act_says_what_changed(self):
+        git("remote", "add", "windows", self.win, cwd=self.wsl)  # set by hand, as a plain path
+        bridge = self.m.repos[0].bridge_url(self.m, "windows")
+        acts = [a for a in self.run_heal() if a["kind"] == "bridge-remote"]
+        self.assertEqual(1, len(acts))
+        self.assertIn(f"url is {self.win}, want {bridge}", acts[0]["detail"])
+        self.assertIn("pushurl is unset, want NO_PUSH", acts[0]["detail"])
+        for extra in ("remote.windows.tagOpt=--no-tags", "pull.ff=only", "worktree.useRelativePaths=false",
+                      "gc.worktreePruneExpire"):
+            self.assertIn(extra, acts[0]["detail"])
+        self.assertEqual(bridge, git("config", "--get", "remote.windows.url", cwd=self.wsl))
+        self.assertEqual("NO_PUSH", git("config", "--get", "remote.windows.pushurl", cwd=self.wsl))
+        self.assertIn("+refs/heads/*:refs/remotes/windows/*", git("config", "--get-all", "remote.windows.fetch", cwd=self.wsl))
+        self.assertEqual("--no-tags", git("config", "--get", "remote.windows.tagOpt", cwd=self.wsl))
+
+    def test_an_unreadable_config_is_an_error_not_an_unset_remote(self):
+        real = clones.gitx.run_git
+
+        def broken(m, p, repo, *args, **kw):
+            if args[:1] == ("config",) and any(a.startswith("remote.windows") for a in args):
+                return clones.gitx.GitResult(args, 128, "", "fatal: bad config line 1", False)
+            return real(m, p, repo, *args, **kw)
+
+        with mock.patch("stile.clones.gitx.run_git", broken):
+            acts = [a for a in self.run_heal() if a["kind"] == "bridge-remote"]
+        self.assertEqual(["failed"], [a["status"] for a in acts])
+        self.assertIn("cannot read git config", acts[0]["detail"])
+        self.assertNotIn("unset", acts[0]["detail"])
+        self.assertEqual("", self.remote_state())  # configure never ran
 
     def test_a_second_run_changes_nothing(self):
         self.run_heal()
@@ -528,3 +557,63 @@ class BridgeHealTest(unittest.TestCase):
         acts = heal.heal_bridge(self.m, "wsl", False, probe=lambda h, p: False, run=self.run_fake, state=self.tmp.name)
         self.assertEqual([], acts)
         self.assertEqual([], self.calls)
+
+
+class DoctorAndHealAgreeTest(unittest.TestCase):
+    """doctor's D-R4 and heal's bridge-remote step are one test: doctor fails exactly when heal would act."""
+
+    def setUp(self):
+        BridgeRemoteTest.setUp(self)
+
+    run_heal = HealTest.run_heal
+
+    def states(self):
+        bridge = self.m.repos[0].bridge_url(self.m, "windows")
+        spec = "+refs/heads/*:refs/remotes/windows/*"
+
+        def right():
+            git("remote", "add", "windows", bridge, cwd=self.wsl)
+            git("remote", "set-url", "--push", "windows", "NO_PUSH", cwd=self.wsl)
+
+        def plain():
+            git("remote", "add", "windows", self.win, cwd=self.wsl)
+            git("remote", "set-url", "--push", "windows", "NO_PUSH", cwd=self.wsl)
+
+        def wrong_push():
+            right()
+            git("remote", "set-url", "--push", "windows", bridge, cwd=self.wsl)
+
+        def no_push():
+            git("remote", "add", "windows", bridge, cwd=self.wsl)
+
+        def wrong_spec():
+            right()
+            git("config", "--replace-all", "remote.windows.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=self.wsl)
+
+        return {"missing": (lambda: None, True), "plain": (plain, True), "wrong-pushurl": (wrong_push, True),
+                "no-pushurl": (no_push, True), "wrong-fetch": (wrong_spec, True), "right": (right, False)}
+
+    def doctor_status(self):
+        from stile import doctor
+        from stile.doctor import DoctorCtx
+
+        def run(argv, timeout_s=60.0):
+            r = subprocess.run(argv, capture_output=True, text=True)
+            return Proc(r.returncode, r.stdout, r.stderr)
+
+        ctx = DoctorCtx(run=run, read_file=lambda f: None, now=time.time, other_doctor=None, env={},
+                        listdir=lambda d: [], find_clones=lambda r, p: [], mtime=lambda f: None,
+                        exists=os.path.exists)
+        (res,) = doctor.check_dr4(self.m, "wsl", ctx)
+        return res.status
+
+    def test_doctor_fails_exactly_when_heal_would_act(self):
+        for name, (setup, wrong) in self.states().items():
+            with self.subTest(name):
+                for key in ("url", "pushurl", "fetch"):
+                    subprocess.run(["git", "-C", self.wsl, "config", "--unset-all", f"remote.windows.{key}"],
+                                   capture_output=True)
+                setup()
+                heal_acts = [a for a in self.run_heal(dry=True) if a["kind"] == "bridge-remote"]
+                self.assertEqual(wrong, bool(heal_acts))
+                self.assertEqual("fail" if wrong else "ok", self.doctor_status())

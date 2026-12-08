@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections.abc import Callable
 
 from . import cli, gitx, placement
-from .errors import GitError, Refused
+from .errors import GitError, Refused, StileError
 from .machine import Machine, Placement, RepoFacts
 
 NO_PUSH = "NO_PUSH"
@@ -21,18 +22,35 @@ def _clone(m: Machine, p: Placement, repo: RepoFacts) -> str:
     return clone
 
 
-def bridge_remote_problems(m: Machine, p: Placement, repo: RepoFacts) -> list[str]:
+class ConfigReadError(StileError):
+    """`git config` failed for a reason other than the key being unset (a corrupt or unreadable config)."""
+
+
+def bridge_remote_problems(m: Machine, p: Placement, repo: RepoFacts,
+                           run: Callable[..., tuple[int, str, str]] | None = None) -> list[str]:
     """What is wrong with the clone's other-placement bridge remote (the D-R4 test); empty when it is right.
 
-    A repo held on one placement only has no such remote."""
+    A repo held on one placement only has no such remote. `run(*git_args)` returns (exit code, stdout, stderr) and
+    defaults to running git in the clone; doctor passes its own runner. An unset key is exit 1; any other failure
+    raises ConfigReadError rather than reading as unset."""
     if len(repo.placements) != 2:
         return []
     clone = repo.clone(m, p)
     peer = placement.other(p)
 
+    def default_run(*args: str) -> tuple[int, str, str]:
+        r = gitx.run_git(m, p, clone, *args, check=False)
+        return r.code, r.out, r.err
+
+    runner = run or default_run
+
     def get(key: str, all_: bool = False) -> list[str]:
-        r = gitx.run_git(m, p, clone, "config", "--get-all" if all_ else "--get", key, check=False)
-        return [ln.strip() for ln in r.out.splitlines() if ln.strip()] if r.code == 0 else []
+        code, out, err = runner("config", "--get-all" if all_ else "--get", key)
+        if code == 1:
+            return []
+        if code != 0:
+            raise ConfigReadError(f"{repo.name}: cannot read git config {key} (exit {code}): {err.strip()[:200]}")
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
 
     url, push, fetch = get(f"remote.{peer}.url"), get(f"remote.{peer}.pushurl"), get(f"remote.{peer}.fetch", True)
     want_url, want_spec = repo.bridge_url(m, peer), f"+refs/heads/*:refs/remotes/{peer}/*"
