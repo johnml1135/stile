@@ -399,7 +399,13 @@ def lease_alive(lease: Lease, *, start_of: Callable[[int], str | None] | None = 
     return now == lease.start
 
 
-STUCK_STATES = {"T": "stopped", "t": "stopped", "Z": "a zombie"}
+STUCK_STATES = {"T": "stopped", "Z": "a zombie"}  # 't' (ptrace stop: a debugger is attached) is deliberate, never stuck
+STOPPED_RELEASE_S = 15 * 60  # heal releases a stopped holder's lease only after it was first seen stopped this long ago
+
+
+def stopped_key(lease: "Lease") -> str:
+    """Identity of a holder for the first-seen-stopped record: pid plus start time, so a reused pid is a new holder."""
+    return f"{lease.pid}:{lease.start}"
 
 
 def process_state(pid: int) -> str | None:

@@ -70,8 +70,8 @@ class AdmitLeaseDoctor(unittest.TestCase):
         return json.dumps({"pid": pid, "start": start, "jobs": 12, "repo": "example-app", "cwd": "/x",
                            "time": NOW - age_h * 3600}).encode()
 
-    def check(self, files, alive=(1,)):
-        fake = Fake(files={f"{self.D}/{n}": b for n, b in files.items()}, dirs={self.D: list(files)})
+    def check(self, files, alive=(1,), extra=None):
+        fake = Fake(files={**{f"{self.D}/{n}": b for n, b in files.items()}, **(extra or {})}, dirs={self.D: list(files)})
         with mock.patch("stile.admit.process_start", side_effect=lambda pid: "s" if pid in alive else None):
             return one(doctor.run_checks(machine(), "wsl", fake.ctx(env={"HOME": "/home/you"}), {"D-X11"}), "D-X11")
 
@@ -91,6 +91,16 @@ class AdmitLeaseDoctor(unittest.TestCase):
         self.assertEqual(r.status, "warn")
         self.assertIn("(stopped)", r.summary)
         self.assertEqual(r.detail["leases"][0]["state"], "stopped")
+
+    def test_old_lease_shows_how_long_a_holder_was_stopped(self):
+        from stile import admit
+        lease = self.lease(1, 9)
+        key = admit.stopped_key(admit.parse_lease(lease.decode()))
+        seen = json.dumps({key: NOW - 600}).encode()
+        with mock.patch("stile.admit.process_state", return_value="T"):
+            r = self.check({"lease.1.json": lease},
+                           extra={"/home/you/.local/state/stile/heal/stopped.json": seen})
+        self.assertIn("stopped for 10m", r.summary)
 
     def test_dead_lease_warns_with_heal_fix(self):
         r = self.check({"lease.2.json": self.lease(2, 1)})

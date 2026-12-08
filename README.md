@@ -128,7 +128,7 @@ levels down (it contains lanes; run from inside one that is a git tree). The ref
 
 Otherwise it refuses, naming the process's user, cwd, command line and start time, each check that failed and what would satisfy it (exit 1).
 It never signals init, system services, earlyoom, herdr, an agent's own CLI (`claude`, `codex`) or another user's
-process. The signal is TERM unless you pass `--signal KILL`; it never escalates by itself. Every call is appended to
+process. The signal is TERM unless you pass `--signal KILL`; a TERMed process that is still running after `--grace` seconds (default 20; `0` never escalates) gets SIGKILL, and the result says `escalated`. A stopped process is continued first. The target's start time is re-checked before every signal, so a reused pid is never signalled. A process that survives exits 7 (`not-gone`), distinct from a refusal (1). Every call is appended to
 `<state>/reap/reap.jsonl` (`~/.local/state/stile/reap/reap.jsonl`). `--dry-run` judges and prints without signalling.
 Extra shared folders (never a lane) beyond the built-in ones come from `placements.wsl.shared_dirs` in the machine file.
 It reads `/proc`, so it works on WSL only.

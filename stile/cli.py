@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import NoReturn
 
 from . import __version__, spawn
-from .errors import Refused, StileError, Unreachable, Usage, MachineError, GitError
+from .errors import NotGone, Refused, StileError, Unreachable, Usage, MachineError, GitError
 from .machine import PLACEMENTS, Machine, Placement, load
 from .placement import detect, other_placement_argv
 
@@ -27,7 +27,7 @@ COMMANDS: dict[str, Handler] = {}
 _CONFIGURE: dict[str, Callable[[argparse.ArgumentParser], None]] = {}
 _READ_ONLY: set[str] = set()
 
-_KIND_EXIT = {c.kind: c.exit_code for c in (StileError, Refused, Usage, MachineError, GitError, Unreachable)}
+_KIND_EXIT = {c.kind: c.exit_code for c in (StileError, Refused, Usage, MachineError, GitError, Unreachable, NotGone)}
 _OTHER_TIMEOUT_S = 60
 
 

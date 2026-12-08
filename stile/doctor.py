@@ -470,6 +470,10 @@ def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     j = _mod(p).join
     d = j(paths_mod.paths_for(p, ctx.env).state, "admit")
     live, dead, old = [], [], []
+    try:
+        seen = json.loads((ctx.read_file(j(paths_mod.paths_for(p, ctx.env).state, "heal", "stopped.json")) or b"{}").decode("utf-8", "replace"))
+    except ValueError:
+        seen = {}
     for name in sorted(ctx.listdir(d)):
         if not (name.startswith("lease.") and name.endswith(".json")):
             continue
@@ -479,8 +483,11 @@ def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
             dead.append(name)
             continue
         hours = (ctx.now() - lease.time) / 3600
-        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1),
-                     "state": admit.STUCK_STATES.get(admit.process_state(lease.pid) or "", "")})
+        state = admit.STUCK_STATES.get(admit.process_state(lease.pid) or "", "")
+        since = seen.get(admit.stopped_key(lease)) if state == "stopped" and isinstance(seen, dict) else None
+        if isinstance(since, (int, float)):
+            state = f"stopped for {max(0, int(ctx.now() - since)) // 60}m"
+        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1), "state": state})
         if hours > admit.LEASE_WARN_HOURS:
             old.append(lease)
     total = sum(x["jobs"] for x in live)

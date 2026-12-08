@@ -17,6 +17,12 @@ class Refused(StileError):
     kind = "refused"
 
 
+class NotGone(StileError):
+    """A signalled process is still running (reap): distinct from a confinement refusal."""
+    exit_code = 7
+    kind = "not-gone"
+
+
 class UnknownRepo(Refused):
     pass
 

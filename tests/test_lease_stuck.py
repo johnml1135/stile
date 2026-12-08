@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from stile import admit, heal
 
@@ -48,20 +49,49 @@ class StuckLeaseHeal(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"pid {pid} never reached {states}: {admit.process_state(pid)}")
 
-    def heal(self, dry=False):
-        return heal.heal_admit_leases("wsl", dry, state_dir=self.tmp.name)
+    def heal(self, dry=False, now=1000.0):
+        return heal.heal_admit_leases("wsl", dry, state_dir=self.tmp.name,
+                                      stopped_path=os.path.join(self.tmp.name, "stopped.json"), now=lambda: now)
 
-    def test_stopped_holder_lease_is_released_with_the_reason(self):
+    def test_stopped_holder_is_released_only_after_fifteen_minutes_seen_stopped(self):
         p, path = self.holder()
         os.kill(p.pid, signal.SIGSTOP)
-        self.wait_state(p.pid, "Tt")
-        acts = self.heal(dry=True)
+        self.wait_state(p.pid, "T")
+        self.assertEqual(self.heal(now=1000), [])  # first seen: recorded, kept
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(self.heal(now=1000 + 14 * 60), [])
+        acts = self.heal(dry=True, now=1000 + 15 * 60)
         self.assertEqual([a["status"] for a in acts], ["would"])
         self.assertTrue(os.path.exists(path))
-        acts = self.heal()
+        acts = self.heal(now=1000 + 15 * 60)
         self.assertEqual([a["status"] for a in acts], ["fixed"])
-        self.assertIn("stopped", acts[0]["detail"])
+        self.assertIn("stopped for 15 min", acts[0]["detail"])
         self.assertFalse(os.path.exists(path))
+
+    def test_resumed_holder_clears_the_stopped_record(self):
+        p, path = self.holder()
+        os.kill(p.pid, signal.SIGSTOP)
+        self.wait_state(p.pid, "T")
+        self.heal(now=1000)
+        os.kill(p.pid, signal.SIGCONT)
+        self.wait_state(p.pid, "SRD")
+        self.assertEqual(self.heal(now=1100), [])
+        os.kill(p.pid, signal.SIGSTOP)
+        self.wait_state(p.pid, "T")
+        self.assertEqual(self.heal(now=1000 + 20 * 60), [])  # a fresh stop: the clock restarted at the last run
+        self.assertTrue(os.path.exists(path))
+
+    def test_ptrace_stopped_holder_is_left_alone(self):
+        p, path = self.holder()
+        with mock.patch("stile.admit.process_state", return_value="t"):
+            self.assertEqual(self.heal(now=1000), [])
+            self.assertEqual(self.heal(now=1000 + 3600), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_release_tolerates_an_already_released_lease(self):
+        p, path = self.holder()
+        self.assertTrue(admit.release_lease("wsl", p.pid, state_dir=self.tmp.name))
+        self.assertFalse(admit.release_lease("wsl", p.pid, state_dir=self.tmp.name))  # no error, reports none held
 
     def test_zombie_holder_lease_is_released(self):
         p, path = self.holder("pass")  # exits at once; never waited on, so it stays a zombie

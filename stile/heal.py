@@ -531,17 +531,48 @@ def heal_bridge(m: Machine, p: Placement, dry: bool, *, probe=None, run=None, st
     return acts
 
 
-def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None) -> list[dict]:
-    """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs."""
+def stopped_file(p: Placement) -> str:
+    return os.path.join(paths_for(p, os.environ).state, "heal", "stopped.json")
+
+
+def _load_stopped(path: str) -> dict[str, float]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return {str(k): float(v) for k, v in d.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, stopped_path: str | None = None,
+                      now: Callable[[], float] = time.time) -> list[dict]:
+    """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs.
+
+    A zombie holder's lease is released at once. A stopped (T) holder may be a person's Ctrl-Z that `fg` resumes, so its
+    lease is released only on a heal run at least admit.STOPPED_RELEASE_S after the holder was first seen stopped
+    (recorded per pid and start time in <state>/heal/stopped.json; cleared when it runs again). A ptrace stop (t) is
+    left alone."""
     from . import admit
 
     d = state_dir or admit._admit_dir(p)
+    sp = stopped_path or stopped_file(p)
     live, dead = admit.read_leases(d, prune=not dry)
     acts = [_act("*", "admit-lease", "would" if dry else "fixed", f"{'would remove' if dry else 'removed'} dead lease {os.path.basename(x)}")
             for x in dead]
-    for lease in live:  # the holder exists but can never release: a stopped or zombie process
-        why = admit.stuck_reason(lease)
-        if not why:
+    t = now()
+    seen = _load_stopped(sp)
+    kept: dict[str, float] = {}
+    for lease in live:
+        state = admit.process_state(lease.pid) or ""
+        key = admit.stopped_key(lease)
+        if state == "T":
+            kept[key] = seen.get(key, t)
+            if t - kept[key] < admit.STOPPED_RELEASE_S:
+                continue
+            why = f"stopped for {int((t - kept[key]) // 60)} min"
+        elif state == "Z":
+            why = "a zombie"
+        else:
             continue
         path = admit._lease_path(d, lease.pid)
         if not dry:
@@ -549,8 +580,16 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None) 
                 os.remove(path)
             except OSError:
                 continue
+        kept.pop(key, None)
         acts.append(_act("*", "admit-lease", "would" if dry else "fixed",
                          f"{'would release' if dry else 'released'} lease {os.path.basename(path)}: holder pid {lease.pid} is {why}"))
+    if not dry and kept != seen:
+        try:
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            with open(sp, "w", encoding="utf-8") as f:
+                json.dump(kept, f)
+        except OSError:
+            pass
     return acts
 
 

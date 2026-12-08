@@ -328,7 +328,7 @@ class ReapTest(unittest.TestCase):
         sent = []
         pr = fake(900, cwd=self.lane_a)
         c = self.caller()
-        kw = dict(reader=lambda p: pr, killer=lambda p, s: sent.append(s), grace=0)
+        kw = dict(reader=lambda p: pr, killer=lambda p, s: sent.append(s), grace=0.05)
         reap.reap([900], c, "TERM", False, **kw)  # the fake never dies: TERM escalates to KILL after the grace period
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         del sent[:]
@@ -348,7 +348,7 @@ class ReapTest(unittest.TestCase):
         m = SimpleNamespace(placements={"wsl": SimpleNamespace(repos_root=self.work, shared_dirs=())})
         pid = self.orphan(os.path.join(self.lane_b, "sub"))
         state = os.path.join(self.work, "home")
-        args = Namespace(pids=[pid], signal="TERM", dry_run=False, pid_file=None)
+        args = Namespace(pids=[pid], signal="TERM", dry_run=False, pid_file=None, grace=reap.GRACE_S)
         with mock.patch.dict(os.environ, {"HOME": state}), \
                 mock.patch("os.getcwd", return_value=self.lane_a):
             out = reap.cmd_reap(m, "wsl", args)
@@ -379,14 +379,17 @@ class ReapTest(unittest.TestCase):
 
     def test_reports_survivor_with_its_state_when_nothing_kills_it(self):
         pid = self.orphan(os.path.join(self.lane_a, "sub"))
-        r, = reap.reap([pid], self.caller(), "TERM", False, killer=lambda p, s: None, grace=0.1)
+        r, = reap.reap([pid], self.caller(), "TERM", False, killer=lambda p, s: None, grace=0.1)  # escalates (to nothing)
         self.assertEqual((r["status"], r["state"]), ("survived", self.state_of(pid)))
-        m = SimpleNamespace(placements={"wsl": SimpleNamespace(repos_root=self.work)})
+        self.assertTrue(r["escalated"])
+        m = SimpleNamespace(placements={"wsl": SimpleNamespace(repos_root=self.work, shared_dirs=())})
         with mock.patch.object(reap, "make_caller", return_value=self.caller()), \
                 mock.patch.object(reap, "reap", return_value=[r]), mock.patch.object(reap, "log_results"):
-            payload = reap.cmd_reap(m, "wsl", Namespace(pid_file=None, pids=[pid], signal="TERM", dry_run=False))
-        self.assertEqual(payload["_exit"], 1)
+            payload = reap.cmd_reap(m, "wsl", Namespace(pid_file=None, pids=[pid], signal="TERM", dry_run=False, grace=1))
+        self.assertEqual(payload["_exit"], 7)
+        self.assertEqual(payload["error"]["kind"], "not-gone")
         self.assertIn(f"pid {pid} still in state", payload["error"]["message"])
+        self.assertIn("SIGTERM/SIGKILL", payload["error"]["message"])
 
     def test_sigterm_ignorer_is_escalated_to_sigkill(self):
         code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
@@ -396,7 +399,49 @@ class ReapTest(unittest.TestCase):
         time.sleep(0.3)
         r, = reap.reap([p.pid], self.caller(), "TERM", False, grace=0.3)
         self.assertEqual(r["status"], "reaped")
+        self.assertTrue(r["escalated"])
+        self.assertEqual(r["sent"], ["TERM", "KILL"])
         self.assertTrue(self.gone(p.pid))
+
+    def test_grace_zero_never_escalates(self):
+        code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+        p = subprocess.Popen([sys.executable, "-c", code], cwd=os.path.join(self.lane_a, "sub"), start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.pids.append(p.pid)
+        time.sleep(0.3)
+        r, = reap.reap([p.pid], self.caller(), "TERM", False, grace=0, settle=0.2)
+        self.assertEqual((r["status"], r["escalated"], r["sent"]), ("survived", False, ["TERM"]))
+        self.assertIn("after SIGTERM", r["message"])
+        self.assertNotIn("SIGKILL", r["message"])
+
+    def test_kill_message_names_only_the_signal_sent(self):
+        pid = self.orphan(os.path.join(self.lane_a, "sub"))
+        r, = reap.reap([pid], self.caller(), "KILL", False, killer=lambda p, s: None, grace=0.05)
+        self.assertEqual(r["sent"], ["KILL"])
+        self.assertEqual(r["message"], f"still running in state {r['state']} after SIGKILL")
+
+    def test_reused_pid_is_not_signalled(self):
+        sent = []
+        pr = fake(900, cwd=self.lane_a)
+        other = fake(900, cwd=self.lane_a)
+        other.start = pr.start + 1000
+        calls = iter([pr, pr, other])  # judged as pr; the second look (before TERM) is pr; then the pid changes hands
+        r, = reap.reap([900], self.caller(), "TERM", False, reader=lambda p: next(calls, other),
+                       killer=lambda p, s: sent.append(s), grace=0.05)
+        self.assertEqual(sent, [signal.SIGTERM])
+        self.assertEqual(r["status"], "gone")
+        self.assertIn("changed hands", r["message"])
+
+    def test_reused_pid_before_first_signal_sends_nothing(self):
+        sent = []
+        pr = fake(900, cwd=self.lane_a)
+        other = fake(900, cwd=self.lane_a)
+        other.start = pr.start + 1000
+        calls = iter([pr])
+        r, = reap.reap([900], self.caller(), "TERM", False, reader=lambda p: next(calls, other),
+                       killer=lambda p, s: sent.append(s), grace=0.05)
+        self.assertEqual((sent, r["status"]), ([], "gone"))
 
     def test_registered_with_cli(self):
         out = io.StringIO()
