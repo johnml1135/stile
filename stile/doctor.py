@@ -65,7 +65,7 @@ class DoctorCtx:
     mtime: Callable[[str], float | None]
     exists: Callable[[str], bool]
     guard_status: Callable[[], dict | None] = lambda: None
-    repo_machine_path: str | None = None  # the source copy named by STILE_MACHINE_SOURCE (read on W)
+    repo_machine_path: str | None = None  # the tracked copy named by placements.windows.machine_source (read on W)
     # Host-check fakes (doctor_hosts.py). See that module's docstring for each contract.
     registry: Callable[[str], dict | None] = lambda key: None
     systemctl: Callable[[list[str]], str] = lambda args: ""
@@ -819,7 +819,7 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
             raise cache[0]
         return cache[0]
 
-    repo_path = os.environ.get("STILE_MACHINE_SOURCE") if p == "windows" else None  # optional: the file you install from
+    repo_path = m.placements["windows"].machine_source if p == "windows" else None  # optional: the tracked copy you install from
 
     def guard_status() -> dict | None:
         # This placement's state; review_due also holds once its own agent-hours reach warn_hours. The total across

@@ -6,6 +6,7 @@ machine = "EXAMPLE-PC"
 
 [placements.windows]
 repos_root = 'D:\repos'
+# machine_source = 'D:\repos\my-tools\machines\EXAMPLE-PC.toml'   # optional: the tracked copy you install from; doctor D-X2 compares it
 python = 'C:\Users\you\AppData\Local\Programs\Python\Python313\python.exe'
 git = 'C:\Program Files\Git\cmd\git.exe'
 gh = 'C:\Program Files\GitHub CLI\gh.exe'
@@ -26,6 +27,7 @@ load_per_core = 2.5
 [placements.wsl]
 distro = "Ubuntu"
 user = "you"
+# herdr_dir = "/home/you/.claude/skills/herdr"   # optional: a herdr checkout; stile heal runs its deployment audit
 repos_root = "/home/you/work"
 python = "/usr/bin/python3"
 git = "/usr/bin/git"

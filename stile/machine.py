@@ -83,6 +83,8 @@ class PlacementFacts(_Json):
     build: BuildFacts
     admit: AdmitFacts
     defender_exclusions: tuple[str, ...] = ()  # windows only
+    machine_source: str | None = None  # windows only: the tracked copy of this machine file, so doctor D-X2 can compare it
+    herdr_dir: str | None = None  # wsl only: a herdr checkout, so `stile heal` can run its deployment audit
     distro: str | None = None  # wsl only from here
     user: str | None = None
     vhdx: str | None = None
@@ -246,9 +248,9 @@ _REFUSED_ENV_PREFIX = ("STILE_",)
 _REQUIRED = object()
 
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
-           "defender_exclusions", "disks", "build", "admit"}
+           "defender_exclusions", "machine_source", "disks", "build", "admit"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "disks", "build", "admit", "reclaim"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "herdr_dir", "disks", "build", "admit", "reclaim"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -443,6 +445,7 @@ class _Validator:
             bridge_port=self.get(t, "bridge_port", k, self.port, 9418),
             disks=self.disks(t.get("disks", {}), f"{k}.disks", "windows", None),
             build=build, admit=admit,
+            machine_source=self.get(t, "machine_source", k, self.win_abs, None),
             defender_exclusions=self.get(t, "defender_exclusions", k,
                                          lambda v, key: self.strlist(v, key, self.win_abs), ()))
 
@@ -517,7 +520,8 @@ class _Validator:
             disk_gb=self.int_(t["disk_gb"], f"{k}.disk_gb", 64, 4096),
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
             work_label=work_label,
-            networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim)
+            networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
+            herdr_dir=self.get(t, "herdr_dir", k, posix, None))
 
     # -- repos
     def repos(self, v, placements: Mapping[str, PlacementFacts]) -> tuple[RepoFacts, ...]:

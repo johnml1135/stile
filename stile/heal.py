@@ -13,7 +13,7 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 
 from . import cli, clones, confine, gitx, placement, spawn
 from .errors import StileError
@@ -184,28 +184,24 @@ def heal_main(m: Machine, p: Placement, repo: RepoFacts, dry: bool) -> list[dict
     return []
 
 
-HERDR_DIR_ENV = "STILE_HERDR_DIR"
+def herdr_audit_script(herdr_dir: str | None) -> str | None:
+    """herdr's audit-deployment.sh under the checkout the machine file names (placements.wsl.herdr_dir); None when it names none (herdr is optional)."""
+    return os.path.join(herdr_dir, "wsl", "audit-deployment.sh") if herdr_dir else None
 
 
-def herdr_audit_script(env: Mapping[str, str]) -> str | None:
-    """herdr's audit-deployment.sh under the checkout named by STILE_HERDR_DIR; None when it is not set (herdr is optional)."""
-    d = env.get(HERDR_DIR_ENV)
-    return os.path.join(d, "wsl", "audit-deployment.sh") if d else None
-
-
-def heal_herdr_deployment(p: Placement, dry: bool, *, script: str | None = None,
+def heal_herdr_deployment(p: Placement, dry: bool, *, herdr_dir: str | None = None, script: str | None = None,
                           run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[dict]:
     """herdr's installed script copy (the `dotnet` shim) on WSL: herdr's
     audit-deployment.sh --fix rewrites a stale copy and keeps the old one as <copy>.drift-<stamp>."""
     if p != "wsl":
         return []
     if script is None:
-        script = herdr_audit_script(os.environ)
+        script = herdr_audit_script(herdr_dir)
         if script is None:
             return []
-        if not os.path.isfile(script):  # the owner named a herdr checkout: a missing script is a fault, not a skip
+        if not os.path.isfile(script):  # the machine file names a herdr checkout: a missing script is a fault, not a skip
             return [_act("herdr", "deployment", "failed",
-                         f"{HERDR_DIR_ENV} is set but {script} does not exist; fix {HERDR_DIR_ENV} or unset it")]
+                         f"placements.wsl.herdr_dir is {herdr_dir} but {script} does not exist; fix herdr_dir in the machine file or remove it")]
     if not os.path.isfile(script):
         return []
     try:
@@ -554,7 +550,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
     except StileError as e:
         acts.append(_act("*", "adopt", "failed", str(e)))
     if not only:
-        acts += heal_herdr_deployment(p, dry)
+        acts += heal_herdr_deployment(p, dry, herdr_dir=m.placements["wsl"].herdr_dir if p == "wsl" else None)
         acts += heal_dotnet_tool_cache(dry)
         acts += heal_sccache(m, p, dry)
         acts += heal_bridge(m, p, dry)

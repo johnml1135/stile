@@ -11,7 +11,7 @@ renders. Terms are in [GLOSSARY.md](GLOSSARY.md); the warm-build design is in [d
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
 started through herdr or any agent CLI that honours the hooks stile installs. stile assumes herdr is installed on the
-machine: `stile doctor` check D-L11 expects herdr's `herdr-wsl-cleanup.timer` to be active. Beyond that, two features use herdr: `heal` runs herdr's deployment audit when `STILE_HERDR_DIR` names a herdr checkout, and
+machine: `stile doctor` check D-L11 expects herdr's `herdr-wsl-cleanup.timer` to be active. Beyond that, two features use herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout, and
 `follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
 
 ## Install
@@ -31,9 +31,11 @@ Each script copies the package to a versioned per-user app folder (`~/.local/sha
 `%APPDATA%\stile\machine.toml`) and runs `stile install` for that placement. Without a machine file the scripts refuse
 and say what to do. Re-run them after pulling to update; omit the machine option to keep the installed file.
 
-Environment: `STILE_MACHINE_FILE` (the machine file for the install scripts), `STILE_HERDR_DIR` (a herdr checkout, for
-`stile heal`; unset skips herdr, set to a wrong path fails loudly), `STILE_MACHINE_SOURCE` (Windows only: the file you
-install from, so `stile doctor` D-X2 can compare it with the installed copies).
+Environment: `STILE_MACHINE_FILE` names the machine file for the install scripts. Two optional machine-file keys point at
+things outside this repo, so units, scheduled tasks and hooks see them without any environment: `placements.wsl.herdr_dir`
+(a herdr checkout; `stile heal` runs its deployment audit, omitted skips herdr, a wrong path fails loudly) and
+`placements.windows.machine_source` (the tracked copy you install from, so `stile doctor` D-X2 compares it with the
+installed copies).
 
 ## Commands
 

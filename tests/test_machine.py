@@ -85,6 +85,19 @@ class LoadTest(unittest.TestCase):
         bad(self, lambda r: r["placements"]["wsl"].update(work_vhdx="D:\\w.vhdx", work_gb=100, work_mount="/srv/w"),
             needle="work_mount")
 
+    def test_tool_locations_are_optional_machine_keys(self):
+        p = machine_from_raw(min_raw()).placements
+        self.assertEqual((p["windows"].machine_source, p["wsl"].herdr_dir), (None, None))
+        raw = min_raw()
+        raw["placements"]["windows"]["machine_source"] = "D:\\repos\\tools\\machines\\PC.toml"
+        raw["placements"]["wsl"]["herdr_dir"] = "/home/you/.claude/skills/herdr"
+        p = machine_from_raw(raw).placements
+        self.assertEqual(p["windows"].machine_source, "D:\\repos\\tools\\machines\\PC.toml")
+        self.assertEqual(p["wsl"].herdr_dir, "/home/you/.claude/skills/herdr")
+        bad(self, lambda r: r["placements"]["windows"].update(machine_source="machines/PC.toml"), needle="machine_source")
+        bad(self, lambda r: r["placements"]["wsl"].update(herdr_dir="herdr"), needle="herdr_dir")
+        bad(self, lambda r: r["placements"]["wsl"].update(machine_source="D:\\x.toml"), needle="machine_source")
+
     def test_adopt_keep(self):
         m = load(str(ROOT / "tests" / "data" / "machine.toml"))
         self.assertEqual(m.adopt_keep, ())

@@ -33,7 +33,7 @@ class HealTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # never touch the real herdr deployment under the test user's HOME
-        nowhere = mock.patch("stile.heal.herdr_audit_script", lambda env: None)
+        nowhere = mock.patch("stile.heal.herdr_audit_script", lambda herdr_dir: None)
         nowhere.start()
         self.addCleanup(nowhere.stop)
         # nor the test user's sccache server
@@ -234,16 +234,22 @@ class HerdrDeploymentTest(unittest.TestCase):
         self.assertEqual([], self.calls)
 
     def test_unset_herdr_dir_is_a_skip_and_a_wrong_one_is_a_loud_failure(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("STILE_HERDR_DIR", None)
-            self.assertEqual([], heal.heal_herdr_deployment("wsl", False, run=self.fake("")))
-        self.assertIsNone(heal.herdr_audit_script({}))
-        self.assertEqual(os.path.join("/x", "wsl", "audit-deployment.sh"), heal.herdr_audit_script({"STILE_HERDR_DIR": "/x"}))
-        with mock.patch.dict(os.environ, {"STILE_HERDR_DIR": os.path.join(self.tmp.name, "nope")}):
-            acts = heal.heal_herdr_deployment("wsl", False, run=self.fake(""))
+        self.assertEqual([], heal.heal_herdr_deployment("wsl", False, run=self.fake("")))
+        self.assertIsNone(heal.herdr_audit_script(None))
+        self.assertEqual(os.path.join("/x", "wsl", "audit-deployment.sh"), heal.herdr_audit_script("/x"))
+        nope = os.path.join(self.tmp.name, "nope")
+        acts = heal.heal_herdr_deployment("wsl", False, herdr_dir=nope, run=self.fake(""))
         self.assertEqual([("deployment", "failed")], [(a["kind"], a["status"]) for a in acts])
-        self.assertIn("STILE_HERDR_DIR", acts[0]["detail"] if "detail" in acts[0] else str(acts[0]))
+        self.assertIn("placements.wsl.herdr_dir", str(acts[0]))
         self.assertEqual([], self.calls)
+
+    def test_herdr_dir_from_the_machine_file_runs_the_audit(self):
+        herdr = os.path.join(self.tmp.name, "herdr")
+        os.makedirs(os.path.join(herdr, "wsl"))
+        Path(herdr, "wsl", "audit-deployment.sh").write_text("#!/bin/bash\n")
+        acts = heal.heal_herdr_deployment("wsl", True, herdr_dir=herdr, run=self.fake("DRIFT /h/x\n", 1))
+        self.assertEqual(["would"], [a["status"] for a in acts])
+        self.assertEqual(["bash", os.path.join(herdr, "wsl", "audit-deployment.sh")], self.calls[0])
 
 
 class DotnetToolCacheTest(unittest.TestCase):
