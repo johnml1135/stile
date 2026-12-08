@@ -18,7 +18,7 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 `blocked`, and the blocker codes.
 
 Exit codes: 0 whenever states were computed (a "no" verdict is data, not a failure), 2 for a usage error, 1 when `--repo`
-or `--all` cannot list a repo clone's worktrees. `--base` and `--action remove-branch` are refused until landing facts exist.
+or `--all` cannot list a repo clone's worktrees. `--base` is refused until landing facts exist.
 
 ## The promise
 

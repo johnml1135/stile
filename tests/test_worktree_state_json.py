@@ -124,10 +124,23 @@ class StateJsonTest(unittest.TestCase):
         self.assertEqual(snap.holders(a + "2"), ())  # a prefix of the name is not a prefix of the path
         self.assertEqual(snap.scans, 1)
 
-    def test_keep_search_does_not_enter_build_output(self):
-        root = os.path.join(self.tmp.name, "wt")
-        os.makedirs(os.path.join(root, "node_modules", "pkg", "obj"))
-        Path(root, "node_modules", "pkg", "obj", ".keep").write_text("")
-        self.assertIsNone(ws._keep_marker(root))
-        Path(root, "node_modules", ".keep").write_text("")  # the build dir's own marker still counts
-        self.assertIn("node_modules", ws._keep_marker(root))
+    def keep(self, rel, root=None):
+        root = root or os.path.join(self.tmp.name, "wt")
+        os.makedirs(os.path.join(root, rel))
+        Path(root, rel, ".keep").write_text("")
+        return ws._keep_marker(root)
+
+    def test_keep_markers_in_build_dirs_nested_in_build_dirs_are_found(self):
+        self.assertIn("obj", self.keep("bin/obj"))
+
+    def test_keep_markers_under_package_trees_are_not_honoured(self):
+        self.assertIsNone(self.keep("node_modules/x/dist"))
+        self.assertIsNone(self.keep(".venv/lib/target", os.path.join(self.tmp.name, "wt2")))
+
+    def test_keep_parity_with_the_old_rule_outside_package_trees(self):
+        for i, rel in enumerate(("obj", "src/obj", "a/b/c/bin", "dist/bin", "build/obj",
+                                 "a/b/c/d/e/obj")):
+            with self.subTest(rel=rel):
+                self.assertIsNotNone(self.keep(rel, os.path.join(self.tmp.name, f"p{i}")))
+        # beyond the depth bound neither rule looks
+        self.assertIsNone(self.keep("a/b/c/d/e/f/obj", os.path.join(self.tmp.name, "deep")))

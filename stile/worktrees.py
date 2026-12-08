@@ -551,13 +551,13 @@ def _state_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--repo", help="every worktree of this repo")
     sub.add_argument("--all", action="store_true", help="every worktree of every repo with a clone on this placement")
     sub.add_argument("--base", help="not available yet: landing facts are not gathered")
-    sub.add_argument("--action", choices=("remove", "remove-branch"), default="remove")
+    sub.add_argument("--action", choices=("remove",), default="remove")
 
 
 def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     from . import worktree_state
-    if args.base is not None or args.action != "remove":
-        raise Usage("--base and --action remove-branch need landing facts, which stile does not gather yet")
+    if args.base is not None:
+        raise Usage("--base needs landing facts, which stile does not gather yet")
     if sum(map(bool, (args.paths, args.repo, args.all))) != 1:
         raise Usage("give paths, or --repo R, or --all (one of them)")
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None

@@ -25,7 +25,7 @@ KEEP_ROOT_FILE = ".herdr-keep-build"  # same markers herdr's buildout.py defines
 KEEP_FILE = ".keep"
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
-HEAVY_BUILD_NAMES = {"node_modules", ".venv", "target", "bin", "obj", "dist"}  # checked for .keep, never entered
+PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
 RESCUE_PREFIX = "refs/stile/rescue/"
 
 
@@ -168,22 +168,23 @@ def _keep_marker(path: str, depth: int = 6) -> str | None:
     if os.path.lexists(os.path.join(path, KEEP_ROOT_FILE)):
         return f"a {KEEP_ROOT_FILE} marker at its root"
 
-    def walk(d: str, level: int) -> str | None:
+    def walk(d: str, level: int, in_build: bool) -> str | None:
         try:
             entries = list(os.scandir(d))
         except OSError:
             return None
         for e in entries:
-            if e.name == ".git" or not e.is_dir(follow_symlinks=False):
+            if e.name == ".git" or e.name in PACKAGE_TREES or not e.is_dir(follow_symlinks=False):
                 continue
-            if e.name in BUILD_NAMES and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
+            build = e.name in BUILD_NAMES
+            if build and os.path.lexists(os.path.join(e.path, KEEP_FILE)):
                 return e.path
-            if e.name in HEAVY_BUILD_NAMES:
-                continue
-            if level < depth and (hit := walk(e.path, level + 1)):
+            if in_build and not build:
+                continue  # inside a build dir only build-named children are searched
+            if level < depth and (hit := walk(e.path, level + 1, in_build or build)):
                 return hit
         return None
-    hit = walk(path, 1)
+    hit = walk(path, 1, False)
     return f"a {KEEP_FILE} marker in its build dir {hit}" if hit else None
 
 

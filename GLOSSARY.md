@@ -76,5 +76,5 @@ _Avoid_: Warning, error
 
 **Keep reason**:
 Why a worktree's files must stay whole: a `.herdr-keep-build` marker at its root, or a `.keep` file inside a build
-directory under it. It is a blocker that nothing overrides until the marker is deleted.
+directory under it. It is a blocker that nothing overrides until the marker is deleted. The search never enters `node_modules` or `.venv` (markers there are not honoured), and inside a build directory it enters only build-named children.
 _Avoid_: Pin, lock (a git worktree lock is its own blocker)
