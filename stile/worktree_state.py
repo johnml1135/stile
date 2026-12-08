@@ -388,8 +388,12 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     if not v.may_remove:
         raise RemovalRefused(v)
     clone = m.repo(state.repo).clone(m, p)
-    gitx.run_git(m, p, clone, "worktree", "lock", "--reason", LOCK_REASON, path)
+    try:
+        gitx.run_git(m, p, clone, "worktree", "lock", "--reason", LOCK_REASON, path)
+    except GitError as e:
+        raise Refused(f"{path}: could not lock it for removal (is it already locked?): {e}") from e
     rescued = None
+    locked = True
     try:
         again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited)
         if again.locked == LOCK_REASON:
@@ -403,15 +407,23 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         if rescue and again.branch is None and again.detached_unique:
             rescued = _rescue_ref(m, p, clone, again)
             gitx.run_git(m, p, clone, "update-ref", rescued, again.head)
-        # Locked and checked: git's own dirty check is not needed, and a locked worktree takes two --force.
-        gitx.run_git(m, p, clone, "worktree", "remove", "--force", "--force", path)
+        # The lock has done its job; unlock so git's own clean check is the last guard when the caller did not force
+        # (git refuses a worktree holding submodules without one --force; the checks above proved them clean).
+        gitx.run_git(m, p, clone, "worktree", "unlock", path)
+        locked = False
+        gitx.run_git(m, p, clone, "worktree", "remove", *(("--force",) if force or again.submodules else ()), path)
     except GitError as e:
-        _unlock(m, p, clone, path)
+        if locked:
+            _unlock(m, p, clone, path)
         if rescued:
             raise Refused(f"{e}; the commits were saved first at {rescued}") from e
+        if not force:
+            raise Refused(f"{path}: git refused to remove it, so it changed after it was checked "
+                          f"(uncommitted or untracked work?): {e}") from e
         raise
     except BaseException:
-        _unlock(m, p, clone, path)
+        if locked:
+            _unlock(m, p, clone, path)
         raise
     unpushed = None
     if state.branch:

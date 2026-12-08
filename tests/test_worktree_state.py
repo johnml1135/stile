@@ -229,6 +229,39 @@ class WorktreeStateTest(unittest.TestCase):
                               if x.path.endswith("race")], [None])
             git("reset", "-q", "--hard", "HEAD~1", cwd=r.path)
 
+    def test_an_edit_after_the_recheck_is_refused_by_git_and_nothing_is_lost(self):
+        r = self.new("late")
+        real = gitx.run_git
+        def edit_before_remove(m, p, cwd, *args, **kw):
+            if args[:2] == ("worktree", "remove"):
+                Path(r.path, "late.txt").write_text("precious")
+            return real(m, p, cwd, *args, **kw)
+        with mock.patch("stile.gitx.run_git", edit_before_remove), self.assertRaises(Refused) as cm:
+            ws.remove(self.m, "windows", r.path)
+        self.assertIn("changed after it was checked", str(cm.exception))
+        self.assertEqual(Path(r.path, "late.txt").read_text(), "precious")
+        self.assertEqual([x.locked for x in worktrees.registrations(self.m, "windows", self.m.repo("r"))
+                          if x.path.endswith("late")], [None])
+
+    def test_a_lock_held_by_someone_else_is_refused_and_left_alone(self):
+        r = self.new("theirs")
+        git("worktree", "lock", "--reason", "mine", r.path, cwd=self.win)
+        e = self.remove_refused(r.path)
+        self.assertEqual(e.verdict.blockers[0].code, "locked")
+        row = next(x for x in worktrees.registrations(self.m, "windows", self.m.repo("r")) if x.path.endswith("theirs"))
+        self.assertEqual(row.locked, "mine")
+        # and one taken between the survey and our lock is refused too, untouched
+        git("worktree", "unlock", r.path, cwd=self.win)
+        real = gitx.run_git
+        def lock_first(m, p, cwd, *args, **kw):
+            if args[:2] == ("worktree", "lock"):
+                git("worktree", "lock", "--reason", "raced", r.path, cwd=self.win)
+            return real(m, p, cwd, *args, **kw)
+        with mock.patch("stile.gitx.run_git", lock_first), self.assertRaises(Refused):
+            ws.remove(self.m, "windows", r.path)
+        row = next(x for x in worktrees.registrations(self.m, "windows", self.m.repo("r")) if x.path.endswith("theirs"))
+        self.assertEqual(row.locked, "raced")
+
     def test_rescue_ref_name_is_made_safe_and_failure_after_rescue_names_the_ref(self):
         path = os.path.join(self.tmp.name, "windows", "r.worktrees", "we ird~^:name")
         r = worktrees.new_worktree(self.m, "windows", "r", None, start=None, detach=git("rev-parse", "main", cwd=self.win), path=path)
