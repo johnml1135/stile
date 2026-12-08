@@ -455,7 +455,7 @@ def check_dx10(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     if r.code == 0:
         return _res("D-X10", p, "ok", "bwrap runs; user namespaces work")
     if r.code == 127:
-        return _res("D-X10", p, "warn", "bwrap is not installed (pg.ps1 builds without a namespace)",
+        return _res("D-X10", p, "warn", "bwrap is not installed (the example-app builds without a namespace)",
                     "sudo apt install bubblewrap")
     first = (r.err.strip() or r.out.strip() or f"exit {r.code}").splitlines()[0]
     return _res("D-X10", p, "warn", f"bwrap fails: {first}",

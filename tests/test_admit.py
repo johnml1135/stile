@@ -593,17 +593,17 @@ class SeedProducerTest(unittest.TestCase):
     """STILE_SEED_PRODUCER=1 in a follow_main worktree: the seed rules (job cap exempt; memory/load floors stay)."""
     def setUp(self):
         raw = min_raw()
-        raw["repos"][0]["name"] = "pg"
+        raw["repos"][0]["name"] = "example-app"
         raw["repos"][0]["follow_main"] = {"command": ["x"], "producer_admits": True}
         self.m = machine_from_raw(raw)
         self.state = tempfile.TemporaryDirectory()
         self.addCleanup(self.state.cleanup)
-        self.cwd = "/home/you/work/pg.worktrees/seed-main/rust"
+        self.cwd = "/home/you/work/example-app.worktrees/seed-main/rust"
         self.env = {"STILE_SEED_PRODUCER": "1"}
         for patch in (mock.patch("stile.cli.detect", return_value="wsl"),
                       mock.patch("stile.cli.load", return_value=self.m),
                       mock.patch("stile.admit._admit_dir", return_value=self.state.name),
-                      mock.patch("stile.admit.repo_of", side_effect=lambda cwd: "pg"),
+                      mock.patch("stile.admit.repo_of", side_effect=lambda cwd: "example-app"),
                       mock.patch("os.getcwd", side_effect=lambda: self.cwd),
                       mock.patch("os.getppid", return_value=os.getpid())):
             patch.start()
@@ -619,9 +619,9 @@ class SeedProducerTest(unittest.TestCase):
     def test_seed_worktree_is_exempt_from_the_job_cap_and_says_why(self):
         code, payload = self.run_main(build_jobs=40)
         self.assertEqual(code, 0)
-        self.assertEqual(payload["seed_producer"], "pg")
+        self.assertEqual(payload["seed_producer"], "example-app")
         self.assertIn("job cap exempt", payload["reason"])
-        self.assertIn("seed producer pg", payload["reason"])
+        self.assertIn("seed producer example-app", payload["reason"])
 
     def test_memory_floor_still_blocks(self):
         code, payload = self.run_main(build_jobs=40, mem_available_gb=4.0)
@@ -632,7 +632,7 @@ class SeedProducerTest(unittest.TestCase):
         self.assertEqual(self.run_main(load1=41.0)[0], 10)
 
     def test_env_set_elsewhere_is_a_normal_admit(self):
-        self.cwd = "/home/you/work/pg.worktrees/feature"
+        self.cwd = "/home/you/work/example-app.worktrees/feature"
         code, payload = self.run_main(build_jobs=40)
         self.assertEqual(code, 10)
         self.assertIn("build jobs", payload["reason"])
@@ -640,7 +640,7 @@ class SeedProducerTest(unittest.TestCase):
 
     def test_seed_priority_alone_does_not_qualify(self):
         raw = min_raw()
-        raw["repos"][0]["name"] = "pg"
+        raw["repos"][0]["name"] = "example-app"
         raw["repos"][0]["follow_main"] = {"command": ["x"], "seed_priority": True}
         with mock.patch("stile.cli.load", return_value=machine_from_raw(raw)):
             code, _ = self.run_main(build_jobs=40)
@@ -654,15 +654,15 @@ class SeedProducerTest(unittest.TestCase):
 
     def test_containment_uses_native_separators(self):
         import ntpath
-        root = ntpath.normcase(r"D:\repos\pg.worktrees\seed-main")
-        self.assertTrue(admit._within(root, ntpath.normcase(r"D:\repos\pg.worktrees\seed-main\rust"), ntpath))
+        root = ntpath.normcase(r"D:\repos\example-app.worktrees\seed-main")
+        self.assertTrue(admit._within(root, ntpath.normcase(r"D:\repos\example-app.worktrees\seed-main\rust"), ntpath))
         self.assertTrue(admit._within(root, root, ntpath))
-        self.assertFalse(admit._within(root, ntpath.normcase(r"D:\repos\pg.worktrees\seed-main2"), ntpath))
+        self.assertFalse(admit._within(root, ntpath.normcase(r"D:\repos\example-app.worktrees\seed-main2"), ntpath))
         self.assertFalse(admit._within(root, ntpath.normcase(r"D:\x"), ntpath))
 
     def test_repo_without_seed_keys_is_a_normal_admit(self):
         raw = min_raw()
-        raw["repos"][0]["name"] = "pg"
+        raw["repos"][0]["name"] = "example-app"
         raw["repos"][0]["follow_main"] = {"command": ["x"]}
         self.m = machine_from_raw(raw)
         with mock.patch("stile.cli.load", return_value=self.m):

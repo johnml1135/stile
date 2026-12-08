@@ -16,7 +16,7 @@ pushes over it.
 _Avoid_: Mirror, sync
 
 **Placement clone**:
-A repo's clone on one placement: on H: for Windows, under `/home/you/work` for WSL. It registers only worktrees on its
+A repo's clone on one placement: on the Windows drive for Windows, under `/home/you/work` for WSL. It registers only worktrees on its
 own placement.
 _Avoid_: Mirror, copy, WSL repo
 

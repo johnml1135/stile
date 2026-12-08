@@ -116,7 +116,7 @@ class FollowMain(_Json):
     worktree: str  # the worktree's name under the repo's WSL worktree root
     command: tuple[str, ...]  # argv run in that worktree, under nice and ionice
     jobs: int  # what `stile admit --jobs` is asked for
-    producer_admits: bool = False  # the command admits each heavy step itself (pg.ps1): follow-main skips its own `stile admit` and treats exit 30 as deferred
+    producer_admits: bool = False  # the command admits each heavy step itself (example-app): follow-main skips its own `stile admit` and treats exit 30 as deferred
     seed_priority: bool = False  # the seed build is admitted through the release-blocker path (2x load ceiling, its own one slot per repo) and is exempt from the max_jobs count; memory, disk and load floors still apply
     ignore_paths: tuple[str, ...] = ()  # git-style globs (`**` crosses folders): when every file changed since the last seeded sha matches one, the bump is skipped (nothing a build reads changed)
     quiet_seconds: int = 0  # after the tip moves, wait until it has been still this long before building (0 = build at once)
