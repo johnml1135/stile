@@ -538,7 +538,7 @@ class UncommittedTest(NoLossCase):
         def fp_then_signal(*a, **kw):
             calls.append(1)
             if len(calls) == 2:  # the check after the rename
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)  # os.kill would terminate the process outright on Windows
             return real(*a, **kw)
         before = signal.getsignal(signal.SIGTERM)
         with mock.patch.object(ws, "_fingerprint", fp_then_signal), self.assertRaises(KeyboardInterrupt):
