@@ -985,7 +985,8 @@ def cmd_doctor(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
             checks += [c for c in theirs.get("checks", []) if isinstance(c, dict) and c.get("placement") != "machine"]
     counts = _counts(checks)
     slowest = sorted(spent, key=lambda t: -t[1])[:3]  # this placement's checks; the other placement reports its own
-    timing = {"total_s": round(time.monotonic() - began, 2),
+    timing = {"total_s": round(time.monotonic() - began, 2),  # this placement's checks only
+              "misses": len(getattr(ctx.powershell, "misses", [])),  # queries that ran alone: timed out or not in the batch
               "slowest": [{"id": id, "seconds": round(sec, 2)} for id, sec in slowest]}
     payload = {"checks": checks, "counts": counts, "timing": timing, "machine_digest": m.digest,
                "scope": {"placement": args.placement, "local": bool(args.local), "only": args.only, "repo": repo},
