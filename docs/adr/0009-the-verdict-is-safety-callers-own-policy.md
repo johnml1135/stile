@@ -31,12 +31,14 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - `patch-id` and `squash` count the same as `ancestor`, because the rule is the one above: no unique work lost. A squash
   counts only when merging the branch into the base changes nothing (the base holds its tree), so a partial squash, or a
   branch with any content the base lacks, is `no`; a branch with a merge commit is never `patch-id` or `squash` (a merge
-  commit can hold content no patch shows). A fact git could not learn is `unknown`, which blocks like `no`.
+  commit can hold content no patch shows). Patch ids are verbatim (git's default ignores whitespace, and indentation can be the work).
+  Known limit: `patch-id` and `squash` speak of history, so work the base later reverted still reads as merged, as git's ancestry
+  does for a reverted merge; the branch itself survives a worktree removal. A fact git could not learn is `unknown`, which blocks like `no`.
 - `stale` is a keep-or-remove reason from the machine file's `[lanes] stale_days`, not a verdict. The one safety rule it
   adds: a stale worktree whose `merged` is `no` or `unknown` is refused without `--rescue` (`stale-unrescued`, beyond
   `--force`), and with it the HEAD is saved under `refs/stile/rescue/` first. A merged stale worktree has no unique work and
-  needs none. Idle time is read before the status read that could refresh the index, and the rescue holds if either survey
-  of a removal saw it stale.
+  needs none. Survey reads run `git status` with `GIT_OPTIONAL_LOCKS=0`, so reading never refreshes the index and resets the idle
+  clock; idle time is also read before that status, and the rescue holds if either survey of a removal saw it stale.
 
 ## Consequences
 - A deletion-safety fix lands once and reaches every caller; a new deleter cannot slip in unseen.

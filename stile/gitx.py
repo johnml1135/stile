@@ -23,6 +23,7 @@ class GitResult:
     out: str
     err: str
     timed_out: bool
+    raw: bytes = b""  # the stdout bytes, kept only when run_git(raw=True)
 
     def to_json(self) -> dict:
         return {"argv": list(self.argv), "code": self.code, "out": self.out, "err": self.err,
@@ -35,7 +36,7 @@ def real_git(m: Machine, p: Placement) -> str:
 
 
 def run_git(m: Machine, p: Placement, repo: str, *args: str, timeout_s: float = 120,
-            env: Mapping[str, str] | None = None, check: bool = True, stdin: bytes | None = None) -> GitResult:
+            env: Mapping[str, str] | None = None, check: bool = True, stdin: bytes | None = None, raw: bool = False) -> GitResult:
     argv = (real_git(m, p), "-C", repo, *args)
     full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
     try:
@@ -55,7 +56,7 @@ def run_git(m: Machine, p: Placement, repo: str, *args: str, timeout_s: float = 
             except subprocess.TimeoutExpired:  # a grandchild still holds the pipes
                 out, err = b"", b""
         result = GitResult(argv, -1 if timed_out else proc.returncode, out.decode("utf-8", "replace"),
-                           err.decode("utf-8", "replace"), timed_out)
+                           err.decode("utf-8", "replace"), timed_out, out if raw else b"")
     if check and (result.code != 0 or result.timed_out):
         raise GitError(result)
     return result

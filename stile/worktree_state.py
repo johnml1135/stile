@@ -344,6 +344,23 @@ def _git(m: Machine, p: Placement, cwd: str, *args: str):
     return None if r.timed_out or r.code != 0 else r
 
 
+def _patch_ids(m: Machine, p: Placement, clone: str, rng: str) -> set[str] | None:
+    """The verbatim patch ids of the non-merge commits in `rng`, or None when git could not tell. Verbatim: git's default
+    patch id (and `git cherry`) ignores whitespace, and in Python or YAML the indentation is the work. The diffs go to
+    `git patch-id` as raw bytes, so no decoding can make two different changes look alike."""
+    try:
+        log = gitx.run_git(m, p, clone, "log", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--format=commit %H", rng,
+                           timeout_s=_GIT_TIMEOUT_S, check=False, raw=True)
+        if log.timed_out or log.code != 0:
+            return None
+        ids = gitx.run_git(m, p, clone, "patch-id", "--verbatim", timeout_s=_GIT_TIMEOUT_S, check=False, stdin=log.raw)
+    except (GitError, subprocess.TimeoutExpired):
+        return None
+    if ids.timed_out or ids.code != 0:
+        return None
+    return {line.split()[0] for line in ids.out.splitlines() if len(line.split()) == 2}
+
+
 def work_dirty(m: Machine, p: Placement, path: str) -> int | None:
     """Uncommitted changes in the tree at `path` (None = could not tell): the one work fact, read by survey and by
     callers such as the follow-main seed sync that must not touch a tree holding work."""
@@ -793,10 +810,14 @@ class Survey:
             ahead = _count(_git(m, p, clone, "rev-list", "--count", f"{head}..{base}"))
             if ahead is None or ahead > CHERRY_MAX_BASE or unique > CHERRY_MAX_HEAD:
                 return None  # too far apart to compare patch by patch at a bounded cost
-            cherry = _git(m, p, clone, "cherry", base, head)  # every patch is in the base: rebased, then merged
-            if cherry is None:
+            fork = _git(m, p, clone, "merge-base", base, head)
+            if fork is None:
                 return None
-            if cherry.out.strip() and all(x.startswith("-") for x in cherry.out.splitlines()):
+            mine = _patch_ids(m, p, clone, f"{base}..{head}")
+            theirs = _patch_ids(m, p, clone, f"{fork.out.strip()}..{base}")
+            if mine is None or theirs is None:
+                return None
+            if mine and mine <= theirs:  # every patch is in the base, byte for byte: rebased, then merged
                 return "patch-merged", unique
         if self.deep and branch and base_branch and _pr_merged(clone, branch, head, base_branch):
             return "pr-merged", unique

@@ -30,14 +30,14 @@ Golden documents for real fixture repos (clean, squash-merged, unpushed branch, 
 
 ## Merged and stale
 
-`merged` is always gathered, with no `--base`: how HEAD reached the repo's default branch (the local branch or
-`origin/<default>`), in one word. `ancestor` (at the base or an ancestor of it), `patch-id` (rebased, then merged: every
+`merged` is always gathered, with no `--base` needed: how HEAD reached the base (`--base REF` when given, else the repo's default
+branch, local or `origin/<default>`), in one word. `ancestor` (at the base or an ancestor of it), `patch-id` (rebased, then merged: every
 commit's patch is in the base), `squash` (merging it would change nothing: the base already holds its tree; also a net-zero
 branch, and a merged pull request found with `--deep`), `no` (not landed; commits are unique to it) or `unknown` (git could
 not tell, or the branch is too far from the base to compare: more than 2000 commits on the base side or 500 on the branch
-side since the fork, where the patch-id step is skipped rather than looped). All but `no` and `unknown` mean no unique work.
+side since the fork, where the patch-id step is skipped rather than looped; a 2-commit branch far behind is therefore `unknown`, not `no`). All but `no` and `unknown` mean no unique work.
 The answer for a landed (head, base) pair is cached in the state dir (`landed.json`, 5000 entries), so a sweep asks git once;
-`null` means it was not asked (a plain `remove` survey). It reuses the landing machinery below; `landing` itself still needs `--base`.
+`patch-id` and `squash` are claims about history: the branch's patches are in the base's history, and a later revert on the base does not undo them (as with git's own ancestry for a reverted merge). `null` means it was not asked (a plain `remove` survey). It reuses the landing machinery below; `landing` itself still needs `--base`.
 
 `stale` is `null` unless the machine file sets `[lanes] stale_days` (optionally `[lanes.repo_stale_days]` per repo, `0`
 exempting one): then a linked worktree whose `last_activity` is that many days old reports a reason such as
@@ -50,8 +50,7 @@ a stale worktree at all stays the caller's policy.
 
 Landing facts are gathered only with `--base REF` or `--action remove-branch` (the base defaults to the repo's default
 branch). `landing` says how HEAD reached `landing_base`: `at-base` (same commit), `merged` (an ancestor),
-`squash-merged` (merging it would change nothing: the base already holds its content), `patch-merged` (`git cherry`
-finds every commit's patch in the base: rebased, then merged), `pr-merged` (`patch-merged` is always on; only this gh check needs `--deep`, and it runs only when `gh` is
+`squash-merged` (merging it would change nothing: the base already holds its content), `patch-merged` (every commit's patch is in the base byte for byte, compared with verbatim patch ids: rebased, then merged; a change of indentation alone is not the same patch), `pr-merged` (`patch-merged` is always on; only this gh check needs `--deep`, and it runs only when `gh` is
 installed and reports a merged pull request for this branch at exactly this commit; `gh` is never required and a
 failed lookup is simply "not merged"), `pushed-unmerged` or `unpushed` (not landed; the branch tip is on some remote ref, or on none). `patch-merged` and `squash-merged` need a branch with no merge commits (a merge commit can hold content no patch shows). A branch that is net-zero (a commit and its revert, or an empty commit) is `squash-merged`: no content is lost. With no `--base`, landing in the local default branch or in `origin/<default>` counts. `pr-merged` also needs the pull request's base to be the base branch and not to come from a fork. `landing_unique` counts commits the base lacks. `null` means it was
 not asked or git could not tell. Results are cached per run by (repo, head, base).

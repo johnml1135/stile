@@ -86,6 +86,25 @@ class MergedStaleTest(unittest.TestCase):
         self.commit(self.win, "one.txt", "1\n", msg="partial squash")  # main took only the first file
         self.assertEqual(self.state(r.path)["merged"], "no")
 
+    def test_a_whitespace_only_variant_is_not_patch_id(self):
+        r = self.new("a")
+        self.commit(r.path, "py.txt", "if x:\n    B\n")
+        self.commit(self.win, "py.txt", "if x:\nB\n", msg="main holds the unindented lines")  # same patch but for indentation
+        w = self.state(r.path)
+        self.assertEqual(w["merged"], "no")
+        code, out = self.cli("worktree", "state", r.path, "--action", "remove-branch", "--json")
+        self.assertEqual([b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]], ["branch-unmerged"])
+
+    def test_reading_the_state_does_not_refresh_the_index_or_reset_the_idle_clock(self):
+        r = self.new("a")
+        admin = Path(r.path, ".git").read_text().split(":", 1)[1].strip()
+        index = os.path.join(admin, "index")
+        Path(r.path, "a.txt").touch()  # stat-dirty: a plain `git status` would rewrite the index
+        old = time.time() - 30 * 86400
+        os.utime(index, (old, old))
+        self.state(r.path)
+        self.assertEqual(int(os.stat(index).st_mtime), int(old))
+
     def test_unknown_when_the_branch_is_too_far_from_the_base_to_compare(self):
         r = self.new("a")
         self.commit(r.path, "w.txt", "w\n")
