@@ -21,7 +21,7 @@ from collections.abc import Callable
 from typing import IO
 
 from . import admit, clones, cli, gitx, notice, spawn, worktrees
-from .errors import Refused, Usage
+from .errors import Refused, StileError, Usage
 from .machine import FollowMain, Machine, Placement, RepoFacts
 from .paths import Paths, paths_for
 
@@ -328,7 +328,7 @@ class Deps:
     admit_verdict: Callable[[Machine, Placement, int], tuple[bool, str]] | None = None
     build: Callable[[list[str], str, dict], int] | None = None
     alert: Callable[[Paths, str], None] | None = None
-    herdr: Callable[[list[str]], "subprocess.CompletedProcess[str]"] | None = None  # herdr-x argv -> result
+    winrun: Callable[[list[str], str], "subprocess.CompletedProcess[str]"] | None = None  # (argv, windows cwd) -> result
 
 
 def build_environment(m: Machine, p: Placement, base: dict, home: str) -> dict:
@@ -397,21 +397,21 @@ BRIDGE_RECHECK_S = 10.0
 BRIDGE_MAX_S = 60.0
 
 
-def _herdr(argv: list[str]) -> "subprocess.CompletedProcess[str]":
-    return _run(["herdr-x", *argv], WIN_FF_TIMEOUT_S + 30)
+def _winrun(m: Machine, argv: list[str], cwd: str) -> "subprocess.CompletedProcess[str]":
+    from . import run as run_mod
+    return run_mod.run_on(m, "wsl", "windows", argv, cwd=cwd, timeout=WIN_FF_TIMEOUT_S)
 
 
 def windows_ff(m: Machine, repo: RepoFacts, d: Deps) -> str | None:
-    """Fast-forward the Windows clone's main to origin's through herdr-x: `git fetch origin main:main` there. Git moves a
-    branch that is not checked out only by fast-forward and refuses otherwise, and it never touches a working tree.
-    Returns None on success, else why it was refused."""
-    clone = repo.clone(m, "windows").replace("\\", "/")  # herdr-x run takes D:/repos/x
-    argv = ["run", "win", "--cwd", clone, "--wait", "--timeout", str(WIN_FF_TIMEOUT_S), "--label", f"follow-main-{repo.name}",
-            "--", f"git fetch origin {repo.main}:{repo.main}"]
+    """Fast-forward the Windows clone's main to origin's through `stile run --placement windows`: `git fetch origin main:main`
+    there. Git moves a branch that is not checked out only by fast-forward and refuses otherwise, and it never touches a
+    working tree. Returns None on success, else why it was refused."""
+    clone = repo.clone(m, "windows")
+    argv = ["git", "fetch", "origin", f"{repo.main}:{repo.main}"]
     try:
-        r = (d.herdr or _herdr)(argv)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return f"herdr-x could not run on the windows placement ({type(e).__name__}: {e})"
+        r = d.winrun(argv, clone) if d.winrun else _winrun(m, argv, clone)
+    except (OSError, subprocess.TimeoutExpired, StileError) as e:
+        return f"stile run could not reach the windows placement ({type(e).__name__}: {e})"
     if r.returncode == 0:
         return None
     tail = " | ".join(((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-4:])[:300]

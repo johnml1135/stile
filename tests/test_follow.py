@@ -229,11 +229,10 @@ class RoundTest(unittest.TestCase):
         git("clone", os.path.join(self.tmp.name, "origin.git"), self.other, cwd=self.tmp.name)
         self.herdr_calls, self.herdr_extra = [], None
 
-    def herdr(self, argv):
-        """A fake herdr-x: runs the command it was given for real, in the Windows clone."""
-        self.herdr_calls.append(argv)
-        cmd = argv[argv.index("--") + 1]
-        r = subprocess.run(cmd, shell=True, cwd=self.win, capture_output=True, text=True,
+    def herdr(self, argv, cwd):
+        """A fake `stile run --placement windows`: runs the argv it was given for real, in the Windows clone."""
+        self.herdr_calls.append((argv, cwd))
+        r = subprocess.run(argv, cwd=self.win, capture_output=True, text=True,
                            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
         return r
 
@@ -243,7 +242,7 @@ class RoundTest(unittest.TestCase):
             return self.code
         return follow.Deps(run=gh or FakeGh([ok(self.tip)]), sleep=self.clock.sleep, clock=self.clock, log=lambda m: None,
                            admit_verdict=lambda m, p, j: (self.admit.pop(0) if len(self.admit) > 1 else self.admit[0], "busy"),
-                           build=build, alert=lambda paths, text: self.alerts.append(text), herdr=self.herdr)
+                           build=build, alert=lambda paths, text: self.alerts.append(text), winrun=self.herdr)
 
     code = 0
 
@@ -636,14 +635,13 @@ class RoundTest(unittest.TestCase):
         res, seen, leftover = self.lease_round(load1=99.0)
         self.assertEqual((res["result"], seen, leftover), ("deferred", [], []))
 
-    def test_windows_main_is_fast_forwarded_through_herdr_x_before_the_bridge_fetch(self):
+    def test_windows_main_is_fast_forwarded_through_stile_run_before_the_bridge_fetch(self):
         self.land("b.txt")
         res = self.round()
         self.assertEqual(res["sha"], self.tip)
         self.assertEqual(git("rev-parse", "main", cwd=self.win), self.tip)
-        a = self.herdr_calls[0]
-        self.assertEqual(a[:4], ["run", "win", "--cwd", self.win.replace("\\", "/")])
-        self.assertEqual(a[-1], "git fetch origin main:main")
+        argv, cwd = self.herdr_calls[0]
+        self.assertEqual((argv, cwd), (["git", "fetch", "origin", "main:main"], self.win))
         self.assertEqual(follow.read_status(self.paths, "r")["windows_ff"], "ok")
         self.assertEqual(self.clock.sleeps, [])
 
@@ -672,7 +670,7 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(res["sha"], git("rev-parse", "main", cwd=self.win))
         self.assertEqual(len(self.alerts), 1)
 
-    def test_pr_route_repo_never_calls_herdr_x(self):
+    def test_pr_route_repo_never_runs_on_windows(self):
         self.repo = dataclasses.replace(self.repo, merge="pr")
         self.land("b.txt")
         res = self.round()
