@@ -63,6 +63,14 @@ things outside this repo, so units, scheduled tasks and hooks see them without a
 `placements.windows.machine_source` (the tracked copy you install from, so `stile doctor` D-X2 compares it with the
 installed copies).
 
+## Skills
+
+`stile install` also copies the agent skills in [skills/](skills) (`operating-stile`, `cleaning-up-worktrees`) into each
+Claude skills folder (`~/.claude/skills` and `~/.claude-personal/skills` on WSL, the same under the Windows profile).
+They are copies, not links, so they work on Windows without symlink rights. A `.stile-skill` marker says stile owns the
+folder: an outdated one is rewritten whole (a file you added inside it goes too), and anything else at that path, a
+folder without the marker, a plain file or a symlink, is yours and is skipped with a warning.
+
 ## Commands
 
 | Command | What it does |

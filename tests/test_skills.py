@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from stile import install, skills
 from stile.doctor import DoctorCtx, check_dx12
@@ -62,6 +63,45 @@ class SkillsTest(unittest.TestCase):
         # the other skill, and the other account's folder, still install
         self.assertTrue(os.path.isfile(os.path.join(self.skill_dir(0, "cleaning-up-worktrees"), "SKILL.md")))
         self.assertTrue(os.path.isfile(os.path.join(self.skill_dir(1, "operating-stile"), "SKILL.md")))
+
+    def test_a_plain_file_or_a_dangling_symlink_at_the_skill_path_is_foreign(self):
+        for i, kind in enumerate(("file", "dangling")):
+            mine = self.skill_dir(i, "operating-stile")
+            os.makedirs(os.path.dirname(mine), exist_ok=True)
+            if kind == "file":
+                with open(mine, "w", encoding="utf-8") as f:
+                    f.write("not a folder\n")
+            else:
+                try:
+                    os.symlink(os.path.join(self.tmp, "nowhere"), mine)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlinks are not available")
+        res = self.run_step()
+        self.assertEqual(res["detail"].count("warning: skipped"), 2)
+        with open(self.skill_dir(0, "operating-stile"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "not a folder\n")
+        self.assertTrue(os.path.islink(self.skill_dir(1, "operating-stile")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "nowhere")))
+
+    def test_an_install_killed_mid_copy_leaves_no_folder_at_the_skill_path_and_the_next_install_completes(self):
+        def boom(files):
+            raise KeyboardInterrupt  # the marker is written after the files, inside the temp folder
+        with mock.patch.object(install.skills, "marker_text", boom):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_step()
+        self.assertFalse(os.path.exists(self.skill_dir(0, "operating-stile")))
+        res = self.run_step()
+        self.assertNotIn("warning", res["detail"])
+        for name in self.names:
+            self.assertTrue(os.path.isfile(os.path.join(self.skill_dir(0, name), skills.MARKER)))
+        leftovers = [n for n in os.listdir(self.paths.claude_skills[0]) if n.startswith(".")]
+        self.assertEqual(leftovers, [])
+
+    def test_a_stale_temp_folder_from_a_killed_install_is_swept(self):
+        stale = os.path.join(self.paths.claude_skills[0], ".operating-stile.stile-tmp-abc")
+        os.makedirs(stale)
+        self.run_step()
+        self.assertFalse(os.path.exists(stale))
 
     def test_an_outdated_stile_skill_is_rewritten_and_a_stale_file_removed(self):
         self.run_step()

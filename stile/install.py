@@ -354,41 +354,73 @@ def step_claude(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
     return _step("claude", changed, lines)
 
 
+def _install_skill(base: str, files: dict[str, bytes]) -> None:
+    """Put a skill folder in place whole. The files go into a temp folder next to `base` and a rename moves it into
+    place, so an install killed part way leaves a temp folder (swept next time), never a half copy at the skill path."""
+    parent, name = os.path.split(base)
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".{name}.stile-tmp-", dir=parent)
+    try:
+        for rel, data in files.items():
+            dest = os.path.join(tmp, *rel.split("/"))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(data)
+        with open(os.path.join(tmp, skills.MARKER), "w", encoding="utf-8", newline="") as f:
+            f.write(skills.marker_text(files))
+        old = None
+        if os.path.isdir(base):  # an outdated stile folder: move it aside, then the new one in; extra files go with it
+            old = tempfile.mkdtemp(prefix=f".{name}.stile-old-", dir=parent)
+            os.rmdir(old)
+            os.rename(base, old)
+        os.rename(tmp, base)
+        if old:
+            shutil.rmtree(old, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _sweep_skill_temps(root: str, name: str) -> None:
+    """Remove temp folders an interrupted install left beside the skill."""
+    for stale in glob.glob(os.path.join(glob.escape(root), f".{glob.escape(name)}.stile-*")):
+        shutil.rmtree(stale, ignore_errors=True)
+
+
 def step_skills(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    """Copy the shipped skills into each Claude skills folder. A folder stile did not write (no marker) is the owner's
-    own skill of that name: it is skipped with a warning and never touched."""
+    """Copy the shipped skills into each Claude skills folder. Anything at the skill path that stile did not write (a
+    folder without the marker, a plain file, a symlink, a dangling symlink) is the owner's own and is skipped with a
+    warning, never touched. A folder is written whole into a temp folder and renamed into place, so the marker is
+    either with a complete copy or absent because no folder is there."""
     j = ntpath.join if p == "windows" else posixpath.join
     shipped = skills.shipped()
     if not shipped:
         raise Refused(f"no skills found at {skills.source_dir()}; run install.sh or install.ps1 from a full checkout")
-    outs: list[Out] = []
+    todo: list[tuple[str, str, dict[str, bytes], str]] = []
     lines: list[str] = []
-    removals: list[str] = []
     for root in paths.claude_skills:
         for name, files in shipped.items():
             base = j(root, name)
-            st = skills.state(files, lambda rel, base=base: _read(j(base, *rel.split("/"))), os.path.isdir(base))
+            if os.path.lexists(base) and (os.path.islink(base) or not os.path.isdir(base)):
+                st = "foreign"
+            else:
+                st = skills.state(files, lambda rel, base=base: _read(j(base, *rel.split("/"))), os.path.isdir(base))
             if st == "foreign":
                 lines.append(f"warning: skipped {base}: it is not a stile skill (no {skills.MARKER}); "
                              "rename or remove it to install the stile one")
                 continue
-            if st == "current":
-                continue
-            if st == "outdated":
-                for here, _, names in os.walk(base):
-                    for n in names:
-                        rel = os.path.relpath(os.path.join(here, n), base).replace(os.sep, "/")
-                        if rel not in files and rel != skills.MARKER:
-                            removals.append(os.path.join(here, n))
-            outs.extend(Out(j(base, *rel.split("/")), "", blob=data) for rel, data in sorted(files.items()))
-            outs.append(Out(j(base, skills.MARKER), skills.marker_text(files)))  # last: a half copy reads as outdated
-    changed, wrote = put(outs, dry)
-    for path in removals:
-        changed = True
+            if st != "current":
+                todo.append((root, name, files, st))
+    wrote: list[str] = []
+    for root, name, files, st in todo:
+        base = j(root, name)
+        if st == "outdated":
+            wrote.append(f"{'remove' if dry else 'removed'} files of {base} that are no longer shipped")
+        wrote.extend(f"{'write' if dry else 'wrote'} {j(base, *rel.split('/'))}" for rel in [*sorted(files), skills.MARKER])
         if not dry:
-            os.remove(path)
-        wrote.append(f"{'remove' if dry else 'removed'} {path}")
-    return _step("skills", changed, wrote + lines)
+            _sweep_skill_temps(root, name)
+            _install_skill(base, files)
+    return _step("skills", bool(todo), wrote + lines)
 
 
 def step_codex(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
