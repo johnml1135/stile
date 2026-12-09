@@ -23,15 +23,47 @@ If the delete fails part way, the remainder stays at the renamed path, which the
 
 ## Ignored files
 
-Git deletes ignored files without asking, so stile does the asking. Ignored paths whose path has a component in
-`DISPOSABLE_NAMES` (build dirs such as `bin`, `obj`, `build`, `dist`, `target`, `node_modules`, `.venv`, `__pycache__`,
-and caches such as `.cache`, `.tox`, `.ruff_cache`, `coverage`) or a suffix in `DISPOSABLE_SUFFIXES` (`.pyc`, `.pyo`,
-`.egg-info`) are reproducible and go. Any other ignored path (a local `.env`, a database, notes) blocks with
-`ignored-files`, listing up to five. `--force` overrides it; `--rescue` does not (it does not copy files).
+Git deletes ignored files without asking, so stile does the asking. `git ls-files --others --ignored --directory`
+reports each wholly ignored directory once. A wholly ignored directory whose own name is in `DISPOSABLE_DIRS` (build
+dirs such as `bin`, `obj`, `build`, `dist`, `target`, `out`, `node_modules`, `.venv`, `__pycache__`, and caches such as
+`.cache`, `.tox`, `.hypothesis`, `CMakeFiles`, `cmake-build-*`, `.tsc`, `coverage`) is reproducible and goes, as does a
+file whose name is in `DISPOSABLE_FILES` or ends in `DISPOSABLE_SUFFIXES` (`.pyc`, `.o`, `.class`, `.tsbuildinfo`, ...),
+and anything beside a `CMakeCache.txt`. A parent that is not wholly ignored never makes its children disposable:
+`packages/web/.env.local` is work although `packages` is a build name.
+
+Secrets are never disposable, wherever they sit, even inside a build dir: `.env*`, `*.pem`, `*.key`, `id_*`,
+`credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token or password.
+
+An ignored nested git repo (for example a pinned clone of a fixture repo) is judged by its own state: clean, with HEAD
+on one of its remote refs, it is reproducible and goes. Otherwise it blocks as `nested-repo-dirty` or
+`nested-repo-unpushed`.
+
+Any other ignored path blocks with `ignored-files`, listing up to five. `--force` overrides `ignored-files`,
+`nested-repo-*` and `unknown-ignored`; `--rescue` does not (it does not copy files). `state --json` carries the exact
+`ignored_count` and the first 20 paths (`ignored`), and `nested_repos`, never the full list.
 
 ## Per-worktree refs
 
 `refs/bisect/*`, `refs/worktree/*` and `refs/rewritten/*` live in the worktree's admin dir and would go with it. They
-block with `worktree-refs`; `--force` does not override it. `--rescue` copies each under
-`refs/stile/rescue/<name>-refs/<ref without "refs/">` first. The HEAD reflog of the worktree is not kept; the commits
-HEAD holds are covered by the branch or `detached-unique` checks, and a branch's reflog is shared and stays.
+block with `worktree-refs`; `--force` does not override it. The admin dir is found from the worktree's `.git` file, or,
+when the folder is missing, by the back-pointer in each `<clone>/.git/worktrees/<id>/gitdir`, so a missing folder is
+checked too. `--rescue` copies each ref, create-only, to
+`refs/stile/rescue/<name>-refs/<sha12 of the ref>/<ref without "refs/">` first; the sha in the name means a later
+rescue of a worktree with the same name cannot replace an earlier one. When the refs cannot be read (no admin dir
+found, or a reftable repo, whose refs are not read) the removal is refused as `unknown-refs`. The HEAD reflog of the
+worktree is not kept; the commits HEAD holds are covered by the branch or `detached-unique` checks, and a branch's
+reflog is shared and stays.
+
+## After an interruption
+
+Ctrl-C and SIGTERM during the removal (before the delete starts) move the tree back and release the lock. A SIGKILL, an
+out-of-memory kill or a reboot between the rename and the end of the delete cannot be undone by stile, and leaves
+`<path>.stile-removing-<pid>` (whole or partial) and a worktree locked with "stile: removing this worktree". `stile
+doctor` (D-R6) warns about both. `heal` never deletes the leftover. To recover:
+
+1. If the leftover tree is whole, move it back: `mv <path>.stile-removing-<pid> <path>`. Otherwise delete it.
+2. `git worktree unlock <path>`.
+3. Run `stile worktree remove <path>` again if the worktree should go.
+
+The fingerprint skips only wholly ignored directories (and package trees), so a tracked file in a `bin/` or `packages/`
+directory is checked like any other.

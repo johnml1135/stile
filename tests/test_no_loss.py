@@ -342,6 +342,164 @@ class UncommittedTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
 
+    def nested_clone(self, r, name="conformance"):
+        """An ignored nested git clone with a pushed commit, like a pinned fixture repo that tooling fetches."""
+        src = os.path.join(self.tmp.name, "nested-src")
+        git("init", "-q", "-b", "main", src, cwd=self.tmp.name)
+        self.commit(src, "f.txt", "f\n")
+        Path(r.path, ".gitignore").write_text(f"{name}/\n")
+        git("add", ".gitignore", cwd=r.path)
+        self.raw_commit(r.path, "ignore nested")
+        git("clone", "-q", src, os.path.join(r.path, name), cwd=r.path)
+        return os.path.join(r.path, name)
+
+    def test_clean_pushed_nested_repo_is_disposable(self):
+        r = self.new()
+        self.nested_clone(r)
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_dirty_nested_repo_blocks(self):
+        r = self.new()
+        n = self.nested_clone(r)
+        Path(n, "wip.txt").write_text("wip\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertIn("uncommitted", out["error"]["message"])
+        self.assertTrue(os.path.exists(os.path.join(n, "wip.txt")))
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        self.assertIn("nested-repo-dirty", [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
+
+    def test_unpushed_nested_repo_blocks(self):
+        r = self.new()
+        n = self.nested_clone(r)
+        self.commit(n, "local.txt", "local\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(n, "local.txt")))
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        self.assertIn("nested-repo-unpushed",
+                      [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
+
+    def test_secret_under_a_build_named_parent_blocks(self):
+        # `packages` is a build name for keep markers only; a .env below it is work (and below a wholly ignored bin too).
+        r = self.new()
+        self.commit(r.path, "packages/web/index.ts", "x\n")
+        self.commit(r.path, ".gitignore", ".env*\nbin/\n")
+        Path(r.path, "packages/web/.env.local").write_text("TOKEN=1\n")
+        Path(r.path, "bin").mkdir()
+        Path(r.path, "bin/.env").write_text("TOKEN=2\n")
+        Path(r.path, "bin/app.dll").write_text("build\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "packages/web/.env.local")), "TOKEN=1\n")
+        self.assertEqual(self.read(os.path.join(r.path, "bin/.env")), "TOKEN=2\n")
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        row = json.loads(out)["worktrees"][0]
+        self.assertEqual(row["ignored_count"], 2)
+
+    def test_package_tree_with_key_like_file_names_is_disposable(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "node_modules/\n")
+        Path(r.path, "node_modules/pkg").mkdir(parents=True)
+        Path(r.path, "node_modules/pkg/credentials.json").write_text("{}\n")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_state_json_lists_at_most_twenty_ignored_paths(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.env\n")
+        for i in range(30):
+            Path(r.path, f"f{i}.env").write_text("x\n")
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        row = json.loads(out)["worktrees"][0]
+        self.assertEqual((row["ignored_count"], len(row["ignored"])), (30, 20))
+
+    def test_tracked_edit_in_a_build_named_dir_in_the_window_is_refused(self):
+        r = self.new()
+        self.commit(r.path, "bin/tool.sh", "one\n")
+        real = os.rename
+
+        def edit_then_move(src, dst):
+            if src == r.path:
+                Path(r.path, "bin/tool.sh").write_text("two edited\n")
+            return real(src, dst)
+        with mock.patch("stile.worktree_state.os.rename", edit_then_move):
+            code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "bin/tool.sh")), "two edited\n")
+
+    def test_sigterm_after_the_move_puts_the_tree_back_and_unlocks(self):
+        import signal
+        r = self.new()
+        Path(r.path, "keep.txt").write_text("k\n")
+        real = ws._fingerprint
+        calls = []
+
+        def fp_then_signal(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:  # the check after the rename
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(*a, **kw)
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(ws, "_fingerprint", fp_then_signal), self.assertRaises(KeyboardInterrupt):
+            ws.remove(self.m, "windows", r.path, force=True)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual(self.read(os.path.join(r.path, "keep.txt")), "k\n")
+        self.assertEqual([x for x in os.listdir(os.path.dirname(r.path)) if "stile-removing" in x], [])
+        self.assertEqual(git("worktree", "list", "--porcelain", cwd=self.win).count("locked"), 0)
+
+    def test_missing_folder_with_per_worktree_refs_is_not_removed_silently(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        tip = self.sha("HEAD", r.path)
+        git("update-ref", "refs/bisect/bad", tip, cwd=r.path)
+        gone = r.path + ".away"
+        os.rename(r.path, gone)
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertIn("worktree-refs", json.dumps(self.cli("worktree", "state", r.path, "--json")[1]))
+        os.rename(gone, r.path)
+
+    def test_reftable_style_admin_dir_fails_closed(self):
+        r = self.new()
+        admin = ws._admin_dir(r.path, self.win)
+        os.mkdir(os.path.join(admin, "reftable"))
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        self.assertIn("unknown-refs", [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
+        code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+
+    def test_removal_leaves_another_worktrees_admin_dir_alone(self):
+        r = self.new("a")
+        other = self.new("b")
+        other_admin = ws._admin_dir(other.path, self.win)
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.isdir(other_admin))
+        self.assertTrue(os.path.isdir(other.path))
+
+    def test_clean_submodule_worktree_goes_through_the_new_delete(self):
+        sub = SubmoduleTest.make_sub(self)
+        code, out = self.remove(sub.path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(sub.path))
+
+    def test_rescuing_twice_under_one_name_keeps_both_commits(self):
+        tips = []
+        for i in range(2):
+            r = self.new("a")
+            note = git("commit-tree", "-p", "HEAD", "-m", f"note {i}", "HEAD^{tree}", cwd=r.path)  # on no branch
+            git("update-ref", "refs/worktree/notes", note, cwd=r.path)
+            tips.append(note)
+            code, out = self.remove(r.path, "--rescue")
+            self.assertEqual(code, 0, out)
+        for t in tips:
+            self.assertCommitsKept(t)
+
     def test_per_worktree_refs_block_and_rescue_keeps_them(self):
         r = self.new()
         self.commit(r.path, "w.txt", "w\n")
