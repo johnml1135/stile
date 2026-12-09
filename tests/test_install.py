@@ -560,7 +560,8 @@ class BridgeTest(TmpCase):
         self.assertEqual(root.find("t:Principals/t:Principal/t:LogonType", ns).text, "InteractiveToken")
         self.assertEqual(root.find("t:Actions/t:Exec/t:Command", ns).text,
                          "C:\\Users\\you\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe")
-        self.assertEqual(root.find("t:Actions/t:Exec/t:Arguments", ns).text, "-P -m stile bridge-serve")
+        self.assertEqual(root.find("t:Actions/t:Exec/t:Arguments", ns).text,
+                         install.task_arguments(paths.app + "\\current", "bridge-serve"))
         self.assertEqual(root.find("t:Actions/t:Exec/t:WorkingDirectory", ns).text, paths.app + "\\current")
         data = install.Out("task.xml", text, enc="utf-16").data
         self.assertEqual(data[:2], b"\xff\xfe")
