@@ -16,7 +16,7 @@ removed. It changes nothing.
 verdict treats it as a blocker (`unknown-*`). `overridable` says whether `stile worktree remove --force` would override
 that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout`, `unregistered`, `other-placement` or
 `detached-unique`, `worktree-refs` and `unknown-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
-`ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are dirty, unpushed or unknown as `[path, kind]` (`nested-repo-dirty`, `nested-repo-unpushed`);
+`ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are work, as `[path, kind]` with kind `dirty`, `stash`, `unpushed`, `ignored` or `unknown` (`nested-repo-<kind>`);
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
 

@@ -44,7 +44,7 @@ DISPOSABLE_DIRS = (BUILD_NAMES - {"packages"}) | {
 DISPOSABLE_DIR_PREFIXES = ("cmake-build-",)
 DISPOSABLE_FILES = {"CMakeCache.txt", ".coverage", ".DS_Store", "Thumbs.db", ".eslintcache"}
 DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".o", ".obj", ".class", ".tsbuildinfo", ".egg-info")
-SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_*", "credentials*", "*.secret")
+SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*.secret")
 TOKEN_FILES = (".npmrc", ".pypirc")  # secret when they hold a token or password
 MAX_LISTED = 20  # paths per list in the state JSON; counts are exact
 # Ref namespaces git keeps per worktree: they live in the worktree's admin dir and go when it does.
@@ -275,8 +275,27 @@ def _disposable_file(name: str) -> bool:
     return name in DISPOSABLE_FILES or name.endswith(DISPOSABLE_SUFFIXES)
 
 
-def _in_cmake_build(full: str) -> bool:
-    return os.path.lexists(os.path.join(os.path.dirname(full.rstrip("/\\")), "CMakeCache.txt"))
+def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
+    """Is the ignored entry `x` (relative, "/" separated) inside a directory that is reproducible by its own marker: a
+    CMake build dir (holds CMakeCache.txt) or a self-ignoring cache whose own .gitignore is exactly `*` (.pytest_cache,
+    .hypothesis, uv's .venv)? The entry's own directory counts when it is one."""
+    parts = x.rstrip("/").split("/")
+    last = len(parts) if x.endswith("/") else len(parts) - 1
+    for i in range(1, last + 1):
+        rel = "/".join(parts[:i])
+        if rel not in cache:
+            d = os.path.join(root, rel)
+            marked = os.path.lexists(os.path.join(d, "CMakeCache.txt"))
+            if not marked:
+                try:
+                    with open(os.path.join(d, ".gitignore"), encoding="utf-8", errors="replace") as f:
+                        marked = f.read(64).strip() == "*"
+                except OSError:
+                    pass
+            cache[rel] = marked
+        if cache[rel]:
+            return True
+    return False
 
 
 def _secrets_in(root: str, rel: str) -> list[str]:
@@ -299,16 +318,76 @@ def _secrets_in(root: str, rel: str) -> list[str]:
     return out
 
 
-def _nested_repo(m: Machine, p: Placement, full: str) -> str | None:
-    """How an ignored nested git repo stands by its own state: None (clean and its HEAD is on a remote ref: a reproducible
-    clone), or "dirty", "unpushed" or "unknown"."""
+def _norm_url(u: str) -> str:
+    u = u.strip().rstrip("/")
+    return u[:-4] if u.endswith(".git") else u
+
+
+def _matching_clone(m: Machine, p: Placement, full: str) -> str | None:
+    """The machine's own clone (from the repo list, under the repos root) whose origin URL equals the nested clone's."""
+    mine = _git(m, p, full, "config", "--get", "remote.origin.url")
+    if mine is None or not mine.out.strip():
+        return None
+    for f in m.repos:
+        c = f.clone(m, p) if p in f.placements else None
+        if c and os.path.isdir(c):
+            theirs = _git(m, p, c, "config", "--get", "remote.origin.url")
+            if theirs is not None and _norm_url(theirs.out) == _norm_url(mine.out):
+                return c
+    return None
+
+
+def _nested_repo(m: Machine, p: Placement, full: str) -> list[str]:
+    """How an ignored nested git repo stands, judged as a worktree is: the kinds of work it holds ("dirty", "stash",
+    "unpushed", "ignored", "unknown"); empty when it is a reproducible clone. Unpushed means a branch, tag or HEAD commit
+    that no remote-tracking ref holds and that the machine's own clone of the same origin does not hold either (a pin
+    fetched by sha leaves the remote-tracking refs stale)."""
+    kinds: list[str] = []
     dirty = worktrees._count_dirty(m, p, full)
     if dirty is None:
-        return "unknown"
+        return ["unknown"]
     if dirty:
-        return "dirty"
-    n = _count(_git(m, p, full, "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"))
-    return "unknown" if n is None else ("unpushed" if n else None)
+        kinds.append("dirty")
+    stash = _git(m, p, full, "stash", "list")
+    if stash is None:
+        return ["unknown"]
+    if stash.out.strip():
+        kinds.append("stash")
+    refs = _git(m, p, full, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags")
+    if refs is None:
+        return ["unknown"]
+    tips = set()
+    for ref in ["HEAD", *refs.out.split()]:
+        r = _git(m, p, full, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+        if r is not None:
+            tips.add(r.out.strip())
+    twin = None
+    looked = False
+    for tip in sorted(tips):
+        n = _count(_git(m, p, full, "rev-list", "--count", tip, "--not", "--remotes"))
+        if n is None:
+            return ["unknown"]
+        if n == 0:
+            continue
+        if not looked:
+            twin, looked = _matching_clone(m, p, full), True
+        if twin is None or not (_git(m, p, twin, "branch", "-r", "--contains", tip) or _NONE).out.strip():
+            kinds.append("unpushed")
+            break
+    got = _ignored(m, p, full)
+    if got is None:
+        return kinds + ["unknown"]
+    if got[0]:
+        kinds.append("ignored")
+    kinds += [k for _, k in got[1]]
+    return kinds
+
+
+class _NoResult:
+    out = ""
+
+
+_NONE = _NoResult()
 
 
 _LS_IGNORED = ("ls-files", "--others", "--ignored", "--exclude-standard")
@@ -322,21 +401,23 @@ def _ignored(m: Machine, p: Placement, path: str):
     work: list[str] = []
     nested: list[tuple[str, str]] = []
 
+    cache: dict = {}
+
     def classify(x: str, covered: bool, depth: int = 0) -> None:
         full = os.path.join(path, x.rstrip("/"))
         name = x.rstrip("/").rsplit("/", 1)[-1]
+        covered = covered or _covered_by_ancestor(path, x, cache)
         if not x.endswith("/"):
-            if _is_secret(full, name) or not (covered or _disposable_file(name) or _in_cmake_build(full)):
+            if _is_secret(full, name) or not (covered or _disposable_file(name)):
                 work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
-            kind = _nested_repo(m, p, full)
-            if kind:
+            for kind in _nested_repo(m, p, full):
                 nested.append((x.rstrip("/"), kind))
             return
         if name in PACKAGE_TREES:  # fetched packages: their file names say nothing about the person's secrets
             return
-        if covered or _disposable_dir(name) or _in_cmake_build(full):
+        if covered or _disposable_dir(name):
             work.extend(_secrets_in(full, x))
             return
         inner = _git(m, p, path, *_LS_IGNORED, "-z", "--", x) if depth < 4 else None
@@ -725,12 +806,14 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             add("unknown-ignored", f"nested git repo {rel} in {path}: could not tell its state; use --force to remove "
                 "it anyway")
         else:
-            what = "uncommitted changes" if kind == "dirty" else "commits on no remote"
-            add(f"nested-repo-{kind}", f"nested git repo {rel} in {path} has {what}; push or save it, or use --force "
-                "to remove it anyway")
+            what = {"dirty": "uncommitted changes", "stash": "a stash",
+                    "unpushed": f"commits on no remote (git -C {rel} fetch, or push them, may clear it)",
+                    "ignored": "ignored files that are work"}[kind]
+            add(f"nested-repo-{kind}", f"nested git repo {rel} in {path} has {what}; save it, or use --force to "
+                "remove it anyway")
     if state.worktree_refs is None:
         add("unknown-refs", f"{path}: could not read its per-worktree refs (bisect, worktree, rewritten; a reftable "
-            "repo is not read)", False)
+            "repo is not read, and a missing folder with no admin dir needs `git worktree prune` by hand)", False)
     elif state.worktree_refs and not rescue:
         names = ", ".join(r for r, _ in state.worktree_refs[:5])
         add("worktree-refs", f"{path} has per-worktree ref(s) ({names}) that go with it; use --rescue to keep them "

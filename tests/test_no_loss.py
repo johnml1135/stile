@@ -381,6 +381,87 @@ class UncommittedTest(NoLossCase):
         self.assertIn("nested-repo-unpushed",
                       [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
 
+    def blocker_codes(self, r):
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        return [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]]
+
+    def test_nested_repo_with_a_stash_blocks(self):
+        r = self.new()
+        n = self.nested_clone(r)
+        Path(n, "f.txt").write_text("changed\n")
+        git("stash", "push", "-q", cwd=n)
+        self.assertEqual(git("status", "--porcelain", cwd=n), "")
+        self.assertIn("nested-repo-stash", self.blocker_codes(r))
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(n))
+
+    def test_nested_repo_with_a_tag_only_commit_blocks(self):
+        r = self.new()
+        n = self.nested_clone(r)
+        self.commit(n, "t.txt", "t\n")
+        git("tag", "keep-me", cwd=n)
+        git("checkout", "-q", "--detach", "HEAD~1", cwd=n)
+        git("branch", "-D", "main", cwd=n)
+        self.assertIn("nested-repo-unpushed", self.blocker_codes(r))
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+
+    def test_nested_repo_with_its_own_ignored_secret_blocks(self):
+        r = self.new()
+        n = self.nested_clone(r)
+        Path(n, ".git", "info", "exclude").write_text("*.env\nnotes.db\n")
+        Path(n, "local.env").write_text("secret\n")
+        Path(n, "notes.db").write_text("notes\n")
+        self.assertEqual(git("status", "--porcelain", cwd=n), "")
+        self.assertIn("nested-repo-ignored", self.blocker_codes(r))
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(n, "notes.db")))
+
+    def test_nested_commit_held_by_the_machines_own_clone_is_pushed(self):
+        r = self.new()
+        url = git("config", "remote.origin.url", cwd=self.win)
+        Path(r.path, ".gitignore").write_text("conformance/\n")
+        git("add", ".gitignore", cwd=r.path)
+        self.raw_commit(r.path, "ignore nested")
+        n = os.path.join(r.path, "conformance")
+        git("clone", "-q", url, n, cwd=r.path)
+        self.commit(n, "pin.txt", "pin\n")
+        self.assertIn("nested-repo-unpushed", [k for k in self.blocker_codes(r)])  # no clone holds it yet
+        pin = self.sha("HEAD", n)
+        git("fetch", "-q", n, f"{pin}:refs/remotes/origin/pin", cwd=self.win)  # the machine's clone has it, read-only here
+        self.assertEqual(self.blocker_codes(r), [])
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_self_ignoring_cache_dirs_are_disposable_unless_they_hold_a_secret(self):
+        r = self.new()
+        for d in (".pytest_cache", ".hypothesis"):
+            Path(r.path, d, "v").mkdir(parents=True)
+            Path(r.path, d, ".gitignore").write_text("*\n")
+            Path(r.path, d, "v", "nodeids").write_text("x\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        Path(r.path, ".hypothesis", "v", ".env").write_text("secret\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
+    def test_cmake_fetchcontent_deps_are_disposable(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "src/cmk/\n")
+        d = Path(r.path, "src/cmk/_deps/x-build")
+        d.mkdir(parents=True)
+        Path(r.path, "src/cmk/CMakeCache.txt").write_text("c\n")
+        Path(d, "Makefile").write_text("m\n")
+        self.assertEqual(self.blocker_codes(r), [])
+
+    def test_only_ssh_key_names_count_as_id_secrets(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.o\nid_*\n")
+        Path(r.path, "id_arena-abc.o").write_text("dep\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        Path(r.path, "id_ed25519").write_text("key\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_secret_under_a_build_named_parent_blocks(self):
         # `packages` is a build name for keep markers only; a .env below it is work (and below a wholly ignored bin too).
         r = self.new()

@@ -221,6 +221,11 @@ class RepoChecks(unittest.TestCase):
         self.assertEqual(one(self.run_id(m, "windows", locked, "D-R6"), "D-R6").status, "fail")
         mine = Fake(dirs={wt: ["a"]}, files={wt + "\\a\\locked": b"stile: removing this worktree\n"})
         self.assertEqual(one(self.run_id(m, "windows", mine, "D-R6"), "D-R6").status, "warn")
+        left = Fake(dirs={wt: [], "D:\\repos\\r.worktrees": ["a", "a.stile-removing-123"]},
+                    answers={"worktree list --porcelain": ok("worktree D:\\repos\\r.worktrees\\a\n")})
+        row = one(self.run_id(m, "windows", left, "D-R6"), "D-R6")
+        self.assertEqual(row.status, "warn")
+        self.assertIn("a.stile-removing-123", row.summary)
         expire = Fake(dirs={wt: []}, answers={"config --get gc.worktreePruneExpire": ok("never\n")})
         self.assertEqual(one(self.run_id(m, "windows", expire, "D-R6"), "D-R6").status, "fail")
 

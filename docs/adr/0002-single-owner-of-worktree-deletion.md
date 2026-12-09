@@ -14,7 +14,7 @@ squash-merge handling and the submodule fix reached some and not others (epic #1
 - Every blocker has a stable code and says whether `--force` overrides it. `--force` never overrides `busy`, `keep`,
   `locked`, `main-checkout`, `unregistered`, `other-placement`, `unknown-registration`, `detached-unique`,
   `unknown-detached`, `worktree-refs` and `unknown-refs`. `--force` does override `dirty`, `unknown-dirty`, the `submodule-*` blockers and
-  `unknown-submodules`, `ignored-files`, `nested-repo-dirty`, `nested-repo-unpushed` and `unknown-ignored`: a person who forces accepts losing that work. `--rescue` resolves `detached-unique` by
+  `unknown-submodules`, `ignored-files`, `nested-repo-*` and `unknown-ignored`: a person who forces accepts losing that work. `--rescue` resolves `detached-unique` by
   writing `refs/stile/rescue/<name>-<sha12>` first, and `worktree-refs` by copying each per-worktree ref (`refs/bisect`,
   `refs/worktree`, `refs/rewritten`) under `refs/stile/rescue/<name>-refs/` first. Branch blockers (`branch-unmerged`, `branch-elsewhere`,
   `default-branch`, `unknown-landing`, `no-branch`) are never overridden; `verdict()` holds the full list.
@@ -24,7 +24,8 @@ squash-merge handling and the submodule fix reached some and not others (epic #1
   disposable directory names, file names and suffixes (`DISPOSABLE_DIRS`, `DISPOSABLE_FILES`, `DISPOSABLE_SUFFIXES`: build
   dirs and tool caches); a directory counts only when git reports it wholly ignored, so a build-named parent never makes
   a child disposable; secrets (`.env*`, keys, credentials, tokens) are never disposable; an ignored nested git repo is
-  judged by its own state (clean and pushed: disposable; else `nested-repo-dirty` / `nested-repo-unpushed`); any other
+  judged like a worktree (clean, no stash, no ignored work of its own, every commit pushed or held by the machine's own
+  clone of the same origin: disposable; else `nested-repo-dirty`, `-stash`, `-unpushed` or `-ignored`); any other
   ignored path blocks as `ignored-files`. Why this way round: a denylist of "precious" patterns would miss the file
   nobody predicted, and a wrongly blocked removal costs one `--force` or a move, while a wrongly deleted secret cannot
   be undone. `--force` overrides these, like other uncommitted work. The state JSON gives a count and the first 20 paths.
