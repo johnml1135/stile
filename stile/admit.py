@@ -309,8 +309,12 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
         return no(f"build jobs {counted + jobs}/{f.max_jobs} ({what} + {jobs} new"
                   + (f"; top holders: {held}" if held else "") + ")")
     per_core = f.load_per_core * load_factor
-    if r.load1 is not None and r.load1 > per_core * r.cores:
-        return no(f"load {r.load1:g} > {per_core:g} x {r.cores} cores = {per_core * r.cores:g}")
+    if r.load1 is not None:
+        # the 5-minute average stays high for minutes after a burst of admits; the 1-minute one alone reads low then
+        five = r.load5 is not None and r.load5 > r.load1
+        seen = r.load5 if five else r.load1
+        if seen > per_core * r.cores:
+            return no(f"{'5-min load' if five else 'load'} {seen:g} > {per_core:g} x {r.cores} cores = {per_core * r.cores:g}")
     if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < f.grant_interval_s:
         return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {f.grant_interval_s - r.since_grant_s:.0f} s "
                   f"for its load to show up (grant interval {f.grant_interval_s:g} s)")
