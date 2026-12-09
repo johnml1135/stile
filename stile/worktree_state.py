@@ -813,7 +813,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
                 "remove it anyway")
     if state.worktree_refs is None:
         add("unknown-refs", f"{path}: could not read its per-worktree refs (bisect, worktree, rewritten; a reftable "
-            "repo is not read, and a missing folder with no admin dir needs `git worktree prune` by hand)", False)
+            "repo is not read, and a missing folder whose admin dir cannot be found is left alone: report it, do not prune)", False)
     elif state.worktree_refs and not rescue:
         names = ", ".join(r for r, _ in state.worktree_refs[:5])
         add("worktree-refs", f"{path} has per-worktree ref(s) ({names}) that go with it; use --rescue to keep them "
