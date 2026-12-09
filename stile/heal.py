@@ -561,14 +561,31 @@ def _load_stopped(path: str) -> dict[str, float]:
         return {}
 
 
+def idle_file(p: Placement) -> str:
+    return os.path.join(paths_for(p, os.environ).state, "heal", "idle.json")
+
+
+def _load_idle(path: str) -> dict[str, list[float]]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {str(k): [float(v[0]), float(v[1])] for k, v in json.load(f).items()}
+    except (OSError, ValueError, AttributeError, TypeError, IndexError):
+        return {}
+
+
 def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, stopped_path: str | None = None,
+                      idle_path: str | None = None, ticks_of: Callable[[int], int | None] | None = None,
                       now: Callable[[], float] = time.time) -> list[dict]:
     """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs.
 
     A zombie holder's lease is released at once. A stopped (T) holder may be a person's Ctrl-Z that `fg` resumes, so its
     lease is released only on a heal run at least admit.STOPPED_RELEASE_S after the holder was first seen stopped
     (recorded per pid and start time in <state>/heal/stopped.json; cleared when it runs again). A ptrace stop (t) is
-    left alone."""
+    left alone.
+
+    A lease past its own ttl (admit.LEASE_TTL_S from the grant) whose holder is alive and running is released only when
+    the holder's whole process tree used no CPU for admit.IDLE_RELEASE_S between heal runs (ticks recorded per holder in
+    <state>/heal/idle.json). Any CPU use by the holder or a descendant restarts that clock, so a working build keeps its lease."""
     from . import admit
 
     d = state_dir or admit._admit_dir(p)
@@ -579,6 +596,9 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
     t = now()
     seen = _load_stopped(sp)
     kept: dict[str, float] = {}
+    ip = idle_path or idle_file(p)
+    idle_seen = _load_idle(ip)
+    idle_kept: dict[str, list[float]] = {}
     for lease in live:
         state = admit.process_state(lease.pid) or ""
         key = admit.stopped_key(lease)
@@ -589,8 +609,18 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
             why = f"stopped for {int((t - kept[key]) // 60)} min"
         elif state == "Z":
             why = "a zombie"
+        elif state == "t" or t - lease.time <= lease.ttl:
+            continue  # ptrace stop is deliberate; a lease inside its ttl is not looked at
         else:
-            continue
+            ticks = (ticks_of or admit.tree_cpu_ticks)(lease.pid)
+            if ticks is None:
+                continue  # cannot tell: never release on a guess
+            prev = idle_seen.get(key)
+            idle_kept[key] = [ticks, prev[1] if prev and prev[0] == ticks else t]
+            if t - idle_kept[key][1] < admit.IDLE_RELEASE_S:
+                continue
+            why = (f"idle: past its {int(lease.ttl // 60)} min ttl and no CPU used by it or its children "
+                   f"for {int((t - idle_kept[key][1]) // 60)} min")
         path = admit._lease_path(d, lease.pid)
         if not dry:
             try:
@@ -598,15 +628,19 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
             except OSError:
                 continue
         kept.pop(key, None)
+        idle_kept.pop(key, None)
         acts.append(_act("*", "admit-lease", "would" if dry else "fixed",
                          f"{'would release' if dry else 'released'} lease {os.path.basename(path)}: holder pid {lease.pid} is {why}"))
-    if not dry and kept != seen:
-        try:
-            os.makedirs(os.path.dirname(sp), exist_ok=True)
-            with open(sp, "w", encoding="utf-8") as f:
-                json.dump(kept, f)
-        except OSError:
-            pass
+    if not dry:
+        for path, new, old in ((sp, kept, seen), (ip, idle_kept, idle_seen)):
+            if new == old:
+                continue
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(new, f)
+            except OSError:
+                pass
     return acts
 
 

@@ -29,7 +29,7 @@ class StuckLeaseHeal(unittest.TestCase):
                 p.kill()
             p.wait()
 
-    def holder(self, code=SLEEP):
+    def holder(self, code=SLEEP, age=0.0):
         p = subprocess.Popen([sys.executable, "-c", code])
         self.procs.append(p)
         for _ in range(100):
@@ -39,7 +39,7 @@ class StuckLeaseHeal(unittest.TestCase):
         path = os.path.join(self.tmp.name, f"lease.{p.pid}.json")
         with open(path, "w") as f:
             json.dump({"pid": p.pid, "start": admit.process_start(p.pid), "jobs": 4, "repo": "r", "cwd": "/x",
-                       "time": time.time()}, f)
+                       "time": time.time() - age}, f)
         return p, path
 
     def wait_state(self, pid, states):
@@ -51,7 +51,8 @@ class StuckLeaseHeal(unittest.TestCase):
 
     def heal(self, dry=False, now=1000.0):
         return heal.heal_admit_leases("wsl", dry, state_dir=self.tmp.name,
-                                      stopped_path=os.path.join(self.tmp.name, "stopped.json"), now=lambda: now)
+                                      stopped_path=os.path.join(self.tmp.name, "stopped.json"),
+                                      idle_path=os.path.join(self.tmp.name, "idle.json"), now=lambda: now)
 
     def test_stopped_holder_is_released_only_after_fifteen_minutes_seen_stopped(self):
         p, path = self.holder()
@@ -105,6 +106,66 @@ class StuckLeaseHeal(unittest.TestCase):
         p, path = self.holder()
         self.assertEqual(self.heal(), [])
         self.assertTrue(os.path.exists(path))
+
+    # long-idle holders: past the lease ttl AND no CPU in its tree between heal runs 15 min apart
+    def test_idle_holder_past_ttl_is_released_with_the_reason(self):
+        p, path = self.holder(age=3 * 3600)
+        time.sleep(0.5)  # interpreter start-up burns CPU; let it settle
+        t0 = time.time()
+        self.assertEqual(self.heal(now=t0), [])  # first look: ticks recorded
+        self.assertEqual(self.heal(now=t0 + 14 * 60), [])
+        acts = self.heal(now=t0 + 15 * 60)
+        self.assertEqual([a["status"] for a in acts], ["fixed"])
+        self.assertIn("idle", acts[0]["detail"])
+        self.assertIn("ttl", acts[0]["detail"])
+        self.assertFalse(os.path.exists(path))
+
+    def test_idle_holder_inside_its_ttl_is_kept(self):
+        p, path = self.holder(age=60)
+        t0 = time.time()
+        self.heal(now=t0)
+        self.assertEqual(self.heal(now=t0 + 3 * 3600), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_busy_holder_past_ttl_is_never_released(self):
+        p, path = self.holder("while True: pass", age=3 * 3600)
+        t0 = time.time()
+        self.heal(now=t0)
+        time.sleep(0.5)
+        self.assertEqual(self.heal(now=t0 + 15 * 60), [])
+        time.sleep(0.5)
+        self.assertEqual(self.heal(now=t0 + 30 * 60), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_idle_holder_with_a_busy_child_is_never_released(self):
+        code = ("import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', 'while True: pass'])\n"
+                "time.sleep(300)")
+        p, path = self.holder(code, age=3 * 3600)
+        time.sleep(0.3)
+        t0 = time.time()
+        self.heal(now=t0)
+        time.sleep(0.5)
+        self.assertEqual(self.heal(now=t0 + 15 * 60), [])
+        self.assertTrue(os.path.exists(path))
+        for q in subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split():
+            os.kill(int(q), signal.SIGKILL)
+
+    def test_unreadable_cpu_never_releases(self):
+        p, path = self.holder(age=3 * 3600)
+        kw = dict(state_dir=self.tmp.name, stopped_path=os.path.join(self.tmp.name, "s.json"),
+                  idle_path=os.path.join(self.tmp.name, "i.json"), ticks_of=lambda pid: None)
+        heal.heal_admit_leases("wsl", False, now=lambda: 1.0, **kw)
+        self.assertEqual(heal.heal_admit_leases("wsl", False, now=lambda: 9e5, **kw), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_lease_records_carry_a_ttl_and_old_records_get_the_default(self):
+        lease = admit.grant_lease("wsl", os.getpid(), 2, 5.0, "/x", state_dir=self.tmp.name)
+        self.assertEqual(lease.ttl, admit.LEASE_TTL_S)
+        with open(os.path.join(self.tmp.name, f"lease.{os.getpid()}.json")) as f:
+            self.assertEqual(json.load(f)["ttl"], admit.LEASE_TTL_S)
+        old = admit.parse_lease('{"pid": 1, "jobs": 1, "time": 1}')
+        self.assertEqual(old.ttl, admit.LEASE_TTL_S)
 
 
 if __name__ == "__main__":

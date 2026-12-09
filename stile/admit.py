@@ -347,6 +347,8 @@ def repo_of(cwd: str) -> str:
 
 # ---------------------------------------------------------------- leases (jobs reserved by a live caller)
 
+LEASE_TTL_S = 2 * 3600  # a lease record's time to live; past it heal releases the lease only if the holder's tree is also idle
+IDLE_RELEASE_S = 15 * 60  # idle = no CPU used by the holder or any descendant between heal runs this far apart
 LEASE_WARN_HOURS = 8  # `stile doctor` warns on a live lease older than this
 
 
@@ -358,6 +360,7 @@ class Lease:
     repo: str
     cwd: str
     time: float
+    ttl: float = LEASE_TTL_S  # seconds after the grant before an idle holder's lease may be released
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -416,6 +419,38 @@ def process_state(pid: int) -> str | None:
         return None
 
 
+def tree_cpu_ticks(pid: int) -> int | None:
+    """CPU clock ticks used so far by `pid` and every descendant, children already waited for included (Linux /proc);
+    None when `pid` cannot be read. It only grows while the tree works, so an unchanged value means idle."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    stats: dict[int, tuple[int, int]] = {}  # pid -> (ppid, ticks)
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            f = _read(f"/proc/{n}/stat").rpartition(")")[2].split()
+            stats[int(n)] = (int(f[1]), int(f[11]) + int(f[12]) + int(f[13]) + int(f[14]))
+        except (OSError, IndexError, ValueError):
+            continue
+    if pid not in stats:
+        return None
+    kids: dict[int, list[int]] = {}
+    for c, (pp, _) in stats.items():
+        kids.setdefault(pp, []).append(c)
+    total, todo, seen = 0, [pid], set()
+    while todo:
+        x = todo.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        total += stats[x][1]
+        todo.extend(kids.get(x, ()))
+    return total
+
+
 def stuck_reason(lease: Lease, *, state_of: Callable[[int], str | None] | None = None) -> str | None:
     """Why a lease whose holder still exists can never be released by it: "stopped" or "a zombie"; else None."""
     return STUCK_STATES.get((state_of or process_state)(lease.pid) or "")
@@ -426,7 +461,8 @@ def parse_lease(text: str) -> Lease | None:
         d = json.loads(text)
         start = d.get("start")
         return Lease(pid=int(d["pid"]), start=None if start is None else str(start), jobs=int(d["jobs"]),
-                     repo=str(d.get("repo", "")), cwd=str(d.get("cwd", "")), time=float(d["time"]))
+                     repo=str(d.get("repo", "")), cwd=str(d.get("cwd", "")), time=float(d["time"]),
+                     ttl=float(d.get("ttl", LEASE_TTL_S)))
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -581,7 +617,7 @@ def grant_lease(p: Placement, holder: int, jobs: int, now: float, cwd: str, *, s
         old = None
     if old is not None and old.start == start:
         now = old.time  # the same holder asking again keeps its first grant time: re-asking must not restart the interval
-    lease = Lease(pid=holder, start=start, jobs=jobs, repo=repo_of(cwd), cwd=cwd, time=now)
+    lease = Lease(pid=holder, start=start, jobs=jobs, repo=repo_of(cwd), cwd=cwd, time=now, ttl=LEASE_TTL_S)
     write_lease(d, lease)
     return lease
 
