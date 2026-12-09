@@ -38,7 +38,7 @@ class AdmitReading:
     busy_pids: tuple[int, ...] = ()  # every counted busy job (holders is only the top few), for attributing them to leases
     committed_jobs: int | None = None  # jobs counted against max_jobs once leases are known; None: no lease data, build_jobs
     since_grant_s: float | None = None  # seconds since the newest live lease was granted; None when there is none
-    recent_grant_jobs: int = 0  # jobs of other holders' leases granted within LOAD_LAG_S: load1 cannot show them yet
+    recent_grant_jobs: int = 0  # jobs of other holders' leases granted within LOAD_LAG_S, which load1 may not show yet (logged, not gated on)
     load5: float | None = None  # the 5- and 15-minute load averages (Linux only), for the decision log
     load15: float | None = None
 
@@ -279,7 +279,7 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
         holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
 
 
-LOAD_LAG_S = 120.0  # a started build ramps up over about a minute and the 1-minute average lags that by about another; simulated burst peak at 120 s: 46 of 50 (60 s: 54)
+LOAD_LAG_S = 120.0  # a started build takes about this long to show in the 1-minute load; recorded in the decision log only, the gate does not use it
 RELEASE_LOAD_FACTOR = 2.0  # --release-blocker raises only the load ceiling, by this factor
 LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
 
@@ -311,16 +311,8 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
         return no(f"build jobs {counted + jobs}/{f.max_jobs} ({what} + {jobs} new"
                   + (f"; top holders: {held}" if held else "") + ")")
     per_core = f.load_per_core * load_factor
-    if r.load1 is not None:
-        # the 5-minute average stays high for minutes after a burst; jobs granted in the last LOAD_LAG_S are in neither
-        # average yet, so they are added (one job, one unit of load) to what the machine already shows
-        five = r.load5 is not None and r.load5 > r.load1
-        seen = r.load5 if five else r.load1
-        projected = seen + r.recent_grant_jobs
-        if projected + jobs > per_core * r.cores:
-            extra = f" + {r.recent_grant_jobs} just granted" if r.recent_grant_jobs else ""
-            return no(f"{'5-min load' if five else 'load'} {seen:g}{extra} + {jobs} asked > {per_core:g} x {r.cores} cores = "
-                      f"{per_core * r.cores:g}")
+    if r.load1 is not None and r.load1 > per_core * r.cores:
+        return no(f"load {r.load1:g} > {per_core:g} x {r.cores} cores = {per_core * r.cores:g}")
     if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < f.grant_interval_s:
         return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {f.grant_interval_s - r.since_grant_s:.0f} s "
                   f"for its load to show up (grant interval {f.grant_interval_s:g} s)")
@@ -830,7 +822,7 @@ def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: f
             "release-blocker" if args.release_blocker is not None else "lease" if args.lease else "plain")
     return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "jobs": args.jobs, "kind": kind,
             "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
-            "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"), "counted_jobs": counted,
+            "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"), "counted_jobs": counted, "recent_grant_jobs": r.get("recent_grant_jobs"),
             "mem_available_gb": r.get("mem_available_gb"), "disks_free_gb": r.get("disks_free_gb")}
 
 
