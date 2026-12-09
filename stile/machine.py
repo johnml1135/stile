@@ -61,7 +61,7 @@ class AdmitFacts(_Json):
     per_job_mem_mb: int
     max_jobs: int
     load_per_core: float
-    grant_interval_s: float = 60.0  # no admit passes this soon after a lease was granted: its load has not shown yet
+    grant_interval_s: float = 15.0  # no admit passes this soon after a lease was granted: its load has not shown yet
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,7 +495,7 @@ class _Validator:
             per_job_mem_mb=self.get(at, "per_job_mem_mb", ak, lambda v, key: self.int_(v, key, 0), 500),
             max_jobs=self.get(at, "max_jobs", ak, lambda v, key: self.int_(v, key, 1), 30),
             load_per_core=self.get(at, "load_per_core", ak, lambda v, key: self.num(v, key, 0, lo_open=True), 2.5),
-            grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 60.0))
+            grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 15.0))
         return build, admit
 
     def windows(self, t) -> PlacementFacts:
