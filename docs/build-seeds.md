@@ -11,7 +11,7 @@ keeps a persistent detached worktree (`<repo>.worktrees/seed-main`, nobody's wor
 repo's producer command there and so produces the seed for each new tip.
 
 ## Producer contract
-stile runs the `follow_main.command` with `STILE_SEED_PRODUCER=1` and `STILE_SEED_PREV_SHA=<last seeded sha>` (empty when
+stile runs the `[seed]` producer (its `[build.modes]` command in `.stile/manifest.toml`) with `STILE_SEED_PRODUCER=1` and `STILE_SEED_PREV_SHA=<last seeded sha>` (empty when
 none) in the environment (the value is exactly `1`; example-app reads unset/empty/`0` as off and throws on anything else), under nice and ionice, after `stile admit`. A repo script entering its lean seed mode must:
 - build incrementally in the persistent worktree (never clean first);
 - compile everything a restored worktree will use, test projects included;
@@ -55,7 +55,7 @@ A miss is a normal outcome: one line, cold worktree.
 ## Onboarding a new repo
 1. Write the producer script honouring the contract above; make it print timings and fail loudly.
 2. Write save and restore (exact, then ancestor within 50 commits, refusing structural diffs); call restore from `.stile/on-worktree-new`.
-3. Add `follow_main = {...}` to the repo in the machine's toml; run `stile install --user`, then `stile follow-main <repo> --now`.
+3. Add `[build.modes]`, `[seed]` and `[[tools]]` to the repo's `.stile/manifest.toml` (docs/adr/0007) and land it; run `stile manifest refresh <repo>`, then `stile install --user`, then `stile follow-main <repo> --now`.
 4. Set `ignore_paths` only after confirming by grep that nothing in the build, test compile or `include_*` reads those paths and that
    restore from an ancestor with only those files changed recompiles nothing. Otherwise leave it empty.
 5. Choose `quiet_seconds`/`max_stale_seconds` from the repo's merge rate; `stile doctor` D-F1..D-F5 must be green.

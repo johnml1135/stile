@@ -370,7 +370,7 @@ class PauseTest(unittest.TestCase):
         paths, marker, calls, call = self.cmd()
         call("pause", "r")
         boom = mock.Mock(side_effect=AssertionError("ran something"))
-        d = follow.Deps(run=boom, sleep=boom)
+        d = follow.Deps(run=boom, sleep=boom, refresh=boom)
         res = follow.run_round(machine(), "wsl", machine().repo("r"), paths, now=True, d=d)
         self.assertEqual(res, {"ok": True, "result": "paused"})
         boom.assert_not_called()

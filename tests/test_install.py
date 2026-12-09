@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from stile import install, skills, units
 from stile.cli import build_parser
 from stile.guard import state as guard_state
-from stile.machine import validate
+from tests.fixtures import validate
 from stile.paths import Paths, paths_for
 from tests.fixtures import posix_only
 

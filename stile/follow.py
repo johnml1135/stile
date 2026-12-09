@@ -4,7 +4,7 @@ wait-main polls the GitHub tip with `gh api` conditional requests (a 304 does no
 limit). follow-main runs one round per process (a systemd user unit restarts it): wait for the tip to move, update local
 main exactly as `stile worktree new` does, create or fast-forward the opted-in worktree, protect it from a lane runner's
 cleanup, wait for `stile admit`, run the repo's build command and record the outcome in a status file.
-A repo opts in with `follow_main = { ... }` in machine.toml; WSL only.
+A repo opts in with a `[seed]` table in its `.stile/manifest.toml` (docs/adr/0007), read from origin/main; WSL only.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from typing import IO
 
-from . import admit, clones, cli, gitx, notice, spawn, worktrees
+from . import admit, clones, cli, gitx, manifest, notice, spawn, worktrees
 from .errors import Refused, StileError, Usage
 from .machine import FollowMain, Machine, Placement, RepoFacts
 from .paths import Paths, paths_for
@@ -328,6 +328,7 @@ class Deps:
     build: Callable[[list[str], str, dict], int] | None = None
     alert: Callable[[Paths, str], None] | None = None
     winrun: Callable[[list[str], str], "subprocess.CompletedProcess[str]"] | None = None  # (argv, windows cwd) -> result
+    refresh: Callable[[Machine, Placement, RepoFacts, str], RepoFacts] | None = None  # (m, p, repo, state) -> repo with origin/main's manifest
 
 
 def build_environment(m: Machine, p: Placement, base: dict, home: str) -> dict:
@@ -493,14 +494,16 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
               now: bool = False, timeout_s: float = 3600.0, interval_s: float = 30.0, d: Deps | None = None) -> dict:
     """One round. Returns {ok, result, ...}; a refusal raises after it is logged, alerted and written to the status file."""
     d = d or Deps()
-    cfg = repo.follow_main
-    if cfg is None:
-        raise Refused(f"{repo.name} has no follow_main table in machine.toml, so follow-main does nothing for it")
     if p != "wsl":
         raise Refused("follow-main runs on the wsl placement only (build seeds are Linux-only)")
     from . import followunits
     if os.path.lexists(followunits.pause_file(paths.state, repo.name)):  # second guard: Restart=always then only retries every RestartSec
         return {"ok": True, "result": "paused"}
+    repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)  # origin/main's manifest, before any checkout exists
+    cfg = repo.follow_main
+    if cfg is None:
+        raise Refused(f"{repo.name} declares no [seed] in its .stile/manifest.toml at origin/main"
+                      + (f" ({repo.manifest_error})" if repo.manifest_error else "") + ", so follow-main does nothing for it")
     argv = list(command) if command else list(cfg.command)
     st = read_status(paths, repo.name)
     st.update(repo=repo.name, command=argv, pid=os.getpid())
@@ -551,6 +554,13 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 t0 = d.clock()
                 clone = repo.clone(m, p)
                 _fetch_origin(m, p, clone, repo.main)
+                repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)  # the fetched tip's own rules
+                if repo.follow_main is None:
+                    put(state="idle", last_result="skipped: the manifest at origin/main no longer declares a seed")
+                    return {"ok": True, "result": "no-seed"}
+                cfg = repo.follow_main
+                if not command:
+                    argv = list(cfg.command)
                 windows_route = repo.merge == "windows"
                 if windows_route:
                     why = windows_ff(m, repo, d)

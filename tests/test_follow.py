@@ -111,47 +111,6 @@ class WaitMainTest(unittest.TestCase):
             self.wait(FakeGh([cp("HTTP/2.0 404 Not Found\n\n{}", "", 1)]))
 
 
-class ConfigTest(unittest.TestCase):
-    def test_repo_without_table_is_unaffected_and_table_parses(self):
-        raw = min_raw()
-        self.assertIsNone(machine_from_raw(raw).repos[0].follow_main)
-        raw["repos"][0]["follow_main"] = {"command": ["pwsh", "-File", "./build.ps1"]}
-        self.assertEqual(machine_from_raw(raw).repos[0].follow_main, FollowMain("seed-main", ("pwsh", "-File", "./build.ps1"), 4))
-
-    def test_producer_admits_parses_and_must_be_boolean(self):
-        raw = min_raw()
-        raw["repos"][0]["follow_main"] = {"command": ["x"], "producer_admits": True}
-        self.assertTrue(machine_from_raw(raw).repos[0].follow_main.producer_admits)
-        raw["repos"][0]["follow_main"] = {"command": ["x"], "producer_admits": "yes"}
-        with self.assertRaises(Exception):
-            machine_from_raw(raw)
-
-    def test_scheduling_keys_parse_and_are_validated(self):
-        raw = min_raw()
-        raw["repos"][0]["follow_main"] = {"command": ["x"], "ignore_paths": ["docs/**"], "quiet_seconds": 300, "max_stale_seconds": 1200}
-        fm = machine_from_raw(raw).repos[0].follow_main
-        self.assertEqual((fm.ignore_paths, fm.quiet_seconds, fm.max_stale_seconds), (("docs/**",), 300, 1200))
-        for bad in ({"ignore_paths": ["**"]}, {"ignore_paths": ["*/**"]}, {"ignore_paths": ["*"]}, {"ignore_paths": ["docs/[ab]*"]},
-                    {"ignore_paths": ["*.{md,txt}"]}, {"ignore_paths": ["/docs/**"]}, {"ignore_paths": "docs"}, {"quiet_seconds": 300, "max_stale_seconds": 100}, {"quiet_seconds": -1}):
-            raw["repos"][0]["follow_main"] = {"command": ["x"], **bad}
-            with self.assertRaises(Exception, msg=str(bad)):
-                machine_from_raw(raw)
-
-    def test_bad_tables_are_rejected(self):
-        for bad in ({}, {"command": []}, {"command": ["x"], "worktree": "../x"}, {"command": ["x"], "jobs": 0},
-                    {"command": ["x"], "extra": 1}):
-            raw = min_raw()
-            raw["repos"][0]["follow_main"] = bad
-            with self.assertRaises(Exception, msg=str(bad)):
-                machine_from_raw(raw)
-
-    def test_wsl_must_be_listed(self):
-        raw = min_raw()
-        raw["repos"][0].update(placements=["windows"], follow_main={"command": ["x"]})
-        with self.assertRaises(Exception):
-            machine_from_raw(raw)
-
-
 class GlobTest(unittest.TestCase):
     def test_all_ignored_skips_only_when_every_file_matches(self):
         pats = ("docs/**", "*.md", ".github/**")
@@ -244,7 +203,8 @@ class RoundTest(unittest.TestCase):
             return self.code
         return follow.Deps(run=gh or FakeGh([ok(self.tip)]), sleep=self.clock.sleep, clock=self.clock, log=lambda m: None,
                            admit_verdict=lambda m, p, j: (self.admit.pop(0) if len(self.admit) > 1 else self.admit[0], "busy"),
-                           build=build, alert=lambda paths, text: self.alerts.append(text), winrun=self.herdr)
+                           build=build, alert=lambda paths, text: self.alerts.append(text), winrun=self.herdr,
+                           refresh=lambda m, p, repo, state: repo)  # the manifest is covered in test_manifest
 
     code = 0
 

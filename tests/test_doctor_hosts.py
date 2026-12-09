@@ -10,7 +10,7 @@ from unittest import mock
 from stile import doctor
 from stile import paths as paths_mod
 from stile.doctor import Proc
-from stile.machine import validate
+from tests.fixtures import validate
 from tests.fixtures import min_raw
 from tests.test_doctor_repo import NOW, Fake, ok
 

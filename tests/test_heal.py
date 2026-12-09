@@ -422,7 +422,7 @@ class WorkDiskHealTest(unittest.TestCase):
     def setUp(self):
         raw = __import__("tests.fixtures", fromlist=["min_raw"]).min_raw()
         raw["placements"]["wsl"].update(work_vhdx=self.VHDX, work_gb=550)
-        from stile.machine import validate
+        from tests.fixtures import validate
         self.m = validate(raw, source="t", digest="0" * 64)
         self.calls = []
         self.mounted = False
@@ -453,7 +453,7 @@ class WorkDiskHealTest(unittest.TestCase):
         self.assertEqual(self.heal(), [])
         self.mounted = False
         raw = __import__("tests.fixtures", fromlist=["min_raw"]).min_raw()
-        from stile.machine import validate
+        from tests.fixtures import validate
         undeclared = validate(raw, source="t", digest="0" * 64)
         self.assertEqual(self.heal(m=undeclared), [])
         self.assertEqual(heal.heal_work_disk(self.m, "windows", False, run=self.fake_run), [])

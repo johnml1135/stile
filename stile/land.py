@@ -48,6 +48,9 @@ def _rev(m: Machine, p: Placement, clone: str, ref: str, what: str) -> str:
 
 
 def land(m: Machine, p: Placement, repo: RepoFacts, branch: str, *, dry_run: bool) -> LandResult:
+    if repo.merge is None:
+        raise Refused(f"{repo.name} declares no land route: " + (repo.manifest_error or "its origin/main has no .stile/manifest.toml with land.route")
+                      + "; add it in the repo, then `stile manifest refresh " + repo.name + "`")
     if repo.merge == "pr":
         raise Refused(f"{repo.name} lands through pull requests on GitHub")
     if repo.merge == "direct":

@@ -12,7 +12,7 @@ from stile.errors import Refused
 from stile.guard import state
 from stile.guard.decide import Call, evaluate
 from stile.guard.state import GuardState, review_due
-from stile.machine import validate
+from tests.fixtures import validate
 from stile.paths import paths_for
 
 HERE = os.path.dirname(__file__)

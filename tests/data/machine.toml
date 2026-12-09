@@ -61,40 +61,27 @@ interval_s = 60
 
 [[repos]]
 name = "example-app"
-merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-app"
-# seed_priority: the seed build is admitted through the release-blocker path (2x load ceiling, own slot, exempt from the max_jobs count; memory, disk and load floors still apply).
-# Opt in to `stile follow-main example-app`: a warm Debug build (which saves the per-commit build seed) at the tip of main.
-# ignore_paths: a bump touching only these builds nothing (docs/**, the root *.md, .github/**). quiet/max_stale: build once main has been still 5 min, never later than 20 min after the first unseeded tip. See docs/build-seeds.md.
-follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "./build.ps1"], jobs = 4, seed_priority = true, ignore_paths = ["docs/**", "*.md", ".github/**", ".claude/**/*.md"], quiet_seconds = 300, max_stale_seconds = 1200 }
 
 [[repos]]
 name = "example-assistant"
-merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-assistant.git"
 worktrees = { wsl = "/home/you/work/assistant.worktrees" }
 
 [[repos]]
 name = "example-lib"
-merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
-# Opt in to `stile follow-main example-lib`: a producer script that builds and saves the per-commit build seed, at the tip of origin/main.
-# producer_admits: the producer script admits each heavy step itself, so follow-main skips its own `stile admit` and treats the producer exit 30 (admission timeout) as deferred.
-# ignore_paths: NOT docs/** or **/*.md here: the tests of this repo read files under docs/. See docs/build-seeds.md.
-follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "tools/build-seed.ps1", "-Action", "produce"], jobs = 4, producer_admits = true, ignore_paths = [".github/**", "reports/**", "*.md"], quiet_seconds = 300, max_stale_seconds = 1200 }
 
 [[repos]]
 name = "example-ui"
-merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-ui"
 
 [[repos]]
 name = "example-vendor"
-merge = "pr"
 note = "PRs only: push branch, open a draft PR; never merge"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-vendor"
@@ -102,34 +89,29 @@ main = "master"
 
 [[repos]]
 name = "example-conformance"
-merge = "wsl"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-conformance"
 worktrees = { wsl = "/home/you/work/conformance.worktrees" }
 
 [[repos]]
 name = "example-direct"
-merge = "direct"
 note = "tool fixes: commit to main, push origin, then run the installer so every session uses it"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-direct.git"
 
 [[repos]]
 name = "example-tool"
-merge = "direct"
 note = "standing authorisation to push, fast-forward and merge reviewed, green work to main without asking"
 placements = ["wsl"]
 origin = "https://github.com/example-org/example-tool.git"
 
 [[repos]]
 name = "Example.TextEditing"
-merge = "windows"
 placements = ["windows"]
 origin = "https://github.com/example-org/Example.TextEditing.git"
 
 [[repos]]
 name = "example-core"
-merge = "pr"
 placements = ["windows"]
 origin = "https://github.com/example-org/example-core.git"
 main = "master"
@@ -242,7 +224,6 @@ why = "STILE_ALLOW is owner-only."
 
 [[repos]]
 name = "example-rig"
-merge = "wsl"
 note = "the rig owner owns main; others send a LAND-REQUEST"
 placements = ["wsl"]
 origin = "https://github.com/example-org/example-rig.git"

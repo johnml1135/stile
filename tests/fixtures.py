@@ -10,7 +10,9 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from stile.machine import Machine, validate
+from stile import machine as _machine
+from stile.errors import MachineError
+from stile.machine import Machine
 
 # Only this module sets STILE_TEST_GIT; gitx.real_git honours it so tests run the git they name.
 os.environ["STILE_TEST_GIT"] = os.environ.get("STILE_TEST_GIT") or "git"
@@ -45,6 +47,61 @@ def min_raw() -> dict:
         "repos": [{"name": "r", "merge": "windows", "placements": ["windows", "wsl"],
                    "origin": "https://github.com/example/r.git"}],
     })
+
+
+DATA_MANIFESTS = Path(__file__).parent / "data" / "manifests"
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, str):
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return str(v)
+
+
+def manifest_text(route: str | None, follow_main: dict | None = None, tools: list[dict] | None = None) -> str:
+    """The `.stile/manifest.toml` text for a route and, optionally, a follow_main-style dict (command, jobs, seed_priority...)."""
+    out = ["schema = 1", "", "[land]", f"route = {_toml_value(route)}"]
+    if follow_main is not None:
+        fm = dict(follow_main)
+        out += ["", "[build.modes]", f"seed = {_toml_value(fm.pop('command'))}", "", "[seed]", 'producer = "seed"']
+        if "seed_priority" in fm:
+            fm["priority"] = fm.pop("seed_priority")
+        out += [f"{k} = {_toml_value(v)}" for k, v in fm.items()]
+    for t in tools or ():
+        out += ["", "[[tools]]", *[f"{k} = {_toml_value(v)}" for k, v in t.items()]]
+    return "\n".join(out) + "\n"
+
+
+def split_raw(raw: dict) -> tuple[dict, dict[str, str]]:
+    """A machine dict that still carries `merge` and `follow_main` per repo -> (the dict without them, each repo's manifest text)."""
+    raw = copy.deepcopy(raw)
+    texts: dict[str, str] = {}
+    for r in raw.get("repos", []):
+        route, fm = r.pop("merge", None), r.pop("follow_main", None)
+        if route is not None or fm is not None:
+            texts[r.get("name", "?")] = manifest_text(route or "pr", fm)
+    return raw, texts
+
+
+def data_manifests() -> dict[str, str]:
+    return {p.stem: p.read_text(encoding="utf-8") for p in DATA_MANIFESTS.glob("*.toml")}
+
+
+def validate(raw: dict, *, source: str = "test", digest: str = "", manifests: dict[str, str] | None = None, strict: bool = True) -> Machine:
+    """machine.validate for tests: legacy `merge`/`follow_main` keys in `raw` become manifests, repos named in
+    tests/data/manifests get theirs, and a manifest that fails validation raises (production records it for doctor)."""
+    raw, texts = split_raw(raw)
+    names = {r.get("name") for r in raw.get("repos", [])}
+    texts = {**{k: v for k, v in data_manifests().items() if k in names}, **texts, **(manifests or {})}
+    m = _machine.validate(raw, source=source, digest=digest, manifests=texts)
+    for r in m.repos:
+        if strict and r.manifest_error:
+            raise MachineError(source, f"repos.{r.name}", r.manifest_error)
+    return m
 
 
 def machine_from(toml: str) -> Machine:

@@ -13,6 +13,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -71,6 +72,7 @@ class DoctorCtx:
     systemctl: Callable[[list[str]], str] = lambda args: ""
     probe: Callable[[str, int], bool] = lambda host, port: False
     powershell: Callable[[str], str] = lambda cmd: ""
+    which: Callable[[str], str | None] = lambda name: None  # an executable on PATH (D-M2)
 
 
 # ---- helpers -------------------------------------------------------------------------------------------------
@@ -729,6 +731,41 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     return out
 
 
+# ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
+
+def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """A repo's cached manifest is valid and declares a land route."""
+    out = []
+    for repo in _repos_here(m, p):
+        base = {"repo": repo.name}
+        if repo.manifest_error:
+            out.append(_res("D-M1", p, "fail", f"{repo.name}: {repo.manifest_error}",
+                            f"fix .stile/manifest.toml in {repo.name} on main, then: stile manifest refresh {repo.name}", **base))
+        elif repo.manifest is None:
+            out.append(_res("D-M1", p, "warn", f"{repo.name}: no .stile/manifest.toml at origin/main, so it has no land route and no seed",
+                            f"add .stile/manifest.toml to {repo.name} (docs/adr/0007), then: stile manifest refresh {repo.name}", **base))
+        else:
+            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok (land.route = {repo.manifest.route})", **base))
+    return out
+
+
+def check_dm2(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """Every tool a repo's manifest declares is on PATH. Which tools is the repo's business, never doctor's."""
+    out = []
+    for repo in _repos_here(m, p):
+        for tool in (repo.manifest.tools if repo.manifest else ()):
+            if p not in tool.placements:
+                continue
+            found = ctx.which(tool.name)
+            base = {"repo": repo.name, "tool": tool.name}
+            why = f" ({tool.why})" if tool.why else ""
+            if found:
+                out.append(_res("D-M2", p, "ok", f"{repo.name}: {tool.name} is on PATH{why}", path=found, **base))
+            else:
+                out.append(_res("D-M2", p, "fail", f"{repo.name}: {tool.name} is not on PATH{why}", tool.fix or f"install {tool.name}", **base))
+    return out
+
+
 CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X1", "machine", check_dx1), ("D-X2", "machine", check_dx2), ("D-X3", "machine", check_dx3),
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
@@ -738,6 +775,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8),
+    ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
 ]
 
 from . import doctor_hosts  # noqa: E402 - registered after CHECKS exists; doctor_hosts imports doctor lazily
@@ -887,7 +925,7 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
                      other_doctor=None if local else other_doctor, env=os.environ, listdir=_listdir,
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
-                     powershell=_powershell)
+                     powershell=_powershell, which=shutil.which)
 
 
 # ---- the command ---------------------------------------------------------------------------------------------

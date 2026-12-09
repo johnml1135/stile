@@ -12,7 +12,7 @@ from unittest import mock
 from stile import cli
 from stile.errors import Refused, Unreachable, Usage
 from stile.guard import hook, state
-from stile.machine import validate
+from tests.fixtures import validate
 from stile.paths import paths_for
 from stile.placement import other
 

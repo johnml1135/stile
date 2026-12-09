@@ -118,7 +118,8 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `hook session-start\|pre-tool-use` | Agent hook entry points. |
 | `notice set\|clear` | Set or clear the profile notice. |
 | `wait-main <repo>` | Poll GitHub (conditional `gh api`) until the repo's default branch tip moves; print the sha, exit 124 on timeout. |
-| `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo that sets `follow_main` (WSL only). |
+| `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |
+| `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo whose manifest has a `[seed]` table (WSL only). |
 | `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 
@@ -139,12 +140,14 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 
 ### Following main (warm build seeds)
 
-Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `follow_main` keys beyond the table below: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`.
+Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `[seed]` keys: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`, `priority`, `producer_admits`.
 
-A repo opts in with `follow_main = { worktree = "seed-main", command = [...], jobs = 4 }` in its `[[repos]]` table in
-machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL only). A repo without it is unaffected.
+A repo opts in with a `[seed]` table in its own `.stile/manifest.toml` (`producer` names a `[build.modes]` command and is
+required; `worktree` defaults to `seed-main`, `jobs` to 4; WSL only), read from origin/main ([ADR 0007](docs/adr/0007-repo-manifest.md),
+[examples/manifest.example.toml](examples/manifest.example.toml)). A repo without it is unaffected. machine.toml no longer
+takes `merge` or `follow_main`.
 
-- Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo with `follow_main`, and disables and stops the instance of a repo that lost it.
+- Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo whose manifest has `[seed]`, and disables and stops the instance of a repo that lost it.
 - Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
 - Heal: `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one).
 - Pause: `stile follow-main pause <repo> [--reason ...]` writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit, so a reboot does not restart it (a paused round also exits at once). `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused) and doctor shows one WARN (D-F1) with the reason and the resume command.

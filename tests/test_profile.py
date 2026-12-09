@@ -12,7 +12,7 @@ from datetime import datetime
 from unittest import mock
 
 from stile import cli, profile
-from stile.machine import validate
+from tests.fixtures import validate
 from stile.notice import Notice
 from stile.profile import GuardState
 
