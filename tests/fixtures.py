@@ -62,9 +62,9 @@ def _toml_value(v) -> str:
     return str(v)
 
 
-def manifest_text(route: str | None, follow_main: dict | None = None, tools: list[dict] | None = None) -> str:
-    """The `.stile/manifest.toml` text for a route and, optionally, a follow_main-style dict (command, jobs, seed_priority...)."""
-    out = ["schema = 1", "", "[land]", f"route = {_toml_value(route)}"]
+def manifest_text(follow_main: dict | None = None, tools: list[dict] | None = None) -> str:
+    """The `.stile/manifest.toml` text for a follow_main-style dict (command, jobs, seed_priority...) and tools."""
+    out = ["schema = 1"]
     if follow_main is not None:
         fm = dict(follow_main)
         out += ["", "[build.modes]", f"seed = {_toml_value(fm.pop('command'))}", "", "[seed]", 'producer = "seed"']
@@ -77,13 +77,13 @@ def manifest_text(route: str | None, follow_main: dict | None = None, tools: lis
 
 
 def split_raw(raw: dict) -> tuple[dict, dict[str, str]]:
-    """A machine dict that still carries `merge` and `follow_main` per repo -> (the dict without them, each repo's manifest text)."""
+    """A machine dict that still carries `follow_main` per repo -> (the dict without it, each repo's manifest text)."""
     raw = copy.deepcopy(raw)
     texts: dict[str, str] = {}
     for r in raw.get("repos", []):
-        route, fm = r.pop("merge", None), r.pop("follow_main", None)
-        if route is not None or fm is not None:
-            texts[r.get("name", "?")] = manifest_text(route or "pr", fm)
+        fm = r.pop("follow_main", None)
+        if fm is not None:
+            texts[r.get("name", "?")] = manifest_text(fm)
     return raw, texts
 
 
@@ -92,7 +92,7 @@ def data_manifests() -> dict[str, str]:
 
 
 def validate(raw: dict, *, source: str = "test", digest: str = "", manifests: dict[str, str] | None = None, strict: bool = True) -> Machine:
-    """machine.validate for tests: legacy `merge`/`follow_main` keys in `raw` become manifests, repos named in
+    """machine.validate for tests: legacy `follow_main` keys in `raw` become manifests, repos named in
     tests/data/manifests get theirs, and a manifest that fails validation raises (production records it for doctor)."""
     raw, texts = split_raw(raw)
     names = {r.get("name") for r in raw.get("repos", [])}

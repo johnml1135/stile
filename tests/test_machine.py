@@ -1,14 +1,12 @@
 import hashlib
 import os
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from stile.errors import MachineError, UnknownRepo
-from stile.machine import load
-from tests.fixtures import validate
+from stile.machine import load, validate
 from tests.fixtures import machine_from_raw, min_raw
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +25,7 @@ def bad(test, mutate, *, needle=None):
 class DirectRouteTest(unittest.TestCase):
     def test_direct_and_note_parse(self):
         raw = min_raw()
-        raw["repos"][0].update(merge="direct", note="commit to main")  # fixtures.validate turns merge into a manifest
+        raw["repos"][0].update(merge="direct", note="commit to main")
         r = validate(raw, source="t").repos[0]
         self.assertEqual((r.merge, r.note), ("direct", "commit to main"))
         self.assertEqual(r.main_source("windows"), "origin")
@@ -44,22 +42,23 @@ class DirectRouteTest(unittest.TestCase):
         bad(self, lambda r: r["repos"][0].update(note=3), needle="note")
         bad(self, lambda r: r["repos"][0].update(note="a\nb"), needle="note")
         bad(self, lambda r: r["repos"][0].update(note="x" * 301), needle="note")
-        bad(self, lambda r: r["repos"][0].update(merge="sideways"), needle='land.route')
+        bad(self, lambda r: r["repos"][0].update(merge="sideways"), needle='"direct"')
 
     def test_shipped_example_machine_file_loads(self):
         m = load(str(ROOT / "examples" / "machine.example.toml"))
         self.assertEqual(m.machine, "EXAMPLE-PC")
-        self.assertEqual({r.name for r in m.repos}, {"example-app", "example-lib"})
+        self.assertEqual(m.repo("example-app").merge, "windows")
+        self.assertIsNone(m.repo("example-app").follow_main)  # seed rules come from the repo's manifest
 
     def test_example_manifest_parses(self):
         from stile import manifest
         m = load(str(ROOT / "examples" / "machine.example.toml"))
         text = (ROOT / "examples" / "manifest.example.toml").read_text(encoding="utf-8")
         mf = manifest.parse(text, m.repo("example-app"))
-        self.assertEqual((mf.route, mf.seed.command, mf.tools[0].name), ("windows", ("pwsh", "-NoProfile", "-File", "./build.ps1"), "sccache"))
+        self.assertEqual((mf.seed.command, mf.tools[0].name), (("pwsh", "-NoProfile", "-File", "./build.ps1"), "sccache"))
 
     def test_example_machine_direct_repo(self):
-        m = validate(tomllib.loads((ROOT / "tests" / "data" / "machine.toml").read_text(encoding="utf-8")), source="t")
+        m = load(str(ROOT / "tests" / "data" / "machine.toml"))
         self.assertEqual(m.repo("example-direct").merge, "direct")
         self.assertIn("run the installer", m.repo("example-direct").note)
         self.assertIn("never merge", m.repo("example-vendor").note)
@@ -236,7 +235,7 @@ class SchemaTest(unittest.TestCase):
         for keys in [("schema",), ("machine",), ("placements", "windows", "repos_root"), ("placements", "windows", "python"),
                      ("placements", "wsl", "distro"), ("placements", "wsl", "user"), ("placements", "wsl", "repos_root"),
                      ("placements", "wsl", "vhdx"), ("placements", "wsl", "disk_gb"),
-                     ("repos", 0, "name"), ("repos", 0, "placements"), ("repos", 0, "origin")]:
+                     ("repos", 0, "name"), ("repos", 0, "merge"), ("repos", 0, "placements"), ("repos", 0, "origin")]:
             with self.subTest(key=keys):
                 def drop(raw, keys=keys):
                     node = raw

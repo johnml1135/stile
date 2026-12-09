@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from stile import doctor, follow, land, manifest
+from stile import doctor, follow, manifest
 from stile.errors import MachineError, Refused
 from stile.machine import FollowMain, Tool
 from stile.paths import paths_for
@@ -16,7 +16,6 @@ from tests.test_doctor_repo import Fake
 
 def repo_with(text: str | None, **raw_over):
     raw = min_raw()
-    raw["repos"][0].pop("merge", None)
     raw["repos"][0].update(raw_over)
     m = validate(raw, manifests={"r": text} if text is not None else None, strict=False)
     return m, m.repos[0]
@@ -28,33 +27,31 @@ class SchemaTest(unittest.TestCase):
         return manifest.parse(text, m.repos[0])
 
     def test_full_manifest(self):
-        mf = self.parse(manifest_text("pr", {"command": ["pwsh", "-File", "b.ps1"], "jobs": 2, "seed_priority": True, "producer_admits": True,
+        mf = self.parse(manifest_text({"command": ["pwsh", "-File", "b.ps1"], "jobs": 2, "seed_priority": True, "producer_admits": True,
                                              "ignore_paths": ["docs/**"], "quiet_seconds": 300, "max_stale_seconds": 1200},
                                       tools=[{"name": "sccache", "why": "cache", "fix": "install it", "placements": ["wsl"]}]))
-        self.assertEqual(mf.route, "pr")
         self.assertEqual(mf.modes["seed"], ("pwsh", "-File", "b.ps1"))
         self.assertEqual(mf.seed, FollowMain("seed-main", ("pwsh", "-File", "b.ps1"), 2, True, True, ("docs/**",), 300, 1200))
         self.assertEqual(mf.tools, (Tool("sccache", "cache", "install it", ("wsl",)),))
 
-    def test_route_only_has_no_seed(self):
-        mf = self.parse(manifest_text("direct"))
+    def test_schema_only_has_no_seed(self):
+        mf = self.parse(manifest_text())
         self.assertIsNone(mf.seed)
         self.assertEqual(mf.tools, ())
 
     def test_bad_manifests_name_the_key(self):
         bad = {
-            "schema = 2\n[land]\nroute = 'pr'\n": "schema",
-            "schema = 1\n": "land",
-            "schema = 1\n[land]\nroute = 'x'\n": "land.route",
-            "schema = 1\n[land]\nroute = 'pr'\nextra = 1\n": "land.extra",
-            "schema = 1\n[land]\nroute = 'pr'\n[seed]\nproducer = 'nope'\n": "seed.producer",
-            "schema = 1\n[land]\nroute = 'pr'\n[build.modes]\na = []\n": "build.modes.a",
-            "schema = 1\n[land]\nroute = 'pr'\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\njobs = 0\n": "seed.jobs",
-            "schema = 1\n[land]\nroute = 'pr'\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nproducer_admits = 'yes'\n": "seed.producer_admits",
-            "schema = 1\n[land]\nroute = 'pr'\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nworktree = '../x'\n": "seed.worktree",
-            "schema = 1\n[land]\nroute = 'pr'\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nquiet_seconds = 300\nmax_stale_seconds = 100\n": "seed.max_stale_seconds",
-            "schema = 1\n[land]\nroute = 'pr'\n[[tools]]\nname = 'a/b'\n": "tools[0].name",
-            "schema = 1\n[land]\nroute = 'pr'\n[[tools]]\nname = 'a'\n[[tools]]\nname = 'a'\n": "tools[1].name",
+            "schema = 2\n": "schema",
+            "schema = 1\nextra = 1\n": "extra",
+            "schema = 1\n[land]\nroute = 'pr'\n": "land",  # the route is machine.toml's, not the manifest's
+            "schema = 1\n[seed]\nproducer = 'nope'\n": "seed.producer",
+            "schema = 1\n[build.modes]\na = []\n": "build.modes.a",
+            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\njobs = 0\n": "seed.jobs",
+            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nproducer_admits = 'yes'\n": "seed.producer_admits",
+            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nworktree = '../x'\n": "seed.worktree",
+            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nquiet_seconds = 300\nmax_stale_seconds = 100\n": "seed.max_stale_seconds",
+            "schema = 1\n[[tools]]\nname = 'a/b'\n": "tools[0].name",
+            "schema = 1\n[[tools]]\nname = 'a'\n[[tools]]\nname = 'a'\n": "tools[1].name",
             "not toml [": "file",
         }
         for text, key in bad.items():
@@ -63,51 +60,46 @@ class SchemaTest(unittest.TestCase):
             self.assertIn(key, str(cm.exception), text)
         for g in ("**", "*/**", "*", "docs/[ab]*", "*.{md,txt}", "/docs/**"):
             with self.assertRaises(MachineError, msg=g):
-                self.parse(manifest_text("pr", {"command": ["x"], "ignore_paths": [g]}))
+                self.parse(manifest_text({"command": ["x"], "ignore_paths": [g]}))
 
-    def test_seed_needs_wsl_and_route_needs_its_placement(self):
+    def test_seed_needs_wsl(self):
         with self.assertRaises(MachineError):
-            self.parse(manifest_text("pr", {"command": ["x"]}), placements=["windows"])
-        with self.assertRaises(MachineError) as cm:
-            self.parse(manifest_text("wsl"), placements=["windows"])
-        self.assertIn("V3", str(cm.exception))
+            self.parse(manifest_text({"command": ["x"]}), placements=["windows"])
 
 
 class MachineFileTest(unittest.TestCase):
-    def test_moved_keys_are_rejected_naming_the_manifest_key(self):
-        import tomllib
+    def test_follow_main_is_rejected_naming_the_manifest_key(self):
         from stile import machine
-        raw = min_raw()
-        for key, value, named in (("merge", "pr", "land.route"), ("follow_main", {"command": ["x"]}, "[seed]")):
-            r = min_raw()
-            r["repos"][0][key] = value
-            if key == "follow_main":
-                r["repos"][0].pop("merge")
-            with self.assertRaises(MachineError) as cm:
-                machine.validate(r, source="t")
-            self.assertIn(named, str(cm.exception))
-            self.assertIn(f"repos[0].{key}", str(cm.exception))
-            self.assertIn(".stile/manifest.toml", str(cm.exception))
-        raw["repos"][0].pop("merge")
-        self.assertIsNone(machine.validate(raw, source="t").repos[0].merge)
+        r = min_raw()
+        r["repos"][0]["follow_main"] = {"command": ["x"]}
+        with self.assertRaises(MachineError) as cm:
+            machine.validate(r, source="t")
+        for needle in ("repos[0].follow_main", "[seed]", ".stile/manifest.toml"):
+            self.assertIn(needle, str(cm.exception))
+
+    def test_merge_stays_in_machine_toml(self):
+        from stile import machine
+        self.assertEqual(machine.validate(min_raw(), source="t").repos[0].merge, "windows")
+        r = min_raw()
+        del r["repos"][0]["merge"]
+        with self.assertRaises(MachineError):
+            machine.validate(r, source="t")
 
     def test_bad_manifest_never_stops_the_machine_loading(self):
         from stile import machine
-        raw = min_raw()
-        raw["repos"][0].pop("merge")
-        m = machine.validate(raw, source="t", manifests={"r": "schema = 1\n[land]\nroute = 'zzz'\n"})
+        m = machine.validate(min_raw(), source="t", manifests={"r": "schema = 1\nbogus = 1\n"})
         r = m.repos[0]
-        self.assertIsNone(r.merge)
+        self.assertEqual(r.merge, "windows")
         self.assertIsNone(r.follow_main)
-        self.assertIn("land.route", r.manifest_error)
+        self.assertIn("bogus", r.manifest_error)
 
-    def test_repo_without_a_route_refuses_to_land_and_uses_origin(self):
-        _, r = repo_with(None)
-        self.assertEqual(r.main_source("wsl"), "origin")
-        m, r = repo_with("schema = 1\n[land]\nroute = 'zzz'\n")
-        with self.assertRaises(Refused) as cm:
-            land.land(m, "wsl", r, "b", dry_run=True)
-        self.assertIn("land.route", str(cm.exception))
+    def test_a_repo_without_a_manifest_is_quiet(self):
+        m, r = repo_with(None)
+        self.assertIsNone(r.manifest)
+        self.assertEqual(r.manifest_error, "")
+        ctx = Fake().ctx()
+        self.assertEqual(doctor.check_dm1(m, "wsl", ctx), [])
+        self.assertEqual(doctor.check_dm2(m, "wsl", ctx), [])
 
 
 class OriginTest(unittest.TestCase):
@@ -130,39 +122,38 @@ class OriginTest(unittest.TestCase):
         git("fetch", "origin", cwd=self.wsl)
 
     def test_read_from_origin_main_without_a_checkout(self):
-        self.publish(manifest_text("pr", {"command": ["true"], "jobs": 3}))
+        self.publish(manifest_text({"command": ["true"], "jobs": 3}))
         self.assertFalse(os.path.exists(os.path.join(self.wsl, ".stile")))  # wsl's working tree has no manifest
         r = manifest.refresh(self.m, "wsl", self.repo, self.state)
-        self.assertEqual((r.merge, r.follow_main.jobs), ("pr", 3))
+        self.assertEqual(r.follow_main.jobs, 3)
         self.assertTrue(os.path.exists(manifest.cache_file(self.state, "r")))
 
     def test_cache_is_what_load_reads_and_refresh_updates_it(self):
-        self.publish(manifest_text("pr"))
-        r = manifest.refresh(self.m, "wsl", self.repo, self.state)
-        self.assertEqual(r.merge, "pr")
-        self.publish(manifest_text("direct"))
-        cached = manifest.attach_cached(self.m, "wsl", self.state).repos[0]
-        self.assertEqual(cached.merge, "pr")  # load never reads git once cached
-        self.assertEqual(manifest.refresh(self.m, "wsl", self.repo, self.state).merge, "direct")
-        self.assertEqual(manifest.attach_cached(self.m, "wsl", self.state).repos[0].merge, "direct")
+        self.publish(manifest_text({"command": ["true"], "jobs": 2}))
+        jobs = lambda r: r.follow_main.jobs
+        self.assertEqual(jobs(manifest.refresh(self.m, "wsl", self.repo, self.state)), 2)
+        self.publish(manifest_text({"command": ["true"], "jobs": 7}))
+        self.assertEqual(jobs(manifest.attach_cached(self.m, "wsl", self.state).repos[0]), 2)  # load never reads git once cached
+        self.assertEqual(jobs(manifest.refresh(self.m, "wsl", self.repo, self.state)), 7)
+        self.assertEqual(jobs(manifest.attach_cached(self.m, "wsl", self.state).repos[0]), 7)
 
     def test_first_load_fills_the_cache_from_origin(self):
-        self.publish(manifest_text("windows"))
+        self.publish(manifest_text())
         self.assertEqual(manifest.attach_cached(self.m, "wsl", self.state).repos[0].merge, "windows")
-        self.assertEqual(manifest.read_cache(self.state, "r"), manifest_text("windows"))
+        self.assertEqual(manifest.read_cache(self.state, "r"), manifest_text())
 
     def test_no_manifest_at_origin_is_cached_as_none(self):
         r = manifest.refresh(self.m, "wsl", self.repo, self.state)
-        self.assertIsNone(r.merge)
+        self.assertIsNone(r.manifest)
         self.assertEqual(manifest.read_cache(self.state, "r"), "")
 
     def test_unreadable_origin_keeps_the_cache(self):
-        manifest.write_cache(self.state, "r", manifest_text("direct"))
+        manifest.write_cache(self.state, "r", manifest_text({"command": ["true"], "jobs": 9}))
         gone = dataclasses.replace(self.m, placements={**self.m.placements, "wsl": dataclasses.replace(self.m.placements["wsl"], repos_root="/nonexistent-root")})
-        self.assertEqual(manifest.refresh(gone, "wsl", gone.repos[0], self.state).merge, "direct")
+        self.assertEqual(manifest.refresh(gone, "wsl", gone.repos[0], self.state).follow_main.jobs, 9)
 
     def test_follow_main_round_reads_the_seed_rules_from_origin(self):
-        self.publish(manifest_text("pr", {"command": ["true"], "jobs": 5}))
+        self.publish(manifest_text({"command": ["true"], "jobs": 5}))
         seen = {}
 
         def refresh(m, p, repo, state):
@@ -177,7 +168,7 @@ class OriginTest(unittest.TestCase):
         self.assertEqual(seen["jobs"], 5)
 
     def test_follow_main_without_a_seed_declaration_refuses_naming_the_manifest(self):
-        self.publish(manifest_text("pr"))
+        self.publish(manifest_text())
         paths = paths_for("wsl", {"HOME": self.tmp.name})
         with self.assertRaises(Refused) as cm:
             follow.run_round(self.m, "wsl", self.repo, paths, now=True)
@@ -186,7 +177,7 @@ class OriginTest(unittest.TestCase):
 
 class DoctorTest(unittest.TestCase):
     def test_declared_tools_are_checked_generically(self):
-        m, _ = repo_with(manifest_text("pr", tools=[{"name": "sccache", "fix": "cargo install sccache"}, {"name": "win-only", "placements": ["windows"]}]))
+        m, _ = repo_with(manifest_text(tools=[{"name": "sccache", "fix": "cargo install sccache"}, {"name": "win-only", "placements": ["windows"]}]))
         ctx = Fake().ctx(which=lambda n: "/usr/bin/" + n if n == "git" else None)
         got = doctor.check_dm2(m, "wsl", ctx)
         self.assertEqual([(r.detail["tool"], r.status) for r in got], [("sccache", "fail")])
@@ -196,14 +187,12 @@ class DoctorTest(unittest.TestCase):
 
     def test_manifest_states(self):
         ctx = Fake().ctx()
-        m, _ = repo_with(manifest_text("pr"))
+        m, _ = repo_with(manifest_text())
         self.assertEqual(doctor.check_dm1(m, "wsl", ctx)[0].status, "ok")
-        m, _ = repo_with(None)
-        self.assertEqual(doctor.check_dm1(m, "wsl", ctx)[0].status, "warn")
-        m, _ = repo_with("schema = 1\n[land]\nroute = 'zzz'\n")
+        m, _ = repo_with("schema = 1\nbogus = 1\n")
         r = doctor.check_dm1(m, "wsl", ctx)[0]
         self.assertEqual(r.status, "fail")
-        self.assertIn("land.route", r.summary)
+        self.assertIn("bogus", r.summary)
 
 
 if __name__ == "__main__":

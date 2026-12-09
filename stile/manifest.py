@@ -1,10 +1,11 @@
 """The repo manifest: `.stile/manifest.toml`, a repo's own rules (docs/adr/0007).
 
-The manifest is read from origin/main with `git show`, so it needs a clone but no checkout, and a copy is cached under
+The manifest is optional: a repo without one has no seed and no declared tools. The land route is not in it: it is
+who lands where on this machine, so `merge` stays in machine.toml. The manifest is read from origin/main with `git show`, so it needs a clone but no checkout, and a copy is cached under
 the placement's state dir (`<state>/manifests/<repo>.toml`; an empty file means "origin/main has none"). `load()` reads
 only the cache, so a hook or a shim never runs git for it. `refresh()` is the one place that reads origin/main; follow-main,
-`stile manifest refresh`, heal and install call it. A manifest that fails validation leaves its repo with no route and no
-seed and a `manifest_error` that doctor reports (D-M1); it never stops stile from loading.
+`stile manifest refresh`, heal and install call it. A manifest that fails validation leaves its repo with no seed and no
+declared tools and a `manifest_error` that doctor reports (D-M1); it never stops stile from loading.
 """
 from __future__ import annotations
 
@@ -23,24 +24,17 @@ from .machine import FollowMain, Machine, Manifest, PLACEMENTS, Placement, RepoF
 MANIFEST_PATH = ".stile/manifest.toml"
 _MODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_ROUTES = ("pr", "windows", "wsl", "direct")
 
 
 class _ManifestValidator(_Validator):
     def manifest(self, raw: dict, repo: RepoFacts) -> Manifest:
-        t = self.table(raw, "", {"schema", "land", "build", "seed", "tools"}, ("schema", "land"))
+        t = self.table(raw, "", {"schema", "build", "seed", "tools"}, ("schema",))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
-        land = self.table(t["land"], "land", {"route"}, ("route",))
-        route = land["route"]
-        if route not in _ROUTES:
-            self.fail("land.route", 'must be "pr", "windows", "wsl" or "direct"')
-        if route not in ("pr", "direct") and route not in repo.placements:  # V3
-            self.fail("land.route", f"V3: route = {route!r} but the machine file does not list that placement for {repo.name}")
         modes = self.modes(t.get("build", {}))
         seed = self.seed(t["seed"], modes, repo) if "seed" in t else None
         tools = self.tools(t.get("tools", []))
-        return Manifest(route=route, modes=MappingProxyType(modes), seed=seed, tools=tools)
+        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes"})
@@ -112,14 +106,14 @@ def parse(text: str, repo: RepoFacts) -> Manifest:
 
 def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
     """`repo` carrying the facts its manifest text declares; blank or None text clears them."""
-    base = dataclasses.replace(repo, merge=None, follow_main=None, manifest=None, manifest_error="")
+    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="")
     if not text or not text.strip():
         return base
     try:
         mf = parse(text, repo)
     except MachineError as e:
         return dataclasses.replace(base, manifest_error=str(e))
-    return dataclasses.replace(base, merge=mf.route, follow_main=mf.seed, manifest=mf)
+    return dataclasses.replace(base, follow_main=mf.seed, manifest=mf)
 
 
 def attach(m: Machine, texts: Mapping[str, str | None]) -> Machine:
@@ -205,7 +199,7 @@ def cmd_manifest(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if args.action == "refresh":
             r = refresh(m, p, r, state)
         rows[r.name] = r.manifest.to_json() if r.manifest else None
-        what = r.manifest_error or (f"route {r.merge}" + (", seed" if r.follow_main else "") if r.manifest else "no manifest")
+        what = r.manifest_error or (("seed" if r.follow_main else "no seed") + f", {len(r.manifest.tools)} tools" if r.manifest else "no manifest")
         lines.append(f"{r.name}: {what}")
     return {"repos": rows, "text": "\n".join(lines) + "\n"}
 

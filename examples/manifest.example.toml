@@ -1,9 +1,7 @@
 # .stile/manifest.toml: a repo's own rules, read by stile from origin/main (docs/adr/0007).
+# Optional: a repo with no manifest has no seed and no declared tools. Who lands where (`merge`) stays in machine.toml.
 # Changing it is an ordinary pull request in the repo; `stile manifest refresh <repo>` re-reads it on a machine.
 schema = 1
-
-[land]
-route = "windows"            # pr | windows | wsl | direct: where work lands (what machine.toml's `merge` used to say)
 
 # Named build modes: mode = the argv run in a worktree. Only a mode that [seed] names runs automatically.
 [build.modes]

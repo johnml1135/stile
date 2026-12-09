@@ -26,10 +26,10 @@ HEAD or branch.
 _Avoid_: Migrate, rehome, repair
 
 **Merge placement**:
-The placement that runs `stile land` for a repo and owns its main. The repo's `.stile/manifest.toml` declares it (`land.route`).
+The placement that runs `stile land` for a repo and owns its main. stile's `machine.toml` holds it (`merge` per repo).
 
 **Direct route**:
-A repo whose manifest says `land.route = "direct"`: agents on either placement commit on main (or fast-forward a branch
+A repo with `merge = "direct"` in `machine.toml`: agents on either placement commit on main (or fast-forward a branch
 into it) and `git push origin main`; local main comes from origin, the guard does not block `git commit` on its main,
 and `stile heal` fast-forwards main from origin but never resets away unpushed local commits. Nothing is landed with
 `stile land`. An optional per-repo `note` (one line, at most 300 characters) is shown beside the repo in the profile.
