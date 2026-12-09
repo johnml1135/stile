@@ -685,7 +685,7 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
             idle_kept[key] = [act[0], act[1], prev[2] if same else t]
             if t - idle_kept[key][2] < admit.IDLE_RELEASE_S:
                 continue
-            why = (f"idle: past its {int(lease.ttl // 60)} min ttl and no CPU used by it or its children "
+            why = (f"idle: past its {int(lease.ttl // 60)} min ttl and no CPU or I/O used by it or its children "
                    f"for {int((t - idle_kept[key][2]) // 60)} min")
         path = admit._lease_path(d, lease.pid)
         if not dry:

@@ -128,6 +128,7 @@ class StuckLeaseHeal(unittest.TestCase):
         acts = self.heal(now=t0 + 15 * 60)
         self.assertEqual([a["status"] for a in acts], ["fixed"])
         self.assertIn("idle", acts[0]["detail"])
+        self.assertIn("no CPU or I/O used by it", acts[0]["detail"])
         self.assertIn("ttl", acts[0]["detail"])
         self.assertFalse(os.path.exists(path))
 
