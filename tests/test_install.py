@@ -126,7 +126,7 @@ class DryRunTest(TmpCase):
             "home/Documents/PowerShell/profile.ps1", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.wslconfig", "lad/stile/state/stile-bridge.xml",
-            "lad/stile/state/stile-heal.xml"} | skill_files())
+            "lad/stile/state/stile-heal.xml", "lad/stile/state/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])  # the task query is read-only; no /Create in a dry run
         self.assertTrue(r["changed"])
 
@@ -139,7 +139,8 @@ class DryRunTest(TmpCase):
             "home/.local/share/stile/bin/stile",
             "home/.local/share/stile/bin/git-guard", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
-            "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service"} | skill_files())
+            "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service",
+            "home/.local/state/stile/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])
 
     def test_dry_run_file_set_wsl_system(self):
@@ -152,7 +153,7 @@ class DryRunTest(TmpCase):
             "root/usr/local/sbin/wsl-cache-trim", "root/etc/default/wsl-cache-trim",
             "root/etc/systemd/system/wsl-cache-trim.service", "root/etc/systemd/system/wsl-cache-trim.timer",
             "root/etc/systemd/system/stile-heal.service", "root/etc/systemd/system/stile-heal.timer",
-            "root/etc/systemd/system/work-attach.service"})
+            "root/etc/systemd/system/work-attach.service", "root/etc/stile/units.json"})
         self.assertEqual(self.run_.mutating(), [])  # no systemctl change in a dry run
 
     def test_work_attach_unit_is_generated_from_machine_toml(self):
@@ -219,7 +220,7 @@ class IdempotenceTest(TmpCase):
         before = len(self.run_.mutating())
         r = install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
         self.assertIn(["systemctl", "enable", "--now", "stile-bridge.service"], self.run_.mutating()[before:])
-        self.assertTrue(next(s for s in r["steps"] if s["id"] == "bridge_service")["changed"])
+        self.assertTrue(next(s for s in r["steps"] if s["id"] == "units")["changed"])
         again = len(self.run_.mutating())
         r = install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
         self.assertEqual(len(self.run_.mutating()), again)
@@ -233,17 +234,17 @@ class IdempotenceTest(TmpCase):
         before = len(self.run_.mutating())
         r = install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
         self.assertIn(["systemctl", "enable", "--now", "wsl-cache-trim.timer"], self.run_.mutating()[before:])
-        self.assertTrue(next(s for s in r["steps"] if s["id"] == "reclaim")["changed"])
+        self.assertTrue(next(s for s in r["steps"] if s["id"] == "units")["changed"])
 
     def test_a_deleted_task_is_recreated_although_its_file_is_unchanged(self):
         paths = dataclasses.replace(wsl_paths(self.tmp), state=os.path.join(self.tmp, "st"))
-        # step_bridge_task only needs Windows-style paths for the XML; give it a native state dir
+        # the task units only need Windows-style paths for the XML; give them a native state dir
         paths = dataclasses.replace(paths, home="C:\\Users\\you", app="C:\\x\\app")
-        install.step_bridge_task(M, "windows", False, paths, self.run_)
+        install.step_units_user(M, "windows", False, paths, self.run_)
         self.run_.task = False
-        r = install.step_bridge_task(M, "windows", False, paths, self.run_)
+        r = install.step_units_user(M, "windows", False, paths, self.run_)
         self.assertTrue(r["changed"])
-        self.assertEqual(len([c for c in self.run_.calls if c[:2] == ["schtasks", "/Create"]]), 2)
+        self.assertEqual(len([c for c in self.run_.calls if c[:2] == ["schtasks", "/Create"]]), 3)  # both on the first run, then the deleted bridge (the FakeRun keeps one flag for both tasks)
 
     def test_state_json_created_warn_never_reset(self):
         paths = wsl_paths(self.tmp)
@@ -904,3 +905,101 @@ class SystemGuardTest(TmpCase):
             self.assertEqual(r.returncode, 127)
             self.assertIn("run: stile install --user", r.stderr)
             self.assertNotIn("No module named", r.stderr)
+
+
+class DeclaredUnitsTest(TmpCase):
+    """ADR 0007: contributed entries are installed, a changed schedule restarts a timer, and a removed entry retires its unit."""
+    TIMER = "example-cleanup.timer"
+    SERVICE = "example-cleanup.service"
+
+    def drop(self, paths, interval="1h", with_service=True):
+        os.makedirs(paths.units_dir, exist_ok=True)
+        entries = f'''[[unit]]
+name = "{self.TIMER}"
+owner = "example-tool"
+placement = "wsl-user"
+template = "t.timer"
+'''
+        if with_service:
+            entries += f'''[[unit]]
+name = "{self.SERVICE}"
+owner = "example-tool"
+placement = "wsl-user"
+enabled = false
+template = "t.service"
+'''
+        with open(os.path.join(paths.units_dir, "example.toml"), "w") as f:
+            f.write(entries)
+        with open(os.path.join(paths.units_dir, "t.timer"), "w") as f:
+            f.write(f"[Timer]\nOnUnitActiveSec={interval}\n")
+        with open(os.path.join(paths.units_dir, "t.service"), "w") as f:
+            f.write("[Service]\nExecStart=@@STILE@@ version\n")
+
+    def user(self, paths):
+        return install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
+
+    def test_a_contributed_unit_is_written_enabled_and_started(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        r = self.user(paths)
+        d = os.path.join(paths.home, ".config/systemd/user")
+        self.assertIn("OnUnitActiveSec=1h", open(os.path.join(d, self.TIMER)).read())
+        self.assertIn(os.path.join(paths.bin, "stile") + " version", open(os.path.join(d, self.SERVICE)).read())
+        self.assertIn(["systemctl", "--user", "enable", "--now", self.TIMER], self.run_.calls)
+        self.assertNotIn(["systemctl", "--user", "enable", "--now", self.SERVICE], self.run_.calls)
+        self.assertTrue(next(s for s in r["steps"] if s["id"] == "units")["changed"])
+        self.assertFalse(next(s for s in self.user(paths)["steps"] if s["id"] == "units")["changed"])
+
+    def test_a_changed_schedule_restarts_the_running_timer(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        self.user(paths)
+        self.assertNotIn(["systemctl", "--user", "restart", self.TIMER], self.run_.calls)  # first install: not running
+        self.drop(paths, interval="2h")
+        self.user(paths)
+        self.assertIn(["systemctl", "--user", "restart", self.TIMER], self.run_.calls)
+        self.assertIn("OnUnitActiveSec=2h", open(os.path.join(paths.home, ".config/systemd/user", self.TIMER)).read())
+
+    def test_deleting_an_entry_disables_and_removes_its_unit(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        self.user(paths)
+        self.drop(paths, with_service=False)  # one line fewer: the service entry is gone
+        r = self.user(paths)
+        unit = os.path.join(paths.home, ".config/systemd/user", self.SERVICE)
+        self.assertFalse(os.path.exists(unit))
+        self.assertIn(["systemctl", "--user", "disable", "--now", self.SERVICE], self.run_.calls)
+        self.assertTrue(os.path.exists(os.path.join(paths.home, ".config/systemd/user", self.TIMER)))
+        self.assertIn(f"removed {self.SERVICE}", next(s for s in r["steps"] if s["id"] == "units")["detail"])
+        self.assertFalse(next(s for s in self.user(paths)["steps"] if s["id"] == "units")["changed"])
+
+    def test_a_unit_stile_never_installed_is_never_removed(self):
+        paths = wsl_paths(self.tmp)
+        d = os.path.join(paths.home, ".config/systemd/user")
+        os.makedirs(d)
+        with open(os.path.join(d, "mine.timer"), "w") as f:
+            f.write("x")
+        self.user(paths)
+        self.assertTrue(os.path.exists(os.path.join(d, "mine.timer")))
+
+    def test_a_duplicate_name_is_refused_before_anything_is_written(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        with open(os.path.join(paths.units_dir, "b.toml"), "w") as f:
+            f.write(f'[[unit]]\nname = "{self.TIMER}"\nowner = "other"\nplacement = "wsl-user"\ntemplate = "t.timer"\n')
+        with self.assertRaises(install.StileError):
+            self.user(paths)
+        self.assertEqual(self.run_.mutating(), [])
+        self.assertFalse(os.path.exists(os.path.join(paths.home, ".config/systemd/user", self.TIMER)))
+
+    def test_dropping_the_reclaim_table_retires_the_reclaim_timer(self):
+        paths = wsl_paths(self.tmp)
+        ready(paths)
+        install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
+        script = os.path.join(paths.root, "usr/local/sbin/wsl-cache-trim")
+        self.assertTrue(os.path.exists(script))
+        no_reclaim = dataclasses.replace(M, placements={**M.placements, "wsl": dataclasses.replace(M.placements["wsl"], reclaim=None)})
+        install.install(no_reclaim, "wsl", "system", dry=False, paths=paths, run=self.run_)
+        self.assertIn(["systemctl", "disable", "--now", "wsl-cache-trim.timer"], self.run_.calls)
+        self.assertFalse(os.path.exists(script))
+        self.assertFalse(os.path.exists(os.path.join(paths.root, "etc/systemd/system/wsl-cache-trim.timer")))

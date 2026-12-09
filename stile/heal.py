@@ -398,6 +398,8 @@ def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., 
             if dry:
                 acts.append(_act(repo.name, "follow-main", "would", f"install and enable {unit}: {why}"))
             else:
+                if reinstall:
+                    install.step_units_user(m, p, False, paths, run)  # the declared list owns the template unit
                 step = install.step_follow_main(m, p, False, paths, run)
                 reinstall = False  # the step converged every repo's instance
                 acts.append(_act(repo.name, "follow-main", "fixed", f"enabled and started {unit}: {why}; {step['detail']}"))

@@ -28,13 +28,14 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, cli, followunits, skills, spawn
+from . import __version__, cli, followunits, skills, spawn, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
 from .machine import Machine, Placement
 from .paths import Paths, paths_for
 from .placement import other, other_placement_argv
+from .units import Unit
 
 Scope = Literal["user", "system", "all"]
 Step = dict
@@ -655,20 +656,6 @@ def render_bridge_xml(m: Machine, paths: Paths) -> str:
             .replace("@@PORT@@", str(pf.bridge_port)))
 
 
-def step_bridge_task(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    xml = Out(ntpath.join(paths.state, "stile-bridge.xml"), render_bridge_xml(m, paths), enc="utf-16")
-    file_changed, lines = put([xml], dry)
-    missing = _command(run, ["schtasks", "/Query", "/TN", TASK], check=False).returncode != 0
-    create = ["schtasks", "/Create", "/TN", TASK, "/XML", xml.path, "/F"]
-    if file_changed or missing:
-        if dry:
-            lines.append("run " + " ".join(create))
-        else:
-            _command(run, create)
-            lines.append(f"registered {TASK}")
-    return _step("bridge_task", file_changed or missing, lines)
-
-
 def render_heal_xml(m: Machine, paths: Paths) -> str:
     """The heal task: at logon after 5 minutes, then every 30 minutes, only while logged on."""
     pf = m.placements["windows"]
@@ -677,34 +664,6 @@ def render_heal_xml(m: Machine, paths: Paths) -> str:
             .replace("@@USER@@", escape(user)).replace("@@PYTHONW@@", escape(_pythonw(pf.python)))
             .replace("@@ARGS@@", escape(task_arguments(gen_shim.live_app("windows", paths), "heal --json")))
             .replace("@@APP@@", escape(gen_shim.live_app("windows", paths))))
-
-
-def step_heal_task(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    xml = Out(ntpath.join(paths.state, "stile-heal.xml"), render_heal_xml(m, paths), enc="utf-16")
-    file_changed, lines = put([xml], dry)
-    missing = _command(run, ["schtasks", "/Query", "/TN", HEAL_TASK], check=False).returncode != 0
-    create = ["schtasks", "/Create", "/TN", HEAL_TASK, "/XML", xml.path, "/F"]
-    if file_changed or missing:
-        if dry:
-            lines.append("run " + " ".join(create))
-        else:
-            _command(run, create)
-            lines.append(f"registered {HEAL_TASK}")
-    return _step("heal_task", file_changed or missing, lines)
-
-
-def heal_unit_outputs(m: Machine, paths: Paths) -> list[Out]:
-    pf = m.placements["wsl"]
-    service = (_template("stile-heal.service").replace("@@USER@@", pf.user or "")
-               .replace("@@STILE@@", _wsl_bin(m)))
-    return [Out(_etc(paths, "etc/systemd/system/stile-heal.service"), service),
-            Out(_etc(paths, "etc/systemd/system/stile-heal.timer"), _template("stile-heal.timer"))]
-
-
-def step_heal_timer(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    changed, lines = put(heal_unit_outputs(m, paths), dry)
-    needed = _converge(run, "stile-heal.timer", changed, dry, lines)
-    return _step("heal_timer", changed or needed, lines)
 
 
 WORK_UNIT = "work-attach.service"
@@ -717,15 +676,6 @@ def render_work_attach_unit(m: Machine) -> str:
     return (_template("work-attach.service").replace("@@WINVHDX@@", pf.work_vhdx or "")
             .replace("@@VHDX@@", (pf.work_vhdx or "").replace("\\", "\\\\").replace("%", "%%"))
             .replace("@@LABEL@@", pf.work_label or ""))
-
-
-def step_work_attach(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    if not m.placements["wsl"].work_vhdx:
-        return _step("work_attach", False, ["no work_vhdx in [placements.wsl]"])
-    unit = Out(_etc(paths, f"etc/systemd/system/{WORK_UNIT}"), render_work_attach_unit(m))
-    changed, lines = put([unit], dry)
-    needed = _converge(run, WORK_UNIT, changed, dry, lines)
-    return _step("work_attach", changed or needed, lines)
 
 
 def render_bridge_unit(m: Machine) -> str:
@@ -744,28 +694,6 @@ def step_system_shims(m: Machine, p: Placement, dry: bool, paths: Paths, run: Ru
     return _step("system_shims", *put(outs, dry))
 
 
-def _converge(run: Run, unit: str, changed: bool, dry: bool, lines: list[str]) -> bool:
-    """Run `daemon-reload; enable --now <unit>` when a file changed or the unit is not enabled and active, so a run
-    after a failed enable tries again. Returns True when the unit needed it."""
-    down = any(_command(run, ["systemctl", q, unit], check=False).returncode != 0 for q in ("is-enabled", "is-active"))
-    if not (changed or down):
-        return False
-    if dry:
-        lines.append(f"run systemctl daemon-reload; systemctl enable --now {unit}")
-    else:
-        _systemctl(run, "daemon-reload")
-        _systemctl(run, "enable", "--now", unit)
-        lines.append(f"systemctl daemon-reload; systemctl enable --now {unit}")
-    return True
-
-
-def step_bridge_service(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    unit = Out(_etc(paths, "etc/systemd/system/stile-bridge.service"), render_bridge_unit(m))
-    changed, lines = put([unit], dry)
-    needed = _converge(run, "stile-bridge.service", changed, dry, lines)
-    return _step("bridge_service", changed or needed, lines)
-
-
 # ---------------------------------------------------------------- the adopted reclaim timer (4.9.3)
 
 def reclaim_outputs(m: Machine, paths: Paths) -> list[Out]:
@@ -778,15 +706,6 @@ def reclaim_outputs(m: Machine, paths: Paths) -> list[Out]:
             Out(_etc(paths, "etc/systemd/system/wsl-cache-trim.service"), _template("wsl-cache-trim.service")),
             Out(_etc(paths, "etc/systemd/system/wsl-cache-trim.timer"),
                 _template("wsl-cache-trim.timer").replace("@@INTERVAL@@", str(rec.interval_s)))]
-
-
-def step_reclaim(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    outs = reclaim_outputs(m, paths)
-    if not outs:
-        return _step("reclaim", False, ["no [placements.wsl.reclaim] in machine.toml"])
-    changed, lines = put(outs, dry)
-    needed = _converge(run, "wsl-cache-trim.timer", changed, dry, lines)
-    return _step("reclaim", changed or needed, lines)
 
 
 # ---------------------------------------------------------------- sccache on WSL
@@ -837,16 +756,201 @@ def step_sccache(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = s
     return _step("sccache", True, [f"installed sccache {SCCACHE_VERSION} to {dest}"])
 
 
+# ---------------------------------------------------------------- the declared units (ADR 0007)
+
+def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
+    """stile's own units for this placement, in install order. A unit the machine file does not ask for (no work disk, no
+    reclaim, no follow_main repo) is not on the list, so an installed one is removed by the next install."""
+    if p == "windows":
+        return [Unit(TASK, units.BUILTIN_OWNER, "windows-task", render_bridge_xml(m, paths), enc="utf-16"),
+                Unit(HEAL_TASK, units.BUILTIN_OWNER, "windows-task", render_heal_xml(m, paths), enc="utf-16")]
+    pf = m.placements["wsl"]
+    own = units.BUILTIN_OWNER
+    out: list[Unit] = []
+    if pf.work_vhdx:
+        out.append(Unit(WORK_UNIT, own, "wsl-system", render_work_attach_unit(m)))
+    out.append(Unit("stile-bridge.service", own, "wsl-system", render_bridge_unit(m)))
+    rec = pf.reclaim
+    if rec is not None:
+        extra = tuple((o.path, o.text, o.mode) for o in reclaim_outputs(m, paths)[:2])  # the script and its defaults
+        out.append(Unit("wsl-cache-trim.service", own, "wsl-system", _template("wsl-cache-trim.service"), enabled=False, extra=extra))
+        out.append(Unit("wsl-cache-trim.timer", own, "wsl-system",
+                        _template("wsl-cache-trim.timer").replace("@@INTERVAL@@", str(rec.interval_s))))
+    service = (_template("stile-heal.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))
+    out.append(Unit("stile-heal.service", own, "wsl-system", service, enabled=False))
+    out.append(Unit("stile-heal.timer", own, "wsl-system", _template("stile-heal.timer")))
+    if followunits.wanted(m, p):
+        out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
+    return out
+
+
+def declared_units(m: Machine, p: Placement, paths: Paths, scope: str | None = None) -> list[Unit]:
+    """The one list: stile's own units, then the entries other tools dropped in `paths.units_dir`."""
+    got = units.check_unique(builtin_units(m, p, paths) + units.contributed(m, p, paths))
+    return [u for u in got if scope in (None, u.scope)]
+
+
+def unit_outs(u: Unit, paths: Paths) -> list[Out]:
+    return [Out(units.unit_path(u, paths), u.text, enc=u.enc), *(Out(path, text, mode=mode) for path, text, mode in u.extra)]
+
+
+def _sc(u: Unit) -> list[str]:
+    return ["systemctl", *(["--user"] if u.placement == "wsl-user" else [])]
+
+
+def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str]) -> bool:
+    """Make a systemd unit live: `daemon-reload` when its file changed; for an enabled unit `enable --now` when the file
+    changed or it is not enabled and active (so a run after a failed enable tries again), and a restart of a timer
+    that was running when its file changed (so a new schedule takes effect). Returns True when it did anything."""
+    sc = _sc(u)
+    if not u.enabled:
+        if changed and dry:
+            lines.append(f"run {' '.join(sc)} daemon-reload")
+        elif changed:
+            _command(run, [*sc, "daemon-reload"])
+            lines.append(f"{' '.join(sc)} daemon-reload")
+        return changed
+    down = any(_command(run, [*sc, q, u.name], check=False).returncode != 0 for q in ("is-enabled", "is-active"))
+    if not (changed or down):
+        return False
+    restart = (changed and u.name.endswith(".timer")
+               and _command(run, [*sc, "is-active", u.name], check=False).returncode == 0)
+    if dry:
+        lines.append(f"run {' '.join(sc)} daemon-reload; {' '.join(sc)} enable --now {u.name}"
+                     + (f"; {' '.join(sc)} restart {u.name}" if restart else ""))
+        return True
+    _command(run, [*sc, "daemon-reload"])
+    _command(run, [*sc, "enable", "--now", u.name])
+    lines.append(f"{' '.join(sc)} daemon-reload; {' '.join(sc)} enable --now {u.name}")
+    if restart:
+        _command(run, [*sc, "restart", u.name])
+        lines.append(f"{' '.join(sc)} restart {u.name} (its file changed)")
+    return True
+
+
+def register_task(run: Run, u: Unit, path: str, changed: bool, dry: bool, lines: list[str]) -> bool:
+    missing = _command(run, ["schtasks", "/Query", "/TN", u.name], check=False).returncode != 0
+    create = ["schtasks", "/Create", "/TN", u.name, "/XML", path, "/F"]
+    if not (changed or missing):
+        return False
+    if dry:
+        lines.append("run " + " ".join(create))
+    else:
+        _command(run, create)
+        lines.append(f"registered {u.name}")
+    return True
+
+
+def _read_manifest(path: str) -> dict[str, dict]:
+    raw = _read(path)
+    try:
+        got = json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        got = {}
+    got = got.get("units", {}) if isinstance(got, dict) else {}
+    return {k: v for k, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def _manifest_out(path: str, owned: dict[str, dict]) -> Out:
+    return Out(path, json.dumps({"units": owned}, indent=1, sort_keys=True) + "\n")
+
+
+def _retire(run: Run, name: str, rec: dict, dry: bool, lines: list[str]) -> None:
+    """A unit the manifest holds and the list no longer declares: stop it, deregister it and delete the files stile wrote."""
+    if rec.get("placement") == "windows-task":
+        argv = [["schtasks", "/Delete", "/TN", name, "/F"]]
+    else:
+        sc = ["systemctl", *(["--user"] if rec.get("placement") == "wsl-user" else [])]
+        argv = [[*sc, "disable", "--now", name]]
+    if dry:
+        lines.append(f"run {' '.join(argv[0])} and remove {', '.join(rec.get('files', []))} ({rec.get('owner')} no longer declares {name})")
+        return
+    for a in argv:
+        _command(run, a, check=False)
+    for f in rec.get("files", []):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if rec.get("placement") != "windows-task":
+        _command(run, ["systemctl", *(["--user"] if rec.get("placement") == "wsl-user" else []), "daemon-reload"], check=False)
+    lines.append(f"removed {name} ({rec.get('owner')} no longer declares it)")
+
+
+def unit_drift(u: Unit, paths: Paths, run: Run) -> str | None:
+    """Why the live unit is not what the list declares (a file missing or different, not enabled, not running, a task not
+    registered), or None when it is."""
+    for o in unit_outs(u, paths):
+        got = _read(o.path)
+        if got is None:
+            return f"{o.path} is missing"
+        if got != o.data:
+            return f"{o.path} differs from its template"
+    if u.is_task:
+        if _command(run, ["schtasks", "/Query", "/TN", u.name], check=False).returncode != 0:
+            return "the task is not registered"
+        return None
+    sc = _sc(u)
+    if u.how in ("enabled", "active") and _command(run, [*sc, "is-enabled", u.name], check=False).returncode != 0:
+        return "it is not enabled"
+    if u.how == "active" and _command(run, [*sc, "is-active", u.name], check=False).returncode != 0:
+        return "it is not active"
+    return None
+
+
+def retired_units(p: Placement, scope: str, declared: list[Unit], paths: Paths) -> list[tuple[str, str]]:
+    """(name, owner) of the units the manifest holds for `scope` that the list no longer declares."""
+    held = _read_manifest(units.manifest_path(scope, paths))
+    gone = sorted(set(held) - {u.name for u in declared if u.scope == scope})
+    return [(n, str(held[n].get("owner", "?"))) for n in gone]
+
+
+def step_units(scope: str) -> Callable[..., Step]:
+    def step(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+        """Converge every declared unit of this scope: write changed files, make systemd units live or register changed or
+        missing tasks, and retire the units the manifest holds that the list no longer declares."""
+        lines: list[str] = []
+        any_changed = False
+        wanted = declared_units(m, p, paths, scope)
+        mpath = units.manifest_path(scope, paths)
+        held = _read_manifest(mpath)
+        owned: dict[str, dict] = {}
+        for u in wanted:
+            outs = unit_outs(u, paths)
+            changed, got = put(outs, dry)
+            lines += got
+            if u.is_task:
+                needed = register_task(run, u, outs[0].path, changed, dry, lines)
+            else:
+                needed = converge_unit(run, u, changed, dry, lines)
+            any_changed = any_changed or changed or needed
+            owned[u.name] = {"owner": u.owner, "placement": u.placement, "files": [o.path for o in outs]}
+        for name in sorted(set(held) - set(owned)):
+            _retire(run, name, held[name], dry, lines)
+            any_changed = True
+        if wanted or held:
+            changed, got = put([_manifest_out(mpath, owned)], dry)
+            lines += got
+            any_changed = any_changed or changed
+        return _step("units", any_changed, lines)
+    step.__name__ = f"step_units_{scope}"
+    return step
+
+
+step_units_user = step_units("user")
+step_units_system = step_units("system")
+
+
 # ---------------------------------------------------------------- follow-main user units
 
-def follow_unit_outputs(paths: Paths) -> list[Out]:
-    text = _template(followunits.TEMPLATE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
-    return [Out(posixpath.join(followunits.unit_dir(paths.home), followunits.TEMPLATE), text)]
+def follow_unit_text(paths: Paths) -> str:
+    return _template(followunits.TEMPLATE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
 
 
 def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
     """Enable and start stile-follow-main@<repo> for every repo with follow_main here; disable and stop the instances of
-    repos that no longer have it. Idempotent: a converged machine runs no systemctl command that changes anything."""
+    repos that no longer have it. The template unit is on the declared list (builtin_units); this step handles the
+    instances. Idempotent: a converged machine runs no systemctl command that changes anything."""
     lines: list[str] = []
     want = [r.name for r in followunits.wanted(m, p)]
 
@@ -859,8 +963,6 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
                                        check=False).stdout or "")
     stale = sorted(listed - set(want))
     file_changed, acted = False, False
-    if want:
-        file_changed, lines = put(follow_unit_outputs(paths), dry)
     reloaded = False
     for repo in want:
         unit = followunits.unit_name(repo)
@@ -869,7 +971,7 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
             continue
         down = (sc("is-enabled", unit, check=False).returncode != 0
                 or sc("is-active", unit, check=False).returncode != 0)
-        if not (file_changed or down):
+        if not down:
             continue
         acted = True
         if dry:
@@ -888,18 +990,18 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
         else:
             sc("disable", "--now", unit)
             lines.append(f"systemctl --user disable --now {unit} (no follow_main for {repo})")
-    return _step("follow_main", file_changed or acted, lines)
+    return _step("follow_main", acted, lines)
 
 
 # ---------------------------------------------------------------- orchestration
 
 STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
     ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_skills, step_codex,
-                          step_wslconfig, step_bridge_task, step_heal_task),
+                          step_wslconfig, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
-                      step_codex_roots, step_sccache, step_follow_main),
-    ("wsl", "system"): (step_system_shims, step_work_attach, step_bridge_service, step_reclaim, step_heal_timer),
+                      step_codex_roots, step_sccache, step_units_user, step_follow_main),
+    ("wsl", "system"): (step_system_shims, step_units_system),
 }
 
 
