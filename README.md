@@ -8,10 +8,11 @@ Windows + WSL guardrails for local agentic development.
 in many clones and worktrees on both sides. It is one standard-library Python package (3.13 or later, no
 dependencies) that runs on both placements (the Windows side and the WSL side). It keeps the machine's facts in one
 file and turns them into a profile agents read at startup, a guard against risky commands, a capacity check before
-builds, warm build seeds, a git bridge between the placements, and worktree commands that never delete work.
+builds, warm build seeds, a git bridge between the placements, and worktree commands that refuse by default to delete unpushed or busy work.
 
 **Who it's for.** The person who owns such a machine and the agents they run on it. herdr (the agent-session, pane and
-worktree orchestrator) is optional: any agent CLI that honours the hooks stile installs works. It is a tool, not a
+worktree orchestrator) is optional for stile's core: any agent CLI that honours the hooks stile installs works. A few
+checks and features do use herdr; they are listed under Assumptions. It is a tool, not a
 skill; agents learn it from the profile it renders.
 
 ```mermaid
@@ -35,8 +36,8 @@ removal), and [docs/adr/](docs/adr/README.md) for why stile is built this way. A
 [AGENTS.md](AGENTS.md).
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
-started through herdr or any agent CLI that honours the hooks stile installs. Today stile expects herdr on the
-machine: `stile doctor` check D-L11 expects herdr's `herdr-wsl-cleanup.timer` to be active. Beyond that, two features use herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout, and
+started through herdr or any agent CLI that honours the hooks stile installs. Without herdr the core works, but
+`stile doctor` check D-L11 reports herdr's `herdr-wsl-cleanup.timer` as not active. Two features also use herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout, and
 `follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
 
 ## Install
@@ -172,7 +173,7 @@ After editing `launcher.c`, run `native\build.cmd` (needs the Visual Studio C++ 
 From the repo root (the suite uses `tests/data/machine.toml`, a full fictional machine):
 
 ```
-python3 tests/run.py [-j N] [test_module ...]
+python3 tests/run.py [-j N] [test_module ...]    # `python tests/run.py` on Windows
 ```
 
 ## Admit leases

@@ -12,12 +12,13 @@ the build.
   dir, with a manifest naming the commit, toolchain and a key over what steers a build.
 - `stile follow-main <repo>` keeps a persistent detached worktree (`<repo>.worktrees/seed-main`, nobody's working
   tree) at the tip of main and runs the repo's producer there after `stile admit`. A new worktree restores the seed
-  from `.stile/on-worktree-new`: exact commit, else the newest ancestor within 50 commits with the same key.
+  from `.stile/on-worktree-new`: exact commit, else the newest ancestor within 50 commits with the same key (that rule is in each repo's restore
+  script, not in stile; see `docs/build-seeds.md`).
 - Restores use the filesystem's copy-on-write where the repo's script supports it; the profile reports whether the
   work disk is reflink-capable (`stile/profile.py`).
 - stile sets `STILE_SEED_PRODUCER=1` and `STILE_SEED_PREV_SHA`; the repos' lean modes are their own code.
 - Bumps that change no build input are skipped (`ignore_paths`); `quiet_seconds` and `max_stale_seconds` debounce.
-- Errors stay loud: a failed producer is recorded and alerted once, with no fallback to a full build.
+- Errors stay loud: a failed producer is recorded and alerted once through a profile notice, with no fallback to a full build.
 
 ## Consequences
 - A miss is a normal outcome: one line, cold worktree. More than 50 ignored-only commits in a row leaves the seed out

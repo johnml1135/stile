@@ -6,7 +6,7 @@ that replaces an old one is a new file that names it.
 | ADR | Decision |
 |---|---|
 | [0001](0001-machine-file-and-repo-rules.md) | The machine file holds machine facts; repos declare their own rules in `.stile/` |
-| [0002](0002-single-owner-of-worktree-deletion.md) | One module decides worktree deletion, and no flag overrides it |
+| [0002](0002-single-owner-of-worktree-deletion.md) | One module decides worktree deletion; some blockers no flag overrides |
 | [0003](0003-build-seeds-at-main-tip.md) | Per-commit build seeds kept at the main tip |
 | [0004](0004-guard-is-shim-and-hooks.md) | The guard is a git shim plus hooks, not permissions |
 | [0005](0005-read-only-bridge.md) | A read-only bridge links the placements, and each owns its branches |

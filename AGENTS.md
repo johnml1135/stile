@@ -10,7 +10,6 @@ Pointers for agents working on stile itself. The command reference is in [README
 ## Public repo
 - This repo is public. Never commit personal names, emails, home paths, machine names, tokens, or the names of
   private repos and projects. Use neutral names such as `example-app` and `example-lib`.
-- Keep the repo-local git identity as configured.
 
 ## Where things are
 - Terms: [GLOSSARY.md](GLOSSARY.md).

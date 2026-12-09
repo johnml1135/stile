@@ -13,8 +13,9 @@ shared machine and point agents to the safe stile command.
   the Codex rules (`gen_codex.py`). `stile install` writes them for each placement.
 - The shim is installed in the per-user bin as a real launcher (`git.exe` on Windows, a script on WSL) and evaluates each git call,
   then runs the real git or refuses with the replacement command.
-- The guard fails open: an internal error is logged to `guard/errors.log` and the call goes through. Hooks always exit 0.
-- New rules start in a warn period (one agent-hour, then reviewed) before they block.
+- The guard fails open: an internal error is logged to `guard/errors.log` and the call goes through. The Claude hook
+  always exits 0; the shim exits non-zero when it blocks a call.
+- New rules start in a warn period (default one agent-hour, `warn_hours` in the machine file, then reviewed) before they block.
 - stile never edits an agent's permission settings. Where a permission denies something agents need, stile ships a
   narrow command to allow instead (`stile reap`).
 
