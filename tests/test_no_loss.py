@@ -1,0 +1,497 @@
+"""The never-lose-work suite: adversarial cases through the public removal interface.
+
+Every case drives `stile worktree remove` (with --delete-branch, --rescue, --force) or `worktree state --action
+remove-branch` through cli.main and then asserts that no commit and no file content is gone. Work survives in one of two
+ways: the command refused (the worktree and branch are still there), or the content is held by a ref that outlives the
+command (a branch, a refs/stile/rescue/ ref, or the default branch). A case that loses work today is marked
+expectedFailure and names the issue to file; the product code is not fixed here.
+"""
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from stile import cli, worktree_state as ws, worktrees
+from tests import fixtures
+from tests.fixtures import git, two_clones
+
+SURVIVING = ("refs/heads", "refs/stile")  # refs that outlive a removal; remote-tracking refs are not trusted
+
+
+class NoLossCase(unittest.TestCase):
+    _tick = 0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, self.m = two_clones(self.tmp.name, self)
+
+    # ---- helpers ----
+    def new(self, branch="a"):
+        return worktrees.new_worktree(self.m, "windows", "r", branch, start=None, path=None, detach=None)
+
+    def commit(self, cwd, name, text="x\n", msg=None):
+        Path(cwd, name).parent.mkdir(parents=True, exist_ok=True)
+        Path(cwd, name).write_text(text)
+        git("add", "-f", name, cwd=cwd)
+        self.raw_commit(cwd, msg or name)
+
+    def raw_commit(self, cwd, msg, *extra):
+        NoLossCase._tick += 1  # distinct dates so equal trees do not collapse into one sha
+        d = f"2030-01-01T00:00:{NoLossCase._tick % 60:02d}+0000"
+        env = {**os.environ, **fixtures._GIT_ENV, "GIT_AUTHOR_DATE": d, "GIT_COMMITTER_DATE": d}
+        subprocess.run([fixtures.GIT, "commit", "-q", *extra, "-m", msg], cwd=cwd, env=env, check=True,
+                       capture_output=True)
+
+    def cli(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch("stile.cli.detect", return_value="windows"), \
+                mock.patch("stile.cli.load", return_value=self.m):
+            code = cli.main(list(argv))
+        return code, buf.getvalue()
+
+    def remove(self, path, *flags):
+        code, out = self.cli("worktree", "remove", path, "--json", *flags)
+        return code, json.loads(out) if out.strip().startswith("{") else {}
+
+    def sha(self, ref, cwd=None):
+        return git("rev-parse", ref, cwd=cwd or self.win)
+
+    def tree(self, sha):
+        """{path: blob sha} of every file in a commit."""
+        out = git("ls-tree", "-r", sha, cwd=self.win)
+        return {line.split("\t", 1)[1]: line.split()[2] for line in out.splitlines() if line}
+
+    def surviving_tips(self):
+        out = git("for-each-ref", "--format=%(objectname)", *SURVIVING, cwd=self.win)
+        return set(out.split())
+
+    def holds(self, sha):
+        """Is every file of commit `sha` held, byte for byte, by a surviving ref (or is the commit itself reachable)?"""
+        tips = self.surviving_tips()
+        for tip in tips:
+            if subprocess.run([fixtures.GIT, "merge-base", "--is-ancestor", sha, tip], cwd=self.win).returncode == 0:
+                return True
+        held = {}
+        for tip in tips:
+            held.update(self.tree(tip))
+        want = self.tree(sha)
+        return all(held.get(p) == b for p, b in want.items())
+
+    def assertCommitsKept(self, *shas):
+        for s in shas:
+            self.assertTrue(self.holds(s), f"commit {s[:12]} is no longer held by any branch or rescue ref")
+
+    def assertRefused(self, code, out):
+        self.assertNotEqual(code, 0, out)
+
+    def read(self, path):
+        return Path(path).read_text()
+
+
+class CommittedWorkTest(NoLossCase):
+    def test_content_only_in_a_merge_commit_after_a_squash(self):
+        r = self.new()
+        self.commit(r.path, "a1.txt", "a\n")
+        self.commit(self.win, "old.txt")
+        old = self.sha("main")
+        self.commit(self.win, "a1.txt", "a\n", msg="squash of a")
+        git("merge", "--no-commit", "--no-ff", old, cwd=r.path)
+        Path(r.path, "secret.txt").write_text("secret\n")
+        git("add", ".", cwd=r.path)
+        self.raw_commit(r.path, "merge")
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertCommitsKept(tip)
+        self.assertEqual(out.get("branch_kept"), "a")
+        git("rev-parse", "--verify", "refs/heads/a", cwd=self.win)
+
+    def test_squash_then_an_extra_commit_keeps_the_branch(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        self.commit(self.win, "w.txt", "w\n", msg="squash of a")
+        self.commit(r.path, "extra.txt", "extra\n")
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertEqual(out.get("branch_kept"), "a")
+        self.assertCommitsKept(tip)
+
+    def test_squash_then_an_extra_commit_state_refuses_the_branch(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        self.commit(self.win, "w.txt", "w\n", msg="squash of a")
+        self.commit(r.path, "extra.txt", "extra\n")
+        code, out = self.cli("worktree", "state", r.path, "--action", "remove-branch", "--json")
+        row = json.loads(out)["worktrees"][0]
+        self.assertIn("branch-unmerged", [b["code"] for b in row["verdict"]["blockers"]])
+
+    def test_partial_squash_keeps_the_branch(self):
+        r = self.new()
+        self.commit(r.path, "one.txt", "1\n")
+        self.commit(r.path, "two.txt", "2\n")
+        self.commit(self.win, "one.txt", "1\n", msg="partial squash")  # main took only the first file
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertEqual(out.get("branch_kept"), "a")
+        self.assertCommitsKept(tip)
+
+    def test_landed_on_origin_only_then_a_local_commit(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        git("push", "-q", "origin", "a:main", cwd=r.path)
+        git("fetch", "-q", "origin", cwd=self.win)
+        self.commit(r.path, "later.txt", "later\n")  # after the push: on no remote
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertEqual(out.get("branch_kept"), "a")
+        self.assertCommitsKept(tip)
+
+    def test_pushed_but_unmerged_branch_is_kept(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        git("push", "-q", "origin", "a", cwd=r.path)
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertEqual(out.get("branch_kept"), "a")
+        self.assertCommitsKept(tip)
+
+    def test_force_never_deletes_an_unlanded_branch(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch", "--force")
+        self.assertEqual(out.get("branch_kept"), "a")
+        self.assertCommitsKept(tip)
+
+    def test_plain_remove_keeps_the_branch(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        tip = self.sha("a")
+        self.remove(r.path)
+        self.assertCommitsKept(tip)
+
+    def test_branch_checked_out_elsewhere_is_not_deleted(self):
+        r = self.new()
+        other = os.path.join(self.tmp.name, "windows", "dup")
+        git("worktree", "add", "--force", other, "a", cwd=self.win)
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--delete-branch")
+        self.assertCommitsKept(tip)
+        git("rev-parse", "--verify", "refs/heads/a", cwd=self.win)
+        self.assertTrue(os.path.isdir(other))
+
+    def test_state_remove_branch_never_says_yes_for_unique_commits(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        code, out = self.cli("worktree", "state", r.path, "--action", "remove-branch", "--json")
+        self.assertFalse(json.loads(out)["worktrees"][0]["verdict"]["may_remove"])
+
+
+class DetachedTest(NoLossCase):
+    def detached(self):
+        sha = self.sha("main")
+        return worktrees.new_worktree(self.m, "windows", "r", None, start=None, path=None, detach=sha)
+
+    def test_detached_with_unique_commits_is_refused(self):
+        r = self.detached()
+        self.commit(r.path, "d.txt", "d\n")
+        tip = self.sha("HEAD", r.path)
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+        self.assertEqual(self.read(os.path.join(r.path, "d.txt")), "d\n")
+        self.assertEqual(self.sha("HEAD", r.path), tip)
+
+    def test_force_does_not_override_detached_unique(self):
+        r = self.detached()
+        self.commit(r.path, "d.txt", "d\n")
+        code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+
+    def test_rescue_saves_the_commits_under_a_ref(self):
+        r = self.detached()
+        self.commit(r.path, "d.txt", "d\n")
+        tip = self.sha("HEAD", r.path)
+        code, out = self.remove(r.path, "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+        self.assertTrue(out.get("rescued", "").startswith("refs/stile/rescue/"))
+        self.assertEqual(self.sha(out["rescued"]), tip)
+        self.assertCommitsKept(tip)
+
+    def test_rescue_with_a_dirty_tree_still_refuses(self):
+        r = self.detached()
+        self.commit(r.path, "d.txt", "d\n")
+        Path(r.path, "d.txt").write_text("edited\n")
+        code, out = self.remove(r.path, "--rescue")
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "d.txt")), "edited\n")
+
+    def test_detached_at_a_commit_on_a_branch_is_removable_without_loss(self):
+        self.commit(self.win, "m.txt", "m\n")
+        r = self.detached()
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertCommitsKept(self.sha("main"))
+
+
+class UncommittedTest(NoLossCase):
+    def test_modified_tracked_file_refuses(self):
+        r = self.new()
+        Path(r.path, "a.txt").write_text("edited\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "a.txt")), "edited\n")
+
+    def test_untracked_file_refuses(self):
+        r = self.new()
+        Path(r.path, "scratch.txt").write_text("precious\n")
+        for flags in ((), ("--delete-branch",), ("--rescue",)):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertEqual(self.read(os.path.join(r.path, "scratch.txt")), "precious\n")
+
+    def test_staged_new_file_refuses(self):
+        r = self.new()
+        Path(r.path, "s.txt").write_text("staged\n")
+        git("add", "s.txt", cwd=r.path)
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "s.txt")))
+
+    def test_force_deletes_uncommitted_work_by_design(self):
+        # --force speaks for the tree: uncommitted and untracked files go, committed work never does.
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        Path(r.path, "scratch.txt").write_text("gone\n")
+        tip = self.sha("a")
+        code, out = self.remove(r.path, "--force")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+        self.assertCommitsKept(tip)
+
+    def test_ignored_file_is_deleted_today(self):
+        # Current behaviour, tracked by issue #12: ignored files are not inspected, so an ignored but precious file
+        # (a local .env, a database) is deleted without a blocker. This test pins today's behaviour so a change is seen.
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.env\n")
+        Path(r.path, "local.env").write_text("secret-config\n")
+        self.assertEqual(git("status", "--porcelain", cwd=r.path), "")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(r.path, "local.env")))
+
+    @unittest.expectedFailure
+    def test_ignored_precious_file_should_block_removal(self):
+        # LOSS today: see issue to file "worktree remove deletes ignored files without warning" (related to #12).
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.env\n")
+        Path(r.path, "local.env").write_text("secret-config\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "local.env")), "secret-config\n")
+
+    def test_edit_after_survey_is_refused_not_deleted(self):
+        # An edit that lands after the second survey (the lock window) is caught by git's own clean check.
+        r = self.new()
+        real = ws.survey
+        calls = []
+
+        def survey_then_edit(*a, **kw):
+            st = real(*a, **kw)
+            calls.append(1)
+            if len(calls) == 2:
+                Path(r.path, "late.txt").write_text("late\n")
+            return st
+        with mock.patch.object(ws, "survey", survey_then_edit):
+            code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "late.txt")), "late\n")
+        self.assertEqual(git("worktree", "list", "--porcelain", cwd=self.win).count("locked"), 0)
+
+    def test_edit_between_surveys_is_caught_by_the_second_survey(self):
+        r = self.new()
+        real = ws.survey
+        calls = []
+
+        def edit_then_survey(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                Path(r.path, "a.txt").write_text("edited\n")
+            return real(*a, **kw)
+        with mock.patch.object(ws, "survey", edit_then_survey):
+            code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "a.txt")), "edited\n")
+
+    @unittest.expectedFailure
+    def test_forced_removal_loses_an_edit_in_the_last_window(self):
+        # LOSS by documented design (docs/worktree-removal.md): with --force a write after the second survey is lost.
+        # Issue to file: "--force removal has an unguarded window after unlock".
+        r = self.new()
+        real = ws.survey
+        calls = []
+
+        def survey_then_edit(*a, **kw):
+            st = real(*a, **kw)
+            calls.append(1)
+            if len(calls) == 2:
+                Path(r.path, "late.txt").write_text("late\n")
+            return st
+        with mock.patch.object(ws, "survey", survey_then_edit):
+            self.remove(r.path, "--force")
+        self.assertTrue(os.path.exists(os.path.join(r.path, "late.txt")))
+
+    def test_head_moving_between_surveys_refuses(self):
+        r = self.new()
+        real = ws.survey
+        calls = []
+
+        def move_head(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                self.commit(r.path, "new.txt", "n\n")
+            return real(*a, **kw)
+        with mock.patch.object(ws, "survey", move_head):
+            code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "new.txt")))
+
+
+class LockTest(NoLossCase):
+    def test_lock_taken_before_removal_refuses(self):
+        r = self.new()
+        git("worktree", "lock", "--reason", "someone else", r.path, cwd=self.win)
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+
+    def test_lock_taken_between_survey_and_removal_refuses(self):
+        r = self.new()
+        real = ws.survey
+        calls = []
+
+        def lock_first(*a, **kw):
+            st = real(*a, **kw)
+            calls.append(1)
+            if len(calls) == 1:
+                git("worktree", "lock", "--reason", "taken", r.path, cwd=self.win)
+            return st
+        with mock.patch.object(ws, "survey", lock_first):
+            code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+        self.assertIn("locked", git("worktree", "list", "--porcelain", cwd=self.win))  # the foreign lock is left alone
+
+
+class KeepMarkerTest(NoLossCase):
+    def marker(self, rel):
+        r = self.new()
+        p = Path(r.path, rel)
+        p.parent.mkdir(parents=True)
+        p.write_text("")
+        Path(p.parent, "output.dll").write_text("build output\n")
+        return r, p
+
+    def assertKept(self, r, p):
+        for flags in ((), ("--force",), ("--delete-branch",)):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertTrue(p.exists())
+            self.assertEqual(self.read(p.parent / "output.dll"), "build output\n")
+
+    def test_keep_marker_in_bin(self):
+        self.assertKept(*self.marker("bin/.keep"))
+
+    def test_keep_marker_in_obj(self):
+        self.assertKept(*self.marker("obj/.keep"))
+
+    def test_nested_keep_marker_in_bin_under_a_project(self):
+        self.assertKept(*self.marker("src/proj/bin/.keep"))
+
+    def test_deeply_nested_keep_marker(self):
+        self.assertKept(*self.marker("build/foo/bin/.keep"))
+
+    def test_root_marker(self):
+        r = self.new()
+        Path(r.path, ".herdr-keep-build").write_text("")
+        code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+
+    def test_keep_marker_inside_node_modules_is_not_honoured(self):
+        r = self.new()
+        p = Path(r.path, "node_modules/pkg/bin/.keep")
+        p.parent.mkdir(parents=True)
+        p.write_text("")
+        Path(r.path, ".gitignore").write_text("node_modules\n")
+        git("add", ".gitignore", cwd=r.path)
+        self.raw_commit(r.path, "ignore")
+        self.assertIsNone(ws._keep_marker(r.path))
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)  # package trees are reproducible; the exception is documented in worktree_state
+
+    def test_keep_marker_not_in_a_build_dir_is_not_a_keep(self):
+        r = self.new()
+        Path(r.path, "docs").mkdir()
+        Path(r.path, "docs", ".keep").write_text("")
+        git("add", "-f", "docs/.keep", cwd=r.path)
+        self.raw_commit(r.path, "docs keep")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_keep_marker_beyond_the_depth_limit_is_a_known_gap(self):
+        # A marker deeper than the walk's depth limit is not seen; the bin dir is plain build output then.
+        r = self.new()
+        p = Path(r.path, "a/b/c/d/e/f/g/bin/.keep")
+        p.parent.mkdir(parents=True)
+        p.write_text("")
+        self.assertIsNone(ws._keep_marker(r.path))
+
+
+class SubmoduleTest(NoLossCase):
+    def make_sub(self):
+        sub = os.path.join(self.tmp.name, "sub")
+        git("init", "-b", "main", sub, cwd=self.tmp.name)
+        self.commit(sub, "s.txt", "s\n")
+        r = self.new()
+        subprocess.run([fixtures.GIT, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "libs/sub"],
+                       cwd=r.path, env={**os.environ, **fixtures._GIT_ENV}, check=True, capture_output=True)
+        self.raw_commit(r.path, "add submodule")
+        return r
+
+    def test_dirty_submodule_refuses(self):
+        r = self.make_sub()
+        Path(r.path, "libs/sub/s.txt").write_text("edited\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "libs/sub/s.txt")), "edited\n")
+
+    def test_untracked_file_in_submodule_refuses(self):
+        r = self.make_sub()
+        Path(r.path, "libs/sub/new.txt").write_text("new\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/new.txt")))
+
+    def test_unpushed_submodule_commit_refuses(self):
+        r = self.make_sub()
+        self.commit(os.path.join(r.path, "libs/sub"), "n.txt", "n\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/n.txt")))
+
+    def test_force_overrides_a_dirty_submodule_by_design(self):
+        r = self.make_sub()
+        Path(r.path, "libs/sub/s.txt").write_text("edited\n")
+        code, out = self.remove(r.path, "--force")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
