@@ -207,3 +207,5 @@ own lease. Every admit (leased or not) counts `N + sum over live holders of max(
 default 15) after a new holder's grant (a holder asking again keeps its first grant time; `--release-blocker` is exempt), so a burst cannot all pass one idle snapshot; load, memory and disk floors and
 `--release-blocker` are unchanged. Dead leases are pruned on each admit and by `stile heal`; `stile doctor` (D-X11) lists the live ones
 and warns on a lease older than 8 h or a dead one. Ask for what the run really uses (a ExampleApp `test.ps1` run is about 12 processes).
+
+A lease carries a ttl (2 h). Past it, `stile heal` releases the lease only when the holder has no live child process and its process tree's CPU ticks and read+write bytes (`/proc/<pid>/io`) did not change over 15 min between heal runs; unreadable counters count as not idle, so a working build keeps its lease. Remaining blind spot: work done wholly outside the holder's tree by something that is not a live child of it (a reparented daemon, a systemd unit, Windows work behind WSL interop) looks idle.

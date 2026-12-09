@@ -568,13 +568,13 @@ def idle_file(p: Placement) -> str:
 def _load_idle(path: str) -> dict[str, list[float]]:
     try:
         with open(path, encoding="utf-8") as f:
-            return {str(k): [float(v[0]), float(v[1])] for k, v in json.load(f).items()}
+            return {str(k): [float(v[0]), float(v[1]), float(v[2])] for k, v in json.load(f).items()}
     except (OSError, ValueError, AttributeError, TypeError, IndexError):
         return {}
 
 
 def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, stopped_path: str | None = None,
-                      idle_path: str | None = None, ticks_of: Callable[[int], int | None] | None = None,
+                      idle_path: str | None = None, activity_of: Callable[[int], tuple[int, int, int] | None] | None = None,
                       now: Callable[[], float] = time.time) -> list[dict]:
     """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs.
 
@@ -584,8 +584,11 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
     left alone.
 
     A lease past its own ttl (admit.LEASE_TTL_S from the grant) whose holder is alive and running is released only when
-    the holder's whole process tree used no CPU for admit.IDLE_RELEASE_S between heal runs (ticks recorded per holder in
-    <state>/heal/idle.json). Any CPU use by the holder or a descendant restarts that clock, so a working build keeps its lease."""
+    the holder has no live child process and its tree's CPU ticks and read+write bytes (/proc/<pid>/io) are unchanged
+    between heal runs admit.IDLE_RELEASE_S apart (the fingerprint is kept per holder in <state>/heal/idle.json; the clock
+    runs from the first sighting past the ttl and restarts on any change, so it is not continuous idleness). Unreadable
+    counters count as not idle. Blind spot: work done wholly outside the holder's tree by something that is not a live child
+    of it (a reparented daemon, a systemd unit, Windows work behind WSL interop) looks idle."""
     from . import admit
 
     d = state_dir or admit._admit_dir(p)
@@ -612,15 +615,16 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
         elif state == "t" or t - lease.time <= lease.ttl:
             continue  # ptrace stop is deliberate; a lease inside its ttl is not looked at
         else:
-            ticks = (ticks_of or admit.tree_cpu_ticks)(lease.pid)
-            if ticks is None:
-                continue  # cannot tell: never release on a guess
+            act = (activity_of or admit.tree_activity)(lease.pid)
+            if act is None or act[2] > 0:
+                continue  # cannot tell, or the holder waits on a live child: never release
             prev = idle_seen.get(key)
-            idle_kept[key] = [ticks, prev[1] if prev and prev[0] == ticks else t]
-            if t - idle_kept[key][1] < admit.IDLE_RELEASE_S:
+            same = prev is not None and prev[0] == act[0] and prev[1] == act[1]
+            idle_kept[key] = [act[0], act[1], prev[2] if same else t]
+            if t - idle_kept[key][2] < admit.IDLE_RELEASE_S:
                 continue
             why = (f"idle: past its {int(lease.ttl // 60)} min ttl and no CPU used by it or its children "
-                   f"for {int((t - idle_kept[key][1]) // 60)} min")
+                   f"for {int((t - idle_kept[key][2]) // 60)} min")
         path = admit._lease_path(d, lease.pid)
         if not dry:
             try:

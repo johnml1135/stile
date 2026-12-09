@@ -419,9 +419,11 @@ def process_state(pid: int) -> str | None:
         return None
 
 
-def tree_cpu_ticks(pid: int) -> int | None:
-    """CPU clock ticks used so far by `pid` and every descendant, children already waited for included (Linux /proc);
-    None when `pid` cannot be read. It only grows while the tree works, so an unchanged value means idle."""
+def tree_activity(pid: int) -> tuple[int, int, int] | None:
+    """(CPU clock ticks, I/O bytes read+written, live descendant count) of `pid` and its descendants (Linux /proc), children
+    already waited for included in the ticks. The first two only grow while the tree works. None when any of it cannot be
+    read, which callers treat as "not idle". Blind spot: work done wholly outside this tree by a process that is not a live
+    child (a reparented daemon, a systemd unit, Windows work behind WSL interop) is not seen."""
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -440,15 +442,20 @@ def tree_cpu_ticks(pid: int) -> int | None:
     kids: dict[int, list[int]] = {}
     for c, (pp, _) in stats.items():
         kids.setdefault(pp, []).append(c)
-    total, todo, seen = 0, [pid], set()
+    ticks, io, todo, seen = 0, 0, [pid], set()
     while todo:
         x = todo.pop()
         if x in seen:
             continue
         seen.add(x)
-        total += stats[x][1]
+        ticks += stats[x][1]
+        try:
+            fields = dict(line.split(":", 1) for line in _read(f"/proc/{x}/io").splitlines() if ":" in line)
+            io += int(fields["read_bytes"]) + int(fields["write_bytes"])
+        except (OSError, KeyError, ValueError):
+            return None  # unreadable I/O counters: cannot call it idle
         todo.extend(kids.get(x, ()))
-    return total
+    return ticks, io, len(seen) - 1
 
 
 def stuck_reason(lease: Lease, *, state_of: Callable[[int], str | None] | None = None) -> str | None:
