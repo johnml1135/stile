@@ -445,6 +445,24 @@ class UncommittedTest(NoLossCase):
         Path(r.path, ".hypothesis", "v", ".env").write_text("secret\n")
         self.assertIn("ignored-files", self.blocker_codes(r))
 
+    def test_self_ignoring_dir_needs_a_tool_marker(self):
+        r = self.new()
+        Path(r.path, "scratch").mkdir()
+        Path(r.path, "scratch", ".gitignore").write_text("*\n")
+        Path(r.path, "scratch", "notes.db").write_text("x\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+        Path(r.path, "scratch", "notes.db").unlink()
+        Path(r.path, "scratch", "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n# cache\n")
+        Path(r.path, "scratch", "x.bin").write_text("x\n")
+        Path(r.path, ".venv").mkdir()
+        Path(r.path, "myenv").mkdir()
+        Path(r.path, "myenv", ".gitignore").write_text("*\n")
+        Path(r.path, "myenv", "pyvenv.cfg").write_text("home = /x\n")
+        Path(r.path, "myenv", "lib.txt").write_text("x\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        Path(r.path, "scratch", "CACHEDIR.TAG").write_text("Signature: nope\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_cmake_fetchcontent_deps_are_disposable(self):
         r = self.new()
         self.commit(r.path, ".gitignore", "src/cmk/\n")

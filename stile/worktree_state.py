@@ -275,23 +275,39 @@ def _disposable_file(name: str) -> bool:
     return name in DISPOSABLE_FILES or name.endswith(DISPOSABLE_SUFFIXES)
 
 
+CACHEDIR_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"  # bford.org cache directory tagging spec
+
+
+def _self_ignoring_tool_dir(d: str) -> bool:
+    """A directory whose own .gitignore is exactly `*` AND that carries a tool marker: a CACHEDIR.TAG with the standard
+    signature, pyvenv.cfg (a venv), or a name on the disposable list. A bare `*` alone is not enough: people write it
+    into their own scratch or local-data directories."""
+    try:
+        with open(os.path.join(d, ".gitignore"), encoding="utf-8", errors="replace") as f:
+            if f.read(64).strip() != "*":
+                return False
+    except OSError:
+        return False
+    if _disposable_dir(os.path.basename(d)) or os.path.lexists(os.path.join(d, "pyvenv.cfg")):
+        return True
+    try:
+        with open(os.path.join(d, "CACHEDIR.TAG"), encoding="utf-8", errors="replace") as f:
+            return f.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
+    except OSError:
+        return False
+
+
 def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     """Is the ignored entry `x` (relative, "/" separated) inside a directory that is reproducible by its own marker: a
-    CMake build dir (holds CMakeCache.txt) or a self-ignoring cache whose own .gitignore is exactly `*` (.pytest_cache,
-    .hypothesis, uv's .venv)? The entry's own directory counts when it is one."""
+    CMake build dir (holds CMakeCache.txt) or a self-ignoring tool dir (own .gitignore exactly `*` plus a tool marker: see
+    _self_ignoring_tool_dir)? The entry's own directory counts when it is one."""
     parts = x.rstrip("/").split("/")
     last = len(parts) if x.endswith("/") else len(parts) - 1
     for i in range(1, last + 1):
         rel = "/".join(parts[:i])
         if rel not in cache:
             d = os.path.join(root, rel)
-            marked = os.path.lexists(os.path.join(d, "CMakeCache.txt"))
-            if not marked:
-                try:
-                    with open(os.path.join(d, ".gitignore"), encoding="utf-8", errors="replace") as f:
-                        marked = f.read(64).strip() == "*"
-                except OSError:
-                    pass
+            marked = os.path.lexists(os.path.join(d, "CMakeCache.txt")) or _self_ignoring_tool_dir(d)
             cache[rel] = marked
         if cache[rel]:
             return True
