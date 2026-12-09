@@ -194,6 +194,20 @@ class MergedStaleTest(unittest.TestCase):
         w = self.state(r.path)
         self.assertEqual((w["merged"], w["verdict"]["may_remove"]), ("squash", True))
 
+    def test_remove_with_deep_sees_a_merged_pull_request_so_a_stale_worktree_needs_no_rescue(self):
+        self.with_lanes(stale_days=14.0)
+        r = self.new("a")
+        self.commit(r.path, "w.txt", "w\n")  # landed only through a PR that conflicted with later work: no tree or patch match
+        self.age(r.path, 30)
+        self.reage()
+        with mock.patch.object(ws, "_pr_merged", return_value=True):
+            self.assertEqual(self.state(r.path, "--deep")["merged"], "squash")
+            with self.assertRaises(Refused):  # without --deep the removal survey cannot see the PR
+                worktrees.remove_worktree(self.m, "windows", r.path, force=False)
+            self.reage()
+            worktrees.remove_worktree(self.m, "windows", r.path, force=False, deep=True)
+        self.assertFalse(os.path.isdir(r.path))
+
     def test_not_stale_unique_work_is_removable_as_before(self):
         self.with_lanes(stale_days=14.0)
         r = self.new("a")
