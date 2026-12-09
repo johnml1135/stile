@@ -676,9 +676,9 @@ class PsBatchTests(unittest.TestCase):
             out = {}
             for c in cmds:
                 try:
-                    out[c] = (host.powershell(c), "")
+                    out[c] = (host.powershell(c), "", False)
                 except PermissionError as e:
-                    out[c] = ("", str(e))
+                    out[c] = ("", str(e), True)
             return out
 
         batch = doctor_hosts.PsBatch(lambda: doctor_hosts.windows_queries(M, "windows", W_ENV, only), fetch,
@@ -708,9 +708,34 @@ class PsBatchTests(unittest.TestCase):
         self.assertEqual(calls, ["a", "b"])
 
     def test_elevation_text_on_stderr_is_a_permission_error(self):
-        batch = doctor_hosts.PsBatch(lambda: ["a"], lambda cmds: {"a": ("", "Access is denied")}, lambda c: "")
+        batch = doctor_hosts.PsBatch(lambda: ["a"], lambda cmds: {"a": ("", "Access is denied", True)}, lambda c: "")
         with self.assertRaises(PermissionError):
             batch("a")
+
+    def test_access_denied_text_on_a_query_that_did_not_fail_is_ignored(self):
+        batch = doctor_hosts.PsBatch(lambda: ["a"], lambda cmds: {"a": ("data", "Access is denied", False)}, lambda c: "")
+        self.assertEqual(batch("a"), "data")
+
+    def test_a_timed_out_row_reruns_alone_and_the_rest_keep_their_batch_results(self):
+        import base64
+        cmds = ["a", "b", "c"]
+        reply = base64.b64encode(json.dumps([{"out": "A", "err": "", "failed": False, "timeout": False},
+                                             {"out": "", "err": "", "failed": False, "timeout": True},
+                                             {"out": "C", "err": "", "failed": False, "timeout": False}]).encode()).decode()
+        got = doctor_hosts.parse_ps_batch(cmds, reply)
+        self.assertEqual(sorted(got), ["a", "c"])
+        calls = []
+        batch = doctor_hosts.PsBatch(lambda: cmds, lambda c: got, lambda c: calls.append(c) or "B")
+        self.assertEqual([batch(c) for c in cmds], ["A", "B", "C"])
+        self.assertEqual(calls, ["b"])
+        self.assertEqual(batch.misses, ["b"])
+
+    def test_script_gives_each_query_a_deadline_and_a_fresh_runspace(self):
+        script = doctor_hosts.ps_batch_script(["x"])
+        self.assertIn(f"WaitOne([int]$left)", script)
+        self.assertIn(str(doctor_hosts.PS_QUERY_MS), script)
+        self.assertIn("CreateRunspace()", script)
+        self.assertNotIn("RunspacePool", script)
 
     def test_script_round_trip(self):
         import base64
@@ -719,8 +744,8 @@ class PsBatchTests(unittest.TestCase):
         self.assertNotIn("\n", script)
         b64 = script.split("FromBase64String('")[1].split("'")[0]
         self.assertEqual(json.loads(base64.b64decode(b64)), cmds)
-        reply = base64.b64encode(json.dumps([{"out": "1\r\n", "err": ""}, {"out": "", "err": "e"}]).encode()).decode()
-        self.assertEqual(doctor_hosts.parse_ps_batch(cmds, reply), {cmds[0]: ("1\r\n", ""), cmds[1]: ("", "e")})
+        reply = base64.b64encode(json.dumps([{"out": "1\r\n", "err": ""}, {"out": "", "err": "e", "failed": True}]).encode()).decode()
+        self.assertEqual(doctor_hosts.parse_ps_batch(cmds, reply), {cmds[0]: ("1\r\n", "", False), cmds[1]: ("", "e", True)})
         self.assertIsNone(doctor_hosts.parse_ps_batch(cmds, "not base64!"))
         self.assertIsNone(doctor_hosts.parse_ps_batch(cmds[:1], reply))
 
@@ -742,6 +767,7 @@ class PsBatchTests(unittest.TestCase):
         with mock.patch.object(doctor, "default_ctx", return_value=Host(W_ENV).ctx()):
             out = doctor.cmd_doctor(M, "windows", args)
         self.assertIn("total_s", out["timing"])
+        self.assertEqual(out["timing"]["misses"], 0)
         self.assertEqual([t["id"] for t in out["timing"]["slowest"]], ["D-W11"])
 
 

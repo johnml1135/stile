@@ -860,28 +860,35 @@ def check_du1(m, p, ctx):
 # first time any check asks, and answers every later ctx.powershell(cmd) from that cache. The checks are unchanged: they
 # still call _ps(ctx, cmd) and get the same stdout, or PermissionError, a separate process would have given them.
 
+PS_QUERY_MS = 25000  # one query's deadline inside the batch; past it the row is marked timed out and reruns alone
+
 _PS_BATCH = (
-    "$ErrorActionPreference='Continue';"
     "$q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('@@B64@@'))|ConvertFrom-Json;"
-    "$pool=[runspacefactory]::CreateRunspacePool(1,8);$pool.Open();"
-    "$jobs=@(foreach($c in $q){$ps=[powershell]::Create();$ps.RunspacePool=$pool;[void]$ps.AddScript($c);"
-    "[pscustomobject]@{ps=$ps;h=$ps.BeginInvoke()}});"
-    "$res=@(foreach($j in $jobs){$o=@();$e=@();"
-    "try{$o=@($j.ps.EndInvoke($j.h))}catch{$e+=''+$_};"
-    "$e+=@($j.ps.Streams.Error|ForEach-Object{''+$_});"
-    "[pscustomobject]@{out=(($o|Out-String));err=($e -join [string][char]10)}});"
-    "$pool.Close();"
+    # a fresh runspace per query: no variables, $Error or $ErrorActionPreference carry from one query to the next
+    "$jobs=@(foreach($c in $q){$rs=[runspacefactory]::CreateRunspace();$rs.Open();$ps=[powershell]::Create();"
+    "$ps.Runspace=$rs;[void]$ps.AddScript($c);[pscustomobject]@{ps=$ps;rs=$rs;h=$ps.BeginInvoke()}});"
+    "$sw=[Diagnostics.Stopwatch]::StartNew();"
+    "$res=@(foreach($j in $jobs){$o=@();$e=@();$bad=$false;$to=$false;"
+    "$left=[Math]::Max(1,@@MS@@-$sw.ElapsedMilliseconds);"
+    "if($j.h.AsyncWaitHandle.WaitOne([int]$left)){"
+    "try{$o=@($j.ps.EndInvoke($j.h))}catch{$e+=''+$_;$bad=$true};"
+    "$e+=@($j.ps.Streams.Error|ForEach-Object{''+$_});if($j.ps.HadErrors){$bad=$true}"
+    "}else{$to=$true;try{$j.ps.Stop()}catch{}};"
+    "$j.rs.Dispose();"
+    "[pscustomobject]@{out=(($o|Out-String));err=($e -join [string][char]10);failed=$bad;timeout=$to}});"
     "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $res -Compress)))")
 
 
 def ps_batch_script(cmds: list[str]) -> str:
     """The one PowerShell script that runs every cmd in its own runspace (the queries wait on WMI, so they overlap) and prints base64(UTF-8 JSON [{out, err}, ...])."""
     import base64
-    return _PS_BATCH.replace("@@B64@@", base64.b64encode(json.dumps(cmds).encode("utf-8")).decode("ascii"))
+    return _PS_BATCH.replace("@@MS@@", str(PS_QUERY_MS)).replace(
+        "@@B64@@", base64.b64encode(json.dumps(cmds).encode("utf-8")).decode("ascii"))
 
 
 def parse_ps_batch(cmds: list[str], stdout: str) -> dict[str, tuple[str, str]] | None:
-    """{cmd: (stdout, stderr)} from the script's output; None when it did not answer one entry per command."""
+    """{cmd: (stdout, stderr, failed)} from the script's output; None when it did not answer one entry per command. A row
+    that timed out is left out, so the caller reruns just that query."""
     import base64
     try:
         rows = json.loads(base64.b64decode(stdout.strip(), validate=True).decode("utf-8"))
@@ -891,7 +898,8 @@ def parse_ps_batch(cmds: list[str], stdout: str) -> dict[str, tuple[str, str]] |
         rows = [rows]
     if not isinstance(rows, list) or len(rows) != len(cmds):
         return None
-    return {c: (str(r.get("out") or ""), str(r.get("err") or "")) for c, r in zip(cmds, rows)}
+    return {c: (str(r.get("out") or ""), str(r.get("err") or ""), bool(r.get("failed")))
+            for c, r in zip(cmds, rows) if not r.get("timeout")}
 
 
 def windows_queries(m: Machine, p: Placement, env, only: set[str] | None = None) -> list[str]:
@@ -925,8 +933,9 @@ def windows_queries(m: Machine, p: Placement, env, only: set[str] | None = None)
 
 
 class PsBatch:
-    """ctx.powershell for the real Windows doctor: `fetch(cmds)` runs them in one process and returns {cmd: (out, err)}
-    (or None); a cmd outside the batch, or a batch that failed, runs alone through `single`. `misses` lists those."""
+    """ctx.powershell for the real Windows doctor: `fetch(cmds)` runs them in one process and returns {cmd: (out, err, failed)}
+    (or None); a cmd outside the batch, one that timed out there, or all of them when the batch was lost, runs alone through
+    `single`. `misses` lists those reruns."""
 
     def __init__(self, wanted: Callable[[], list[str]], fetch: Callable[[list[str]], dict | None],
                  single: Callable[[str], str]) -> None:
@@ -955,8 +964,8 @@ class PsBatch:
         if hit is None:
             self.misses.append(cmd)
             return self._single(cmd)
-        out, err = hit
-        if err and re.search(r"administrator|access (is )?denied", err, re.I):
+        out, err, failed = hit
+        if failed and re.search(r"administrator|access (is )?denied", err, re.I):  # as the per-process path: failed only
             raise PermissionError(err.strip()[:200])
         return out
 
