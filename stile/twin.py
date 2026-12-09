@@ -14,10 +14,10 @@ from .machine import Machine, Placement
 
 _HEX = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _OTHER_TIMEOUT_S = 300
-# A twin is a build mirror of one pinned commit. Its own policy: `twin remove` accepts build output git does not
-# ignore by a known name; rolling back a twin this run just made also accepts what its hook left. Nothing else is
+# A twin is a build mirror of one pinned commit. Its own policy: `twin remove` accepts ignored files that are not on the
+# disposable-name list (build output); rolling back a twin this run just made also accepts what its hook left. Nothing else is
 # overridden: edits in a twin, unpushed submodule commits, nested repos, busy, keep and refs still block.
-REMOVE_ALLOW = frozenset({"ignored-files", "unknown-ignored"})
+REMOVE_ALLOW = frozenset({"ignored-files"})
 ROLLBACK_ALLOW = REMOVE_ALLOW | {"dirty", "unknown-dirty"}
 
 
