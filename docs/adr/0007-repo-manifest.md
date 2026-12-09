@@ -30,10 +30,16 @@ Unknown keys are errors (a `[land]` table too). A tool entry is a name only: doc
 How stile reads it:
 - From origin/main, with `git show origin/<main>:.stile/manifest.toml` in the clone. That needs a clone but no
   checkout, so follow-main knows its rules before any worktree exists. It is never read from the working tree.
-- Through a cache, `<state>/manifests/<repo>.toml` (an empty file means origin/main has none). `load()` reads only
-  the cache, so the guard shim and hooks run no git for it. A repo never cached is read once from origin/main.
-- `stile manifest refresh [repo]` re-reads it; `stile manifest show` prints what is cached. follow-main refreshes at
-  the start of a round and again after it fetches, so a round uses the rules of the tip it builds.
+- Through a cache, `<state>/manifests/<repo>.toml` plus `<repo>.key`, the origin/main sha it was read at (an empty
+  file means origin/main has none). `load()` reads only the cache, so the guard shim and hooks run no git for it. A
+  repo never probed is probed once; a repo whose clone has no origin/main is remembered as such, not asked again.
+- A failure is never cached as "no manifest". Only "origin/main exists and the file is not in its tree" is cached as
+  absent. A missing clone, a missing origin/main or a git error keeps the previous cached copy and leaves the repo
+  unconfirmed, and `stile install --user` then leaves that repo's follow-main unit as it is and says so.
+- `stile manifest refresh [repo]` re-reads it; `stile manifest show` prints what is cached. `stile heal` and
+  `stile install --user` refresh every repo on both placements first. follow-main refreshes at the start of a round and
+  again after it fetches, and takes its debounce timings from the fetched tip, so a round uses the rules of the tip it
+  builds. Refresh reads the clone's local origin/main; it never fetches, so a merged manifest is seen after the clone fetches.
 - A manifest that does not parse or validate gives its repo no seed and no declared tools, with the reason in
   `manifest_error`; it never stops stile from loading. Doctor D-M1 fails with the key.
 - Doctor D-M2 checks each declared tool is on PATH. It holds no knowledge of any repo.
@@ -44,8 +50,13 @@ machine.toml rejects `follow_main`, with no shim and no fallback ([0006](0006-no
 ## Consequences
 - A repo changes its build modes, seed rules and tools in its own pull request. Adding a repo to a machine is a
   five-line `[[repos]]` entry.
-- The manifest takes effect on a machine at its next refresh, not at merge: a merged manifest change reaches follow-main
-  at the next round, and everything else at the next `stile manifest refresh`.
-- Rollout is ordered: manifests land in the repos that seed first (stile before this change ignores `.stile/manifest.toml`), then
-  stile, then the machine file and the stile pin together, because the new stile rejects the old machine file and the old
-  stile rejects the new one.
+- The manifest takes effect on a machine at the next heal, install or `stile manifest refresh`, and for follow-main at
+  the next round (after the clone fetches).
+- Rollout is ordered. The old stile accepts the new machine file (its `follow_main` is optional) and silently treats
+  every seed as off, and its `install --user` then disables the units; only the new stile with the old file hard-fails.
+  So the new stile and the new machine file must arrive together, and never the file before the code:
+  1. Land `.stile/manifest.toml` in each repo that seeds (the old stile ignores it).
+  2. `git fetch origin` in each such clone on every placement.
+  3. Land the new stile; do not bump the pin yet.
+  4. One my-skills commit with the machine file and the pin bump; run setup on WSL and on Windows.
+  5. `stile manifest refresh`, `stile install --user`, `stile doctor` (D-F1..D-F5, D-M1, D-M2).

@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from stile import install, skills, units
 from stile.cli import build_parser
 from stile.guard import state as guard_state
-from tests.fixtures import validate
+from stile import manifest
+from tests.fixtures import data_manifests, validate
 from stile.paths import Paths, paths_for
 from tests.fixtures import posix_only
 
@@ -790,6 +791,8 @@ class FollowMainStepTest(TmpCase):
     UNIT = "stile-follow-main@example-app.service"
 
     def user(self, machine=M, dry=False):
+        for r in M.repos:  # the manifests were read from origin/main (an unread one keeps its unit, see test_manifest)
+            manifest.write_cache(wsl_paths(self.tmp).state, r.name, (data_manifests().get(r.name, "") if machine is M else ""), "a" * 40)
         r = install.install(machine, "wsl", "user", dry=dry, paths=wsl_paths(self.tmp), run=self.run_)
         return next(s for s in r["steps"] if s["id"] == "follow_main")
 

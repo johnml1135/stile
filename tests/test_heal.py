@@ -34,6 +34,9 @@ class HealTest(unittest.TestCase):
         bridge = self.m.repos[0].bridge_url(self.m, "windows")
         git("config", f"url.{self.win}.insteadOf", bridge, cwd=self.wsl)
         git("config", "remote.windows.url", bridge, cwd=self.wsl)
+        home = mock.patch.dict(os.environ, {"HOME": os.path.join(self.tmp.name, "home")})  # heal refreshes the manifest cache under the state dir
+        home.start()
+        self.addCleanup(home.stop)
         log = os.path.join(self.tmp.name, "state", "heal.jsonl")
         patcher = mock.patch("stile.heal._log", lambda p: log)
         patcher.start()

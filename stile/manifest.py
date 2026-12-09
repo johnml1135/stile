@@ -2,7 +2,8 @@
 
 The manifest is optional: a repo without one has no seed and no declared tools. The land route is not in it: it is
 who lands where on this machine, so `merge` stays in machine.toml. The manifest is read from origin/main with `git show`, so it needs a clone but no checkout, and a copy is cached under
-the placement's state dir (`<state>/manifests/<repo>.toml`; an empty file means "origin/main has none"). `load()` reads
+the placement's state dir (`<state>/manifests/<repo>.toml`, keyed by the origin/main sha in `<repo>.key`; an empty file
+means "origin/main has none"; a failure to read is never cached as "none"). `load()` reads
 only the cache, so a hook or a shim never runs git for it. `refresh()` is the one place that reads origin/main; follow-main,
 `stile manifest refresh`, heal and install call it. A manifest that fails validation leaves its repo with no seed and no
 declared tools and a `manifest_error` that doctor reports (D-M1); it never stops stile from loading.
@@ -121,6 +122,14 @@ def attach(m: Machine, texts: Mapping[str, str | None]) -> Machine:
 
 
 # ---- the cache and origin/main ----
+#
+# Per repo, two files under <state>/manifests: `<repo>.toml` (the text; empty = origin/main has none) and `<repo>.key`,
+# the origin/main sha the text was read at, or NO_ORIGIN when the clone has no origin/main yet. A failure to read is never
+# cached as "no manifest": the previous text stays, and the repo counts as unconfirmed until a read succeeds.
+
+NO_ORIGIN = "no-origin"
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
 
 def cache_dir(state: str) -> str:
     return os.path.join(state, "manifests")
@@ -130,46 +139,101 @@ def cache_file(state: str, repo: str) -> str:
     return os.path.join(cache_dir(state), f"{repo}.toml")
 
 
-def read_cache(state: str, repo: str) -> str | None:
-    """The cached text ("" = origin/main had none), or None when nothing was cached yet."""
+def key_file(state: str, repo: str) -> str:
+    return os.path.join(cache_dir(state), f"{repo}.key")
+
+
+def _read(path: str) -> str | None:
     try:
-        with open(cache_file(state, repo), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return f.read()
     except (OSError, UnicodeDecodeError):
         return None
 
 
-def write_cache(state: str, repo: str, text: str) -> None:
-    os.makedirs(cache_dir(state), exist_ok=True)
-    tmp = cache_file(state, repo) + ".tmp"
+def read_cache(state: str, repo: str) -> str | None:
+    """The cached text ("" = origin/main had none), or None when nothing was cached yet."""
+    return _read(cache_file(state, repo))
+
+
+def read_key(state: str, repo: str) -> str | None:
+    key = _read(key_file(state, repo))
+    return key.strip() if key else None
+
+
+def confirmed(state: str, repo: str) -> bool:
+    """True when the cached manifest (or its absence) was read from a real origin/main; install never turns a unit off otherwise."""
+    return bool(_SHA.match(read_key(state, repo) or ""))
+
+
+def _write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, cache_file(state, repo))
+    os.replace(tmp, path)
 
 
-def read_origin(m: Machine, p: Placement, repo: RepoFacts) -> str | None:
-    """The manifest text at origin/<main> ("" = the file is not there), or None when the clone or the ref is unreadable.
-    No checkout is needed and nothing is fetched: `git show origin/<main>:.stile/manifest.toml`."""
+def write_cache(state: str, repo: str, text: str, key: str = NO_ORIGIN) -> None:
+    _write(cache_file(state, repo), text)
+    _write(key_file(state, repo), key)  # last: a half-written pair reads as unconfirmed
+
+
+def refresh_status(m: Machine, p: Placement, repo: RepoFacts, state: str) -> tuple[RepoFacts, str]:
+    """Re-read the repo's manifest at origin/<main> (`git rev-parse`, `ls-tree`, `show`; no checkout, no fetch).
+    Returns the repo with its facts and "ok" (read or unchanged since the cached sha) or "unconfirmed" (no clone, no
+    origin/main, or git failed: the cached copy stands and nothing is overwritten with an absence)."""
+    cached = read_cache(state, repo.name)
+    keep = repo if cached is None else with_manifest(repo, cached)  # nothing cached and nothing readable: the repo as it was given
     clone = repo.clone(m, p)
     ref = f"refs/remotes/origin/{repo.main}"
-    if not os.path.isdir(clone) or gitx.run_git(m, p, clone, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).code != 0:
-        return None
-    r = gitx.run_git(m, p, clone, "show", f"{ref}:{MANIFEST_PATH}", check=False)
-    return r.out if r.code == 0 else ""
+    if not os.path.isdir(clone):
+        return keep, "unconfirmed"
+    head = gitx.run_git(m, p, clone, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
+    if head.code != 0:
+        if head.code == 1 and not head.err.strip():  # git says the ref does not exist: remember that, so load() does not ask again
+            if read_key(state, repo.name) != NO_ORIGIN or cached is None:
+                write_cache(state, repo.name, cached or "", NO_ORIGIN)
+        return keep, "unconfirmed"
+    sha = head.out.strip()
+    if cached is not None and read_key(state, repo.name) == sha:
+        return with_manifest(repo, cached), "ok"
+    tree = gitx.run_git(m, p, clone, "ls-tree", "--name-only", sha, "--", MANIFEST_PATH, check=False)
+    if tree.code != 0:
+        return keep, "unconfirmed"
+    text = ""
+    if tree.out.strip():
+        shown = gitx.run_git(m, p, clone, "show", f"{sha}:{MANIFEST_PATH}", check=False)
+        if shown.code != 0:
+            return keep, "unconfirmed"
+        text = shown.out
+    write_cache(state, repo.name, text, sha)
+    return with_manifest(repo, text), "ok"
 
 
 def refresh(m: Machine, p: Placement, repo: RepoFacts, state: str) -> RepoFacts:
-    """Re-read the repo's manifest from origin/main, update the cache and return the repo with its facts. When origin/main
-    cannot be read the cached copy stands."""
-    text = read_origin(m, p, repo)
-    if text is None:
-        return with_manifest(repo, read_cache(state, repo.name))
-    write_cache(state, repo.name, text)
-    return with_manifest(repo, text)
+    return refresh_status(m, p, repo, state)[0]
+
+
+def refresh_machine(m: Machine, p: Placement, state: str) -> tuple[Machine, list[str]]:
+    """Refresh every repo this placement lists. Returns the machine with the new facts and the names that could not be confirmed."""
+    out, bad = [], []
+    for r in m.repos:
+        if p not in r.placements:
+            out.append(r)
+            continue
+        try:
+            r, status = refresh_status(m, p, r, state)
+        except OSError:
+            status = "unconfirmed"
+        if status != "ok":
+            bad.append(r.name)
+        out.append(r)
+    return dataclasses.replace(m, repos=tuple(out)), bad
 
 
 def attach_cached(m: Machine, p: Placement, state: str) -> Machine:
-    """What load() does: the cached manifest of each repo; a repo never cached is read once from origin/main."""
+    """What load() does: the cached manifest of each repo; a repo never probed is probed once."""
     out = []
     for r in m.repos:
         text = read_cache(state, r.name)

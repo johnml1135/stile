@@ -530,6 +530,18 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 put(state="idle", last_result="idle: the tip did not move before the wait timed out")
                 return {"ok": True, "result": "idle"}
         if not (now or pending) and cfg.quiet_seconds > 0:
+            try:  # the debounce timings are the new tip's own: fetch and re-read the manifest first (the lock-held sync below repeats the fetch)
+                _fetch_origin(m, p, repo.clone(m, p), repo.main)
+            except StileError as e:
+                d.log(f"could not fetch before the quiet wait ({e}); using the cached manifest")
+            repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)
+            if repo.follow_main is None:
+                put(state="idle", last_result="skipped: the manifest at origin/main no longer declares a seed")
+                return {"ok": True, "result": "no-seed"}
+            cfg = repo.follow_main
+            if not command:
+                put(command=list(cfg.command))
+
             def probe_now() -> str | None:
                 try:
                     return probe_tip(d.run, gh, slug, repo.main, None).sha
@@ -561,6 +573,7 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 cfg = repo.follow_main
                 if not command:
                     argv = list(cfg.command)
+                    put(command=argv)
                 windows_route = repo.merge == "windows"
                 if windows_route:
                     why = windows_ff(m, repo, d)

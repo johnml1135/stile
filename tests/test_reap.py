@@ -55,8 +55,9 @@ class ReapTest(unittest.TestCase):
                              start_new_session=True).stdout
         pid = int(out)
         self.pids.append(pid)
-        for _ in range(100):
-            if reap.read_proc(pid):
+        for _ in range(250):  # until the child has finished exec: mid-exec its cmdline is briefly empty, and judge() refuses "no command line"
+            pr = reap.read_proc(pid)
+            if pr and pr.argv and SLEEP in pr.argv:
                 break
             time.sleep(0.02)
         return pid
