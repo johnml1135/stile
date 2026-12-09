@@ -31,12 +31,21 @@ file whose name is in `DISPOSABLE_FILES` or ends in `DISPOSABLE_SUFFIXES` (`.pyc
 and anything beside a `CMakeCache.txt`. A parent that is not wholly ignored never makes its children disposable:
 `packages/web/.env.local` is work although `packages` is a build name.
 
-Secrets are never disposable, wherever they sit, even inside a build dir: `.env*`, `*.pem`, `*.key`, `id_*`,
+A directory is also disposable when it is a CMake build dir (it, or an ancestor inside the worktree, holds
+`CMakeCache.txt`, which covers `_deps`) or a self-ignoring cache (its own `.gitignore` is exactly `*`: `.pytest_cache`,
+`.hypothesis`, uv's `.venv`).
+
+Secrets are never disposable, wherever they sit, except inside the package trees `node_modules` and `.venv`, which are
+not scanned: `.env*`, `*.pem`, `*.key`, ssh key names (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, with `.pub`),
 `credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token or password.
 
-An ignored nested git repo (for example a pinned clone of a fixture repo) is judged by its own state: clean, with HEAD
-on one of its remote refs, it is reproducible and goes. Otherwise it blocks as `nested-repo-dirty` or
-`nested-repo-unpushed`.
+An ignored nested git repo (for example a pinned clone of a fixture repo) is judged like a worktree, by its own state. It
+is reproducible only if it is clean, has no stash, holds no ignored file that is work (the same scan runs inside it,
+including its `info/exclude`), and every commit on HEAD, a branch or a tag is on a remote-tracking ref of its own or in
+the machine's own clone of the same origin URL (found through the machine file's repo list under the repos root; read
+only, nothing is fetched). A pin fetched by sha leaves its remote-tracking refs stale, so that clone is what proves it is
+pushed. Otherwise it blocks as `nested-repo-dirty`, `nested-repo-stash`, `nested-repo-unpushed` or `nested-repo-ignored`;
+with no such clone the unpushed check fails closed.
 
 Any other ignored path blocks with `ignored-files`, listing up to five. `--force` overrides `ignored-files`,
 `nested-repo-*` and `unknown-ignored`; `--rescue` does not (it does not copy files). `state --json` carries the exact
