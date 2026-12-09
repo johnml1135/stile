@@ -8,7 +8,7 @@ removed. It changes nothing.
   "path", "placement", "own_placement", "registered", "repo", "branch", "head", "main_checkout", "exists",
   "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash"}], "holders": [{"pid", "kind"}],
   "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored_count", "ignored", "nested_repos", "worktree_refs",
-  "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere",
+  "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere", "merged", "stale",
   "verdict": {"may_remove": bool, "blockers": [{"code", "detail", "overridable"}]}}]}
 ```
 
@@ -27,6 +27,24 @@ at the root, or a `.keep` file in a build dir. A caller with its own policy (`tw
 Golden documents for real fixture repos (clean, squash-merged, unpushed branch, dirty, keep marker, detached commits) are in
 `tests/golden/state/`; a sweeper can pin to them, and a change to a code, its wording or its `overridable` flag fails
 `tests/test_state_goldens.py`. Why the verdict is safety and callers own policy: ADR 0009.
+
+## Merged and stale
+
+`merged` is always gathered, with no `--base`: how HEAD reached the repo's default branch (the local branch or
+`origin/<default>`), in one word. `ancestor` (at the base or an ancestor of it), `patch-id` (rebased, then merged: every
+commit's patch is in the base), `squash` (merging it would change nothing: the base already holds its tree; also a net-zero
+branch, and a merged pull request found with `--deep`), `no` (not landed; commits are unique to it) or `unknown` (git could
+not tell, or the branch is too far from the base to compare: more than 2000 commits on the base side or 500 on the branch
+side since the fork, where the patch-id step is skipped rather than looped). All but `no` and `unknown` mean no unique work.
+The answer for a landed (head, base) pair is cached in the state dir (`landed.json`, 5000 entries), so a sweep asks git once;
+`null` means it was not asked (a plain `remove` survey). It reuses the landing machinery below; `landing` itself still needs `--base`.
+
+`stale` is `null` unless the machine file sets `[lanes] stale_days` (optionally `[lanes.repo_stale_days]` per repo, `0`
+exempting one): then a linked worktree whose `last_activity` is that many days old reports a reason such as
+`idle 21.3 days (limit 14)`. It is a fact, not a verdict, with one exception: a stale worktree on a branch whose `merged`
+is `no` or `unknown` carries the `stale-unrescued` blocker, which `--force` never overrides and `--rescue` clears; the
+removal then writes a rescue ref (`refs/stile/rescue/<name>-<sha>`) at its HEAD before deleting anything. Whether to remove
+a stale worktree at all stays the caller's policy.
 
 ## Landing
 

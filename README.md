@@ -66,7 +66,10 @@ installed copies).
 
 A lane runner is described by the `[lanes]` table, not by code: `env` names the environment variable a lane jail exports
 (a stile process that sees it set refuses to heal or run doctor, which the jail would misreport), and `keep_markers` lists
-root files, beside stile's own `.stile-keep`, that keep a worktree from the runner's cleanup. See
+root files, beside stile's own `.stile-keep`, that keep a worktree from the runner's cleanup. `stale_days` (a number above 0)
+makes `stile worktree state` report a `stale` reason for a linked worktree idle that long, and `[lanes.repo_stale_days]`
+overrides it per repo (`example-app = 30`; `0` exempts that repo). Removing a stale worktree whose branch is not known to be
+in the default branch always needs `--rescue`, which saves its HEAD under `refs/stile/rescue/` first. See
 [examples/machine.example.toml](examples/machine.example.toml).
 
 ## Units

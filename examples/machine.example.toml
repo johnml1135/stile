@@ -9,6 +9,10 @@ machine = "EXAMPLE-PC"
 [lanes]
 env = "HERDR_LANE_NAME"                # a process that sees this variable set is inside a lane jail: heal and doctor refuse to run there
 keep_markers = [".herdr-keep-build"]   # root files, beside stile's own .stile-keep, that keep a worktree from the lane tool's cleanup
+stale_days = 14                         # optional: `worktree state` reports `stale` for a linked worktree idle this many days (removal then needs --rescue)
+
+[lanes.repo_stale_days]                 # optional per-repo override; 0 exempts the repo
+example-app = 30
 
 [placements.windows]
 repos_root = 'D:\repos'

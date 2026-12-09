@@ -6,6 +6,7 @@ closed: it blocks removal (overridable with force when only the safety of the wo
 """
 from __future__ import annotations
 
+import atexit
 import bisect
 import fnmatch
 import os
@@ -53,6 +54,15 @@ RESCUE_PREFIX = "refs/stile/rescue/"
 # How HEAD landed in the base. All but the last two (not landed; on a remote or on none) mean its work is in the base, so deleting the branch loses nothing.
 LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "pushed-unmerged", "unpushed")
 _GH_TIMEOUT_S = 20
+# `git cherry` computes a patch id for every commit on both sides of the fork. Past these counts it is skipped and the
+# landing is "unknown" (a blocker, never a guess): a branch that old needs a person, not a loop over thousands of commits.
+CHERRY_MAX_BASE = 2000  # commits the base gained since the fork
+CHERRY_MAX_HEAD = 500  # commits the branch has that the base lacks
+# `merged`: how HEAD reached the base, in the words a sweeper wants. Every value but "no" and "unknown" means no unique work.
+MERGED_OF = {"at-base": "ancestor", "merged": "ancestor", "patch-merged": "patch-id", "squash-merged": "squash",
+             "pr-merged": "squash", "pushed-unmerged": "no", "unpushed": "no"}
+LANDED_MERGED = frozenset({"ancestor", "patch-id", "squash"})
+CACHE_LIMIT = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +251,8 @@ class WorktreeState:
     ignored: tuple[str, ...] = ()  # the first MAX_LISTED of them
     nested_repos: tuple[tuple[str, str], ...] = ()  # (path, "dirty" | "unpushed" | "unknown") for ignored nested git repos that are work
     worktree_refs: tuple[tuple[str, str], ...] | None = None  # (ref, sha) in refs/bisect, refs/worktree, refs/rewritten; None = unknown
+    merged: str | None = None  # HEAD in the default branch: ancestor | patch-id | squash | no | unknown; None = not asked
+    stale: str | None = None  # why it is stale: idle longer than the machine's [lanes] stale_days; None = not stale
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -668,11 +680,15 @@ class Survey:
     its caches are never refreshed, so `remove` surveys afresh instead."""
 
     def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
-                 base: str | None = None, deep: bool = False, landed: dict | None = None):
+                 base: str | None = None, deep: bool = False, landed: dict | None = None, merged: bool = False,
+                 cache_path: str | None = None, now: float | None = None):
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
         self.want_landing, self.base, self.deep = landing, base, deep
+        self.want_merged = merged  # fill `merged` (and a stale worktree's landing) even when landing is not asked
+        self.cache = LandedCache(cache_path)
+        self.now = now
         self._regs: dict[str, list | None] = {}
         self._tips: dict[str, frozenset[str] | None] = {}
         self._common: dict[str, str | None] = {}
@@ -720,7 +736,11 @@ class Survey:
             base = r.out.strip()
             key = (f.name, head, base, branch if self.deep else None)
             if key not in self._landed:
-                self._landed[key] = self._measure(f, clone, head, base, branch, self._base_branch(f, clone, ref))
+                disk = (f.name, head, base)
+                self._landed[key] = self.cache.get(disk) or self._measure(
+                    f, clone, head, base, branch, self._base_branch(f, clone, ref))
+                if self._landed[key] is not None:
+                    self.cache.put(disk, self._landed[key])
             got = self._landed[key]
             if got is None:
                 unknown = True
@@ -770,6 +790,9 @@ class Survey:
                 return None
             if mt.code == 0 and mt.out.split()[:1] == [tree.out.strip()]:
                 return "squash-merged", unique  # merging it would change nothing (also a commit and its revert)
+            ahead = _count(_git(m, p, clone, "rev-list", "--count", f"{head}..{base}"))
+            if ahead is None or ahead > CHERRY_MAX_BASE or unique > CHERRY_MAX_HEAD:
+                return None  # too far apart to compare patch by patch at a bounded cost
             cherry = _git(m, p, clone, "cherry", base, head)  # every patch is in the base: rebased, then merged
             if cherry is None:
                 return None
@@ -809,6 +832,7 @@ class Survey:
         else:
             detached = _count(_git(m, p, f.clone(m, p), "rev-list", "--count", row.head, "--not", "--branches",
                                    "--tags", "--remotes", "--glob=refs/stile/*"))
+        last = _last_activity(path) if exists else None  # before the status read below, which can touch the index
         dirty = subs = icount = None
         ignored: tuple[str, ...] = ()
         nested: tuple[tuple[str, str], ...] = ()
@@ -823,19 +847,32 @@ class Survey:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
         elif not exists:
             dirty, subs, icount = 0, (), 0
-        landing = lbase = lunique = elsewhere = None
-        if self.want_landing:
+        stale = None
+        days = m.lanes.stale_after(f.name)
+        if days and not is_main and last is not None:
+            idle = ((self.now if self.now is not None else time.time()) - last) / 86400
+            if idle >= days:
+                stale = f"idle {idle:.1f} days (limit {days:g})"
+        landing = lbase = lunique = elsewhere = merged = None
+        if self.want_landing or self.want_merged or stale:
             lbase = self.base or f"refs/heads/{f.main}"
-            if row.head and (got := self.landing(f, row.head, row.branch, self.base)) is not None:
-                landing, lunique, lbase = got
+            if row.head:
+                got = self.landing(f, row.head, row.branch, self.base)
+                if got is not None:
+                    landing, lunique, lbase = got
+                merged = "unknown" if got is None else MERGED_OF[landing]
+            if not self.want_landing:
+                landing = lbase = lunique = None  # only `merged` was asked for
+        if self.want_landing:
             if row.branch:
                 elsewhere = next((r.path for r in self.regs(f) or () if r.branch == row.branch
                                   and worktrees._norm(r.path) != worktrees._norm(path)), None)
         return WorktreeState(
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
-            keep_reason(m, p, f, path, exists), _last_activity(path) if exists else None, detached,
-            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs)
+            keep_reason(m, p, f, path, exists), last, detached,
+            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
+            merged, stale)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -848,6 +885,55 @@ class Survey:
                 raise Refused(f"{f.name}: could not list the worktrees of its clone on the {self.p} placement")
             out.extend((f.name, r.path) for r in regs)
         return out
+
+
+class LandedCache:
+    """Landings that are final, kept between runs: a commit that is in the base stays there, so (repo, head, base commit)
+    never needs asking twice. Only landed answers are kept (not-landed depends on remotes). Bounded; a file that cannot
+    be read or written is simply no cache."""
+
+    def __init__(self, path: str | None):
+        self.path, self.data, self.dirty = path, {}, False
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                self.data = {k: v for k, v in loaded.items() if isinstance(v, list) and len(v) == 2} \
+                    if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                self.data = {}
+            atexit.register(self.save)
+
+    @staticmethod
+    def _key(k: tuple) -> str:
+        return "\0".join(k)
+
+    def get(self, k: tuple):
+        v = self.data.get(self._key(k))
+        return (v[0], v[1]) if v and v[0] in ("merged", "squash-merged", "patch-merged") else None
+
+    def put(self, k: tuple, v: tuple) -> None:
+        if self.path and v[0] in ("merged", "squash-merged", "patch-merged") and self._key(k) not in self.data:
+            self.data[self._key(k)] = [v[0], v[1]]
+            self.dirty = True
+
+    def save(self) -> None:
+        if not (self.path and self.dirty):
+            return
+        for old in list(self.data)[:max(0, len(self.data) - CACHE_LIMIT)]:
+            del self.data[old]
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _pr_merged(clone: str, branch: str, head: str, base_branch: str) -> bool:
@@ -869,10 +955,10 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str) -> bool:
 
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
-           deep: bool = False, landed: dict | None = None) -> WorktreeState:
+           deep: bool = False, landed: dict | None = None, merged: bool = False) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed).state(
+    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged).state(
         path, work=work, holders_waited_s=holders_waited_s)
 
 
@@ -979,10 +1065,19 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     elif state.branch is None and state.detached_unique and not rescue:
         add("detached-unique", f"{path} is detached with {worktrees._n(state.detached_unique)} on no branch, tag or "
             "remote; removing it loses them; use --rescue to keep them under refs/stile/rescue/", False)
+    if stale_unique(state) and not rescue:
+        add("stale-unrescued", f"{path} is stale ({state.stale}) and its branch {state.branch} is not known to be in "
+            f"the default branch ({state.merged}); removing it needs --rescue, which keeps its HEAD under {RESCUE_PREFIX}", False)
     if action == "remove-branch":
         out.extend(branch_blockers(state))
     blockers = tuple(b for b in out if not (b.overridable and (force or b.code in allow)))
     return Verdict(not blockers, blockers)
+
+
+def stale_unique(state: WorktreeState) -> bool:
+    """A stale worktree on a branch whose commits are not known to be in the default branch: unique work, so removal
+    always saves its HEAD first. (A detached HEAD's commits are `detached-unique`, which already needs the rescue.)"""
+    return bool(state.stale and state.branch and state.head and state.merged not in LANDED_MERGED)
 
 
 def branch_blockers(state: WorktreeState) -> tuple[Blocker, ...]:
@@ -1167,6 +1262,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         if os.path.isdir(path) and admin is None:
             raise Refused(f"{path}: could not find its git admin dir; nothing was removed")
         if rescue and again.branch is None and again.detached_unique:
+            rescued = _rescue_ref(m, p, clone, again)
+            gitx.run_git(m, p, clone, "update-ref", rescued, again.head)
+        if rescue and (stale_unique(state) or stale_unique(again)):  # reading the state can refresh the index and reset the idle clock: either survey counts
             rescued = _rescue_ref(m, p, clone, again)
             gitx.run_git(m, p, clone, "update-ref", rescued, again.head)
         if rescue and again.worktree_refs:

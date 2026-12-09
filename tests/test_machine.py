@@ -105,6 +105,21 @@ class LoadTest(unittest.TestCase):
         bad(self, lambda r: r.update(lanes={"keep_markers": [".git"]}), needle=".git")
         bad(self, lambda r: r.update(lanes={"colour": "red"}), needle="lanes.colour")
 
+    def test_lanes_stale_days_with_a_per_repo_override(self):
+        m = machine_from_raw(min_raw())
+        self.assertEqual((m.lanes.stale_after("example-app"), m.lanes.stale_after(None)), (None, None))
+        raw = min_raw()
+        name = raw["repos"][0]["name"]
+        raw["lanes"] = {"stale_days": 14, "repo_stale_days": {name: 30.5}}
+        m = machine_from_raw(raw)
+        self.assertEqual((m.lanes.stale_after(name), m.lanes.stale_after("other")), (30.5, 14.0))
+        raw["lanes"] = {"stale_days": 14, "repo_stale_days": {name: 0}}
+        self.assertIsNone(machine_from_raw(raw).lanes.stale_after(name))  # 0 exempts the repo
+        bad(self, lambda r: r.update(lanes={"stale_days": 0}), needle="lanes.stale_days")
+        bad(self, lambda r: r.update(lanes={"stale_days": "14"}), needle="lanes.stale_days")
+        bad(self, lambda r: r.update(lanes={"repo_stale_days": {"no-such-repo": 3}}), needle="no-such-repo")
+        bad(self, lambda r: r.update(lanes={"repo_stale_days": {name: -1}}), needle="repo_stale_days")
+
     def test_tool_locations_are_optional_machine_keys(self):
         p = machine_from_raw(min_raw()).placements
         self.assertEqual((p["windows"].machine_source, p["wsl"].audit_script), (None, None))
