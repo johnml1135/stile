@@ -74,6 +74,14 @@ class DecideTest(unittest.TestCase):
     def test_load_refusal_shows_the_limit(self):
         self.assertIn("load 20.5 > 2.5 x 8 cores = 20", self.decide(load1=20.5).reason)
 
+    def test_load_gate_uses_the_larger_of_load1_and_load5(self):
+        self.assertTrue(self.decide(load1=20.0, load5=19.0).start)
+        v = self.decide(load1=5.0, load5=20.5)  # a burst just ended: 1 min is low, 5 min still shows it
+        self.assertFalse(v.start)
+        self.assertIn("5-min load 20.5 > 2.5 x 8 cores = 20", v.reason)
+        self.assertIn("load 21 >", self.decide(load1=21.0, load5=3.0).reason)
+        self.assertTrue(self.decide(load1=5.0, load5=None).start)
+
     def test_rule_5_load(self):
         self.assertTrue(self.decide(load1=20.0).start)
         v = self.decide(load1=20.5)
@@ -235,6 +243,39 @@ class AdmitCommandTest(unittest.TestCase):
             code = cli.main(["admit", "--placement", "windows", "--json"])
         self.assertEqual(code, 10)
         self.assertFalse(json.loads(out.getvalue())["start"])
+
+
+def simulate_burst(*, gate_five: bool, interval_s: float, job_load=10.0, base=30.0, limit=50.0, seconds=1800):
+    """Admits attempted every 5 s against a kernel-style load average. Each admitted job's load ramps up over 60 s and
+    stays 10 min. Returns (admits, peak 1-minute load)."""
+    import math
+    a1, a5 = math.exp(-5 / 60), math.exp(-5 / 300)
+    l1 = l5 = base
+    starts: list[int] = []
+    peak = 0.0
+    for t in range(0, seconds, 5):
+        cur = base + sum(min(1.0, (t - s) / 60) * job_load for s in starts if t - s < 600)
+        l1, l5 = l1 * a1 + cur * (1 - a1), l5 * a5 + cur * (1 - a5)
+        if (max(l1, l5) if gate_five else l1) <= limit and (not starts or t - starts[-1] >= interval_s):
+            starts.append(t)
+        peak = max(peak, l1)
+    return len(starts), peak
+
+
+class BurstTest(unittest.TestCase):
+    def test_a_15_s_interval_lets_a_burst_through_even_on_load5(self):
+        _, peak = simulate_burst(gate_five=True, interval_s=15)
+        self.assertGreater(peak, 50 + 2 * 10)
+
+    def test_a_60_s_interval_keeps_the_overshoot_to_one_job(self):
+        _, peak = simulate_burst(gate_five=True, interval_s=60)
+        self.assertLessEqual(peak, 50 + 10)
+
+    def test_load5_admits_no_more_than_load1_alone(self):
+        self.assertLess(simulate_burst(gate_five=True, interval_s=15)[0], simulate_burst(gate_five=False, interval_s=15)[0])
+
+    def test_the_default_interval_is_60_s(self):
+        self.assertEqual(machine_from_raw(min_raw()).placements["wsl"].admit.grant_interval_s, 60.0)
 
 
 class DecisionLogTest(unittest.TestCase):
@@ -567,15 +608,15 @@ class LeaseTest(unittest.TestCase):
     def test_a_reasking_holder_keeps_its_first_grant_time(self):
         self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")
         for _ in range(3):
-            self.clock[0] += 5
+            self.clock[0] += 20
             self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")[0], 0)
-        self.clock[0] += 1  # 16 s after the first grant, 1 s after the last re-ask
+        self.clock[0] += 1  # 61 s after the first grant (interval 60), 1 s after the last re-ask
         self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4343")[0], 0)
 
     def test_a_new_holders_grant_still_starts_the_interval(self):
         self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")
-        self.clock[0] += 20
-        self.run_main("--jobs", "2", "--lease", "--hold-pid", "4343")
+        self.clock[0] += 65
+        self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4343")[0], 0)
         self.clock[0] += 5
         self.alive[5555] = "s3"
         self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "5555")[0], 10)
@@ -632,7 +673,7 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(code, 10)
         self.assertIn("admitted 5 s ago", payload["reason"])
         self.assertEqual(self.leases(), ["lease.4242.json"])
-        self.clock[0] += 11
+        self.clock[0] += 56  # 61 s after the first grant
         self.assertEqual(self.run_main("--jobs", "1", "--lease", "--hold-pid", "4343")[0], 0)
 
     def test_release_drops_the_lease_and_is_idempotent(self):
