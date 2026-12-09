@@ -14,6 +14,7 @@ from unittest import mock
 
 from stile import cli, reap
 from stile.errors import Usage
+from tests.fixtures import posix_only
 
 SLEEP = "import time; time.sleep(300)"
 
@@ -25,6 +26,7 @@ def fake(pid, **kw):
     return reap.Proc(**base)
 
 
+@posix_only
 class ReapTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

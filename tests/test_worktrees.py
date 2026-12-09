@@ -10,7 +10,7 @@ from unittest import mock
 
 from stile import cli, gitx, worktrees
 from stile.errors import GitError, Refused
-from tests.fixtures import git, two_clones
+from tests.fixtures import git, two_clones, posix_only
 
 
 def _norm(p):
@@ -48,6 +48,7 @@ class WorktreesTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(Path(out.strip().splitlines()[-1]), Path(a.path))
 
+    @posix_only
     def test_repo_hook_comes_from_the_default_branch_and_failure_is_loud(self):
         d = os.path.join(self.tmp.name, "hooked")
         os.makedirs(d)
@@ -69,6 +70,7 @@ class WorktreesTest(unittest.TestCase):
         self.assertTrue(run.failed)
         self.assertEqual(run.note, "failed (timeout after 1 s; its process group was killed)")
 
+    @posix_only
     def test_hook_timeout_kills_the_whole_process_group(self):
         d = os.path.join(self.tmp.name, "orphan")
         os.makedirs(d)
@@ -108,6 +110,7 @@ class WorktreesTest(unittest.TestCase):
             self.assertEqual((code, data["ok"], data["hook"]), (0, True, "ok: seeded"))
             self.assertNotIn("hook_failed", data)
 
+    @posix_only
     def test_repo_hook_text_is_read_from_the_default_branch(self):
         # The script is read from the default branch, not from a branch that carries its own.
         main = self.m.repo("r").main
@@ -186,6 +189,7 @@ class WorktreesTest(unittest.TestCase):
         self.assertEqual(out["removed"], r.path)
         self.assertFalse(os.path.exists(r.path))
 
+    @posix_only
     def test_remove_resolves_relative_and_tilde_paths_on_wsl(self):
         """A relative or ~ path is the caller's wsl path, not the windows placement's (it used to be refused as such)."""
         seen = []
@@ -443,6 +447,7 @@ class WorktreesTest(unittest.TestCase):
                                       sleep=lambda s: clock.__setitem__(0, clock[0] + s), clock=lambda: clock[0])
         self.assertGreaterEqual(clock[0], worktrees.BUSY_WAIT_S)
 
+    @posix_only
     def test_running_exe_or_mapped_file_under_the_worktree_refuses_with_cwd_elsewhere(self):
         r = worktrees.new_worktree(self.m, "wsl", "r", "b1", start=None, path=None, detach=None)
         for kind in ("exe", "maps"):

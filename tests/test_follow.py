@@ -13,7 +13,7 @@ from stile import follow, notice
 from stile.errors import Refused
 from stile import admit
 from stile.machine import DiskFact, FollowMain
-from tests.fixtures import git, machine_from_raw, min_raw, two_clones
+from tests.fixtures import git, machine_from_raw, min_raw, two_clones, posix_only
 
 SHA1, SHA2, SHA3 = "1" * 40, "2" * 40, "3" * 40
 
@@ -212,6 +212,7 @@ class DebounceTest(unittest.TestCase):
         self.assertEqual((out, c.t), ("t0", 30.0))
 
 
+@posix_only
 class RoundTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

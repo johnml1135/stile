@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from stile import cli, gitx, worktree_state as ws, worktrees
-from tests.fixtures import git, two_clones
+from tests.fixtures import git, two_clones, posix_only
 
 HERE = os.path.dirname(__file__)
 
@@ -43,6 +43,7 @@ class StateJsonTest(unittest.TestCase):
             doc.pop(k, None)
         return doc
 
+    @posix_only
     def test_schema_golden(self):
         self.new("clean")
         dirty = self.new("dirty")

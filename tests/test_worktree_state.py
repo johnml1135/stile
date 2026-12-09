@@ -7,7 +7,7 @@ from unittest import mock
 
 from stile import gitx, worktree_state as ws, worktrees
 from stile.errors import GitError, Refused
-from tests.fixtures import git, two_clones
+from tests.fixtures import git, two_clones, posix_only
 
 
 class WorktreeStateTest(unittest.TestCase):
@@ -128,6 +128,7 @@ class WorktreeStateTest(unittest.TestCase):
                 self.skipTest("no symlinks")
         return proc
 
+    @posix_only
     def test_busy_by_cwd_and_by_exe_through_a_fake_proc(self):
         r = self.new("b", "wsl")
         proc = self._proc("42", cwd=r.path)
@@ -262,6 +263,7 @@ class WorktreeStateTest(unittest.TestCase):
         row = next(x for x in worktrees.registrations(self.m, "windows", self.m.repo("r")) if x.path.endswith("theirs"))
         self.assertEqual(row.locked, "raced")
 
+    @posix_only
     def test_rescue_ref_name_is_made_safe_and_failure_after_rescue_names_the_ref(self):
         path = os.path.join(self.tmp.name, "windows", "r.worktrees", "we ird~^:name")
         r = worktrees.new_worktree(self.m, "windows", "r", None, start=None, detach=git("rev-parse", "main", cwd=self.win), path=path)

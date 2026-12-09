@@ -17,6 +17,7 @@ from stile.cli import build_parser
 from stile.guard import state as guard_state
 from stile.machine import validate
 from stile.paths import Paths, paths_for
+from tests.fixtures import posix_only
 
 HERE = os.path.dirname(__file__)
 with open(os.path.join(HERE, "data", "machine.toml"), "rb") as _f:
@@ -762,6 +763,7 @@ class SccacheStepTest(TmpCase):
             return subprocess.CompletedProcess(argv, 0, self.sha + "  x\n", "")
         return subprocess.run(argv, **kw)  # the installed stub
 
+    @posix_only
     def test_installs_once(self):
         first = install.step_sccache(M, "wsl", False, self.paths, self.fake_run)
         self.assertTrue(first["changed"])

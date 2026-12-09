@@ -10,7 +10,7 @@ from unittest import mock
 from stile import doctor, follow, heal
 from stile.doctor import Proc
 from stile.paths import paths_for
-from tests.fixtures import machine_from_raw, min_raw
+from tests.fixtures import machine_from_raw, min_raw, posix_only
 from tests.test_doctor_repo import NOW, Fake, ok, one
 
 UNIT = "stile-follow-main@r.service"
@@ -150,6 +150,7 @@ class FakeSystemd:
         return [c[2] for c in self.calls if c[:2] == ["systemctl", "--user"]]
 
 
+@posix_only
 class HealTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -259,6 +260,7 @@ class ProfileLineTest(unittest.TestCase):
 PAUSED = status_file().replace(".json", ".paused")
 
 
+@posix_only
 class PauseTest(unittest.TestCase):
     def test_doctor_reports_a_pause_as_one_warn_with_reason_and_resume(self):
         f = fake({PAUSED: json.dumps({"reason": "freeing CPU"}).encode()}, enabled=False, active="inactive", gh=False)

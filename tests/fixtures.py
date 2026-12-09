@@ -7,6 +7,7 @@ import os
 import subprocess
 import tomllib
 from pathlib import Path
+import unittest
 from unittest import mock
 
 from stile.machine import Machine, validate
@@ -15,6 +16,9 @@ from stile.machine import Machine, validate
 os.environ["STILE_TEST_GIT"] = os.environ.get("STILE_TEST_GIT") or "git"
 GIT = os.environ["STILE_TEST_GIT"]
 ENV = {"USERNAME": "tester"}
+
+# The code under these tests is the WSL placement's (fcntl, sessions, signals, uid); Windows CI skips them.
+posix_only = unittest.skipIf(os.name == "nt", "exercises POSIX-only code that runs on the WSL placement")
 
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
