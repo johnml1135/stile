@@ -509,12 +509,14 @@ def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
         since = seen.get(admit.stopped_key(lease)) if state == "stopped" and isinstance(seen, dict) else None
         if isinstance(since, (int, float)):
             state = f"stopped for {max(0, int(ctx.now() - since)) // 60}m"
-        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1), "state": state})
+        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1), "state": state,
+                     "ttl_h": round(lease.ttl / 3600, 1), "past_ttl": ctx.now() - lease.time > lease.ttl})
         if hours > admit.LEASE_WARN_HOURS:
             old.append(lease)
     total = sum(x["jobs"] for x in live)
     held = "; ".join(f"pid {x['pid']} {x['jobs']} jobs {x['repo']} {x['hours']} h"
-                     + (f" ({x['state']})" if x["state"] else "") for x in live)
+                     + (f" ({x['state']})" if x["state"] else "")
+                     + (f" past its {x['ttl_h']} h ttl" if x["past_ttl"] else "") for x in live)
     detail = {"leases": live, "dead": dead, "jobs": total}
     if dead:
         return _res("D-X11", p, "warn", f"{len(dead)} dead admit lease(s) still on disk", "stile heal", **detail)
