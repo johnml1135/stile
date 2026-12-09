@@ -1,0 +1,44 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": null,
+   "branch_elsewhere": null,
+   "default_branch": null,
+   "detached_unique": 1,
+   "dirty": 0,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "ignored": [],
+   "ignored_count": 0,
+   "keep": null,
+   "landing": null,
+   "landing_base": null,
+   "landing_unique": null,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "nested_repos": [],
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/detached-<SHA>",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "detached-unique",
+      "detail": "<TMP>/windows/r.worktrees/detached-<SHA> is detached with 1 commit on no branch, tag or remote; removing it loses them; use --rescue to keep them under refs/stile/rescue/",
+      "overridable": false
+     }
+    ],
+    "may_remove": false
+   },
+   "worktree_refs": []
+  }
+ ]
+}

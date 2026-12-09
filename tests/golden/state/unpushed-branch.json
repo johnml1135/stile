@@ -1,0 +1,44 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": "lonely",
+   "branch_elsewhere": null,
+   "default_branch": "main",
+   "detached_unique": 0,
+   "dirty": 0,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "ignored": [],
+   "ignored_count": 0,
+   "keep": null,
+   "landing": "unpushed",
+   "landing_base": "refs/heads/main",
+   "landing_unique": 1,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "nested_repos": [],
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/lonely",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "branch-unmerged",
+      "detail": "not fully merged into refs/heads/main: 1 commit not on refs/heads/main; it is on no remote",
+      "overridable": false
+     }
+    ],
+    "may_remove": false
+   },
+   "worktree_refs": []
+  }
+ ]
+}

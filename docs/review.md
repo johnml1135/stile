@@ -41,6 +41,9 @@ the tree; it never speaks for commits, locks, keep markers, busy holders or a de
 8. Docs agree: `docs/worktree-removal.md` and `docs/worktree-state.md` describe the new behaviour, including any window
    that remains.
 
+9. `python3 tests/run.py tests.test_single_owner` passes: no new deletion outside `stile/worktree_state.py`, or a new
+   `ALLOWED` entry whose reason you accept (ADR 0009).
+
 ## Verdict
 
 HOLD if any case above loses work, if a "no" became a "yes" without a test, or if the suite was not run. LAND only when

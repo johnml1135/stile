@@ -1,0 +1,49 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": "k",
+   "branch_elsewhere": null,
+   "default_branch": null,
+   "detached_unique": 0,
+   "dirty": 1,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "ignored": [],
+   "ignored_count": 0,
+   "keep": "a .herdr-keep-build marker at its root",
+   "landing": null,
+   "landing_base": null,
+   "landing_unique": null,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "nested_repos": [],
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/k",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "keep",
+      "detail": "<TMP>/windows/r.worktrees/k is kept: a .herdr-keep-build marker at its root (its build output is meant to stay); delete the marker or the machine.toml entry first to remove it",
+      "overridable": false
+     },
+     {
+      "code": "dirty",
+      "detail": "<TMP>/windows/r.worktrees/k has 1 uncommitted change(s); use --force to remove it anyway",
+      "overridable": true
+     }
+    ],
+    "may_remove": false
+   },
+   "worktree_refs": []
+  }
+ ]
+}

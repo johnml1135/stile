@@ -1,0 +1,38 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": "sq",
+   "branch_elsewhere": null,
+   "default_branch": "main",
+   "detached_unique": 0,
+   "dirty": 0,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "ignored": [],
+   "ignored_count": 0,
+   "keep": null,
+   "landing": "squash-merged",
+   "landing_base": "refs/heads/main",
+   "landing_unique": 1,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "nested_repos": [],
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/sq",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [],
+    "may_remove": true
+   },
+   "worktree_refs": []
+  }
+ ]
+}
