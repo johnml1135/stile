@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Install smoke test for CI: installs stile into a throwaway HOME, runs the installed `stile --version` from inside a
+# checkout (it must name a commit, never "dev"), and `stile doctor` against examples/machine.example.toml (it must run
+# and return a structured result; the example machine need not pass).
+# install.sh's last step reaches into the real system through wsl.exe, so this refuses to run outside CI.
+set -euo pipefail
+[ "${CI:-}" = true ] || { echo "install-smoke: runs only in CI (CI=true); install.sh would touch this machine's system files" >&2; exit 2; }
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export HOME; HOME=$(mktemp -d)
+log=$(mktemp)
+# A CI runner has no wsl.exe, so install.sh ends with its wsl.exe error after the user part; anything else is a failure.
+if ! "$repo/install.sh" --machine "$repo/examples/machine.example.toml" >"$log" 2>&1; then
+  grep -q 'wsl.exe not found' "$log" || { cat "$log"; echo "install-smoke: install.sh failed" >&2; exit 1; }
+fi
+stile="$HOME/.local/share/stile/bin/stile"
+cd "$repo"
+version=$("$stile" --version)
+echo "$version"
+case "$version" in "stile dev"|"") echo "install-smoke: version is '$version'" >&2; exit 1 ;; esac
+"$stile" doctor --json >"$HOME/doctor.json" || true   # the example machine may fail checks; only the shape matters
+python3 - "$HOME/doctor.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert isinstance(result, dict) and "ok" in result, result
+print("doctor returned a structured result, ok =", result["ok"])
+PY

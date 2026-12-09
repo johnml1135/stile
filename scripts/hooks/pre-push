@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs the whole suite in the foreground and refuses the push when it fails.
+# Enable once per clone: git config core.hooksPath scripts/hooks
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+py=$(command -v python3 || command -v python) || { echo "pre-push: no python on PATH" >&2; exit 1; }
+if ! "$py" tests/run.py; then
+    echo "pre-push: the suite failed; push refused (fix it, or push with --no-verify on purpose)" >&2
+    exit 1
+fi
