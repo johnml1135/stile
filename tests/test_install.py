@@ -944,7 +944,7 @@ template = "t.service"
         r = self.user(paths)
         d = os.path.join(paths.home, ".config/systemd/user")
         self.assertIn("OnUnitActiveSec=1h", open(os.path.join(d, self.TIMER)).read())
-        self.assertIn(os.path.join(paths.bin, "stile") + " version", open(os.path.join(d, self.SERVICE)).read())
+        self.assertIn(posixpath.join(paths.bin, "stile") + " version", open(os.path.join(d, self.SERVICE)).read())
         self.assertIn(["systemctl", "--user", "enable", "--now", self.TIMER], self.run_.calls)
         self.assertNotIn(["systemctl", "--user", "enable", "--now", self.SERVICE], self.run_.calls)
         self.assertTrue(next(s for s in r["steps"] if s["id"] == "units")["changed"])
