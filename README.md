@@ -2,15 +2,40 @@
 
 # stile
 
-Windows + WSL guardrails for local agentic development with herdr (the agent-session, pane and worktree orchestrator stile is built to run beside).
+Windows + WSL guardrails for local agentic development.
 
-stile is the kit for a Windows machine that runs WSL. It is one standard-library Python package (Python 3.13 or later, no
-dependencies) that runs on both placements (the Windows side and the WSL side) and holds the machine's facts, profile,
-guardrails, git bridge and worktree commands. It is a tool, not a skill: agents learn it from the machine profile it
-renders. Terms are in [GLOSSARY.md](GLOSSARY.md); the warm-build design is in [docs/build-seeds.md](docs/build-seeds.md).
+**What it is.** stile is the kit for one Windows 11 machine that runs WSL2 and has many coding agents working at once,
+in many clones and worktrees on both sides. It is one standard-library Python package (3.13 or later, no
+dependencies) that runs on both placements (the Windows side and the WSL side). It keeps the machine's facts in one
+file and turns them into a profile agents read at startup, a guard against risky commands, a capacity check before
+builds, warm build seeds, a git bridge between the placements, and worktree commands that never delete work.
+
+**Who it's for.** The person who owns such a machine and the agents they run on it. herdr (the agent-session, pane and
+worktree orchestrator) is optional: any agent CLI that honours the hooks stile installs works. It is a tool, not a
+skill; agents learn it from the profile it renders.
+
+```mermaid
+flowchart LR
+    M[machine.toml<br/>one file, both placements] --> P[profile<br/>startup text for agents]
+    M --> G[guard<br/>git shim + hooks]
+    M --> A[admit<br/>capacity leases]
+    M --> F[follow-main<br/>warm build seeds]
+    M --> B[bridge<br/>read-only git daemon]
+    D[doctor] -. checks .-> M
+    D -. checks .-> G
+    D -. checks .-> A
+    D -. checks .-> F
+    D -. checks .-> B
+    H[heal] -. repairs what doctor finds .-> D
+    R[repo .stile/<br/>repo-owned rules] --> F
+```
+
+Read next: [GLOSSARY.md](GLOSSARY.md) for terms, [docs/](docs/) for design notes (build seeds, worktree state and
+removal), and [docs/adr/](docs/adr/README.md) for why stile is built this way. Agents working on stile itself start at
+[AGENTS.md](AGENTS.md).
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
-started through herdr or any agent CLI that honours the hooks stile installs. stile assumes herdr is installed on the
+started through herdr or any agent CLI that honours the hooks stile installs. Today stile expects herdr on the
 machine: `stile doctor` check D-L11 expects herdr's `herdr-wsl-cleanup.timer` to be active. Beyond that, two features use herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout, and
 `follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
 
@@ -147,7 +172,7 @@ After editing `launcher.c`, run `native\build.cmd` (needs the Visual Studio C++ 
 From the repo root (the suite uses `tests/data/machine.toml`, a full fictional machine):
 
 ```
-python tests/run.py [-j N] [test_module ...]
+python3 tests/run.py [-j N] [test_module ...]
 ```
 
 ## Admit leases
