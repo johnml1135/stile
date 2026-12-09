@@ -4,9 +4,10 @@ import dataclasses
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
-from stile import doctor, follow, manifest
+from stile import doctor, follow, gitx, heal, install, manifest
 from stile.errors import MachineError, Refused
 from stile.machine import FollowMain, Tool
 from stile.paths import paths_for
@@ -173,6 +174,107 @@ class OriginTest(unittest.TestCase):
         with self.assertRaises(Refused) as cm:
             follow.run_round(self.m, "wsl", self.repo, paths, now=True)
         self.assertIn(".stile/manifest.toml", str(cm.exception))
+
+
+class FailureIsNotAbsenceTest(unittest.TestCase):
+    """A read error never becomes "origin/main has no manifest"; the cache is keyed on the origin/main sha."""
+
+    setUp = OriginTest.setUp
+    publish = OriginTest.publish
+
+    def seeded(self, jobs=2):
+        self.publish(manifest_text({"command": ["true"], "jobs": jobs}))
+        r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
+        self.assertEqual((status, r.follow_main.jobs), ("ok", jobs))
+        return r
+
+    def failing(self, verb):
+        real = gitx.run_git
+
+        def run_git(m, p, repo, *args, **kw):
+            if verb in args:
+                return gitx.GitResult(("git", *args), 128, "", "fatal: boom", False)
+            return real(m, p, repo, *args, **kw)
+        return mock.patch("stile.manifest.gitx.run_git", run_git)
+
+    def test_a_git_error_keeps_the_cached_manifest(self):
+        self.seeded()
+        self.publish(manifest_text({"command": ["true"], "jobs": 5}))  # a new sha, so a read is attempted
+        for verb in ("ls-tree", "show"):
+            with self.failing(verb):
+                r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
+            self.assertEqual((status, r.follow_main.jobs), ("unconfirmed", 2), verb)
+        self.assertEqual(manifest.refresh_status(self.m, "wsl", self.repo, self.state)[1], "ok")
+
+    def test_a_first_read_error_caches_nothing(self):
+        self.publish(manifest_text({"command": ["true"]}))
+        with self.failing("ls-tree"):
+            r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
+        self.assertEqual((status, r.follow_main), ("unconfirmed", None))
+        self.assertIsNone(manifest.read_cache(self.state, "r"))
+        self.assertFalse(manifest.confirmed(self.state, "r"))
+
+    def test_a_missing_origin_main_keeps_the_cache_and_is_remembered(self):
+        self.seeded()
+        git("update-ref", "-d", "refs/remotes/origin/main", cwd=self.wsl)
+        r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
+        self.assertEqual((status, r.follow_main.jobs), ("unconfirmed", 2))
+        self.assertFalse(manifest.confirmed(self.state, "r"))
+        self.assertEqual(manifest.read_key(self.state, "r"), manifest.NO_ORIGIN)
+
+    def test_a_repo_without_origin_main_is_probed_once(self):
+        git("update-ref", "-d", "refs/remotes/origin/main", cwd=self.wsl)
+        calls = []
+        real = gitx.run_git
+        with mock.patch("stile.manifest.gitx.run_git", lambda *a, **k: calls.append(a[3:]) or real(*a, **k)):
+            manifest.attach_cached(self.m, "wsl", self.state)
+            first = len(calls)
+            manifest.attach_cached(self.m, "wsl", self.state)
+            manifest.attach_cached(self.m, "wsl", self.state)
+        self.assertGreater(first, 0)
+        self.assertEqual(len(calls), first)
+
+    def test_an_unchanged_sha_reads_nothing(self):
+        self.seeded()
+        calls = []
+        real = gitx.run_git
+        with mock.patch("stile.manifest.gitx.run_git", lambda *a, **k: calls.append(a[3]) or real(*a, **k)):
+            manifest.refresh(self.m, "wsl", self.repo, self.state)
+        self.assertEqual(calls, ["rev-parse"])
+
+    def test_install_leaves_a_unit_alone_when_the_manifest_was_not_read(self):
+        from tests.test_install import FakeRun
+        paths = paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "home")})
+        noseed = dataclasses.replace(self.m, repos=(dataclasses.replace(self.repo, follow_main=None),))
+        for state_key, disables in ((None, False), (manifest.NO_ORIGIN, False), ("a" * 40, True)):
+            if state_key:
+                manifest.write_cache(paths.state, "r", "", state_key)
+            fr = FakeRun()
+            fr.enabled.add("stile-follow-main@r.service")
+            step = install.step_follow_main(noseed, "wsl", False, paths, fr)
+            disabled = ["disable", "--now", "stile-follow-main@r.service"] in [c[2:] for c in fr.calls if c[:2] == ["systemctl", "--user"]]
+            self.assertEqual(disabled, disables, state_key)
+            if not disables:
+                self.assertIn("left as it is", step["detail"])
+
+    def test_install_user_and_heal_refresh_the_cache_on_both_placements(self):
+        from tests.test_install import FakeRun
+        self.publish(manifest_text({"command": ["true"], "jobs": 6}))
+        for p in ("wsl", "windows"):
+            state = os.path.join(self.tmp.name, "st-" + p)
+            paths = dataclasses.replace(paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "h")}), state=state)
+            clone = {"wsl": self.wsl, "windows": self.win}[p]
+            self.assertTrue(os.path.isdir(clone))
+            with mock.patch.dict(install.STEPS, {(p, "user"): ()}):
+                install.install(self.m, p, "user", dry=False, paths=paths, run=FakeRun())
+            self.assertIn("jobs = 6", manifest.read_cache(state, "r") or "", p)
+        state = os.path.join(self.tmp.name, "st-heal")
+        with mock.patch.dict(os.environ, {"HOME": os.path.join(self.tmp.name, "hh")}), \
+                mock.patch("stile.heal.heal_work_disk", lambda *a: []), mock.patch("stile.heal.heal_strays", lambda *a: []), \
+                mock.patch("stile.heal.paths_for", lambda p, env: dataclasses.replace(paths_for("wsl", {"HOME": "/h"}), state=state)):
+            heal.heal(self.m, "wsl", dry=False, only={"nothing"})
+        self.assertIn("jobs = 6", manifest.read_cache(state, "r") or "")
+
 
 
 class DoctorTest(unittest.TestCase):

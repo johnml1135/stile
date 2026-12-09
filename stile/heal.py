@@ -15,7 +15,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cli, clones, confine, gitx, placement, spawn
+from . import cli, clones, confine, gitx, manifest, placement, spawn
 from .errors import StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
@@ -707,6 +707,8 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
     acts: list[dict] = heal_work_disk(m, p, dry)
     if any(a["status"] == "failed" for a in acts):
         return acts  # fail closed: the work volume is the base of every other repair
+    if not dry:  # read each repo's manifest from origin/main (both placements) before anything uses its seed rules
+        m, _ = manifest.refresh_machine(m, p, paths_for(p, os.environ).state)  # an unread repo keeps its cached copy; doctor D-M1 reports a bad one
     try:
         acts += heal_strays(m, p, dry, only)
     except StileError as e:

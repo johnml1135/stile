@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, cli, followunits, skills, spawn, units
+from . import __version__, cli, followunits, manifest, skills, spawn, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -988,6 +988,7 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
     listed |= followunits.instances(sc("list-units", "--all", "--plain", "--no-legend", "stile-follow-main@*.service",
                                        check=False).stdout or "")
     stale = sorted(listed - set(want))
+    known = {r.name for r in m.repos}
     file_changed, acted = False, False
     reloaded = False
     for repo in [] if stop_only else want:
@@ -1010,6 +1011,10 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
         lines.append(f"systemctl --user enable --now {unit}")
     for repo in stale:
         unit = followunits.unit_name(repo)
+        if repo in known and not manifest.confirmed(paths.state, repo):  # a failed read of origin/main is not "no seed": never turn a unit off on it
+            lines.append(f"{unit} left as it is: the manifest of {repo} could not be read from origin/main "
+                         f"(git fetch origin in its clone, then stile manifest refresh {repo})")
+            continue
         acted = True
         if dry:
             lines.append(f"run systemctl --user disable --now {unit} (no follow_main for {repo})")
@@ -1039,8 +1044,12 @@ def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, 
             check_home(m, paths)
         else:
             check_system(m, paths)
+    warnings: list[str] = []
+    if "user" in scopes and not dry:  # the seed units follow the manifests, so read them from origin/main first (both placements)
+        m, unread = manifest.refresh_machine(m, p, paths.state)
+        warnings = [f"manifest of {n} not read from origin/main; its cached copy stands" for n in unread]
     steps = [step(m, p, dry, paths, run) for s in scopes for step in STEPS[(p, s)]]
-    return {"placement": p, "scope": scope, "dry_run": dry, "steps": steps,
+    return {"placement": p, "scope": scope, "dry_run": dry, "steps": steps, **({"warnings": warnings} if warnings else {}),
             "changed": any(s["changed"] for s in steps)}
 
 
