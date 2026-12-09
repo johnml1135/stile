@@ -1,4 +1,4 @@
-"""The declared list of machine units (ADR 0007): what a unit is, how a contributed entry is read from the drop-in
+"""The declared list of machine units (ADR 0008): what a unit is, how a contributed entry is read from the drop-in
 folder, where a unit's file lives, and what a task's last result means.
 
 `stile install` converges the list (install.py), `stile doctor` checks it (doctor_hosts.py D-U1) and `stile heal`

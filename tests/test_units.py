@@ -1,4 +1,4 @@
-"""The unit declaration format (ADR 0007): drop-in entries, their validation, and the task result rule."""
+"""The unit declaration format (ADR 0008): drop-in entries, their validation, and the task result rule."""
 import os
 import tempfile
 import unittest

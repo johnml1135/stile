@@ -11,7 +11,7 @@ that replaces an old one is a new file that names it.
 | [0004](0004-guard-is-shim-and-hooks.md) | The guard is a git shim plus hooks, not permissions |
 | [0005](0005-read-only-bridge.md) | A read-only bridge links the placements, and each owns its branches |
 | [0006](0006-no-compat-shims-or-migrations.md) | No compatibility shims and no migrations |
-| [0007](0007-one-declared-list-of-machine-units.md) | One declared list of machine units drives install, doctor and heal |
+| [0008](0008-one-declared-list-of-machine-units.md) | One declared list of machine units drives install, doctor and heal |
 
 Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [build-seeds](../build-seeds.md),
 [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).

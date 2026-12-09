@@ -908,7 +908,7 @@ class SystemGuardTest(TmpCase):
 
 
 class DeclaredUnitsTest(TmpCase):
-    """ADR 0007: contributed entries are installed, a changed schedule restarts a timer, and a removed entry retires its unit."""
+    """ADR 0008: contributed entries are installed, a changed schedule restarts a timer, and a removed entry retires its unit."""
     TIMER = "example-cleanup.timer"
     SERVICE = "example-cleanup.service"
 

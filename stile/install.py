@@ -756,7 +756,7 @@ def step_sccache(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = s
     return _step("sccache", True, [f"installed sccache {SCCACHE_VERSION} to {dest}"])
 
 
-# ---------------------------------------------------------------- the declared units (ADR 0007)
+# ---------------------------------------------------------------- the declared units (ADR 0008)
 
 def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     """stile's own units for this placement, in install order. A unit the machine file does not ask for (no work disk, no

@@ -1,4 +1,4 @@
-# A unit another tool contributes (ADR 0007). Copy this folder's files to ~/.config/stile/units.d (WSL) or
+# A unit another tool contributes (ADR 0008). Copy this folder's files to ~/.config/stile/units.d (WSL) or
 # %APPDATA%\stile\units.d (Windows); `stile install --user` then installs and enables the timer, `stile doctor` (D-U1)
 # checks it with its owner, and `stile heal` repairs drift. Delete an entry to remove its unit.
 [[unit]]
