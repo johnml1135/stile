@@ -17,6 +17,7 @@ from typing import Literal
 from . import cli, clones, gitx, placement, spawn
 from .errors import GitError, Refused, Usage
 from .machine import Machine, Placement, RepoFacts
+from .paths import paths_for
 
 Mode = Literal["new", "existing", "detached"]
 _DIRTY_TIMEOUT_S = 60
@@ -499,7 +500,8 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         raise Usage("give paths, or --repo R, or --all (one of them)")
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
     sv = worktree_state.Survey(m, p, procs, landing=args.base is not None or args.action == "remove-branch",
-                               base=args.base, deep=bool(args.deep))
+                               base=args.base, deep=bool(args.deep), merged=True,
+                               cache_path=os.path.join(paths_for(p, os.environ).state, "landed.json"))
     if args.paths:
         paths = [resolve_user_path(p, x) for x in args.paths]
     else:

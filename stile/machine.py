@@ -214,6 +214,13 @@ class LaneFacts(_Json):
     """What stile knows of the tool that runs agent lanes on this machine: nothing, unless the machine file says."""
     env: str | None = None  # an environment variable a lane jail exports (its value names the lane); stile then confines itself
     keep_markers: tuple[str, ...] = ()  # more root files that keep a worktree from the lane tool's cleanup
+    stale_days: float | None = None  # idle days after which a lane worktree is reported stale; None = never
+    repo_stale_days: tuple[tuple[str, float], ...] = ()  # per-repo override of stale_days; 0 = this repo is never stale
+
+    def stale_after(self, repo: str | None) -> float | None:
+        """Idle days after which a worktree of `repo` is stale, or None when none is configured (or 0: exempt)."""
+        days = dict(self.repo_stale_days).get(repo, self.stale_days) if repo is not None else self.stale_days
+        return days or None
 
     @property
     def markers(self) -> tuple[str, ...]:
@@ -423,21 +430,27 @@ class _Validator:
         repos = self.repos(t.get("repos", []), placements)
         guard = self.guardrails(t.get("guardrails", {}))
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
-        lanes = self.lanes(t.get("lanes", {}))
+        lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
                        guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes)
 
-    def lanes(self, v) -> LaneFacts:
-        t = self.table(v, "lanes", {"env", "keep_markers"})
+    def lanes(self, v, repo_names: set[str] = frozenset()) -> LaneFacts:
+        t = self.table(v, "lanes", {"env", "keep_markers", "stale_days", "repo_stale_days"})
 
         def marker(x, key):
             self.str_(x, key, _MARKER, "a file name without a folder")
             if x == ".git":
                 self.fail(key, "must not be .git")
             return x
+
+        def per_repo(x, key):
+            tbl = self.table(x, key, set(repo_names))  # an unknown key is a repo the machine file does not declare
+            return tuple((r, self.num(tbl[r], f"{key}.{r}", 0)) for r in sorted(tbl))
         return LaneFacts(
             env=self.get(t, "env", "lanes", lambda x, key: self.str_(x, key, _ENV_KEY, "an environment variable name"), None),
-            keep_markers=self.get(t, "keep_markers", "lanes", lambda x, key: self.strlist(x, key, marker), ()))
+            keep_markers=self.get(t, "keep_markers", "lanes", lambda x, key: self.strlist(x, key, marker), ()),
+            stale_days=self.get(t, "stale_days", "lanes", lambda x, key: self.num(x, key, 0, lo_open=True), None),
+            repo_stale_days=self.get(t, "repo_stale_days", "lanes", per_repo, ()))
 
     # -- placements
     def port(self, v, key: str) -> int:

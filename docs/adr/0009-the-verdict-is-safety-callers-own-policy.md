@@ -23,6 +23,21 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - External sweepers pin to the golden `worktree state --json` documents in `tests/golden/state/` (schema 1,
   `docs/worktree-state.md`).
 
+## Merged and stale (epic #21)
+- `merged` (`ancestor` | `patch-id` | `squash` | `no` | `unknown`) is a fact in every state, so a sweeper need not keep its
+  own merge check. It is the landing the branch-delete verdict already used, in one word, with a cost bound (no patch-id
+  pass when the branch is more than 2000 base commits or 500 own commits from the fork; that is `unknown`) and a cache keyed
+  by (repo, branch sha, base sha) that survives between runs.
+- `patch-id` and `squash` count the same as `ancestor`, because the rule is the one above: no unique work lost. A squash
+  counts only when merging the branch into the base changes nothing (the base holds its tree), so a partial squash, or a
+  branch with any content the base lacks, is `no`; a branch with a merge commit is never `patch-id` or `squash` (a merge
+  commit can hold content no patch shows). A fact git could not learn is `unknown`, which blocks like `no`.
+- `stale` is a keep-or-remove reason from the machine file's `[lanes] stale_days`, not a verdict. The one safety rule it
+  adds: a stale worktree whose `merged` is `no` or `unknown` is refused without `--rescue` (`stale-unrescued`, beyond
+  `--force`), and with it the HEAD is saved under `refs/stile/rescue/` first. A merged stale worktree has no unique work and
+  needs none. Idle time is read before the status read that could refresh the index, and the rescue holds if either survey
+  of a removal saw it stale.
+
 ## Consequences
 - A deletion-safety fix lands once and reaches every caller; a new deleter cannot slip in unseen.
 - The allowlist is the place a reviewer looks first (`docs/review.md`).
