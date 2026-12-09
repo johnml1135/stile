@@ -1,0 +1,44 @@
+{
+ "ok": true,
+ "schema": 1,
+ "worktrees": [
+  {
+   "branch": "d",
+   "branch_elsewhere": null,
+   "default_branch": null,
+   "detached_unique": 0,
+   "dirty": 1,
+   "exists": true,
+   "head": "<HEAD>",
+   "holders": [],
+   "holders_waited_s": 0.0,
+   "ignored": [],
+   "ignored_count": 0,
+   "keep": null,
+   "landing": null,
+   "landing_base": null,
+   "landing_unique": null,
+   "last_activity": "<TIME>",
+   "locked": null,
+   "main_checkout": false,
+   "nested_repos": [],
+   "own_placement": true,
+   "path": "<TMP>/windows/r.worktrees/d",
+   "placement": "windows",
+   "registered": true,
+   "repo": "r",
+   "submodules": [],
+   "verdict": {
+    "blockers": [
+     {
+      "code": "dirty",
+      "detail": "<TMP>/windows/r.worktrees/d has 1 uncommitted change(s); use --force to remove it anyway",
+      "overridable": true
+     }
+    ],
+    "may_remove": false
+   },
+   "worktree_refs": []
+  }
+ ]
+}

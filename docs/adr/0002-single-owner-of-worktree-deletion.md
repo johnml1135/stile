@@ -42,6 +42,4 @@ squash-merge handling and the submodule fix reached some and not others (epic #1
 ## Consequences
 - A fix to deletion safety lands once and reaches every caller.
 - Verdict tests run on real fixture repos, not mocks.
-- Open gaps (#9 to #12): twin remove, follow-main seed, adopt, heal and reap still need to move onto the module, and a
-  test must fail when deletion appears outside it.
-- Until #11 lands the "one owner" rule is a convention, not an enforced test.
+- The callers moved onto the module and a test enforces one owner: ADR 0009.

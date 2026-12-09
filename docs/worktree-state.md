@@ -24,6 +24,10 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 at the root, or a `.keep` file in a build dir. A caller with its own policy (`twin remove`) may accept named overridable blockers through
 `allow`; it never reaches `busy`, `keep`, `locked` or the refs blockers.
 
+Golden documents for real fixture repos (clean, squash-merged, unpushed branch, dirty, keep marker, detached commits) are in
+`tests/golden/state/`; a sweeper can pin to them, and a change to a code, its wording or its `overridable` flag fails
+`tests/test_state_goldens.py`. Why the verdict is safety and callers own policy: ADR 0009.
+
 ## Landing
 
 Landing facts are gathered only with `--base REF` or `--action remove-branch` (the base defaults to the repo's default
