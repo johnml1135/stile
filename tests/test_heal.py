@@ -42,6 +42,10 @@ class HealTest(unittest.TestCase):
         nowhere = mock.patch("stile.heal.herdr_audit_script", lambda herdr_dir: None)
         nowhere.start()
         self.addCleanup(nowhere.stop)
+        # nor the test user's declared units
+        no_units = mock.patch("stile.heal.heal_units", lambda *a, **k: [])
+        no_units.start()
+        self.addCleanup(no_units.stop)
         # nor the test user's sccache server
         no_sccache = mock.patch("stile.heal.heal_sccache", lambda *a, **k: [])
         no_sccache.start()
@@ -617,3 +621,80 @@ class DoctorAndHealAgreeTest(unittest.TestCase):
                 heal_acts = [a for a in self.run_heal(dry=True) if a["kind"] == "bridge-remote"]
                 self.assertEqual(wrong, bool(heal_acts))
                 self.assertEqual("fail" if wrong else "ok", self.doctor_status())
+
+
+class HealUnitsTest(unittest.TestCase):
+    """heal repairs drift from the declared list (ADR 0007), all against a temp root and a fake systemctl."""
+    TIMER = "example-cleanup.timer"
+
+    def setUp(self):
+        from tests.test_install import FakeRun, M, wsl_paths
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = os.path.realpath(self._tmp.name)
+        self.M = M
+        self.paths = wsl_paths(self.tmp)
+        self.run_ = FakeRun()
+        os.makedirs(self.paths.units_dir)
+        self.write_entry()
+
+    def write_entry(self, interval="1h"):
+        with open(os.path.join(self.paths.units_dir, "e.toml"), "w") as f:
+            f.write(f'[[unit]]\nname = "{self.TIMER}"\nowner = "example-tool"\nplacement = "wsl-user"\ntemplate = "t.timer"\n')
+        with open(os.path.join(self.paths.units_dir, "t.timer"), "w") as f:
+            f.write(f"[Timer]\nOnUnitActiveSec={interval}\n")
+
+    def heal_units(self, dry=False):
+        from stile import install
+        env = {"HOME": self.paths.home}
+        with mock.patch("stile.heal.user_env", lambda e: e):
+            acts = heal.heal_units(self.M, "wsl", dry, run=self.run_, env=env, root=self.paths.root)
+        return [a for a in acts if a["repo"] == self.TIMER or a["kind"] != "unit" or a["status"] != "failed"], acts
+
+    def own(self, acts):
+        return [a for a in acts if a["repo"] == self.TIMER]
+
+    def test_a_missing_unit_is_installed_and_enabled(self):
+        _, acts = self.heal_units()
+        (a,) = self.own(acts)
+        self.assertEqual(a["status"], "fixed")
+        self.assertIn("example-tool", a["detail"])
+        self.assertIn(self.TIMER, self.run_.enabled)
+        self.assertEqual(self.own(self.heal_units()[1]), [])  # converged: nothing more to do
+
+    def test_dry_run_changes_nothing(self):
+        _, acts = self.heal_units(dry=True)
+        (a,) = self.own(acts)
+        self.assertEqual(a["status"], "would")
+        self.assertEqual(self.run_.mutating(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.paths.home, ".config/systemd/user", self.TIMER)))
+
+    def test_a_stopped_or_edited_unit_is_repaired(self):
+        self.heal_units()
+        self.run_.enabled.discard(self.TIMER)
+        self.assertEqual([a["status"] for a in self.own(self.heal_units()[1])], ["fixed"])
+        self.write_entry("2h")
+        (a,) = self.own(self.heal_units()[1])
+        self.assertIn("differs from its template", a["detail"])
+        self.assertIn(["systemctl", "--user", "restart", self.TIMER], self.run_.calls)
+
+    def test_a_removed_entry_is_retired(self):
+        self.heal_units()
+        os.remove(os.path.join(self.paths.units_dir, "e.toml"))
+        (a,) = self.own(self.heal_units()[1])
+        self.assertEqual(a["status"], "fixed")
+        self.assertIn("no longer declared", a["detail"])
+        self.assertNotIn(self.TIMER, self.run_.enabled)
+
+    def test_a_root_owned_unit_is_reported_not_written(self):
+        _, acts = self.heal_units()
+        system = [a for a in acts if a["repo"] == "stile-bridge.service"]
+        self.assertEqual([a["status"] for a in system], ["failed"])
+        self.assertIn("stile install --system", system[0]["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.paths.root, "etc/systemd/system/stile-bridge.service")))
+
+    def test_a_broken_declaration_is_one_failed_act(self):
+        with open(os.path.join(self.paths.units_dir, "e.toml"), "w") as f:
+            f.write("[[unit]]\nname = 1\n")
+        _, acts = self.heal_units()
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("units", "failed")])

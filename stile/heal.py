@@ -358,6 +358,66 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
                  f"restart did not help ({after}; --start-server exit {started.code})")]
 
 
+def user_env(env: dict) -> dict:
+    """The environment for `systemctl --user`: the heal timer is a system unit, so the user manager's bus is found from the uid."""
+    out = dict(env)
+    runtime = f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else ""
+    if "XDG_RUNTIME_DIR" not in out and runtime and os.path.isdir(runtime):
+        out["XDG_RUNTIME_DIR"] = runtime
+    return out
+
+
+def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
+               env: dict | None = None, root: str = "/") -> list[dict]:
+    """Repair drift from the declared list (ADR 0007): a unit whose file is missing or differs from its template, that is
+    not enabled or not running as its probe expects, or a task that is not registered, is converged by the same step
+    `stile install` runs; a unit the list no longer declares is retired. A root-owned unit (wsl-system) is reported, since
+    the heal timer does not run as root. A task's failing last run is doctor's to report (D-U1): running it again would
+    only repeat the failure."""
+    from . import install, units
+    run = run or subprocess.run
+    env = os.environ if env is None else env
+    paths = paths_for(p, env, root)
+    try:
+        declared = install.declared_units(m, p, paths)
+    except units.UnitError as e:
+        return [_act("*", "units", "failed", str(e))]
+    uenv = user_env(dict(env))
+    base_run = run
+
+    def run(argv, **kw):  # noqa: F811 - every systemctl --user call shares the user manager's environment
+        return base_run(argv, env=uenv, **kw)
+
+    acts: list[dict] = []
+    todo: list[tuple[units.Unit, str]] = []
+    for u in declared:
+        why = install.unit_drift(u, paths, run)
+        if why is None:
+            continue
+        if u.scope == "system":
+            acts.append(_act(u.name, "unit", "failed", f"{u.owner}: {why}; it is root-owned: run `stile install --system` as root"))
+        else:
+            todo.append((u, why))
+    held = install.retired_units(p, "user", declared, paths)
+    if not todo and not held:
+        return acts
+    if dry:
+        acts += [_act(u.name, "unit", "would", f"{u.owner}: {why}; would converge it") for u, why in todo]
+        acts += [_act(n, "unit", "would", f"{owner}: no longer declared; would disable and remove it") for n, owner in held]
+        return acts
+    try:
+        install.step_units_user(m, p, False, paths, run)
+    except StileError as e:
+        return acts + [_act(u.name, "unit", "failed", f"{u.owner}: {why}; converging it failed: {e}") for u, why in todo] + (
+            [_act(n, "unit", "failed", f"{owner}: retiring it failed: {e}") for n, owner in held])
+    for u, why in todo:
+        left = install.unit_drift(u, paths, run)
+        acts.append(_act(u.name, "unit", "fixed" if left is None else "failed",
+                         f"{u.owner}: {why}; converged" if left is None else f"{u.owner}: {why}; still {left} after converging"))
+    acts += [_act(n, "unit", "fixed", f"{owner}: no longer declared; disabled and removed") for n, owner in held]
+    return acts
+
+
 def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
                      env: dict | None = None) -> list[dict]:
     """Bring each follow_main repo's systemd user unit back: re-enable one that is missing or disabled (stile install's step),
@@ -663,6 +723,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_dotnet_tool_cache(dry)
         acts += heal_sccache(m, p, dry)
         acts += heal_bridge(m, p, dry)
+        acts += heal_units(m, p, dry)
         acts += heal_admit_leases(p, dry)
         try:
             acts += heal_follow_main(m, p, dry)
