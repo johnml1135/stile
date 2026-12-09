@@ -237,6 +237,60 @@ class AdmitCommandTest(unittest.TestCase):
         self.assertFalse(json.loads(out.getvalue())["start"])
 
 
+class DecisionLogTest(unittest.TestCase):
+    def setUp(self):
+        self.m = machine_from_raw(min_raw())
+        self.state = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state.cleanup)
+        for patch in (mock.patch("stile.cli.detect", return_value="wsl"),
+                      mock.patch("stile.cli.load", return_value=self.m),
+                      mock.patch("stile.admit._admit_dir", return_value=self.state.name),
+                      mock.patch("stile.admit.caller_argv0", return_value="build.sh")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_main(self, *argv, **kw):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch("stile.admit.gather", return_value=reading(**kw)):
+            return cli.main(["admit", "--json", *argv])
+
+    def lines(self):
+        with open(os.path.join(self.state.name, admit.DECISIONS_FILE), encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def test_a_grant_and_a_refusal_are_each_logged_with_the_numbers(self):
+        self.assertEqual(self.run_main("--jobs", "2", load1=3.0, load5=2.0, load15=1.0, build_jobs=4), 0)
+        self.assertEqual(self.run_main(load1=3.0, load5=2.5, load15=1.5, mem_available_gb=4.1), 10)
+        ok, no = self.lines()
+        self.assertEqual((ok["start"], ok["jobs"], ok["reason"], ok["kind"]), (True, 2, "ok", "plain"))
+        self.assertEqual((ok["load1"], ok["load5"], ok["load15"], ok["counted_jobs"]), (3.0, 2.0, 1.0, 4))
+        self.assertEqual((ok["argv0"], ok["placement"], ok["cwd"]), ("build.sh", "wsl", os.getcwd()))
+        self.assertEqual(ok["mem_available_gb"], 40.0)
+        self.assertEqual(ok["disks_free_gb"], {"root": 200.0})
+        self.assertIn("time", ok)
+        self.assertFalse(no["start"])
+        self.assertIn("memory", no["reason"])
+
+    def test_a_release_does_not_log(self):
+        with mock.patch("os.getppid", return_value=os.getpid()):
+            self.run_main("--release")
+        self.assertFalse(os.path.exists(os.path.join(self.state.name, admit.DECISIONS_FILE)))
+
+    def test_an_unwritable_log_does_not_stop_the_admit(self):
+        with mock.patch("stile.jsonlog.os.makedirs", side_effect=OSError("read-only")):
+            self.assertEqual(self.run_main(), 0)
+
+    def test_the_log_rotates_at_its_size_cap(self):
+        from stile import jsonlog
+        path = os.path.join(self.state.name, "x.jsonl")
+        for i in range(10):
+            jsonlog.append(path, {"i": i, "pad": "x" * 100}, max_bytes=300, keep=3)
+        self.assertEqual(sorted(n for n in os.listdir(self.state.name)), ["x.jsonl", "x.jsonl.1", "x.jsonl.2"])
+        seen = [d["i"] for d in jsonlog.read(path, keep=3)]
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 9)
+        self.assertLess(len(seen), 10)  # the oldest were dropped
+
+
 class ReleaseBlockerTest(unittest.TestCase):
     """cores=8, normal 2.5/core = 20, release-blocker ceiling 40."""
     def setUp(self):
@@ -259,6 +313,9 @@ class ReleaseBlockerTest(unittest.TestCase):
             code = cli.main(["admit", "--json", *argv])
         return code, json.loads(out.getvalue())
 
+    def lease_files(self):
+        return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE]
+
     def log(self):
         with open(os.path.join(self.state.name, "release-blocker.jsonl"), encoding="utf-8") as f:
             return [json.loads(line) for line in f]
@@ -267,7 +324,7 @@ class ReleaseBlockerTest(unittest.TestCase):
         code, payload = self.run_main(load1=30.0)
         self.assertEqual(code, 10)
         self.assertNotIn("release_blocker", payload)
-        self.assertEqual(os.listdir(self.state.name), [])
+        self.assertEqual(self.lease_files(), [])
 
     def test_admits_between_1x_and_2x_and_logs(self):
         code, payload = self.run_main("--release-blocker", "example-app#515 evicts merge queue", load1=30.0)
@@ -285,12 +342,12 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertEqual(code, 10)
         self.assertFalse(payload["start"])
         self.assertIs(payload["release_blocker"], False)
-        self.assertEqual(os.listdir(self.state.name), [])
+        self.assertEqual(self.lease_files(), [])
 
     def test_under_normal_limit_does_not_take_the_lease(self):
         code, _ = self.run_main("--release-blocker", "r", load1=1.0)
         self.assertEqual(code, 0)
-        self.assertEqual(os.listdir(self.state.name), [])
+        self.assertEqual(self.lease_files(), [])
 
     def test_memory_floor_still_refuses(self):
         code, payload = self.run_main("--release-blocker", "r", load1=30.0, mem_available_gb=6.2)
@@ -410,7 +467,7 @@ class ReleaseBlockerTest(unittest.TestCase):
         for reason in ("", "   "):
             code, _ = self.run_main("--release-blocker", reason, load1=1.0)
             self.assertNotEqual(code, 0)
-            self.assertEqual(os.listdir(self.state.name), [])
+            self.assertEqual(self.lease_files(), [])
 
 
 class LeaseTest(unittest.TestCase):

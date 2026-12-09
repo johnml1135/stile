@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 
-from . import cli, spawn
+from . import cli, jsonlog, spawn
 from .errors import Usage
 from .machine import AdmitFacts, DiskFact, Machine, Placement
 from .paths import paths_for
@@ -38,6 +38,8 @@ class AdmitReading:
     busy_pids: tuple[int, ...] = ()  # every counted busy job (holders is only the top few), for attributing them to leases
     committed_jobs: int | None = None  # jobs counted against max_jobs once leases are known; None: no lease data, build_jobs
     since_grant_s: float | None = None  # seconds since the newest live lease was granted; None when there is none
+    load5: float | None = None  # the 5- and 15-minute load averages (Linux only), for the decision log
+    load15: float | None = None
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -58,6 +60,7 @@ class AdmitReaders:
     process_names: Callable[[], list[str]]
     mounts: Callable[[], bool]  # is the filesystem the build writes to (the working directory) read-only (L only)
     holders: Callable[[], list[tuple[int, str]]] | None = None  # (pid, name) of busy jobs, busiest first; wins over process_names
+    loadavgs: Callable[[], tuple[float, float, float] | None] | None = None  # (1, 5, 15 min); None where there is no load average
 
 
 def parse_meminfo(text: str) -> tuple[float, float]:
@@ -235,11 +238,18 @@ def _disk_free(path: str) -> float | None:
         return None
 
 
-def _load1() -> float | None:
+def load_averages() -> tuple[float, float, float] | None:
+    """(1, 5, 15-minute load) from /proc/loadavg, or None where it cannot be read."""
     try:
-        return float(_read("/proc/loadavg").split()[0])
+        a = _read("/proc/loadavg").split()
+        return float(a[0]), float(a[1]), float(a[2])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _load1() -> float | None:
+    a = load_averages()
+    return a[0] if a else None
 
 
 def default_readers(p: Placement) -> AdmitReaders:
@@ -249,7 +259,7 @@ def default_readers(p: Placement) -> AdmitReaders:
                             holders=_windows_holders)
     return AdmitReaders(meminfo=lambda: parse_meminfo(_read("/proc/meminfo")), loadavg=_load1,
                         disk_usage=_disk_free, process_names=_linux_processes,
-                        mounts=cwd_readonly, holders=_linux_holders)
+                        mounts=cwd_readonly, holders=_linux_holders, loadavgs=load_averages)
 
 
 def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> AdmitReading:
@@ -259,8 +269,10 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
     procs = readers.holders() if readers.holders else [(0, n) for n in readers.process_names()]
     counted = [(pid, n) for pid, n in procs if n.lower() in names]
     jobs = len(counted)
+    avgs = readers.loadavgs() if readers.loadavgs else None
     return AdmitReading(
         mem_available_gb=avail, mem_total_gb=total, load1=readers.loadavg(), cores=os.cpu_count() or 1,
+        load5=avgs[1] if avgs else None, load15=avgs[2] if avgs else None,
         disks_free_gb={d.name: readers.disk_usage(d.path) for d in m.placements[p].disks},
         build_jobs=jobs, readonly_root=readers.mounts() if p == "wsl" else False,
         holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
@@ -782,6 +794,38 @@ def _within(root: str, here: str, pm=os.path) -> bool:
         return False
 
 
+DECISIONS_FILE = "decisions.jsonl"
+
+
+def caller_argv0(ppid: int | None = None) -> str:
+    """Program name of the process that ran `stile admit` (its parent), or "" where it cannot be read."""
+    try:
+        raw = _read(f"/proc/{os.getppid() if ppid is None else ppid}/cmdline")
+    except OSError:
+        return ""
+    first = raw.split("\0", 1)[0]
+    return first.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: float, cwd: str,
+                   argv0: str) -> dict:
+    """One line of the decision log for an admit answer: when, who asked, what was asked, the verdict and the numbers behind it."""
+    r = payload.get("reading") or {}
+    counted = r.get("committed_jobs")
+    if counted is None:
+        counted = r.get("build_jobs")
+    kind = ("seed" if payload.get("seed_producer") else
+            "release-blocker" if args.release_blocker is not None else "lease" if args.lease else "plain")
+    return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "jobs": args.jobs, "kind": kind,
+            "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
+            "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"), "counted_jobs": counted,
+            "mem_available_gb": r.get("mem_available_gb"), "disks_free_gb": r.get("disks_free_gb")}
+
+
+def record_decision(d: str, entry: dict) -> None:
+    jsonlog.append(os.path.join(d, DECISIONS_FILE), entry)
+
+
 def _holder(args: argparse.Namespace) -> int:
     holder = args.hold_pid if args.hold_pid is not None else os.getppid()
     if holder <= 1:
@@ -809,12 +853,14 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     try:
         with _state_lock(d) if (args.lease or seed_repo) else contextlib.nullcontext():
             if seed_repo and blocker is None:
-                return _decide_seed(m, p, args, seed_repo, holder, d)
-            payload = _decide_and_record(m, p, args, blocker, holder, d)
+                payload = _decide_seed(m, p, args, seed_repo, holder, d)
+            else:
+                payload = _decide_and_record(m, p, args, blocker, holder, d)
     except LockBusy:
         payload = {"start": False, "reason": "another admit holds the lease lock; wait", "_exit": 10}
         if not args.json:
             payload["text"] = f"waiting: {payload['reason']}\n"
+    record_decision(d, decision_entry(p, args, payload, time.time(), os.getcwd(), caller_argv0()))
     return payload
 
 
