@@ -288,6 +288,13 @@ class DecisionLogTest(unittest.TestCase):
         self.assertIn("memory", no["reason"])
 
     def test_admit_from_a_deleted_directory_still_grants_and_logs_a_question_mark(self):
+        with mock.patch("os.getcwd", side_effect=FileNotFoundError("gone")):  # Windows cannot delete a process's cwd
+            self.assertEqual(self.run_main(), 0)
+        (row,) = self.lines()
+        self.assertEqual(row["cwd"], "?")
+
+    @unittest.skipIf(os.name == "nt", "Windows will not delete a directory a process is in")
+    def test_admit_from_a_really_deleted_directory_still_grants(self):
         gone = tempfile.mkdtemp()
         old = os.getcwd()
         os.chdir(gone)
