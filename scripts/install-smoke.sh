@@ -5,6 +5,9 @@
 # install.sh's last step reaches into the real system through wsl.exe, so this refuses to run outside CI.
 set -euo pipefail
 [ "${CI:-}" = true ] || { echo "install-smoke: runs only in CI (CI=true); install.sh would touch this machine's system files" >&2; exit 2; }
+if command -v wsl.exe >/dev/null 2>&1 || [ -x /mnt/c/Windows/System32/wsl.exe ]; then
+  echo "install-smoke: wsl.exe is reachable; install.sh would run the system step as root on this machine" >&2; exit 2
+fi
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export HOME; HOME=$(mktemp -d)
 log=$(mktemp)
