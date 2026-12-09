@@ -53,6 +53,8 @@ def main():
                 skipped += int(skip.group(1))
             print(f'{module}: {elapsed:.2f}s', 'FAIL' if returncode or not match else 'OK', flush=True)
             if returncode or not match:
+                if not match or returncode:
+                    output += f'\n[worker exit status {returncode}; ' + ('no test summary: the worker died or never ran the tests]' if not match else 'tests reported]')
                 failures.append((module, output))
     for module, output in failures:
         print(f'\n--- {module} ---\n{output}', file=sys.stderr)
