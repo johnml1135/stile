@@ -17,6 +17,11 @@ os.environ["STILE_TEST_GIT"] = os.environ.get("STILE_TEST_GIT") or "git"
 GIT = os.environ["STILE_TEST_GIT"]
 ENV = {"USERNAME": "tester"}
 
+# A git commit can start a detached `maintenance run --auto` that is still writing under .git when a test's temp dir is
+# removed ("Directory not empty" on CI). Tests never need background maintenance, so turn it off for every git they run.
+os.environ.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+                   "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"})
+
 # The code under these tests is the WSL placement's (fcntl, sessions, signals, uid); Windows CI skips them.
 posix_only = unittest.skipIf(os.name == "nt", "exercises POSIX-only code that runs on the WSL placement")
 
