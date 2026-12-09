@@ -135,7 +135,6 @@ class Tool(_Json):
 @dataclass(frozen=True, slots=True)
 class Manifest(_Json):
     """The repo's own rules, read from `.stile/manifest.toml` at origin/main (docs/adr/0007)."""
-    route: Merge  # how work lands: pr, windows, wsl or direct
     modes: Mapping[str, tuple[str, ...]] = MappingProxyType({})  # named build modes: mode -> argv
     seed: FollowMain | None = None  # set when the repo declares a [seed] producer
     tools: tuple[Tool, ...] = ()
@@ -144,7 +143,7 @@ class Manifest(_Json):
 @dataclass(frozen=True, slots=True)
 class RepoFacts(_Json):
     name: str
-    merge: Merge | None  # the manifest's land.route; None until the repo's manifest is read
+    merge: Merge
     placements: tuple[Placement, ...]
     origin: str
     main: str
@@ -152,7 +151,7 @@ class RepoFacts(_Json):
     note: str = ""  # optional per-repo instruction shown in the profile
     follow_main: FollowMain | None = None  # the manifest's seed table; None when the repo declares none
     manifest: Manifest | None = None
-    manifest_error: str = ""  # why the cached manifest was refused; the repo then has no route and no seed
+    manifest_error: str = ""  # why the cached manifest was refused; the repo then has no seed and no declared tools
 
     def clone(self, m: Machine, p: Placement) -> str:
         return _join(p, m.placements[p].repos_root, self.name)
@@ -165,7 +164,7 @@ class RepoFacts(_Json):
 
     def main_source(self, p: Placement) -> str:
         """Where local main comes from (spec 4.10.1): origin, or the merge placement's bridge remote."""
-        return "origin" if self.merge in (None, "pr", "direct", p) else self.merge
+        return "origin" if self.merge in ("pr", "direct", p) else self.merge
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,7 +294,7 @@ _REFUSED_ENV_PREFIX = ("STILE_",)
 _REQUIRED = object()
 
 # machine.toml keys that moved into the repo's manifest (docs/adr/0007); the value names the manifest key.
-MOVED_REPO_KEYS = {"merge": "`land.route`", "follow_main": "the `[seed]` table (and its build command under `[build.modes]`)"}
+MOVED_REPO_KEYS = {"follow_main": "the `[seed]` table (and its build command under `[build.modes]`)"}
 
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit"}
@@ -605,12 +604,15 @@ class _Validator:
             for moved, home in MOVED_REPO_KEYS.items():
                 if isinstance(t, dict) and moved in t:
                     self.fail(f"{k}.{moved}", f"moved to the repo's own manifest: declare it as {home} in .stile/manifest.toml (docs/adr/0007)")
-            t = self.table(t, k, {"name", "placements", "origin", "main", "worktrees", "note"},
-                           ("name", "placements", "origin"))
+            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note"},
+                           ("name", "merge", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
             if name in seen:
                 self.fail(f"{k}.name", f"duplicate repo {name!r}")
             seen.add(name)
+            merge = t["merge"]
+            if merge not in ("pr", "windows", "wsl", "direct"):
+                self.fail(f"{k}.merge", 'must be "pr", "windows", "wsl" or "direct"')
             listed = self.strlist(t["placements"], f"{k}.placements", nonempty=True)
             for pl in listed:
                 if pl not in PLACEMENTS:
@@ -619,6 +621,8 @@ class _Validator:
                     self.fail(f"{k}.placements", f"V5: {pl!r} is listed but [placements.{pl}] is not configured")
             if len(set(listed)) != len(listed):
                 self.fail(f"{k}.placements", "lists a placement twice")
+            if merge not in ("pr", "direct") and merge not in listed:  # V3
+                self.fail(f"{k}.merge", f"V3: merge = {merge!r} but the repo does not list that placement")
             origin = self.str_(t["origin"], f"{k}.origin")
             if not origin.startswith("https://github.com/"):
                 self.fail(f"{k}.origin", "must start with https://github.com/")
@@ -634,7 +638,7 @@ class _Validator:
             for pl in wt:
                 if pl not in listed:
                     self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
-            out.append(RepoFacts(name=name, merge=None, placements=tuple(listed), origin=origin, main=main,
+            out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
                                  worktrees=MappingProxyType(worktrees), note=note))
         return tuple(out)
 

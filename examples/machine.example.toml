@@ -62,16 +62,18 @@ floor_mb = 6144
 min_excess_mb = 256
 interval_s = 60
 
-# A repo's land route, build modes, seed producer and required tools are not here: the repo declares them in its own
-# .stile/manifest.toml (examples/manifest.example.toml, docs/adr/0007).
+# A repo whose main is merged on Windows. Its seed rules, if it keeps a warm build, are in its own .stile/manifest.toml
+# (examples/manifest.example.toml, docs/adr/0007); `merge` is who lands where on this machine, so it stays here.
 [[repos]]
 name = "example-app"
+merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-app"
 
 # A repo landed through pull requests.
 [[repos]]
 name = "example-lib"
+merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
 

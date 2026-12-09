@@ -61,27 +61,32 @@ interval_s = 60
 
 [[repos]]
 name = "example-app"
+merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-app"
 
 [[repos]]
 name = "example-assistant"
+merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-assistant.git"
 worktrees = { wsl = "/home/you/work/assistant.worktrees" }
 
 [[repos]]
 name = "example-lib"
+merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
 
 [[repos]]
 name = "example-ui"
+merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-ui"
 
 [[repos]]
 name = "example-vendor"
+merge = "pr"
 note = "PRs only: push branch, open a draft PR; never merge"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-vendor"
@@ -89,29 +94,34 @@ main = "master"
 
 [[repos]]
 name = "example-conformance"
+merge = "wsl"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-conformance"
 worktrees = { wsl = "/home/you/work/conformance.worktrees" }
 
 [[repos]]
 name = "example-direct"
+merge = "direct"
 note = "tool fixes: commit to main, push origin, then run the installer so every session uses it"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-direct.git"
 
 [[repos]]
 name = "example-tool"
+merge = "direct"
 note = "standing authorisation to push, fast-forward and merge reviewed, green work to main without asking"
 placements = ["wsl"]
 origin = "https://github.com/example-org/example-tool.git"
 
 [[repos]]
 name = "Example.TextEditing"
+merge = "windows"
 placements = ["windows"]
 origin = "https://github.com/example-org/Example.TextEditing.git"
 
 [[repos]]
 name = "example-core"
+merge = "pr"
 placements = ["windows"]
 origin = "https://github.com/example-org/example-core.git"
 main = "master"
@@ -224,6 +234,7 @@ why = "STILE_ALLOW is owner-only."
 
 [[repos]]
 name = "example-rig"
+merge = "wsl"
 note = "the rig owner owns main; others send a LAND-REQUEST"
 placements = ["wsl"]
 origin = "https://github.com/example-org/example-rig.git"

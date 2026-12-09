@@ -145,7 +145,7 @@ Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules,
 A repo opts in with a `[seed]` table in its own `.stile/manifest.toml` (`producer` names a `[build.modes]` command and is
 required; `worktree` defaults to `seed-main`, `jobs` to 4; WSL only), read from origin/main ([ADR 0007](docs/adr/0007-repo-manifest.md),
 [examples/manifest.example.toml](examples/manifest.example.toml)). A repo without it is unaffected. machine.toml no longer
-takes `merge` or `follow_main`.
+takes `follow_main`; `merge` stays.
 
 - Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo whose manifest has `[seed]`, and disables and stops the instance of a repo that lost it.
 - Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.

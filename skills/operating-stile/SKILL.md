@@ -45,12 +45,13 @@ only that id. `unknown` means stile could not look (the other placement did not 
    ```
    [[repos]]
    name = "example-app"
+   merge = "pr"                       # or "windows" (main merged on Windows) or "direct"
    placements = ["windows", "wsl"]
    origin = "https://github.com/example-org/example-app.git"
    ```
 
-   The repo's land route, build modes, seed producer and tools are not in this file: the repo declares them in
-   `.stile/manifest.toml` (docs/adr/0007, `examples/manifest.example.toml`) and stile reads it from origin/main.
+   A repo that wants a warm seed or tool checks declares them in its own optional `.stile/manifest.toml`
+   (docs/adr/0007, `examples/manifest.example.toml`); stile reads it from origin/main. `merge` stays here.
    After the manifest lands, `stile manifest refresh <repo>`; `stile doctor` D-M1 and D-M2 check it.
 
 2. Install the file on **both** placements (`./install.sh --machine <file>` in WSL, `.\install.ps1 -Machine <file>` on

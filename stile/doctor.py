@@ -734,7 +734,7 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
 # ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
 
 def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """A repo's cached manifest is valid and declares a land route."""
+    """A repo's cached manifest, when it has one, is valid. No manifest is not a finding."""
     out = []
     for repo in _repos_here(m, p):
         base = {"repo": repo.name}
@@ -742,10 +742,9 @@ def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
             out.append(_res("D-M1", p, "fail", f"{repo.name}: {repo.manifest_error}",
                             f"fix .stile/manifest.toml in {repo.name} on main, then: stile manifest refresh {repo.name}", **base))
         elif repo.manifest is None:
-            out.append(_res("D-M1", p, "warn", f"{repo.name}: no .stile/manifest.toml at origin/main, so it has no land route and no seed",
-                            f"add .stile/manifest.toml to {repo.name} (docs/adr/0007), then: stile manifest refresh {repo.name}", **base))
+            continue  # a manifest is optional; only a repo that wants a seed or tool checks has one
         else:
-            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok (land.route = {repo.manifest.route})", **base))
+            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({"seed" if repo.follow_main else "no seed"}, {len(repo.manifest.tools)} tools)", **base))
     return out
 
 
