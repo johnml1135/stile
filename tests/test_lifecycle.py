@@ -107,6 +107,27 @@ class TwinPolicyTest(unittest.TestCase):
         self.assertEqual(out["removed"][0], path)
         self.assertFalse(os.path.exists(path))
 
+    def test_an_ignored_nested_repo_that_cannot_be_read_blocks_the_twin_remove(self):
+        path = self.make()
+        nested = os.path.join(path, "vendor-clone")
+        git("init", "-q", nested, cwd=path)
+        Path(nested, "work.txt").write_text("only here\n")
+        git("add", "work.txt", cwd=nested)
+        git("commit", "-q", "-m", "only here", cwd=nested)
+        exclude = git("rev-parse", "--git-path", "info/exclude", cwd=path)
+        exclude = exclude if os.path.isabs(exclude) else os.path.join(path, exclude)
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, "a") as f:
+            f.write("vendor-clone/\n")
+        Path(nested, ".git", "HEAD").write_text("garbage\n")  # git can no longer read its state
+        st = ws.survey(self.m, "windows", path)
+        self.assertEqual([k for _, k in st.nested_repos], ["unknown"])
+        with self.assertRaises(ws.RemovalRefused) as cm:
+            self.remove_local()
+        self.assertIn("nested-repo-unknown", {b.code for b in cm.exception.verdict.blockers})
+        self.assertNotIn("nested-repo-unknown", twin.REMOVE_ALLOW | twin.ROLLBACK_ALLOW)
+        self.assertTrue(os.path.isdir(nested))
+
     def test_allow_never_overrides_what_force_cannot(self):
         r = worktrees.new_worktree(self.m, "windows", "r", "b", start=None, path=None, detach=None)
         git("worktree", "lock", "--reason", "mine", r.path, cwd=self.win)
@@ -326,141 +347,17 @@ class AdoptKeepIsAKeepReasonTest(unittest.TestCase):
         self.assertFalse(ws.on_adopt_keep(["/mnt/d/repos/x"], ["D:/repos/xy"]))
 
 
-class RegistrationGoneTest(unittest.TestCase):
-    """#29: clear a registration whose folder and admin dir are both gone; never a repo-wide prune."""
+class GoneFolderTest(unittest.TestCase):
+    """#29: a registered worktree whose folder is gone is cleared through its admin dir, one registration at a time.
+    git never lists a registration without an admin dir, so the cases are about finding that admin dir."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.win, self.wsl, self.m = two_clones(self.tmp.name, self)
-        self.ghost = os.path.join(self.tmp.name, "windows", "r.worktrees", "ghost")
-        os.makedirs(os.path.dirname(self.ghost), exist_ok=True)
 
     def common(self):
         return os.path.join(self.win, ".git")
-
-    def with_ghost(self, prunable=True):
-        """git lists a worktree whose folder and admin dir are not there (git itself cannot reach this state, so the
-        listing is injected; everything else is the real clone)."""
-        real = worktrees.registrations
-
-        def listing(m, p, repo, clone=None):
-            rows = real(m, p, repo, clone)
-            return [*rows, worktrees.WorktreeRow(repo.name, p, self.ghost, "ghost", "0" * 40, None, prunable, None)]
-        return mock.patch.object(worktrees, "registrations", listing)
-
-    def codes(self, **kw):
-        with self.with_ghost(**kw):
-            st = ws.survey(self.m, "windows", self.ghost)
-            return st, [b.code for b in ws.verdict(st).blockers]
-
-    # ---- the proof: each way it can fail is "not proven", so the old refusal stands ----
-    def test_a_registration_with_nothing_behind_it_may_be_cleared(self):
-        st, codes = self.codes()
-        self.assertTrue(st.registration_gone)
-        self.assertEqual(st.worktree_refs, ())
-        self.assertNotIn("unknown-refs", codes)
-        self.assertEqual([c for c in codes if c not in ("unknown-detached",)], [])
-
-    def test_a_registration_git_does_not_call_prunable_is_not_proven(self):
-        st, codes = self.codes(prunable=False)
-        self.assertFalse(st.registration_gone)
-        self.assertIn("unknown-refs", codes)
-
-    def test_a_missing_parent_folder_could_be_a_missing_mount(self):
-        self.ghost = os.path.join(self.tmp.name, "windows", "not-mounted", "r.worktrees", "ghost")
-        st, codes = self.codes()
-        self.assertFalse(st.registration_gone)
-        self.assertIn("unknown-refs", codes)
-
-    def test_an_empty_parent_on_another_device_that_is_not_a_mount_is_not_proven(self):
-        parent = os.path.dirname(self.ghost)
-        real_stat = os.stat
-
-        def stat(p, *a, **kw):
-            r = real_stat(p, *a, **kw)
-            if os.path.normpath(p) == os.path.normpath(parent):
-                return os.stat_result((r.st_mode, r.st_ino, r.st_dev + 1, *tuple(r)[3:]))
-            return r
-        with mock.patch("stile.worktree_state.os.stat", stat), mock.patch("stile.worktree_state.os.path.ismount",
-                                                                        lambda p: False):
-            st, codes = self.codes()
-        self.assertFalse(st.registration_gone)
-
-    def test_an_existing_folder_is_never_a_gone_registration(self):
-        os.makedirs(self.ghost)
-        st, codes = self.codes()
-        self.assertFalse(st.registration_gone)
-        with self.with_ghost(), self.assertRaises(ws.RemovalRefused):
-            ws.remove(self.m, "windows", self.ghost)
-        self.assertTrue(os.path.isdir(self.ghost))
-
-    def test_a_surviving_admin_dir_pointing_at_it_is_not_gone(self):
-        admin = os.path.join(self.common(), "worktrees", "elsewhere-id")
-        os.makedirs(admin)
-        Path(admin, "gitdir").write_text(os.path.join(self.ghost, ".git") + "\n")
-        self.assertFalse(ws._registration_gone(self.ghost, True, self.common()))
-        os.remove(os.path.join(admin, "gitdir"))
-        Path(admin, "gitdir").mkdir()  # unreadable as a file: cannot be proven either way
-        self.assertFalse(ws._registration_gone(self.ghost, True, self.common()))
-
-    def test_a_reftable_repo_is_never_proven(self):
-        os.makedirs(os.path.join(self.common(), "reftable"))
-        self.assertFalse(ws._registration_gone(self.ghost, True, self.common()))
-
-    def test_no_common_dir_is_not_proven(self):
-        self.assertFalse(ws._registration_gone(self.ghost, True, None))
-
-    # ---- the removal ----
-    def test_removal_runs_lock_unlock_and_remove_for_that_path_and_never_prune(self):
-        calls = []
-        real = ws.gitx.run_git
-
-        def spy(m, p, repo, *args, **kw):
-            if args[:2] in (("worktree", "lock"), ("worktree", "unlock"), ("worktree", "remove"), ("worktree", "prune")):
-                calls.append(args)
-                return ws.gitx.GitResult(("git", *args), 0, "", "", False)
-            return real(m, p, repo, *args, **kw)
-        with self.with_ghost(), mock.patch.object(ws.gitx, "run_git", spy):
-            out = ws.remove(self.m, "windows", self.ghost).to_json()
-        self.assertTrue(out["registration_only"])
-        self.assertEqual([a[1] for a in calls], ["lock", "unlock", "remove"])
-        self.assertTrue(all(self.ghost in a for a in calls))
-        self.assertIn("--force", calls[2])
-        self.assertFalse(any(a[1] == "prune" for a in calls))
-
-    def test_a_removal_that_disturbs_other_registrations_is_reported(self):
-        real = worktrees.registrations
-        seen = []
-
-        def listing(m, p, repo, clone=None):
-            rows = real(m, p, repo, clone)
-            rows = [*rows, worktrees.WorktreeRow(repo.name, p, self.ghost, "ghost", "0" * 40, None, True, None)]
-            if len(seen) >= 3:  # after the removal another registration has vanished
-                rows = [r for r in rows if "bystander" not in r.path]
-            seen.append(1)
-            return rows
-
-        def run(m, p, repo, *args, **kw):
-            if args[:2] in (("worktree", "lock"), ("worktree", "unlock"), ("worktree", "remove")):
-                return ws.gitx.GitResult(("git", *args), 0, "", "", False)
-            return real_run(m, p, repo, *args, **kw)
-        real_run = ws.gitx.run_git
-        r = worktrees.new_worktree(self.m, "windows", "r", "bystander", start=None, path=None, detach=None)
-        with mock.patch.object(worktrees, "registrations", listing), mock.patch.object(ws.gitx, "run_git", run):
-            with self.assertRaises(Refused) as cm:
-                ws.remove(self.m, "windows", self.ghost)
-        self.assertIn("other registrations changed", str(cm.exception))
-        self.assertTrue(os.path.isdir(r.path))
-
-    def test_real_git_refuses_to_lock_a_registration_it_does_not_have_and_nothing_is_touched(self):
-        r = worktrees.new_worktree(self.m, "windows", "r", "bystander", start=None, path=None, detach=None)
-        Path(r.path, "work.txt").write_text("uncommitted\n")
-        before = sorted(os.listdir(os.path.join(self.common(), "worktrees")))
-        with self.with_ghost(), self.assertRaises(Refused):
-            ws.remove(self.m, "windows", self.ghost)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.common(), "worktrees"))), before)
-        self.assertEqual(Path(r.path, "work.txt").read_text(), "uncommitted\n")
 
     def test_a_prunable_registration_with_its_admin_dir_is_removed_alone(self):
         a = worktrees.new_worktree(self.m, "windows", "r", "a", start=None, path=None, detach=None).path
@@ -491,6 +388,60 @@ class RegistrationGoneTest(unittest.TestCase):
         listed = git("worktree", "list", "--porcelain", cwd=self.win)
         self.assertNotIn(a, listed)
         self.assertIn(b, listed)
+
+    def gone_with_pointer(self, branch, rewrite):
+        """A worktree holding a commit only in refs/worktree/precious, its folder deleted and its gitdir rewritten."""
+        a = worktrees.new_worktree(self.m, "windows", "r", branch, start=None, path=None, detach=None).path
+        Path(a, "x.txt").write_text("precious\n")
+        git("add", "x.txt", cwd=a)
+        git("commit", "-q", "-m", "precious", cwd=a)
+        sha = git("rev-parse", "HEAD", cwd=a)
+        git("update-ref", "refs/worktree/precious", sha, cwd=a)
+        git("reset", "-q", "--hard", "HEAD~1", cwd=a)
+        admin = git("rev-parse", "--absolute-git-dir", cwd=a)
+        shutil_rmtree(a)
+        Path(admin, "gitdir").write_text(rewrite(a, admin))
+        return a, admin, sha
+
+    def listed_path(self, branch):
+        out = git("worktree", "list", "--porcelain", "-z", cwd=self.win).split("\0")
+        paths = [x[len("worktree "):] for x in out if x.startswith("worktree ")]
+        return next(x for x in paths if os.path.basename(os.path.normpath(x)).startswith(branch) or branch in x)
+
+    def test_pointers_git_accepts_are_matched_so_the_refs_are_read(self):
+        """Repro from the review: no `/.git` suffix, a trailing slash, a doubled slash, a relative pointer. Each is listed by
+        git; stile must find the admin dir, see refs/worktree/precious and refuse, never answer yes."""
+        variants = {
+            "nosuffix": lambda a, admin: a + "\n",
+            "slash": lambda a, admin: a + "/.git/\n",
+            "dslash": lambda a, admin: a.replace("/windows/", "//windows/") + "/.git\n",
+            "rel": lambda a, admin: os.path.relpath(os.path.join(a, ".git"), admin) + "\n",
+        }
+        for name, rewrite in variants.items():
+            with self.subTest(name):
+                a, admin, sha = self.gone_with_pointer(name, rewrite)
+                path = self.listed_path(name)
+                st = ws.survey(self.m, "windows", path)
+                self.assertTrue(st.registered)
+                self.assertEqual([r for r, _ in st.worktree_refs or ()], ["refs/worktree/precious"])
+                v = ws.verdict(st)
+                self.assertFalse(v.may_remove)
+                self.assertIn("worktree-refs", [b.code for b in v.blockers])
+                with self.assertRaises(ws.RemovalRefused):
+                    ws.remove(self.m, "windows", path)
+                self.assertTrue(os.path.isdir(admin))
+                self.assertEqual(Path(admin, "refs", "worktree", "precious").read_text().strip(), sha)
+
+    def test_a_listed_worktree_whose_admin_dir_cannot_be_matched_is_never_a_yes(self):
+        a, admin, sha = self.gone_with_pointer("odd", lambda a, admin: a + "\n")
+        path = self.listed_path("odd")
+        with mock.patch.object(ws, "_pointer_path", lambda admin, back: back + ".no-match"):
+            st = ws.survey(self.m, "windows", path)
+        self.assertIsNone(st.worktree_refs)
+        v = ws.verdict(st)
+        self.assertFalse(v.may_remove)
+        self.assertIn("unknown-refs", [b.code for b in v.blockers])
+        self.assertTrue(os.path.isdir(admin))
 
 
 def shutil_rmtree(path):

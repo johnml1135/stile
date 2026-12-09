@@ -241,7 +241,6 @@ class WorktreeState:
     ignored: tuple[str, ...] = ()  # the first MAX_LISTED of them
     nested_repos: tuple[tuple[str, str], ...] = ()  # (path, "dirty" | "unpushed" | "unknown") for ignored nested git repos that are work
     worktree_refs: tuple[tuple[str, str], ...] | None = None  # (ref, sha) in refs/bisect, refs/worktree, refs/rewritten; None = unknown
-    registration_gone: bool = False  # git lists it as prunable, its folder and its admin dir are both proven gone (see _registration_gone)
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -469,6 +468,9 @@ def _nested_repo(m: Machine, p: Placement, full: str) -> list[str]:
     that no remote-tracking ref holds and that the machine's own clone of the same origin does not hold either (a pin
     fetched by sha leaves the remote-tracking refs stale)."""
     kinds: list[str] = []
+    top = _git(m, p, full, "rev-parse", "--show-toplevel")
+    if top is None or worktrees._norm(top.out.strip()) != worktrees._norm(full):
+        return ["unknown"]  # git does not see a repo of its own here (a damaged .git): its state is not known
     dirty = worktrees._count_dirty(m, p, full)
     if dirty is None:
         return ["unknown"]
@@ -572,6 +574,17 @@ def _common_dir(m: Machine, p: Placement, clone: str) -> str | None:
     return r.out.strip() or None if r is not None else None
 
 
+def _pointer_path(admin: str, back: str) -> str:
+    """The worktree folder an admin dir's `gitdir` file names, read the way git reads it: relative to the admin dir when
+    it is not absolute, with one trailing `/.git` (or `\\.git`) taken off if there is one, and nothing else changed. A
+    pointer with no such suffix names the folder itself; a trailing slash is part of the name."""
+    t = os.path.join(admin, back)
+    for suffix in ("/.git", "\\.git"):
+        if t.endswith(suffix):
+            return t[:-len(suffix)]
+    return t
+
+
 def _admin_dir(path: str, clone: str, common: str | None = None) -> str | None:
     """The linked worktree's admin dir (<common>/worktrees/<id>): from its .git file, or, when the folder is gone,
     found by the back-pointer each admin dir keeps. None when it cannot be found or does not point back at `path`."""
@@ -583,7 +596,7 @@ def _admin_dir(path: str, clone: str, common: str | None = None) -> str | None:
                 back = f.read().strip()
         except OSError:
             return False
-        return worktrees._norm(os.path.dirname(os.path.normpath(os.path.join(admin, back)))) == want
+        return worktrees._norm(_pointer_path(admin, back)) == want
 
     try:
         with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
@@ -601,48 +614,6 @@ def _admin_dir(path: str, clone: str, common: str | None = None) -> str | None:
         return None
     hits = [os.path.join(root, n) for n in names if points_back(os.path.join(root, n))]
     return hits[0] if len(hits) == 1 else None
-
-
-def _registration_gone(path: str, prunable: bool, common: str | None) -> bool:
-    """True only when everything says `path` is a leftover registration with nothing behind it: git itself lists it as
-    prunable, its folder is absent (lstat says not found, and its parent folder is readable and is not an empty,
-    unmounted mount point), and no admin dir under <common>/worktrees points at it, so no per-worktree ref of it can
-    exist (a reftable repo keeps them elsewhere and is never judged). Anything unreadable is "not proven"."""
-    if not prunable or common is None or os.path.lexists(os.path.join(common, "reftable")):
-        return False
-    try:
-        os.lstat(path)
-        return False  # it is there (or lstat found something other than "not found")
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return False
-    parent = os.path.dirname(path.rstrip("/\\"))
-    try:
-        names = os.listdir(parent)
-        if not names and not os.path.ismount(parent) and os.stat(parent).st_dev != os.stat(common).st_dev:
-            return False  # an empty folder on another device that is not a mount: an unmounted drive looks like this
-    except OSError:
-        return False  # the parent is missing or unreadable: a missing mount or an unreachable placement
-    root = os.path.join(common, "worktrees")
-    try:
-        admins = os.listdir(root)
-    except FileNotFoundError:
-        admins = []
-    except OSError:
-        return False
-    want = worktrees._norm(path)
-    for n in admins:
-        try:
-            with open(os.path.join(root, n, "gitdir"), encoding="utf-8", errors="replace") as f:
-                back = f.read().strip()
-        except FileNotFoundError:
-            continue  # an admin dir with no pointer cannot be this registration's
-        except OSError:
-            return False
-        if worktrees._norm(os.path.dirname(os.path.normpath(os.path.join(root, n, back)))) == want:
-            return False  # its admin dir is still there: the normal removal handles it
-    return True
 
 
 def _worktree_refs(admin: str | None) -> tuple[tuple[str, str], ...] | None:
@@ -843,8 +814,7 @@ class Survey:
         nested: tuple[tuple[str, str], ...] = ()
         common = self.common(f) if not is_main else None
         admin = os.path.join(path, ".git") if is_main else _admin_dir(path, f.clone(m, p), common)
-        gone = not exists and admin is None and _registration_gone(path, row.prunable, common)
-        wrefs = () if gone else _worktree_refs(admin)
+        wrefs = _worktree_refs(admin)
         if work and exists:
             subs = _submodules(m, p, path)
             dirty = work_dirty(m, p, path)
@@ -865,7 +835,7 @@ class Survey:
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), _last_activity(path) if exists else None, detached,
-            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs, gone)
+            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -988,8 +958,8 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             "git would delete them, move them out first or use --force to remove it anyway")
     for rel, kind in state.nested_repos:
         if kind == "unknown":
-            add("unknown-ignored", f"nested git repo {rel} in {path}: could not tell its state; use --force to remove "
-                "it anyway")
+            add("nested-repo-unknown", f"nested git repo {rel} in {path}: could not tell its state; use --force to "
+                "remove it anyway")
         else:
             what = {"dirty": "uncommitted changes", "stash": "a stash",
                     "unpushed": f"commits on no remote (git -C {rel} fetch, or push them, may clear it)",
@@ -1053,12 +1023,9 @@ class Removed:
     rescued: str | None = None
     branch_unpushed: int | None = None  # commits on the surviving branch that no remote has
     branch_result: dict | None = None  # with delete_branch: branch_deleted/branch_note, or branch_kept/branch_reason
-    registration_only: bool = False  # the folder and admin dir were already gone; only the registration was cleared
 
     def to_json(self) -> dict:
         out = {"removed": self.path, "branch": self.branch, "head": self.head}
-        if self.registration_only:
-            out["registration_only"] = True
         if self.branch_result is not None:
             out.update(self.branch_result)
             return out
@@ -1237,13 +1204,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             _delete_tree(admin)  # its lock file goes with it
             locked = False
         else:
-            others = _other_registrations(m, p, m.repo(state.repo), clone, path) if again.registration_gone else None
             gitx.run_git(m, p, clone, "worktree", "unlock", path)
             locked = False
-            gitx.run_git(m, p, clone, "worktree", "remove", "--force", path)  # this one registration, never a prune
-            if others is not None and _other_registrations(m, p, m.repo(state.repo), clone, path) != others:
-                raise Refused(f"{path}: its registration was cleared, but the clone's other registrations changed "
-                              "while it was; run `stile worktree state --repo` and report it")
+            gitx.run_git(m, p, clone, "worktree", "remove", "--force", path)
     except GitError as e:
         try:
             put_back()
@@ -1279,12 +1242,11 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             signal.signal(signal.SIGTERM, old_term)
     if delete_branch:
         return Removed(path, state.repo, state.branch, state.head, rescued,
-                       branch_result=_delete_branch(m, p, clone, again), registration_only=again.registration_gone)
+                       branch_result=_delete_branch(m, p, clone, again))
     unpushed = None
     if state.branch:
         unpushed = _count(_git(m, p, clone, "rev-list", "--count", f"refs/heads/{state.branch}", "--not", "--remotes"))
-    return Removed(path, state.repo, state.branch, state.head, rescued, unpushed or None,
-                   registration_only=again.registration_gone)
+    return Removed(path, state.repo, state.branch, state.head, rescued, unpushed or None)
 
 
 def _delete_branch(m: Machine, p: Placement, clone: str, state: WorktreeState) -> dict:
@@ -1306,14 +1268,6 @@ def _delete_branch(m: Machine, p: Placement, clone: str, state: WorktreeState) -
     if note := _landing_note(state):
         out["branch_note"] = note
     return out
-
-
-def _other_registrations(m: Machine, p: Placement, repo, clone: str, path: str) -> list[str]:
-    """Every registered worktree path of the clone except `path`, as git lists them (the proof that a removal of one
-    registration touched no other)."""
-    want = worktrees._norm(path)
-    return sorted(worktrees._norm(r.path) for r in worktrees.registrations(m, p, repo, clone)
-                  if worktrees._norm(r.path) != want)
 
 
 def _unlock(m: Machine, p: Placement, clone: str, path: str) -> None:

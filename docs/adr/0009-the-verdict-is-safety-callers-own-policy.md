@@ -11,14 +11,15 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - The verdict is safety: a "yes" means no commit and no file content is lost; a fact stile could not learn is a "no".
   Callers add schedule and policy only (when to look, whom to ask, which named blockers they accept) and never reimplement a
   check.
-- A caller with its own policy passes `allow=` codes to `verdict`/`remove` (`twin remove` accepts unknown ignored build
-  output). `allow` reaches only blockers `--force` could override; `busy`, `keep`, `locked`, refs and branch
+- A caller with its own policy passes `allow=` codes to `verdict`/`remove` (`twin remove` accepts `ignored-files`, build
+  output not on the disposable-name list; an unreadable nested repo is `nested-repo-unknown` and is never accepted). `allow` reaches only blockers `--force` could override; `busy`, `keep`, `locked`, refs and branch
   blockers stay out of its reach.
 - Keep reasons come from one place: the repo's follow-main seed worktree and `adopt_keep` (machine config), then marker
   files. Process and lock facts (`ProcSnapshot`, `git_locks`) are read by adopt, heal and reap from the same module.
 - `tests/test_single_owner.py` fails when any other module removes a worktree folder, runs `git worktree remove` or
   `prune`, `git branch -D`, or `git update-ref -d`. A deletion that is not of a worktree (a staging folder, a stile ref)
-  is listed there with the reason it is safe, so it takes a reviewed change to add one.
+  is listed there with the reason it is safe, so it takes a reviewed change to add one. The scan is a tripwire (it resolves
+  import aliases and argv built from lists, but not every way to spell a deletion); review still has to back it up.
 - External sweepers pin to the golden `worktree state --json` documents in `tests/golden/state/` (schema 1,
   `docs/worktree-state.md`).
 

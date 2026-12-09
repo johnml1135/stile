@@ -861,3 +861,25 @@ class SubmoduleTest(NoLossCase):
         code, out = self.remove(r.path, "--force")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
+
+
+class GoneFolderPointerTest(NoLossCase):
+    """#29 (review P1-1): a worktree whose folder is gone and whose admin dir git lists through an unusual gitdir
+    spelling keeps the commit that only a per-worktree ref holds; `worktree remove` refuses."""
+
+    def test_a_pointer_without_the_dot_git_suffix_still_protects_a_per_worktree_ref(self):
+        r = self.new("pr")
+        self.commit(r.path, "x.txt", "precious\n")
+        sha = self.sha("HEAD", cwd=r.path)
+        git("update-ref", "refs/worktree/precious", sha, cwd=r.path)
+        git("reset", "-q", "--hard", "HEAD~1", cwd=r.path)
+        admin = git("rev-parse", "--absolute-git-dir", cwd=r.path)
+        import shutil
+        shutil.rmtree(r.path)
+        Path(admin, "gitdir").write_text(r.path + "\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(Path(admin, "refs", "worktree", "precious").read_text().strip(), sha)
+        code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)  # --force never speaks for per-worktree refs
+        self.assertEqual(Path(admin, "refs", "worktree", "precious").read_text().strip(), sha)

@@ -65,16 +65,17 @@ found, or a reftable repo, whose refs are not read) the removal is refused as `u
 worktree is not kept; the commits HEAD holds are covered by the branch or `detached-unique` checks, and a branch's
 reflog is shared and stays.
 
-## A registration with nothing behind it
+## A worktree whose folder is gone
 
-`git worktree list` can name a worktree whose folder and admin dir are both gone. `worktree state` reports it with
-`registration_gone: true` and no `unknown-refs`, and `stile worktree remove <path>` clears that one registration
-(`"registration_only": true` in the result). It does so only when all of this holds: git itself calls the row prunable;
-`lstat` says the folder is not found; its parent folder is readable and is not an empty folder on another device that is
-not a mount (a missing drive looks like that); no admin dir under the common dir points back at the path, so no
-per-worktree ref of it can remain; and the repo is not reftable. Anything unreadable counts as not proven and the
-`unknown-refs` refusal stands. The action is `git worktree lock`, `unlock` and `remove --force` on that path, never
-`git worktree prune`, and the clone's other registrations are listed before and after to prove none changed.
+git lists a worktree only through its admin dir (`<common dir>/worktrees/<id>/gitdir`), so a registration with neither
+folder nor admin dir does not exist. A missing folder is handled like any other: the admin dir is found by its
+back-pointer, read the way git reads it (relative to the admin dir, one trailing `/.git` taken off, nothing else
+changed), its per-worktree refs are read, and the usual blockers apply. A listed worktree whose admin dir stile cannot
+match stays `unknown-refs` and is never a yes.
+
+`twin remove` has no `--force`; a twin with edits is refused, and `stile worktree remove --force <path>` is the way out.
+A twin made by this very `twin new` call is rolled back even when its hook left changes; an edit made at its path during
+that window (the hook, the peer fetch and the peer `worktree new`) is accepted as part of the rollback.
 
 ## After an interruption
 
