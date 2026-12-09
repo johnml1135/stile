@@ -4,8 +4,9 @@ Every case drives `stile worktree remove` (with --delete-branch, --rescue, --for
 remove-branch` through cli.main and then asserts that no commit and no file content is gone. Work survives in one of two
 ways: the command refused (the worktree and branch are still there), or the content is held by a ref that outlives the
 command (a branch, a refs/stile/rescue/ ref, or the default branch). A case that loses work today is marked
-expectedFailure and names the issue to file; the product code is not fixed here.
+a known_loss test naming its issue; the product code is not fixed here.
 """
+import functools
 import contextlib
 import io
 import json
@@ -16,11 +17,35 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import cli, worktree_state as ws, worktrees
+from stile import cli, gitx, worktree_state as ws, worktrees
 from tests import fixtures
 from tests.fixtures import git, two_clones
 
 SURVIVING = ("refs/heads", "refs/stile")  # refs that outlive a removal; remote-tracking refs are not trusted
+
+
+class LossObserved(AssertionError):
+    """Raised by a known_loss test at the point where it sees the specific, known loss."""
+
+
+def known_loss(issue):
+    """Mark a test as an expected failure for one known loss (an issue). Only LossObserved counts as that loss; any
+    other exception in the body is reported as an error, so an unrelated breakage cannot hide behind the marker."""
+    def deco(fn):
+        @unittest.expectedFailure
+        @functools.wraps(fn)
+        def inner(self):
+            try:
+                fn(self)
+            except LossObserved:
+                raise
+            except BaseException as e:  # reported by the cleanup, which is outside the expected-failure window
+                def rethrow():
+                    raise e
+                self.addCleanup(rethrow)
+                raise LossObserved(f"unrelated failure in a known-loss test for {issue}: {e!r}") from e
+        return inner
+    return deco
 
 
 class NoLossCase(unittest.TestCase):
@@ -287,13 +312,15 @@ class UncommittedTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(os.path.join(r.path, "local.env")))
 
-    @unittest.expectedFailure
+    @known_loss("#22")
     def test_ignored_precious_file_should_block_removal(self):
-        # LOSS today: see issue to file "worktree remove deletes ignored files without warning" (related to #12).
+        # LOSS today, issue #22: worktree remove deletes ignored files without warning (related to #12).
         r = self.new()
         self.commit(r.path, ".gitignore", "*.env\n")
         Path(r.path, "local.env").write_text("secret-config\n")
         code, out = self.remove(r.path)
+        if code == 0 and not os.path.exists(os.path.join(r.path, "local.env")):
+            raise LossObserved("local.env was deleted")
         self.assertRefused(code, out)
         self.assertEqual(self.read(os.path.join(r.path, "local.env")), "secret-config\n")
 
@@ -330,10 +357,10 @@ class UncommittedTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertEqual(self.read(os.path.join(r.path, "a.txt")), "edited\n")
 
-    @unittest.expectedFailure
+    @known_loss("#23")
     def test_forced_removal_loses_an_edit_in_the_last_window(self):
         # LOSS by documented design (docs/worktree-removal.md): with --force a write after the second survey is lost.
-        # Issue to file: "--force removal has an unguarded window after unlock".
+        # Issue #23: --force removal has an unguarded window after unlock.
         r = self.new()
         real = ws.survey
         calls = []
@@ -346,7 +373,8 @@ class UncommittedTest(NoLossCase):
             return st
         with mock.patch.object(ws, "survey", survey_then_edit):
             self.remove(r.path, "--force")
-        self.assertTrue(os.path.exists(os.path.join(r.path, "late.txt")))
+        if not os.path.exists(os.path.join(r.path, "late.txt")):
+            raise LossObserved("late.txt, written after the second survey, was deleted")
 
     def test_head_moving_between_surveys_refuses(self):
         r = self.new()
@@ -362,6 +390,37 @@ class UncommittedTest(NoLossCase):
             code, out = self.remove(r.path)
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(r.path, "new.txt")))
+
+
+class GitFailureTest(NoLossCase):
+    """Git failing or timing out during a survey is unknown, and unknown blocks removal (docs/review.md item 4)."""
+
+    def removal_with_failing_git(self, subcommand, how):
+        r = self.new()
+        real = gitx.run_git
+
+        def flaky(m, p, repo, *args, **kw):
+            if subcommand in args[:2]:
+                if how == "timeout":
+                    return gitx.GitResult((subcommand,), -1, "", "", True)
+                return gitx.GitResult((subcommand,), 128, "", "fatal: boom", False)
+            return real(m, p, repo, *args, **kw)
+        with mock.patch.object(gitx, "run_git", flaky):
+            code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.isdir(r.path))
+        self.assertIn("refs/heads/a", git("for-each-ref", "refs/heads/a", cwd=self.win))
+        return r
+
+    def test_failing_git_keeps_the_worktree(self):
+        for sub in ("status",):
+            with self.subTest(sub=sub):
+                self.removal_with_failing_git(sub, "fail")
+
+    def test_timing_out_git_keeps_the_worktree(self):
+        for sub in ("status",):
+            with self.subTest(sub=sub):
+                self.removal_with_failing_git(sub, "timeout")
 
 
 class LockTest(NoLossCase):
