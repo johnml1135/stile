@@ -210,6 +210,55 @@ class HealTest(unittest.TestCase):
         self.assertEqual(["config"], [a["kind"] for a in d["fixed"]])
 
 
+class ReleaseLeaseHealTest(unittest.TestCase):
+    NOW = 100000.0
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+
+    def put(self, name, **body):
+        path = os.path.join(self.d.name, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body["raw"] if "raw" in body else json.dumps(body))
+        return path
+
+    def heal(self, alive, dry=False):
+        return heal.heal_release_leases("wsl", dry, state_dir=self.d.name, alive=lambda pid: pid in alive, now=lambda: self.NOW)
+
+    def test_dead_and_expired_holders_go_live_ones_stay_each_logged(self):
+        self.put("release-blocker.alpha.lease", pid=10, reason="r1", start=self.NOW - 600)
+        self.put("seed-priority.beta.lease", pid=11, reason="r2", start=self.NOW - 600)
+        self.put("release-blocker.gamma.lease", pid=12, reason="r3", start=self.NOW - 3 * 3600)
+        self.put("release-blocker.delta.lease", pid=13, reason="r4", start=self.NOW - 600)
+        self.put("lease.99.json", pid=99)  # a build lease: not this step's
+        acts = self.heal(alive={12, 13})
+        self.assertEqual(sorted(a["detail"].split(":")[0] for a in acts),
+                         ["removed release-blocker.alpha.lease", "removed release-blocker.gamma.lease",
+                          "removed seed-priority.beta.lease"])
+        self.assertTrue(all(a["status"] == "fixed" and a["kind"] == "release-lease" for a in acts))
+        self.assertTrue(any("holder pid 10 is gone" in a["detail"] for a in acts))
+        self.assertEqual(sorted(os.listdir(self.d.name)), ["lease.99.json", "release-blocker.delta.lease"])
+
+    def test_dry_run_removes_nothing(self):
+        self.put("release-blocker.alpha.lease", pid=10, reason="r", start=self.NOW - 600)
+        acts = self.heal(alive=set(), dry=True)
+        self.assertEqual(acts[0]["status"], "would")
+        self.assertEqual(os.listdir(self.d.name), ["release-blocker.alpha.lease"])
+
+    def test_a_fresh_torn_file_waits_an_old_one_goes(self):
+        path = self.put("seed-priority.beta.lease", raw="{")
+        os.utime(path, (self.NOW - 5, self.NOW - 5))
+        with mock.patch("os.path.getmtime", return_value=self.NOW - 5):
+            self.assertEqual(self.heal(alive=set()), [])
+        with mock.patch("os.path.getmtime", return_value=self.NOW - 300):
+            (act,) = self.heal(alive=set())
+        self.assertIn("unreadable", act["detail"])
+
+    def test_no_state_dir_is_nothing_to_do(self):
+        self.assertEqual(heal.heal_release_leases("wsl", False, state_dir=os.path.join(self.d.name, "none")), [])
+
+
 class BridgeRemoteTest(unittest.TestCase):
     def setUp(self):
         HealTest.setUp(self)

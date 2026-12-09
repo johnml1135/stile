@@ -703,6 +703,53 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
     return acts
 
 
+def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None,
+                        alive: Callable[[int], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
+    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone or whose 2 h have run
+    out are removed, one logged action each. A claim would take such a file over anyway; this clears them off disk so
+    nothing reads a dead holder as live. A file that cannot be read is removed only once a minute old (a claim writes it
+    just after creating it)."""
+    from . import admit
+
+    d = state_dir or admit._admit_dir(p)
+    is_alive = alive or admit._pid_alive
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".lease") and n.startswith((admit.SEED_LEASE_KIND + ".", "release-blocker.")))
+    except OSError:
+        return []
+    t = now()
+    acts = []
+    for n in names:
+        path = os.path.join(d, n)
+        try:
+            with open(path, encoding="utf-8") as f:
+                cur = json.load(f)
+            pid, began = int(cur["pid"]), float(cur["start"])
+            if t - began >= admit.LEASE_SECONDS:
+                why = f"older than {admit.LEASE_SECONDS // 3600} h (holder pid {pid}, reason: {cur.get('reason', '')})"
+            elif not is_alive(pid):
+                why = f"holder pid {pid} is gone (held {int((t - began) // 60)} min, reason: {cur.get('reason', '')})"
+            else:
+                continue
+        except (ValueError, KeyError, TypeError):
+            try:
+                if t - os.path.getmtime(path) < 60:
+                    continue
+            except OSError:
+                continue
+            why = "unreadable"
+        except OSError:
+            continue
+        if not dry:
+            try:
+                os.remove(path)
+            except OSError:
+                continue
+        acts.append(_act("*", "release-lease", "would" if dry else "fixed",
+                         f"{'would remove' if dry else 'removed'} {n}: {why}"))
+    return acts
+
+
 def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -> list[dict]:
     acts: list[dict] = heal_work_disk(m, p, dry)
     if any(a["status"] == "failed" for a in acts):
@@ -720,6 +767,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_bridge(m, p, dry)
         acts += heal_units(m, p, dry)
         acts += heal_admit_leases(p, dry)
+        acts += heal_release_leases(p, dry)
         try:
             acts += heal_follow_main(m, p, dry)
         except StileError as e:
