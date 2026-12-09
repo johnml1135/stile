@@ -25,6 +25,8 @@ ALLOWED = {
     ("stile/admit.py", "read_leases", "os.remove"): (2, _LEASE),
     ("stile/admit.py", "release_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
+    ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
+    ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),
     ("stile/adopt.py", "_orphan", "os.remove"): (1, "removes the .git pointer of adopt's own empty --no-checkout temp worktree"),
     ("stile/adopt.py", "_orphan", "rmtree"): (1, "removes adopt's own staging folder under .git/stile-tmp"),
     ("stile/adopt.py", "_retire", "update-ref delete"): (1, "update-ref -d of the old clone's branch after the same commit is saved at refs/stile-adopted/heads/<branch>; the worktree is moved to another clone, not deleted"),
