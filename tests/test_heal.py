@@ -38,10 +38,6 @@ class HealTest(unittest.TestCase):
         patcher = mock.patch("stile.heal._log", lambda p: log)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # never touch the real herdr deployment under the test user's HOME
-        nowhere = mock.patch("stile.heal.herdr_audit_script", lambda herdr_dir: None)
-        nowhere.start()
-        self.addCleanup(nowhere.stop)
         # nor the test user's declared units
         no_units = mock.patch("stile.heal.heal_units", lambda *a, **k: [])
         no_units.start()
@@ -276,7 +272,7 @@ class BridgeRemoteTest(unittest.TestCase):
         self.assertEqual([], clones.bridge_remote_problems(m, "wsl", m.repos[0]))
 
 
-class HerdrDeploymentTest(unittest.TestCase):
+class AuditTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -291,40 +287,33 @@ class HerdrDeploymentTest(unittest.TestCase):
         return run
 
     def test_fixed_copies_are_reported(self):
-        acts = heal.heal_herdr_deployment("wsl", False, script=self.script, run=self.fake(
-            "FIXED /h/.codex/herdr-launch/jail.sh (was DRIFT)\nMATCH /h/work/bin/dotnet\n3 generated launchers\n"))
+        acts = heal.heal_audit("wsl", False, audit_script=self.script, run=self.fake(
+            "FIXED /h/.example/launch.sh (was DRIFT)\nMATCH /h/work/bin/dotnet\n3 generated launchers\n"))
         self.assertEqual([("deployment", "fixed")], [(a["kind"], a["status"]) for a in acts])
         self.assertEqual(["bash", self.script, "--fix"], self.calls[0])
 
     def test_dry_run_reads_only(self):
-        acts = heal.heal_herdr_deployment("wsl", True, script=self.script, run=self.fake(
-            "DRIFT /h/.codex/herdr-wsl-agent-state.sh\nMISSING /h/work/bin/dotnet\n", 1))
+        acts = heal.heal_audit("wsl", True, audit_script=self.script, run=self.fake(
+            "DRIFT /h/.example/agent-state.sh\nMISSING /h/work/bin/dotnet\n", 1))
         self.assertEqual(["would", "would"], [a["status"] for a in acts])
         self.assertEqual(["bash", self.script], self.calls[0])
 
-    def test_windows_or_no_herdr_does_nothing(self):
-        self.assertEqual([], heal.heal_herdr_deployment("windows", False, script=self.script, run=self.fake("")))
-        self.assertEqual([], heal.heal_herdr_deployment("wsl", False, script=self.script + ".none",
-                                                        run=self.fake("")))
+    def test_windows_or_no_audit_does_nothing(self):
+        self.assertEqual([], heal.heal_audit("windows", False, audit_script=self.script, run=self.fake("")))
+        self.assertEqual([], heal.heal_audit("wsl", False, run=self.fake("")))
         self.assertEqual([], self.calls)
 
-    def test_unset_herdr_dir_is_a_skip_and_a_wrong_one_is_a_loud_failure(self):
-        self.assertEqual([], heal.heal_herdr_deployment("wsl", False, run=self.fake("")))
-        self.assertIsNone(heal.herdr_audit_script(None))
-        self.assertEqual(os.path.join("/x", "wsl", "audit-deployment.sh"), heal.herdr_audit_script("/x"))
-        nope = os.path.join(self.tmp.name, "nope")
-        acts = heal.heal_herdr_deployment("wsl", False, herdr_dir=nope, run=self.fake(""))
+    def test_a_named_script_that_does_not_exist_is_a_loud_failure(self):
+        nope = os.path.join(self.tmp.name, "nope.sh")
+        acts = heal.heal_audit("wsl", False, audit_script=nope, run=self.fake(""))
         self.assertEqual([("deployment", "failed")], [(a["kind"], a["status"]) for a in acts])
-        self.assertIn("placements.wsl.herdr_dir", str(acts[0]))
+        self.assertIn("placements.wsl.audit_script", str(acts[0]))
         self.assertEqual([], self.calls)
 
-    def test_herdr_dir_from_the_machine_file_runs_the_audit(self):
-        herdr = os.path.join(self.tmp.name, "herdr")
-        os.makedirs(os.path.join(herdr, "wsl"))
-        Path(herdr, "wsl", "audit-deployment.sh").write_text("#!/bin/bash\n")
-        acts = heal.heal_herdr_deployment("wsl", True, herdr_dir=herdr, run=self.fake("DRIFT /h/x\n", 1))
-        self.assertEqual(["would"], [a["status"] for a in acts])
-        self.assertEqual(["bash", os.path.join(herdr, "wsl", "audit-deployment.sh")], self.calls[0])
+    def test_a_failing_audit_is_reported(self):
+        acts = heal.heal_audit("wsl", False, audit_script=self.script, run=self.fake("boom\n", 2))
+        self.assertEqual(["failed"], [a["status"] for a in acts])
+        self.assertEqual("audit", acts[0]["repo"])
 
 
 class DotnetToolCacheTest(unittest.TestCase):

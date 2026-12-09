@@ -2,7 +2,7 @@
 
 wait-main polls the GitHub tip with `gh api` conditional requests (a 304 does not count against the primary rate
 limit). follow-main runs one round per process (a systemd user unit restarts it): wait for the tip to move, update local
-main exactly as `stile worktree new` does, create or fast-forward the opted-in worktree, protect it from herdr's
+main exactly as `stile worktree new` does, create or fast-forward the opted-in worktree, protect it from a lane runner's
 cleanup, wait for `stile admit`, run the repo's build command and record the outcome in a status file.
 A repo opts in with `follow_main = { ... }` in machine.toml; WSL only.
 """
@@ -32,7 +32,6 @@ LAG_MAX_S = 600.0
 ADMIT_POLL_S = 30.0
 DEFER_MAX_S = 6 * 3600.0
 PRODUCER_ADMIT_DEFERRED = 30  # the producer's own admit-timeout exit code: still told to wait after its own admission timeout
-KEEP_FILE = ".herdr-keep-build"  # herdr's wsl_cleanup keeps a worktree root holding this (buildout.KEEP_ROOT_FILE)
 SEED_SKIP_MAX_COMMITS = 40  # restore looks back 50 commits (a typical seed-producing build); never skip once the seed is this far behind
 ALERT_PREFIX = "follow-main"
 ALERT_FOR_S = 86400
@@ -460,9 +459,11 @@ def ensure_worktree(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, 
 
 
 def protect(m: Machine, p: Placement, repo: RepoFacts, path: str) -> None:
-    """A .herdr-keep-build marker at the worktree root keeps it (and its build dirs) from herdr-wsl-cleanup rules 1 and 2.
-    The marker is git-ignored through the clone's info/exclude so the tree stays clean (a seed is saved only from a clean tree)."""
-    open(os.path.join(path, KEEP_FILE), "a").close()
+    """The keep markers (`.stile-keep` and the machine file's `[lanes] keep_markers`) at the worktree root keep it, and its
+    build dirs, from cleanup. Each marker is git-ignored through the clone's info/exclude so the tree stays clean (a seed is
+    saved only from a clean tree)."""
+    for name in m.lanes.markers:
+        open(os.path.join(path, name), "a").close()
     clone = repo.clone(m, p)
     rel = _git(m, p, clone, "rev-parse", "--git-path", "info/exclude").out.strip()
     exclude = rel if os.path.isabs(rel) else os.path.join(clone, rel)
@@ -472,9 +473,12 @@ def protect(m: Machine, p: Placement, repo: RepoFacts, path: str) -> None:
             have = f.read().split("\n")
     except OSError:
         have = []
-    if KEEP_FILE not in have:
-        with open(exclude, "a", encoding="utf-8") as f:
-            f.write(("" if not have or have[-1] == "" else "\n") + KEEP_FILE + "\n")
+    for name in m.lanes.markers:
+        if name not in have:
+            with open(exclude, "a", encoding="utf-8") as f:
+                f.write(("" if not have or have[-1] == "" else "\n") + name + "\n")
+            have.append(name)
+            have.append("")
 
 
 def niced(m: Machine, p: Placement, argv: list[str]) -> list[str]:

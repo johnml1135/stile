@@ -23,5 +23,5 @@ the build.
 ## Consequences
 - A miss is a normal outcome: one line, cold worktree. More than 50 ignored-only commits in a row leaves the seed out
   of range until the next real bump.
-- The seed worktree is protected by a `.herdr-keep-build` marker; no commit guard enforces "nobody works there".
+- The seed worktree is protected by a `.stile-keep` marker; no commit guard enforces "nobody works there".
 - Each opted-in repo owns a producer script, save and restore (`docs/build-seeds.md`, "Onboarding").

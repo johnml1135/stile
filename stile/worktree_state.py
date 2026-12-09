@@ -27,7 +27,6 @@ from .machine import Machine, Placement
 _GIT_TIMEOUT_S = 60
 BUSY_WAIT_S = worktrees.BUSY_WAIT_S
 
-KEEP_ROOT_FILE = ".herdr-keep-build"  # same markers herdr's buildout.py defines; stile cannot import herdr
 KEEP_FILE = ".keep"
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
@@ -198,10 +197,12 @@ class WorktreeState:
         return d
 
 
-def _keep_marker(path: str, depth: int = 6) -> str | None:
-    """Why `path` must not be removed whole: .herdr-keep-build at its root, or .keep in a build dir under it."""
-    if os.path.lexists(os.path.join(path, KEEP_ROOT_FILE)):
-        return f"a {KEEP_ROOT_FILE} marker at its root"
+def _keep_marker(path: str, markers: tuple[str, ...], depth: int = 6) -> str | None:
+    """Why `path` must not be removed whole: one of the machine's root markers (`.stile-keep` and the `[lanes] keep_markers`)
+    at its root, or .keep in a build dir under it."""
+    for name in markers:
+        if os.path.lexists(os.path.join(path, name)):
+            return f"a {name} marker at its root"
 
     def walk(d: str, level: int) -> str | None:
         try:
@@ -697,7 +698,7 @@ class Survey:
         return WorktreeState(
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
-            _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached,
+            _keep_marker(path, m.lanes.markers) if exists else None, _last_activity(path) if exists else None, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:

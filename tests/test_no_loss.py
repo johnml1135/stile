@@ -788,7 +788,7 @@ class KeepMarkerTest(NoLossCase):
 
     def test_root_marker(self):
         r = self.new()
-        Path(r.path, ".herdr-keep-build").write_text("")
+        Path(r.path, ".stile-keep").write_text("")
         code, out = self.remove(r.path, "--force")
         self.assertRefused(code, out)
         self.assertTrue(os.path.isdir(r.path))
@@ -801,7 +801,7 @@ class KeepMarkerTest(NoLossCase):
         Path(r.path, ".gitignore").write_text("node_modules\n")
         git("add", ".gitignore", cwd=r.path)
         self.raw_commit(r.path, "ignore")
-        self.assertIsNone(ws._keep_marker(r.path))
+        self.assertIsNone(ws._keep_marker(r.path, (".stile-keep",)))
         code, out = self.remove(r.path)
         self.assertEqual(code, 0, out)  # package trees are reproducible; the exception is documented in worktree_state
 
@@ -820,7 +820,7 @@ class KeepMarkerTest(NoLossCase):
         p = Path(r.path, "a/b/c/d/e/f/g/bin/.keep")
         p.parent.mkdir(parents=True)
         p.write_text("")
-        self.assertIsNone(ws._keep_marker(r.path))
+        self.assertIsNone(ws._keep_marker(r.path, (".stile-keep",)))
 
 
 class SubmoduleTest(NoLossCase):

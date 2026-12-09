@@ -1,4 +1,4 @@
-"""Whether this stile process runs confined: inside a herdr lane jail or an agent's sandbox.
+"""Whether this stile process runs confined: inside a lane jail or an agent's sandbox.
 
 There the machine's services, the bridge, systemd, gh and stile's own state are hidden or read-only, so `stile heal`
 cannot repair anything and `stile doctor`'s machine checks report the jail, not the machine. Both say so instead.
@@ -14,12 +14,14 @@ HINT = ("its timer runs it every 30 minutes outside the jail; if a stile command
         "exact message")
 
 
-def confined(p: str, env: Mapping[str, str] | None = None, state: str | None = None) -> str | None:
-    """Why this process is confined, or None. A herdr lane jail exports HERDR_LANE_NAME; Codex's sandbox sets
-    CODEX_SANDBOX; any other confinement shows as stile's state folder being read-only."""
+def confined(p: str, env: Mapping[str, str] | None = None, state: str | None = None,
+             lane_env: str | None = None) -> str | None:
+    """Why this process is confined, or None. A lane jail exports the variable the machine file names (`[lanes] env`), whose
+    value names the lane; Codex's sandbox sets CODEX_SANDBOX; any other confinement shows as stile's state folder being
+    read-only."""
     env = os.environ if env is None else env
-    if env.get("HERDR_LANE_NAME"):
-        return f"inside the lane jail of {env['HERDR_LANE_NAME']}"
+    if lane_env and env.get(lane_env):
+        return f"inside the lane jail of {env[lane_env]}"
     if env.get("CODEX_SANDBOX"):
         return "inside a Codex sandbox"
     try:

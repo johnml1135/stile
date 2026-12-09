@@ -1,10 +1,12 @@
 """worktree_state: facts, verdict and remove on real fixture repos (git is never mocked; /proc is a fake dir)."""
+import dataclasses
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from stile.machine import LaneFacts
 from stile import gitx, worktree_state as ws, worktrees
 from stile.errors import GitError, Refused
 from tests.fixtures import git, two_clones, posix_only
@@ -107,11 +109,19 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertIn("stash", str(e))
         self.assertEqual(self.codes(r.path, force=True), [])
 
+    def test_a_configured_keep_marker_blocks_like_stiles_own_and_an_unconfigured_one_does_not(self):
+        r = self.new("lane")
+        Path(r.path, ".example-keep").write_text("")
+        self.assertNotIn("keep", self.codes(r.path))  # the machine file does not name it: just an untracked file
+        self.m = dataclasses.replace(self.m, lanes=LaneFacts(keep_markers=(".example-keep",)))
+        self.assertEqual(self.codes(r.path, force=True), ["keep"])
+        self.assertIn(".example-keep", str(self.remove_refused(r.path, force=True)))
+
     def test_keep_markers_block_even_with_force(self):
         r = self.new("k")
-        Path(r.path, ".herdr-keep-build").write_text("")
+        Path(r.path, ".stile-keep").write_text("")
         self.assertEqual(self.codes(r.path, force=True), ["keep"])
-        os.remove(os.path.join(r.path, ".herdr-keep-build"))
+        os.remove(os.path.join(r.path, ".stile-keep"))
         os.makedirs(os.path.join(r.path, "src", "obj"))
         Path(r.path, "src", "obj", ".keep").write_text("")
         e = self.remove_refused(r.path, force=True)
@@ -302,7 +312,7 @@ class WorktreeStateTest(unittest.TestCase):
     def test_multiple_blockers_are_all_listed(self):
         r = self.new("many")
         Path(r.path, "u.txt").write_text("u")
-        Path(r.path, ".herdr-keep-build").write_text("")
+        Path(r.path, ".stile-keep").write_text("")
         e = self.remove_refused(r.path)
         self.assertEqual([b.code for b in e.verdict.blockers], ["keep", "dirty"])
         self.assertIn("also: dirty", str(e))

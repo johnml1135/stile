@@ -1,0 +1,6 @@
+[Unit]
+Description=Example cleanup
+
+[Service]
+Type=oneshot
+ExecStart=@@STILE@@ version

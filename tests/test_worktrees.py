@@ -469,10 +469,10 @@ class WorktreesTest(unittest.TestCase):
 
     def test_keep_build_marker_at_the_root_refuses_removal(self):
         r = worktrees.new_worktree(self.m, "wsl", "r", "b1", start=None, path=None, detach=None)
-        Path(r.path, ".herdr-keep-build").write_text("")
+        Path(r.path, ".stile-keep").write_text("")
         with self.assertRaises(Refused) as cm:
             worktrees.remove_worktree(self.m, "wsl", r.path, force=True, proc_root=os.path.join(self.tmp.name, "none"))
-        self.assertIn(".herdr-keep-build", str(cm.exception))
+        self.assertIn(".stile-keep", str(cm.exception))
         self.assertTrue(os.path.exists(r.path))
 
     def test_keep_file_in_a_build_dir_refuses_removal(self):

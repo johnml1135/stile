@@ -85,17 +85,29 @@ class LoadTest(unittest.TestCase):
         bad(self, lambda r: r["placements"]["wsl"].update(work_vhdx="D:\\w.vhdx", work_gb=100, work_mount="/srv/w"),
             needle="work_mount")
 
+    def test_lanes_name_the_jail_variable_and_the_keep_markers(self):
+        m = machine_from_raw(min_raw())
+        self.assertEqual((m.lanes.env, m.lanes.keep_markers, m.lanes.markers), (None, (), (".stile-keep",)))
+        raw = min_raw()
+        raw["lanes"] = {"env": "EXAMPLE_LANE_NAME", "keep_markers": [".example-keep", ".stile-keep"]}
+        m = machine_from_raw(raw)
+        self.assertEqual((m.lanes.env, m.lanes.markers), ("EXAMPLE_LANE_NAME", (".stile-keep", ".example-keep")))
+        bad(self, lambda r: r.update(lanes={"env": "not a name"}), needle="lanes.env")
+        bad(self, lambda r: r.update(lanes={"keep_markers": ["a/b"]}), needle="keep_markers")
+        bad(self, lambda r: r.update(lanes={"keep_markers": [".git"]}), needle=".git")
+        bad(self, lambda r: r.update(lanes={"colour": "red"}), needle="lanes.colour")
+
     def test_tool_locations_are_optional_machine_keys(self):
         p = machine_from_raw(min_raw()).placements
-        self.assertEqual((p["windows"].machine_source, p["wsl"].herdr_dir), (None, None))
+        self.assertEqual((p["windows"].machine_source, p["wsl"].audit_script), (None, None))
         raw = min_raw()
         raw["placements"]["windows"]["machine_source"] = "D:\\repos\\tools\\machines\\PC.toml"
-        raw["placements"]["wsl"]["herdr_dir"] = "/home/you/.claude/skills/herdr"
+        raw["placements"]["wsl"]["audit_script"] = "/home/you/tools/audit-deployment.sh"
         p = machine_from_raw(raw).placements
         self.assertEqual(p["windows"].machine_source, "D:\\repos\\tools\\machines\\PC.toml")
-        self.assertEqual(p["wsl"].herdr_dir, "/home/you/.claude/skills/herdr")
+        self.assertEqual(p["wsl"].audit_script, "/home/you/tools/audit-deployment.sh")
         bad(self, lambda r: r["placements"]["windows"].update(machine_source="machines/PC.toml"), needle="machine_source")
-        bad(self, lambda r: r["placements"]["wsl"].update(herdr_dir="herdr"), needle="herdr_dir")
+        bad(self, lambda r: r["placements"]["wsl"].update(audit_script="audit.sh"), needle="audit_script")
         bad(self, lambda r: r["placements"]["wsl"].update(machine_source="D:\\x.toml"), needle="machine_source")
 
     def test_shared_dirs_key(self):
