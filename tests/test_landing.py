@@ -236,11 +236,7 @@ class LandingTest(unittest.TestCase):
     def test_git_failure_is_unknown_not_unmerged(self):
         r = self.new("a")
         self.commit(r.path, "w.txt")
-        real = ws._git
-
-        def broken(m, p, cwd, *args):
-            return None if args and args[0] == "cherry" else real(m, p, cwd, *args)
-        with mock.patch.object(ws, "_git", broken):
+        with mock.patch.object(ws, "_patch_ids", return_value=None):  # the patch-id comparison could not run
             w = self.row(r.path)
         self.assertEqual((w["landing"], self.codes(w)), (None, ["unknown-landing"]))
 
