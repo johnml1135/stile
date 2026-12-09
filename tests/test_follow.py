@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from stile.machine import LaneFacts
 from stile import follow, notice
 from stile.errors import Refused
 from stile import admit
@@ -354,6 +355,15 @@ class RoundTest(unittest.TestCase):
         self.assertGreaterEqual(self.clock.t, 60)
         self.assertNotEqual(first, latest)
 
+    def test_every_configured_keep_marker_is_written_and_ignored(self):
+        self.m = dataclasses.replace(self.m, lanes=LaneFacts(keep_markers=(".example-keep",)))
+        self.land("b.txt")
+        res = self.round()
+        wt = res["path"]
+        for name in (".stile-keep", ".example-keep"):
+            self.assertTrue(os.path.lexists(os.path.join(wt, name)), name)
+        self.assertEqual(git("status", "--porcelain", cwd=wt), "")
+
     def test_creates_worktree_protects_it_and_builds_nice(self):
         self.land("b.txt")
         res = self.round()
@@ -361,7 +371,7 @@ class RoundTest(unittest.TestCase):
         wt = res["path"]
         self.assertTrue(wt.endswith("seed-main"))
         self.assertEqual(git("rev-parse", "HEAD", cwd=wt), self.tip)
-        self.assertTrue(os.path.lexists(os.path.join(wt, ".herdr-keep-build")))
+        self.assertTrue(os.path.lexists(os.path.join(wt, ".stile-keep")))
         self.assertEqual(git("status", "--porcelain", cwd=wt), "")  # the marker is ignored, so a seed can still be saved
         argv, cwd, env = self.builds[0]
         self.assertEqual((argv[0], argv[3], argv[4], argv[-1], cwd), ("nice", "ionice", "-c", "true", wt))

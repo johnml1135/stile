@@ -1,0 +1,16 @@
+# A unit another tool contributes (ADR 0007). Copy this folder's files to ~/.config/stile/units.d (WSL) or
+# %APPDATA%\stile\units.d (Windows); `stile install --user` then installs and enables the timer, `stile doctor` (D-U1)
+# checks it with its owner, and `stile heal` repairs drift. Delete an entry to remove its unit.
+[[unit]]
+name = "example-cleanup.timer"
+owner = "example-tool"
+placement = "wsl-user"
+template = "example-cleanup.timer"
+
+# The service the timer starts: written, but not enabled itself.
+[[unit]]
+name = "example-cleanup.service"
+owner = "example-tool"
+placement = "wsl-user"
+enabled = false
+template = "example-cleanup.service"

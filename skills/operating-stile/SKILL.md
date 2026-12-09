@@ -1,6 +1,6 @@
 ---
 name: operating-stile
-description: Use when operating stile as the machine lead of a Windows and WSL machine. Triggers: add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-F), pause or resume follow-main, stile admit, --release-blocker, build leases, reap a stuck process, a stile refusal or machine drift.
+description: Use when operating stile as the machine lead of a Windows and WSL machine. Triggers: add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F), pause or resume follow-main, stile admit, --release-blocker, build leases, reap a stuck process, a stile refusal or machine drift.
 allowed-tools: Read Bash Glob Grep Edit
 ---
 
@@ -33,7 +33,8 @@ only that id. `unknown` means stile could not look (the other placement did not 
 | `D-X` | The machine: name and machine file (X1 and X2 compare the copies on both placements; they must be byte-identical), the other placement answering (X3), version skew (X4, fix: `stile install --user` on both), guard review (X5), foreign worktree registrations (X6, X8), `gh` auth (X7), sccache and bwrap (X9, X10), admit leases (X11), installed skills (X12). |
 | `D-R` | One repo on one placement: clone and origin (R2), registrations (R3), the bridge remote (R4), main vs origin (R5), locks (R6), stale twins (R7), branch owned by both sides (R8). |
 | `D-W`, `D-L` | Windows and WSL host checks: Defender, `.wslconfig`, bridge task or service, hooks, disks, units and timers. |
-| `D-F` | follow-main for a repo: unit (F1), last round (F2), seed at main (F3), `gh` (F4), seed worktree and keep marker (F5). |
+| `D-U` | The declared units (U1, one result per unit with its owner): present, current, enabled, active, and for a scheduled task its last run result. A nonzero result names the task and the code; the fix is the `stile install` it prints. 267009 (running now) is healthy. Add a unit by dropping a file in `units.d` (README, Units); remove one by deleting its entry. |
+| `D-F` | follow-main for a repo: unit (F1), last round (F2), seed at main (F3), `gh` (F4), seed worktree and keep markers (F5). |
 
 ## Add a repo to the machine file
 

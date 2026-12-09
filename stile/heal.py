@@ -201,40 +201,30 @@ def heal_main(m: Machine, p: Placement, repo: RepoFacts, dry: bool) -> list[dict
     return []
 
 
-def herdr_audit_script(herdr_dir: str | None) -> str | None:
-    """herdr's audit-deployment.sh under the checkout the machine file names (placements.wsl.herdr_dir); None when it names none (herdr is optional)."""
-    return os.path.join(herdr_dir, "wsl", "audit-deployment.sh") if herdr_dir else None
-
-
-def heal_herdr_deployment(p: Placement, dry: bool, *, herdr_dir: str | None = None, script: str | None = None,
-                          run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[dict]:
-    """herdr's installed script copy (the `dotnet` shim) on WSL: herdr's
-    audit-deployment.sh --fix rewrites a stale copy and keeps the old one as <copy>.drift-<stamp>."""
-    if p != "wsl":
+def heal_audit(p: Placement, dry: bool, *, audit_script: str | None = None,
+               run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[dict]:
+    """The deployment audit the machine file names (`placements.wsl.audit_script`), on WSL: `bash <script>` reports drift and
+    `bash <script> --fix` repairs it. Its stdout lines are `FIXED <what>`, `DRIFT <what>` or `MISSING <what>`; exit 0 or 1 is a
+    normal answer. None named means no audit; a named script that does not exist is a fault, not a skip."""
+    if p != "wsl" or not audit_script:
         return []
-    if script is None:
-        script = herdr_audit_script(herdr_dir)
-        if script is None:
-            return []
-        if not os.path.isfile(script):  # the machine file names a herdr checkout: a missing script is a fault, not a skip
-            return [_act("herdr", "deployment", "failed",
-                         f"placements.wsl.herdr_dir is {herdr_dir} but {script} does not exist; fix herdr_dir in the machine file or remove it")]
-    if not os.path.isfile(script):
-        return []
+    if not os.path.isfile(audit_script):
+        return [_act("audit", "deployment", "failed",
+                     f"placements.wsl.audit_script is {audit_script} but it does not exist; fix audit_script in the machine file or remove it")]
     try:
-        r = run(["bash", script, *([] if dry else ["--fix"])], capture_output=True, text=True, timeout=120,
+        r = run(["bash", audit_script, *([] if dry else ["--fix"])], capture_output=True, text=True, timeout=120,
                 stdin=subprocess.DEVNULL, **spawn.kw())
     except (OSError, subprocess.TimeoutExpired) as e:
-        return [_act("herdr", "deployment", "failed", str(e))]
+        return [_act("audit", "deployment", "failed", str(e))]
     out = []
     for line in r.stdout.splitlines():
         word, _, rest = line.partition(" ")
         if word == "FIXED":
-            out.append(_act("herdr", "deployment", "fixed", rest))
+            out.append(_act("audit", "deployment", "fixed", rest))
         elif word in ("DRIFT", "MISSING"):
-            out.append(_act("herdr", "deployment", "would", f"{rest} ({word.lower()})"))
+            out.append(_act("audit", "deployment", "would", f"{rest} ({word.lower()})"))
     if not dry and r.returncode not in (0, 1):
-        out.append(_act("herdr", "deployment", "failed", (r.stderr or r.stdout).strip()[:200]))
+        out.append(_act("audit", "deployment", "failed", (r.stderr or r.stdout).strip()[:200]))
     return out
 
 
@@ -719,7 +709,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
     except StileError as e:
         acts.append(_act("*", "adopt", "failed", str(e)))
     if not only:
-        acts += heal_herdr_deployment(p, dry, herdr_dir=m.placements["wsl"].herdr_dir if p == "wsl" else None)
+        acts += heal_audit(p, dry, audit_script=m.placements["wsl"].audit_script if p == "wsl" else None)
         acts += heal_dotnet_tool_cache(dry)
         acts += heal_sccache(m, p, dry)
         acts += heal_bridge(m, p, dry)
@@ -802,7 +792,7 @@ def cmd_heal(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if d["fixed"]:
             text += ["Repaired:", *_lines(d["fixed"])]
         return dict(d, text="\n".join(text))
-    why = confine.confined(p)
+    why = confine.confined(p, lane_env=m.lanes.env)
     if why:
         return {"placement": p, "confined": why, "actions": [],
                 "text": f"stile heal does not run here ({why}): {confine.HINT}."}

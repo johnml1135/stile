@@ -85,7 +85,7 @@ class PlacementFacts(_Json):
     defender_exclusions: tuple[str, ...] = ()  # windows only
     machine_source: str | None = None  # windows only: the tracked copy of this machine file, so doctor D-X2 can compare it
     shared_dirs: tuple[str, ...] = ()  # wsl only: top-level folders of repos_root that are never a lane, beside the built-in shared names (tmp, accum-bin, .orphans, _briefs)
-    herdr_dir: str | None = None  # wsl only: a herdr checkout, so `stile heal` can run its deployment audit
+    audit_script: str | None = None  # wsl only: a deployment audit script `stile heal` runs (`bash <script> [--fix]`, see README)
     distro: str | None = None  # wsl only from here
     user: str | None = None
     vhdx: str | None = None
@@ -186,6 +186,21 @@ class GuardFacts(_Json):
     rules: tuple[Rule, ...]
 
 
+STILE_KEEP = ".stile-keep"  # the marker stile always writes and honours at a worktree's root
+
+
+@dataclass(frozen=True, slots=True)
+class LaneFacts(_Json):
+    """What stile knows of the tool that runs agent lanes on this machine: nothing, unless the machine file says."""
+    env: str | None = None  # an environment variable a lane jail exports (its value names the lane); stile then confines itself
+    keep_markers: tuple[str, ...] = ()  # more root files that keep a worktree from the lane tool's cleanup
+
+    @property
+    def markers(self) -> tuple[str, ...]:
+        """Every root marker that keeps a worktree: stile's own, then the configured ones."""
+        return (STILE_KEEP, *(k for k in self.keep_markers if k != STILE_KEEP))
+
+
 @dataclass(frozen=True, slots=True)
 class Machine(_Json):
     schema: int
@@ -196,6 +211,7 @@ class Machine(_Json):
     source: str
     digest: str  # sha256 of the file bytes
     adopt_keep: tuple[str, ...] = ()  # worktree folders adopt classification always keeps (Task 8 fix round 2)
+    lanes: LaneFacts = LaneFacts()
 
     def repo(self, name: str) -> RepoFacts:
         for r in self.repos:
@@ -245,6 +261,7 @@ _WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_ROOT = re.compile(r"^[A-Za-z]:[\\/]?$")
 _NOTE = re.compile(r"^[^\x00-\x1f]{1,300}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_MARKER = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 _REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
 _REFUSED_ENV_PREFIX = ("STILE_",)
 _REQUIRED = object()
@@ -252,7 +269,7 @@ _REQUIRED = object()
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "herdr_dir", "shared_dirs", "disks", "build", "admit", "reclaim"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -356,7 +373,7 @@ class _Validator:
 
     # -- top level
     def machine(self, raw: dict, digest: str) -> Machine:
-        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep"},
+        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes"},
                        ("schema", "machine", "placements"))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
@@ -370,8 +387,21 @@ class _Validator:
         repos = self.repos(t.get("repos", []), placements)
         guard = self.guardrails(t.get("guardrails", {}))
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
+        lanes = self.lanes(t.get("lanes", {}))
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
-                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep)
+                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes)
+
+    def lanes(self, v) -> LaneFacts:
+        t = self.table(v, "lanes", {"env", "keep_markers"})
+
+        def marker(x, key):
+            self.str_(x, key, _MARKER, "a file name without a folder")
+            if x == ".git":
+                self.fail(key, "must not be .git")
+            return x
+        return LaneFacts(
+            env=self.get(t, "env", "lanes", lambda x, key: self.str_(x, key, _ENV_KEY, "an environment variable name"), None),
+            keep_markers=self.get(t, "keep_markers", "lanes", lambda x, key: self.strlist(x, key, marker), ()))
 
     # -- placements
     def port(self, v, key: str) -> int:
@@ -526,7 +556,7 @@ class _Validator:
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
             work_label=work_label,
             networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
-            herdr_dir=self.get(t, "herdr_dir", k, posix, None),
+            audit_script=self.get(t, "audit_script", k, posix, None),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 
     # -- repos

@@ -715,13 +715,14 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     out = []
     for repo in _follow_wanted(m, p, ctx, "D-F5", out):
         path = posixpath.join(worktrees._worktree_root(m, p, repo), repo.follow_main.worktree)
-        marker = posixpath.join(path, follow.KEEP_FILE)
+        absent = [n for n in m.lanes.markers if not ctx.exists(posixpath.join(path, n))]
+        marker = posixpath.join(path, absent[0]) if absent else ""
         base = {"repo": repo.name, "path": path}
         if not ctx.exists(path):
             out.append(_res("D-F5", p, "fail", f"{repo.name}: the seed worktree {path} does not exist",
                             "stile heal (follow-main recreates it); never copy another worktree there", **base))
-        elif not ctx.exists(marker):
-            out.append(_res("D-F5", p, "fail", f"{repo.name}: {path} has no {follow.KEEP_FILE}, so cleanup may delete the seed",
+        elif absent:
+            out.append(_res("D-F5", p, "fail", f"{repo.name}: {path} has no {', '.join(absent)}, so cleanup may delete the seed",
                             f"stile heal, or touch {marker}", **base))
         else:
             out.append(_res("D-F5", p, "ok", f"{repo.name}: the seed worktree {path} exists with its keep marker", **base))
@@ -896,7 +897,7 @@ def _counts(checks: list[dict]) -> dict:
 
 
 def cmd_doctor(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    why = confine.confined(p)
+    why = confine.confined(p, lane_env=m.lanes.env)
     if why:  # the jail hides the bridge, systemd, gh and stile's state: every machine check would report the jail
         return {"checks": [], "counts": {"ok": 0, "warn": 0, "fail": 0, "unknown": 0}, "confined": why,
                 "text": f"stile doctor does not run here ({why}): the jail hides the machine's services, so its "

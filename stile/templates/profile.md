@@ -13,7 +13,7 @@ $heal_note
 $repo_rows
 ## Worktrees and branches
 - New: `stile worktree new <repo> <branch>` (prints the path last). Remove: `stile worktree remove <path>`. List: `stile worktree list <repo>`.
-- Never run `git worktree prune`: it drops the registration of a folder that only looks missing. Finished worktrees go with `stile worktree remove <path>`; on WSL the herdr `herdr-wsl-cleanup` timer also removes landed or long-idle ones. Nothing removes stale worktrees on Windows by itself.
+- Never run `git worktree prune`: it drops the registration of a folder that only looks missing. Finished worktrees go with `stile worktree remove <path>`; on WSL a lane tool's cleanup timer, if one is installed, may also remove landed or long-idle ones. Nothing removes stale worktrees on Windows by itself.
 - Your branches belong to this placement. The other placement's branches appear as `$other/<branch>`: read them, never commit to them. Refresh: `stile fetch-other <repo>`.
 - Local main only fast-forwards. Never commit on main (except in `direct` repos, below).
 $landing_lines

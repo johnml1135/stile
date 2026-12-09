@@ -4,6 +4,12 @@
 schema = 1
 machine = "EXAMPLE-PC"
 
+# Optional: how stile recognises the tool that runs your agent lanes. These are herdr's values; leave the table out
+# if you use none. stile names no tool in code.
+[lanes]
+env = "HERDR_LANE_NAME"                # a process that sees this variable set is inside a lane jail: heal and doctor refuse to run there
+keep_markers = [".herdr-keep-build"]   # root files, beside stile's own .stile-keep, that keep a worktree from the lane tool's cleanup
+
 [placements.windows]
 repos_root = 'D:\repos'
 # machine_source = 'D:\repos\my-tools\machines\EXAMPLE-PC.toml'   # optional: the tracked copy you install from; doctor D-X2 compares it
@@ -28,7 +34,7 @@ load_per_core = 2.5
 distro = "Ubuntu"
 user = "you"
 # shared_dirs = ["Cache"]   # optional: extra folders under repos_root that are shared, never a lane for `stile reap` (built in: tmp, accum-bin, .orphans, _briefs)
-# herdr_dir = "/home/you/.claude/skills/herdr"   # optional: a herdr checkout; stile heal runs its deployment audit
+# audit_script = "/home/you/herdr/wsl/audit-deployment.sh"   # optional: a deployment audit stile heal runs (bash <script> [--fix])
 repos_root = "/home/you/work"
 python = "/usr/bin/python3"
 git = "/usr/bin/git"

@@ -10,10 +10,10 @@ dependencies) that runs on both placements (the Windows side and the WSL side). 
 file and turns them into a profile agents read at startup, a guard against risky commands, a capacity check before
 builds, warm build seeds, a git bridge between the placements, and worktree commands that refuse by default to delete unpushed or busy work.
 
-**Who it's for.** The person who owns such a machine and the agents they run on it. herdr (the agent-session, pane and
-worktree orchestrator) is optional for stile's core: any agent CLI that honours the hooks stile installs works. A few
-checks and features do use herdr; they are listed under Assumptions. It is a tool, not a
-skill; agents learn it from the profile it renders.
+**Who it's for.** The person who owns such a machine and the agents they run on it. A lane runner such as herdr (the
+agent-session, pane and worktree orchestrator) is optional: any agent CLI that honours the hooks stile installs works.
+stile names no such tool in code; the few places it meets one are machine-file settings and contributed units (below).
+It is a tool, not a skill; agents learn it from the profile it renders.
 
 ```mermaid
 flowchart LR
@@ -36,8 +36,7 @@ removal), and [docs/adr/](docs/adr/README.md) for why stile is built this way. A
 [AGENTS.md](AGENTS.md).
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
-started through herdr or any agent CLI that honours the hooks stile installs. Without herdr the core works, but
-`stile doctor` check D-L11 reports herdr's `herdr-wsl-cleanup.timer` as not active. One feature also uses herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout.
+started through a lane runner or any agent CLI that honours the hooks stile installs. Nothing else is required of a lane runner.
 `follow-main` for a Windows-merged repo fast-forwards the Windows clone through `stile run`, which needs no herdr.
 
 ## Install
@@ -57,11 +56,42 @@ Each script copies the package to a versioned per-user app folder (`~/.local/sha
 `%APPDATA%\stile\machine.toml`) and runs `stile install` for that placement. Without a machine file the scripts refuse
 and say what to do. Re-run them after pulling to update; omit the machine option to keep the installed file.
 
-Environment: `STILE_MACHINE_FILE` names the machine file for the install scripts. Two optional machine-file keys point at
-things outside this repo, so units, scheduled tasks and hooks see them without any environment: `placements.wsl.herdr_dir`
-(a herdr checkout; `stile heal` runs its deployment audit, omitted skips herdr, a wrong path fails loudly) and
+Environment: `STILE_MACHINE_FILE` names the machine file for the install scripts. Optional machine-file keys point at
+things outside this repo, so units, scheduled tasks and hooks see them without any environment: `placements.wsl.audit_script`
+(a deployment audit `stile heal` runs as `bash <script>` and, to repair, `bash <script> --fix`; its stdout lines are
+`FIXED <what>`, `DRIFT <what>` or `MISSING <what>`, and exit 0 or 1 is a normal answer; omitted skips it, a wrong path fails
+loudly) and
 `placements.windows.machine_source` (the tracked copy you install from, so `stile doctor` D-X2 compares it with the
 installed copies).
+
+A lane runner is described by the `[lanes]` table, not by code: `env` names the environment variable a lane jail exports
+(a stile process that sees it set refuses to heal or run doctor, which the jail would misreport), and `keep_markers` lists
+root files, beside stile's own `.stile-keep`, that keep a worktree from the runner's cleanup. See
+[examples/machine.example.toml](examples/machine.example.toml).
+
+## Units
+
+One declared list of machine units drives `stile install`, `stile doctor` and `stile heal` ([ADR 0007](docs/adr/0007-one-declared-list-of-machine-units.md)).
+stile's own units (the bridge, the heal task and timer, the page-cache reclaim timer, the work-disk attach, the
+follow-main template) are on it; another tool adds its own by dropping a `*.toml` file in `~/.config/stile/units.d`
+(`%APPDATA%\stile\units.d` on Windows):
+
+```toml
+[[unit]]
+name = "example-cleanup.timer"   # a systemd unit file name, or a task path such as \tool\job on windows
+owner = "example-tool"
+placement = "wsl-user"           # wsl-user | wsl-system | windows-task
+enabled = true                   # optional, default true
+template = "example-cleanup.timer"   # a file beside this toml; @@STILE@@ @@HOME@@ @@USER@@ @@STATE@@ @@BIN@@ @@APP@@ are filled in
+probe = "active"                 # optional: present | enabled | active | task
+```
+
+`stile install --user` writes each user unit and task, enables and starts the enabled ones and restarts a timer whose file
+changed; `--system` does the same for the `wsl-system` ones. `stile doctor` (D-U1) lists every declared unit with its
+owner: present, current, enabled, active, and for a scheduled task its last run result. A nonzero result fails and names
+the task, the code and the fix (`stile install --placement windows`); 267009 (0x41301, the task is running now), 267008
+and 267011 (not run yet) are healthy. `stile heal` repairs the same drift for user units and tasks, and reports a
+root-owned unit that needs `stile install --system`. Deleting an entry removes its unit at the next install or heal.
 
 ## Skills
 
@@ -115,7 +145,7 @@ A repo opts in with `follow_main = { worktree = "seed-main", command = [...], jo
 machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL only). A repo without it is unaffected.
 
 - Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo with `follow_main`, and disables and stops the instance of a repo that lost it.
-- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep marker. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
+- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
 - Heal: `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one).
 - Pause: `stile follow-main pause <repo> [--reason ...]` writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit, so a reboot does not restart it (a paused round also exits at once). `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused) and doctor shows one WARN (D-F1) with the reason and the resume command.
 - Resume: `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). Do not mask or hand-stop the unit: that is what pause is for.
@@ -124,8 +154,8 @@ machine.toml (`worktree` and `jobs` default as shown; `command` is required; WSL
 `stile follow-main <repo>` runs one round and exits (the systemd user unit `stile-follow-main@<repo>` restarts it):
 wait for the GitHub tip to move (`wait-main`), sync local main as `stile worktree new` does (rechecking every 60 s for up
 to 10 min until it reaches the tip, then seeding whatever local main is), create the detached worktree or fast-forward
-it (a dirty one is refused, alerted through a profile notice, and left alone), write `.herdr-keep-build` there (git-ignored
-through the clone's `info/exclude`) so herdr-wsl-cleanup keeps it, and run the command under nice and ionice once
+it (a dirty one is refused, alerted through a profile notice, and left alone), write the keep markers there (`.stile-keep` and the `[lanes] keep_markers`; git-ignored
+through the clone's `info/exclude`) so cleanup keeps it, and run the command under nice and ionice once
 `stile admit --jobs N` says start (follow-main leases its jobs to its own process for the build and releases them after). When admit says wait it queues nothing: it backs off (30 s doubling to 10 min), re-reads
 the tip and builds only the newest. A failed round records the tip as attempted, alerts once per distinct message and waits
 for the next move. `stile follow-main status [repo]` prints `~/.local/state/stile/follow-main/<repo>.json`. `--now` seeds the
@@ -139,7 +169,7 @@ then moves WSL main, rechecked every 10 s for up to 60 s. The build runs with th
 plus a PATH holding `~/.dotnet`, `~/.local/bin` and `/usr/bin`, and without `CI`. If admit defers for 6 h the tip is kept
 as `pending_tip` and the next round retries it at once.
 
-**The seed worktree is nobody's working tree.** To remove it, delete `<worktree>/.herdr-keep-build` first:
+**The seed worktree is nobody's working tree.** To remove it, delete the keep markers (`<worktree>/.stile-keep` and any `[lanes] keep_markers`) first:
 `stile worktree remove` refuses while the marker exists. Agents never work, edit, commit or check out a branch in
 `<repo>.worktrees/seed-main`; the profile says so for every opted-in repo. No commit guard enforces it: the guard has no
 per-path marker today, so this is documentation only.

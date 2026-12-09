@@ -58,7 +58,7 @@ not); stile applies the safety.
 |---|---|
 | `dirty`, submodule codes | Uncommitted or unpushed work. Ask the owner, or commit or push it yourself if it is yours, then re-survey. `--force` overrides only some (see `overridable`). |
 | `detached-unique` | Commits on a detached HEAD that no branch, tag or remote holds. Add `--rescue`: stile saves them under `refs/stile/rescue/<name>-<sha12>` first. |
-| `keep` | A `.herdr-keep-build` file at the worktree root or a `.keep` file inside a build directory: its build output is meant to stay (a warm seed). Never override. Delete the marker only when the owner says the build is no longer wanted, then re-survey. |
+| `keep` | A `.stile-keep` file at the worktree root or a `.keep` file inside a build directory: its build output is meant to stay (a warm seed). Never override. Delete the marker only when the owner says the build is no longer wanted, then re-survey. |
 | `busy` | A process holds the worktree. Wait, or ask who. Never override. |
 | `locked`, `main-checkout`, `unregistered`, `other-placement` | Never overridden. Leave it, and say so. |
 | `branch-unmerged`, `no-branch`, `default-branch`, `branch-elsewhere`, `unknown-landing` | Only with `--delete-branch`: the worktree may go but the branch is kept. Not a failure. |

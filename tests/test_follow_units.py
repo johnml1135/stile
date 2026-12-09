@@ -51,7 +51,7 @@ def run(id, fake, m=None):
 
 
 def fake(files=None, dirs=None, **kw):
-    files = {status_file(): status(), WT: b"", WT + "/.herdr-keep-build": b"", **(files or {})}
+    files = {status_file(): status(), WT: b"", WT + "/.stile-keep": b"", **(files or {})}
     return Fake(answers=answers(**kw), files=files)
 
 
@@ -109,6 +109,17 @@ class DoctorTest(unittest.TestCase):
         r = one(run("D-F4", fake(gh=False)), "D-F4")
         self.assertEqual(r.status, "fail")
         self.assertIn("gh auth login", r.fix)
+
+    def test_f5_wants_every_configured_marker(self):
+        import dataclasses
+        from stile.machine import LaneFacts
+        m = dataclasses.replace(machine(), lanes=LaneFacts(keep_markers=(".example-keep",)))
+        r = one(run("D-F5", fake(), m), "D-F5")  # the fixture has .stile-keep only
+        self.assertEqual(r.status, "fail")
+        self.assertIn(".example-keep", r.summary)
+        self.assertNotIn(".stile-keep,", r.summary)
+        r = one(run("D-F5", fake(files={WT + "/.example-keep": b""}), m), "D-F5")
+        self.assertEqual(r.status, "ok")
 
     def test_f5_worktree_and_marker(self):
         f = Fake(answers=answers(), files={status_file(): status(), WT: b""})

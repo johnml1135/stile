@@ -128,7 +128,7 @@ class StateJsonTest(unittest.TestCase):
         root = root or os.path.join(self.tmp.name, "wt")
         os.makedirs(os.path.join(root, rel))
         Path(root, rel, ".keep").write_text("")
-        return ws._keep_marker(root)
+        return ws._keep_marker(root, (".stile-keep",))
 
     def test_keep_markers_in_build_dirs_nested_in_build_dirs_are_found(self):
         self.assertIn("obj", self.keep("bin/obj"))

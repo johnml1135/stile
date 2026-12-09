@@ -139,9 +139,10 @@ def f_landing_lines(m, p, ctx):
             lines.append(text.format(names=", ".join(names)))
     lines += [f"- {r.name}: {r.note}" for r in repos if r.note]
     if p == "wsl":
+        keep = " and ".join(f"`{k}`" for k in m.lanes.markers)
         lines += [f"- {r.name}: the worktree `{r.follow_main.worktree}` under its worktree root is a build-seed worktree kept at "
                   f"the tip of {r.main} by `stile follow-main`. It is nobody's working tree: never work, edit, commit or "
-                  f"check out a branch there. To remove it, delete its `.herdr-keep-build` file first." for r in repos if r.follow_main]
+                  f"check out a branch there. To remove it, delete its {keep} file{'s' if len(m.lanes.markers) > 1 else ''} first." for r in repos if r.follow_main]
         seeded = [r for r in repos if r.follow_main]
         if seeded:
             lines.append(f"- New worktrees of {', '.join(r.name for r in seeded)} restore a build seed automatically; do nothing, except set "
