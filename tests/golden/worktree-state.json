@@ -12,6 +12,7 @@
    "head": "<HEAD>",
    "holders": [],
    "holders_waited_s": 0.0,
+   "ignored": [],
    "keep": null,
    "landing": null,
    "landing_base": null,
@@ -34,7 +35,8 @@
      }
     ],
     "may_remove": false
-   }
+   },
+   "worktree_refs": []
   },
   {
    "branch": "clean",
@@ -46,6 +48,7 @@
    "head": "<HEAD>",
    "holders": [],
    "holders_waited_s": 0.0,
+   "ignored": [],
    "keep": null,
    "landing": null,
    "landing_base": null,
@@ -62,7 +65,8 @@
    "verdict": {
     "blockers": [],
     "may_remove": true
-   }
+   },
+   "worktree_refs": []
   },
   {
    "branch": "dirty",
@@ -74,6 +78,7 @@
    "head": "<HEAD>",
    "holders": [],
    "holders_waited_s": 0.0,
+   "ignored": [],
    "keep": null,
    "landing": null,
    "landing_base": null,
@@ -96,7 +101,8 @@
      }
     ],
     "may_remove": false
-   }
+   },
+   "worktree_refs": []
   }
  ]
 }

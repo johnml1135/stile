@@ -30,7 +30,7 @@ the tree; it never speaks for commits, locks, keep markers, busy holders or a de
    - nested keep markers (`bin/.keep`, `obj/.keep`, `build/foo/bin/.keep`), and the `node_modules` / `.venv` exception
    - a lock taken between the first survey and the removal
    - an edit after the last survey, without and with `--force`
-   - untracked files, and ignored files that are precious (see #12)
+   - untracked files, and ignored files that are precious (`ignored-files`) and per-worktree refs (`worktree-refs`)
    - a submodule with uncommitted changes, untracked files or unpushed commits
    - a detached HEAD holding commits on no branch (`--rescue` keeps them under a ref; `--force` does not override)
    - the branch checked out in another worktree
