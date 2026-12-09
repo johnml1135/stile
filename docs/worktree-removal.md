@@ -32,8 +32,10 @@ and anything beside a `CMakeCache.txt`. A parent that is not wholly ignored neve
 `packages/web/.env.local` is work although `packages` is a build name.
 
 A directory is also disposable when it is a CMake build dir (it, or an ancestor inside the worktree, holds
-`CMakeCache.txt`, which covers `_deps`) or a self-ignoring cache (its own `.gitignore` is exactly `*`: `.pytest_cache`,
-`.hypothesis`, uv's `.venv`).
+`CMakeCache.txt`, which covers `_deps`) or a self-ignoring tool directory: its own `.gitignore` is exactly `*` and it also carries a tool marker (a
+`CACHEDIR.TAG` with the standard signature, `pyvenv.cfg` as in uv's `.venv`, or a name on the disposable list such as
+`.pytest_cache`). A bare `*` alone is not enough, so a `scratch/` or `local-data/` directory you ignored yourself keeps
+blocking removal until its files are moved or you force.
 
 Secrets are never disposable, wherever they sit, except inside the package trees `node_modules` and `.venv`, which are
 not scanned: `.env*`, `*.pem`, `*.key`, ssh key names (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, with `.pub`),
