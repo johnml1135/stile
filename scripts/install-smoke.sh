@@ -10,6 +10,9 @@ if command -v wsl.exe >/dev/null 2>&1 || [ -x /mnt/c/Windows/System32/wsl.exe ];
 fi
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export HOME; HOME=$(mktemp -d)
+# stile only runs on WSL or Windows (placement.detect); a CI runner is neither, so present it as the WSL placement. The
+# wsl.exe guard above has already shown nothing here can reach a real Windows host.
+export WSL_DISTRO_NAME=ci-smoke
 log=$(mktemp)
 # A CI runner has no wsl.exe, so install.sh ends with its wsl.exe error after the user part; anything else is a failure.
 if ! "$repo/install.sh" --machine "$repo/examples/machine.example.toml" >"$log" 2>&1; then
