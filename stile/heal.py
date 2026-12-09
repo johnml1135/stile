@@ -703,24 +703,21 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
     return acts
 
 
-def _holder_here(pid: int, began: float) -> bool:
-    """The claim's holder still runs: the pid exists and was not started after the claim (a reused pid is a new process)."""
+def _holder_here(claim: dict) -> bool:
+    """The claim's holder still runs: its pid exists with the start identity recorded in the claim (a reused pid has
+    another). A claim without one (made before it was recorded) is kept: it cannot be told from a live holder."""
     from . import admit
 
-    if not admit._pid_alive(pid):
-        return False
-    ticks = admit.process_start(pid)
-    try:
-        btime = next(float(x.split()[1]) for x in admit._read("/proc/stat").splitlines() if x.startswith("btime "))
-        return btime + int(ticks) / os.sysconf("SC_CLK_TCK") <= began + 5.0
-    except (OSError, StopIteration, ValueError, TypeError):
-        return True  # cannot tell: keep it
+    if claim.get("pid_start") is None:
+        return True
+    return admit.process_start(int(claim["pid"])) == claim["pid_start"]
 
 
 def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None,
-                        alive: Callable[[int, float], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
-    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone (or was reused by a
-    process that started after the claim) are removed, one logged action each. A holder that still runs is never touched
+                        alive: Callable[[dict], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
+    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone, or runs with another
+    start identity than the claim recorded (a reused pid), are removed, one logged action each; a claim with no recorded
+    identity (an old one) is kept. A holder that still runs is never touched
     here, however old the file: a claim past its 2 h is taken over by the next claim, and a live caller's own work is
     judged by the idle rule of heal_admit_leases. A file that cannot be read is removed only once a minute old (a claim
     writes it just after creating it)."""
@@ -740,7 +737,7 @@ def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None
             with open(path, encoding="utf-8") as f:
                 cur = json.load(f)
             pid, began = int(cur["pid"]), float(cur["start"])
-            if is_here(pid, began):
+            if is_here(cur):
                 continue
             why = f"holder pid {pid} is gone (held {int((t - began) // 60)} min, reason: {cur.get('reason', '')})"
         except (ValueError, KeyError, TypeError):

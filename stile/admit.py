@@ -342,6 +342,14 @@ def _admit_dir(p: Placement) -> str:
     return os.path.join(paths_for(p, os.environ).state, "admit")
 
 
+def safe_cwd() -> str:
+    """The working directory, or "?" when it is gone (a worktree being removed under the caller)."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return "?"
+
+
 def repo_of(cwd: str) -> str:
     """The repo a caller works in: the git toplevel of `cwd` (else `cwd` itself), by its directory name; a worktree
     under `<repo>.worktrees/` maps to `<repo>`."""
@@ -669,7 +677,7 @@ def claim_release_lease(p: Placement, repo: str, holder: int, reason: str, now: 
     d = state_dir or _admit_dir(p)
     path = os.path.join(d, f"{kind}.{repo}.lease")
     os.makedirs(d, exist_ok=True)
-    body = json.dumps({"pid": holder, "reason": reason, "start": now})
+    body = json.dumps({"pid": holder, "reason": reason, "start": now, "pid_start": process_start(holder)})
     for _ in range(2):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -728,7 +736,7 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
         log_release_admission(p, {"time": now, "pid": holder, "repo": repo, "reason": reason, "load1": reading.load1,
                                   "jobs": jobs, "kind": "seed", "jobs_cap_exempt": over}, state_dir=d)
         if grant:
-            grant_lease(p, holder, jobs, now, os.getcwd(), state_dir=d)
+            grant_lease(p, holder, jobs, now, safe_cwd(), state_dir=d)
         ceiling = facts.admit.load_per_core * reading.cores
         high = reading.load1 is not None and reading.load1 > ceiling
         if over:
@@ -826,8 +834,87 @@ def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: f
             "mem_available_gb": r.get("mem_available_gb"), "disks_free_gb": r.get("disks_free_gb")}
 
 
-def record_decision(d: str, entry: dict) -> None:
-    jsonlog.append(os.path.join(d, DECISIONS_FILE), entry)
+PENDING_PREFIX = "refusals."  # <state>/admit/refusals.<caller pid>.json: the refusal run being counted for one caller
+PENDING_IDLE_S = 600.0  # a refusal run with no new refusal for this long is a finished one
+
+
+def _pending_path(d: str, pid: int) -> str:
+    return os.path.join(d, f"{PENDING_PREFIX}{pid}.json")
+
+
+def _flush(d: str, pending: dict) -> None:
+    jsonlog.append(os.path.join(d, DECISIONS_FILE), pending["entry"])
+
+
+def pending_entries(d: str) -> list[dict]:
+    """The refusal runs not yet written to the log (callers still waiting), for readers of the log."""
+    out = []
+    try:
+        names = [n for n in os.listdir(d) if n.startswith(PENDING_PREFIX) and n.endswith(".json")]
+    except OSError:
+        return out
+    for n in names:
+        try:
+            out.append(json.loads(_read(os.path.join(d, n)))["entry"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def record_decision(d: str, entry: dict, *, caller_pid: int | None = None,
+                    start_of: Callable[[int], str | None] | None = None) -> None:
+    """Append `entry` to the decision log. A refusal repeating the previous one of the same caller (pid and start time) and
+    reason is counted in that caller's pending record (`count`, first time, `last_time`) instead of a new line; the run is
+    written when the caller is granted, asks for something else, goes quiet, or exits (the next admit sweeps the pending
+    records of dead callers). Never raises: a log that cannot be written must not stop an admit."""
+    try:
+        _record(d, entry, os.getppid() if caller_pid is None else caller_pid, start_of or process_start)
+    except Exception:  # noqa: BLE001 - see the docstring
+        pass
+
+
+def _record(d: str, entry: dict, pid: int, start_of: Callable[[int], str | None]) -> None:
+    now = entry["time"]
+    try:
+        names = [n for n in os.listdir(d) if n.startswith(PENDING_PREFIX) and n.endswith(".json")]
+    except OSError:
+        names = []
+    mine = _pending_path(d, pid)
+    for n in names:  # finished runs: caller gone (or its pid reused), or quiet for PENDING_IDLE_S
+        path = os.path.join(d, n)
+        try:
+            cur = json.loads(_read(path))
+            who = int(n[len(PENDING_PREFIX):-len(".json")])
+        except (OSError, ValueError, TypeError):
+            continue
+        if path != mine and (start_of(who) != cur.get("start") or now - cur["entry"]["last_time"] > PENDING_IDLE_S):
+            _flush(d, cur)
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    start = start_of(pid)
+    try:
+        cur = json.loads(_read(mine))
+    except (OSError, ValueError):
+        cur = None
+    same = (cur is not None and cur.get("start") == start and not entry["start"]
+            and cur["entry"]["reason"] == entry["reason"] and now - cur["entry"]["last_time"] <= PENDING_IDLE_S)
+    if cur is not None and not same:
+        _flush(d, cur)
+        with contextlib.suppress(OSError):
+            os.remove(mine)
+    if entry["start"]:
+        jsonlog.append(os.path.join(d, DECISIONS_FILE), entry)
+        return
+    if same:
+        cur["entry"]["count"] += 1
+        cur["entry"]["last_time"] = now
+        new = cur
+    else:
+        new = {"start": start, "entry": dict(entry, caller_pid=pid, count=1, last_time=now)}
+    tmp = f"{mine}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(new, f)
+    os.replace(tmp, mine)
 
 
 def _holder(args: argparse.Namespace) -> int:
@@ -851,7 +938,7 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if not args.json:
             payload["text"] = f"{payload['reason']}: pid {holder}\n"
         return payload
-    seed_repo = seed_producer_repo(m, p, os.getcwd()) if seed_env_on() else None
+    seed_repo = seed_producer_repo(m, p, safe_cwd()) if seed_env_on() else None
     holder = _holder(args) if (args.lease or seed_repo) else None
     d = _admit_dir(p)
     try:
@@ -864,7 +951,8 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         payload = {"start": False, "reason": "another admit holds the lease lock; wait", "_exit": 10}
         if not args.json:
             payload["text"] = f"waiting: {payload['reason']}\n"
-    record_decision(d, decision_entry(p, args, payload, time.time(), os.getcwd(), caller_argv0()))
+    with contextlib.suppress(Exception):  # the log is a record, never a reason to fail an admit
+        record_decision(d, decision_entry(p, args, payload, time.time(), safe_cwd(), caller_argv0()))
     return payload
 
 
@@ -879,7 +967,7 @@ def _decide_seed(m: Machine, p: Placement, args: argparse.Namespace, repo: str, 
     if ok and not elevated:
         payload["reason"] = f"seed producer {repo}: {reason}"
     if ok and args.lease:
-        payload["lease"] = grant_lease(p, holder, args.jobs, time.time(), os.getcwd(), state_dir=d).to_json()
+        payload["lease"] = grant_lease(p, holder, args.jobs, time.time(), safe_cwd(), state_dir=d).to_json()
     if not args.json:
         payload["text"] = f"{'start' if ok else 'waiting'}: {payload['reason']}\n"
     return payload
@@ -888,7 +976,7 @@ def _decide_seed(m: Machine, p: Placement, args: argparse.Namespace, repo: str, 
 def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, blocker: str | None,
                        holder: int | None, d: str) -> dict:
     facts = m.placements[p]
-    now, cwd = time.time(), os.getcwd()
+    now, cwd = time.time(), safe_cwd()
     reading = gather(m, p)
     leases, _ = read_leases(d)
     reading = with_leases(reading, leases, now, exclude_pid=holder)

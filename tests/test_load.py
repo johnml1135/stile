@@ -107,6 +107,21 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(out["samples"], 1)
         self.assertEqual(out["load"]["1 min"]["peak"], 10)
 
+    def test_a_window_cut_by_rotation_is_said_so_and_counts_add_up(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        now = __import__("time").time()
+        from tests.fixtures import machine_from_raw, min_raw
+        with mock.patch.dict(os.environ, {"HOME": d.name}), mock.patch("stile.admit._admit_dir", return_value=d.name):
+            path = load.samples_path("wsl")
+            jsonlog.append(path, sample(now - 3600, 10, 10, 10), max_bytes=1, keep=3)  # the next write rotates it
+            jsonlog.append(path, sample(now - 60, 10, 10, 10), max_bytes=1, keep=3)
+            jsonlog.append(os.path.join(d.name, "decisions.jsonl"), {"time": now - 30, "start": False, "count": 4, "last_time": now - 20})
+            out = load.cmd_report(machine_from_raw(min_raw()), "wsl", mock.Mock(since="24h"))
+        self.assertIn("samples", out["truncated"])
+        self.assertEqual(out["decisions"], {"grants": 0, "refusals": 4})
+        self.assertIn("cut by rotation", out["text"])
+
     def test_an_empty_window_says_how_to_get_samples(self):
         r = load.build_report([], 2.5, since_s=3600)
         self.assertIn("no load samples", load.report_text(r))
