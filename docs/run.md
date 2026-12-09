@@ -26,15 +26,25 @@ I looked at the alternatives and kept this one:
 ## Quoting and cwd
 
 - Quoting: each argument is one element of an argv list. WSL interop quotes the list for Windows `CreateProcess`, the stub
-  passes it to `subprocess.run` as a list, and no shell sees it. Spaces, quotes, `&` and `%` arrive unchanged. To use a
-  shell, name it: `-- cmd /c "echo hi & exit 3"`.
-- cwd: pass a Windows drive path (`--cwd 'H:\repos'` or `H:/repos`). WSL starts the Windows process in `/mnt/h/repos`
+  passes it to `subprocess.run` as a list, and no shell sees it. Spaces, `&` and `%` need no escaping. Embedded double
+  quotes, trailing backslashes and empty arguments are the known `CreateProcess` hazards: the unit tests check the argv
+  list stile builds and that Python's Windows quoting (the stub's hop) round-trips them through the Windows
+  command-line parser; the first hop, WSL's own interop quoting, can only be checked on a real machine (the
+  `RealWindows` test). To use a shell, name it: `-- cmd /c "echo hi & exit 3"`.
+- cwd: pass a Windows drive path (`--cwd 'C:\src\example-app'` or `C:/src/example-app`). WSL starts the Windows process in `/mnt/c/src/example-app`
   (the drive path as WSL sees it) and the stub also uses it as the command's cwd, so a directory on a Windows drive works
   with no UNC warning. With no `--cwd` the command starts in `C:\`.
 - Programs are found with the Windows PATH (`git` finds `git.exe`). A missing program exits 127 and says so on stderr.
-- `--timeout S` kills the command and exits 124.
+- `--timeout S` exits 124. The stub kills the command's whole process tree on Windows (`taskkill /F /T`). If the stub
+  itself does not answer within the timeout plus 15 s, the outer timeout kills only the Windows python process that WSL
+  started: children of the command may keep running, and stile exits 5 (Unreachable) because it cannot tell whether the
+  command finished. A timeout going the other way (`wsl.exe`) kills `wsl.exe` only; a process it started inside the
+  distro may keep running.
 
 ## Failures
+
+If the Windows python named in the machine file is missing, stile exits 5 with a hint to fix `placements.windows.python`
+(this is checked before anything starts, so it is not reported as an interop problem).
 
 If interop is disabled (`/proc/sys/fs/binfmt_misc/WSLInterop` is missing, or the exec fails), stile exits 5 (Unreachable)
 with:

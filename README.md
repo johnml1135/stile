@@ -37,8 +37,8 @@ removal), and [docs/adr/](docs/adr/README.md) for why stile is built this way. A
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
 started through herdr or any agent CLI that honours the hooks stile installs. Without herdr the core works, but
-`stile doctor` check D-L11 reports herdr's `herdr-wsl-cleanup.timer` as not active. Two features also use herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout, and
-`follow-main` for a Windows-merged repo calls `herdr-x` (on PATH) to fast-forward the Windows clone.
+`stile doctor` check D-L11 reports herdr's `herdr-wsl-cleanup.timer` as not active. One feature also uses herdr: `heal` runs herdr's deployment audit when `placements.wsl.herdr_dir` names a herdr checkout.
+`follow-main` for a Windows-merged repo fast-forwards the Windows clone through `stile run`, which needs no herdr.
 
 ## Install
 
@@ -89,6 +89,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `notice set\|clear` | Set or clear the profile notice. |
 | `wait-main <repo>` | Poll GitHub (conditional `gh api`) until the repo's default branch tip moves; print the sha, exit 124 on timeout. |
 | `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo that sets `follow_main` (WSL only). |
+| `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 
 ### Creating worktrees
@@ -129,7 +130,7 @@ for the next move. `stile follow-main status [repo]` prints `~/.local/state/stil
 current tip without waiting and `--command` replaces the command (dry runs).
 
 For a repo whose main comes from the Windows placement (`merge = "windows"`, like example-app) each round first runs
-`git fetch origin main:main` on the Windows clone through `herdr-x run win` (fast-forward only, no working-tree change;
+`git fetch origin main:main` on the Windows clone through `stile run --placement windows` (fast-forward only, no working-tree change;
 git refuses it when main is checked out there or the move is not a fast-forward). A refusal alerts loudly, is recorded
 as `windows_ff` in the status file, and the round seeds whatever Windows main is, never the GitHub tip. The bridge fetch
 then moves WSL main, rechecked every 10 s for up to 60 s. The build runs with the placement's `stile build-env` variables

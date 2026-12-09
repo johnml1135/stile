@@ -26,15 +26,25 @@ _STUB = (
     "import subprocess, sys\n"
     "cwd, t, cmd = sys.argv[1], float(sys.argv[2]), sys.argv[3:]\n"
     "try:\n"
-    "    sys.exit(subprocess.run(cmd, cwd=None if cwd == '-' else cwd, timeout=t or None).returncode)\n"
-    "except subprocess.TimeoutExpired:\n"
-    "    sys.stderr.write('stile run: timed out after %s s\\n' % t); sys.exit(124)\n"
+    "    p = subprocess.Popen(cmd, cwd=None if cwd == '-' else cwd)\n"
     "except (FileNotFoundError, NotADirectoryError) as e:\n"
     "    sys.stderr.write('stile run: %s\\n' % e); sys.exit(127)\n"
+    "try:\n"
+    "    sys.exit(p.wait(timeout=t or None))\n"
+    "except subprocess.TimeoutExpired:\n"
+    "    try:\n"
+    "        subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    p.kill(); p.wait()\n"
+    "    sys.stderr.write('stile run: timed out after %s s\\n' % t); sys.exit(124)\n"
 )
 
 INTEROP_HINT = ("WSL interop is off or the Windows side is not reachable. Set `[interop] enabled=true` in /etc/wsl.conf, "
                 "run `wsl.exe --shutdown` from Windows, reopen WSL, and check that /mnt/c is mounted")
+
+PYTHON_HINT = ("the Windows python named by placements.windows.python in the machine file was not found; fix that path "
+               "(WSL sees it under /mnt/<drive>/)")
 
 Runner = Callable[..., "subprocess.CompletedProcess"]
 
@@ -53,7 +63,7 @@ def _launch_dir(cwd: str | None) -> str | None:
 
 
 def build(m: Machine, p: Placement, target: Placement, cmd: list[str], cwd: str | None, timeout: float | None,
-          interop: str = WSL_INTEROP) -> tuple[list[str], str | None]:
+          interop: str = WSL_INTEROP, exists: Callable[[str], bool] = os.path.exists) -> tuple[list[str], str | None]:
     """(argv, process cwd) that runs `cmd` on `target` from placement `p`."""
     if not cmd:
         raise Usage("give the command after --, e.g. stile run --placement windows -- git --version")
@@ -66,7 +76,10 @@ def build(m: Machine, p: Placement, target: Placement, cmd: list[str], cwd: str 
             raise Refused("this machine has no windows placement")
         if not os.path.exists(interop):
             raise Unreachable(f"{INTEROP_HINT} ({interop} is missing)")
-        return [_wsl_view(win.python), "-c", _STUB, cwd or "-", secs, *cmd], _launch_dir(cwd)
+        py = _wsl_view(win.python)
+        if not exists(py):
+            raise Unreachable(f"{PYTHON_HINT}: {py} is missing")
+        return [py, "-c", _STUB, cwd or "-", secs, *cmd], _launch_dir(cwd)
     wsl = m.placements.get("wsl")
     if wsl is None:
         raise Refused("this machine has no wsl placement")
@@ -76,11 +89,12 @@ def build(m: Machine, p: Placement, target: Placement, cmd: list[str], cwd: str 
 
 def run_on(m: Machine, p: Placement, target: Placement, cmd: list[str], *, cwd: str | None = None,
            timeout: float | None = None, capture: bool = True, runner: Runner | None = None,
-           interop: str = WSL_INTEROP) -> "subprocess.CompletedProcess[str]":
+           interop: str = WSL_INTEROP, exists: Callable[[str], bool] = os.path.exists) -> "subprocess.CompletedProcess[str]":
     """Run `cmd` (an argv list) on `target`; return the CompletedProcess (stdout and stderr are text when `capture`).
     Raises Unreachable, with a fix hint, when the other side cannot be started. The outer timeout adds a grace period so the
-    in-process timeout (exit 124) answers first."""
-    argv, where = build(m, p, target, cmd, cwd, timeout, interop)
+    in-process timeout (exit 124) answers first. A timeout kills the command's whole process tree through `taskkill /T` on
+    the Windows side; see docs/run.md for what the outer timeout does and does not reach."""
+    argv, where = build(m, p, target, cmd, cwd, timeout, interop, exists)
     outer = timeout + 15 if timeout and target != p else timeout
     try:
         return (runner or _real)(argv, cwd=where, timeout=outer, capture=capture)
@@ -95,7 +109,7 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.description = ("Run a command on the other placement and return its exit code, stdout and stderr. WSL to Windows goes "
                      "through WSL interop; no herdr is needed.")
     p.add_argument("--placement", choices=PLACEMENTS, required=True, help="where to run the command")
-    p.add_argument("--cwd", help="working directory on that placement (a drive path such as 'H:\\repos' for windows)")
+    p.add_argument("--cwd", help="working directory on that placement (a drive path such as 'C:\\src\\example-app' for windows)")
     p.add_argument("--timeout", type=float, help="kill the command after this many seconds (exit 124)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <command and arguments>")
 
