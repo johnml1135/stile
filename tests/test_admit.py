@@ -72,19 +72,30 @@ class DecideTest(unittest.TestCase):
         self.assertIn("top holders: node.exe)", v.reason)
 
     def test_load_refusal_shows_the_limit(self):
-        self.assertIn("load 20.5 > 2.5 x 8 cores = 20", self.decide(load1=20.5).reason)
+        self.assertIn("load 19.5 + 1 asked > 2.5 x 8 cores = 20", self.decide(load1=19.5).reason)
 
-    def test_load_gate_uses_the_larger_of_load1_and_load5(self):
-        self.assertTrue(self.decide(load1=20.0, load5=19.0).start)
-        v = self.decide(load1=5.0, load5=20.5)  # a burst just ended: 1 min is low, 5 min still shows it
+    def test_load_gate_uses_the_larger_of_load1_and_load5_plus_recent_grants_and_the_ask(self):
+        self.assertTrue(self.decide(load1=19.0, load5=18.0).start)  # 19 + 1 asked = 20
+        v = self.decide(load1=5.0, load5=19.5)  # a burst just ended: 1 min is low, 5 min still shows it
         self.assertFalse(v.start)
-        self.assertIn("5-min load 20.5 > 2.5 x 8 cores = 20", v.reason)
-        self.assertIn("load 21 >", self.decide(load1=21.0, load5=3.0).reason)
+        self.assertIn("5-min load 19.5 + 1 asked > 2.5 x 8 cores = 20", v.reason)
         self.assertTrue(self.decide(load1=5.0, load5=None).start)
 
+    def test_jobs_granted_in_the_last_two_minutes_count_before_they_show(self):
+        v = self.decide(load1=10.0, recent_grant_jobs=10)
+        self.assertFalse(v.start)
+        self.assertIn("load 10 + 10 just granted + 1 asked > 2.5 x 8 cores = 20", v.reason)
+        self.assertTrue(self.decide(load1=10.0, recent_grant_jobs=9).start)
+
+    def test_with_leases_counts_only_recent_grants_of_other_holders(self):
+        mk = lambda pid, jobs, t: admit.Lease(pid=pid, start="s", jobs=jobs, repo="r", cwd="/", time=t)  # noqa: E731
+        r = admit.with_leases(reading(), [mk(1, 8, 990.0), mk(2, 5, 800.0), mk(3, 7, 995.0)], 1000.0, exclude_pid=3,
+                              ppid_of=lambda pid: None)
+        self.assertEqual(r.recent_grant_jobs, 8)
+
     def test_rule_5_load(self):
-        self.assertTrue(self.decide(load1=20.0).start)
-        v = self.decide(load1=20.5)
+        self.assertTrue(self.decide(load1=19.0).start)
+        v = self.decide(load1=19.5)
         self.assertFalse(v.start)
         self.assertIn("load", v.reason)
 
@@ -245,37 +256,38 @@ class AdmitCommandTest(unittest.TestCase):
         self.assertFalse(json.loads(out.getvalue())["start"])
 
 
-def simulate_burst(*, gate_five: bool, interval_s: float, job_load=10.0, base=30.0, limit=50.0, seconds=1800):
-    """Admits attempted every 5 s against a kernel-style load average. Each admitted job's load ramps up over 60 s and
-    stays 10 min. Returns (admits, peak 1-minute load)."""
+def simulate_burst(*, gate: str, interval_s: float, jobs=8, base=30.0, limit=50.0, seconds=1800):
+    """Admits of `jobs` jobs attempted every 5 s against a kernel-style load average. An admitted job adds one unit of
+    load, ramping up over 60 s and staying 10 min. gate: "load1" (the old gate), "max" (max of load1 and load5) or
+    "projected" (max plus the jobs granted in the last 60 s plus the jobs asked). Returns (admits, peak 1-minute load)."""
     import math
     a1, a5 = math.exp(-5 / 60), math.exp(-5 / 300)
     l1 = l5 = base
     starts: list[int] = []
     peak = 0.0
     for t in range(0, seconds, 5):
-        cur = base + sum(min(1.0, (t - s) / 60) * job_load for s in starts if t - s < 600)
+        cur = base + sum(min(1.0, (t - s) / 60) * jobs for s in starts if t - s < 600)
         l1, l5 = l1 * a1 + cur * (1 - a1), l5 * a5 + cur * (1 - a5)
-        if (max(l1, l5) if gate_five else l1) <= limit and (not starts or t - starts[-1] >= interval_s):
+        recent = jobs * sum(1 for s in starts if t - s < admit.LOAD_LAG_S)
+        seen = {"load1": l1, "max": max(l1, l5), "projected": max(l1, l5) + recent + jobs}[gate]
+        if seen <= limit and (not starts or t - starts[-1] >= interval_s):
             starts.append(t)
         peak = max(peak, l1)
     return len(starts), peak
 
 
 class BurstTest(unittest.TestCase):
-    def test_a_15_s_interval_lets_a_burst_through_even_on_load5(self):
-        _, peak = simulate_burst(gate_five=True, interval_s=15)
-        self.assertGreater(peak, 50 + 2 * 10)
+    def test_load1_alone_at_15_s_lets_a_burst_overshoot(self):
+        _, peak = simulate_burst(gate="load1", interval_s=15)
+        self.assertGreater(peak, 50 + 8)
 
-    def test_a_60_s_interval_keeps_the_overshoot_to_one_job(self):
-        _, peak = simulate_burst(gate_five=True, interval_s=60)
-        self.assertLessEqual(peak, 50 + 10)
+    def test_the_projected_gate_at_15_s_stays_within_the_limit(self):
+        n, peak = simulate_burst(gate="projected", interval_s=15)
+        self.assertLessEqual(peak, 50.0)
+        self.assertGreaterEqual(n, 2)  # it still admits: the limit is not a freeze
 
-    def test_load5_admits_no_more_than_load1_alone(self):
-        self.assertLess(simulate_burst(gate_five=True, interval_s=15)[0], simulate_burst(gate_five=False, interval_s=15)[0])
-
-    def test_the_default_interval_is_60_s(self):
-        self.assertEqual(machine_from_raw(min_raw()).placements["wsl"].admit.grant_interval_s, 60.0)
+    def test_the_default_interval_stays_15_s(self):
+        self.assertEqual(machine_from_raw(min_raw()).placements["wsl"].admit.grant_interval_s, 15.0)
 
 
 class DecisionLogTest(unittest.TestCase):
@@ -532,6 +544,7 @@ class LeaseTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def run_main(self, *argv, **kw):
+        kw.setdefault("cores", 40)  # a limit of 100: these tests are about job counts and leases, not load
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch("stile.admit.gather", return_value=reading(**kw)):
             code = cli.main(["admit", "--json", *argv])
@@ -685,7 +698,7 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual((code, payload["released"]), (0, False))
 
     def test_refused_admit_records_no_lease(self):
-        code, _ = self.run_main("--jobs", "1", "--lease", "--hold-pid", "4242", load1=99.0)
+        code, _ = self.run_main("--jobs", "1", "--lease", "--hold-pid", "4242", load1=99.0, cores=8)
         self.assertEqual(code, 10)
         self.assertEqual(self.leases(), [])
 
@@ -693,11 +706,11 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(self.run_main("--jobs", "1", "--lease", "--hold-pid", "4242")[0], 0)
         self.clock[0] += 60
         self.assertEqual(self.run_main("--jobs", "1", "--lease", "--hold-pid", "4343", mem_available_gb=3.0)[0], 10)
-        self.assertEqual(self.run_main("--jobs", "1", load1=30.0)[0], 10)
+        self.assertEqual(self.run_main("--jobs", "1", load1=30.0, cores=8)[0], 10)
 
     def test_release_blocker_keeps_its_semantics_with_a_lease(self):
         with mock.patch("os.getppid", return_value=4242):
-            code, payload = self.run_main("--release-blocker", "example-app#1", "--lease", "--jobs", "1", load1=30.0)
+            code, payload = self.run_main("--release-blocker", "example-app#1", "--lease", "--jobs", "1", load1=30.0, cores=8)
         self.assertEqual(code, 0)
         self.assertIs(payload["release_blocker"], True)
         self.assertEqual(self.leases(), ["lease.4242.json"])
