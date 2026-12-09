@@ -261,6 +261,7 @@ PAUSED = status_file().replace(".json", ".paused")
 
 
 class PauseTest(unittest.TestCase):
+    @posix_only  # the fake files are keyed by POSIX paths; paths_for("wsl") joins with the host os.path
     def test_doctor_reports_a_pause_as_one_warn_with_reason_and_resume(self):
         f = fake({PAUSED: json.dumps({"reason": "freeing CPU"}).encode()}, enabled=False, active="inactive", gh=False)
         got = {id: run(id, f) for id in ("D-F1", "D-F2", "D-F3", "D-F4", "D-F5")}
@@ -270,6 +271,7 @@ class PauseTest(unittest.TestCase):
         self.assertIn("freeing CPU", r.summary)
         self.assertEqual(r.fix, "stile follow-main resume r")
 
+    @posix_only  # the fake files are keyed by POSIX paths; paths_for("wsl") joins with the host os.path
     def test_unreadable_marker_still_pauses(self):
         self.assertEqual(one(run("D-F1", fake({PAUSED: b"?"}, enabled=False)), "D-F1").status, "warn")
 
@@ -363,6 +365,7 @@ class PauseTest(unittest.TestCase):
         boom.assert_not_called()
         self.assertFalse(os.path.exists(follow.status_file(paths, "r")))
 
+    @posix_only  # same: POSIX-keyed fake files
     def test_an_unreadable_marker_is_paused_for_doctor_install_and_heal(self):
         from stile import install
         from tests.test_install import FakeRun

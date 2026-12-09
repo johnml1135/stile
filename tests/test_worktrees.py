@@ -116,7 +116,7 @@ class WorktreesTest(unittest.TestCase):
         self.assertIsNone(worktrees._repo_hook_text(self.m, "windows", self.win, main))
         git("checkout", "-q", "-b", "evil", cwd=self.win)
         os.makedirs(os.path.join(self.win, ".stile"))
-        Path(self.win, ".stile", "on-worktree-new").write_text("echo evil\n")
+        Path(self.win, ".stile", "on-worktree-new").write_bytes(b"echo evil\n")  # bytes: write_text would store CRLF on Windows
         git("add", "-A", cwd=self.win)
         git("commit", "-q", "-m", "hook", cwd=self.win)
         self.assertIsNone(worktrees._repo_hook_text(self.m, "windows", self.win, main))

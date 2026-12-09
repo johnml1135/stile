@@ -3,6 +3,8 @@ import dataclasses
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -333,7 +335,10 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertFalse(self.seed(holder=1, build_jobs=29)[0])  # the slot is held: a second seed waits
 
     def test_a_refused_seed_names_its_real_blocker_not_the_job_cap(self):
-        other = os.getppid()  # a live process that is not the seed's holder (the test runner's parent)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])  # a live process that is not the seed's holder
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        other = sleeper.pid
         admit.grant_lease("wsl", other, 1, time.time(), "/", state_dir=self.state.name)  # another run was just granted
         ok, why, _ = self.seed(build_jobs=29)
         self.assertFalse(ok)
