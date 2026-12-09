@@ -2,6 +2,7 @@
 import dataclasses
 import hashlib
 import json
+import subprocess
 import unittest
 from unittest import mock
 
@@ -294,6 +295,18 @@ class MachineChecks(unittest.TestCase):
         self.assertIn("exit 1", r.summary)
         for id in ("D-X2", "D-X4"):  # the checks that need the other's answer say so instead of crashing
             self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(), {id}), id).status, "unknown")
+
+    def test_dx3_timeout_says_how_long_it_waited_and_what_to_run(self):
+        m = machine()
+        with mock.patch.object(cli.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 60)):
+            try:
+                cli.run_other(["x"])
+            except Unreachable as e:
+                why = str(e)
+        self.assertIn(f"{cli._OTHER_TIMEOUT_S} s", why)
+        r = one(doctor.run_checks(m, "windows", Fake(other=Unreachable(why)).ctx(), {"D-X3"}), "D-X3")
+        self.assertIn("stile doctor --placement wsl", r.fix)
+        self.assertIn(f"{cli._OTHER_TIMEOUT_S} s", r.summary)
 
     def test_dx3_no_peer_when_local_only(self):
         m = machine()

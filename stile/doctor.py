@@ -73,6 +73,7 @@ class DoctorCtx:
     probe: Callable[[str, int], bool] = lambda host, port: False
     powershell: Callable[[str], str] = lambda cmd: ""
     which: Callable[[str], str | None] = lambda name: None  # an executable on PATH (D-M2)
+    late: frozenset = frozenset()  # check ids that wait on a background prefetch: run after the others, reported in place
 
 
 # ---- helpers -------------------------------------------------------------------------------------------------
@@ -183,7 +184,8 @@ def check_dx3(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
         if ctx.other_doctor is None:
             return _res("D-X3", "machine", "unknown", why)
         return _res("D-X3", "machine", "fail", f"the other placement did not answer stile doctor --json: {why}",
-                    "check that stile is installed on the other placement (stile install --user)")
+                    f"check that stile is installed on the other placement (stile install --user); if it was only slow, run "
+                    f"stile doctor --placement {placement.other(p)} directly")
     if peer.get("ok") is False:
         msg = (peer.get("error") or {}).get("message", "")
         return _res("D-X3", "machine", "fail", f"the other placement's stile doctor failed: {msg}")
@@ -783,24 +785,28 @@ CHECKS.extend(doctor_hosts.CHECKS)
 
 
 def run_checks(m: Machine, p: Placement, ctx: DoctorCtx, only: set[str] | None = None,
-               repo: str | None = None) -> list[CheckResult]:
-    results: list[CheckResult] = []
+               repo: str | None = None, timings: list[tuple[str, float]] | None = None) -> list[CheckResult]:
     repo_machine = replace(m, repos=(m.repo(repo),)) if repo else m
-    for id, scope, fn in CHECKS:
-        if only is not None and id not in only:
-            continue
-        if scope in PLACEMENTS and scope != p:
-            continue
-        try:
-            got = fn(repo_machine if scope == "repo" else m, p, ctx)
-        except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
-            where = "machine" if scope == "machine" else p
-            results.append(_res(id, where, "unknown", f"the check could not run ({type(e).__name__}: {e})"))
-            continue
-        if got is None:
-            continue
-        results.extend(got if isinstance(got, list) else [got])
-    return results
+    todo = [(id, scope, fn) for id, scope, fn in CHECKS
+            if (only is None or id in only) and not (scope in PLACEMENTS and scope != p)]
+    done: dict[int, list[CheckResult]] = {}
+    for late in (False, True):
+        for i, (id, scope, fn) in enumerate(todo):
+            if (id in ctx.late) is not late:
+                continue
+            started = time.monotonic()
+            try:
+                got = fn(repo_machine if scope == "repo" else m, p, ctx)
+            except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
+                where = "machine" if scope == "machine" else p
+                done[i] = [_res(id, where, "unknown", f"the check could not run ({type(e).__name__}: {e})")]
+                continue
+            finally:
+                if timings is not None:
+                    timings.append((id, time.monotonic() - started))
+            if got is not None:
+                done[i] = got if isinstance(got, list) else [got]
+    return [r for i in sorted(done) for r in done[i]]
 
 
 # ---- the real context ----------------------------------------------------------------------------------------
@@ -895,8 +901,16 @@ def _powershell(cmd: str) -> str:
     return r.out
 
 
+def _ps_fetch(cmds: list[str]) -> dict | None:
+    """All of cmds in one powershell.exe: {cmd: (stdout, stderr)}, or None when it failed (each then runs alone)."""
+    from . import doctor_hosts
+    r = _run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", doctor_hosts.ps_batch_script(cmds)], 120.0)
+    return doctor_hosts.parse_ps_batch(cmds, r.out) if r.code == 0 else None
+
+
 def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: bool = False,
                 repo: str | None = None) -> DoctorCtx:
+    only_ids = {s.strip().upper() for s in only.split(",") if s.strip()} if only else None
     cache: list[Any] = []
 
     def other_doctor() -> dict:
@@ -920,11 +934,16 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
         except Exception:  # noqa: BLE001 - unknown, not a doctor crash
             return None
 
+    from . import doctor_hosts
+    late = frozenset() if p != "windows" else frozenset(
+        i for i in ("D-W1", "D-W3", "D-W5", "D-W6", "D-W9", "D-W11", "D-U1") if only_ids is None or i in only_ids)
+    powershell = doctor_hosts.PsBatch(lambda: doctor_hosts.windows_queries(m, p, os.environ, only_ids), _ps_fetch,
+                                      _powershell)
     return DoctorCtx(run=_run, read_file=_read_file, now=time.time,
                      other_doctor=None if local else other_doctor, env=os.environ, listdir=_listdir,
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
-                     powershell=_powershell, which=shutil.which)
+                     powershell=powershell, which=shutil.which, late=late)
 
 
 # ---- the command ---------------------------------------------------------------------------------------------
@@ -951,7 +970,10 @@ def cmd_doctor(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if repo:
         options["repo"] = repo
     ctx = default_ctx(m, p, **options)
-    checks = [r.to_json() for r in run_checks(m, p, ctx, only, repo)]
+    if ctx.late:
+        ctx.powershell.start()  # the one powershell.exe runs while the git checks do
+    began, spent = time.monotonic(), []
+    checks = [r.to_json() for r in run_checks(m, p, ctx, only, repo, spent)]
     if args.placement == "both" and ctx.other_doctor is not None:
         try:
             theirs = ctx.other_doctor()
@@ -962,7 +984,10 @@ def cmd_doctor(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         else:
             checks += [c for c in theirs.get("checks", []) if isinstance(c, dict) and c.get("placement") != "machine"]
     counts = _counts(checks)
-    payload = {"checks": checks, "counts": counts, "machine_digest": m.digest,
+    slowest = sorted(spent, key=lambda t: -t[1])[:3]  # this placement's checks; the other placement reports its own
+    timing = {"total_s": round(time.monotonic() - began, 2),
+              "slowest": [{"id": id, "seconds": round(sec, 2)} for id, sec in slowest]}
+    payload = {"checks": checks, "counts": counts, "timing": timing, "machine_digest": m.digest,
                "scope": {"placement": args.placement, "local": bool(args.local), "only": args.only, "repo": repo},
                "repositories": {r.name: list(r.placements) for r in m.repos}}
     if counts["fail"]:
