@@ -613,7 +613,7 @@ class DoctorAndHealAgreeTest(unittest.TestCase):
 
 
 class HealUnitsTest(unittest.TestCase):
-    """heal repairs drift from the declared list (ADR 0007), all against a temp root and a fake systemctl."""
+    """heal repairs drift from the declared list (ADR 0008), all against a temp root and a fake systemctl."""
     TIMER = "example-cleanup.timer"
 
     def setUp(self):

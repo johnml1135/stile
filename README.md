@@ -71,7 +71,7 @@ root files, beside stile's own `.stile-keep`, that keep a worktree from the runn
 
 ## Units
 
-One declared list of machine units drives `stile install`, `stile doctor` and `stile heal` ([ADR 0007](docs/adr/0007-one-declared-list-of-machine-units.md)).
+One declared list of machine units drives `stile install`, `stile doctor` and `stile heal` ([ADR 0008](docs/adr/0008-one-declared-list-of-machine-units.md)).
 stile's own units (the bridge, the heal task and timer, the page-cache reclaim timer, the work-disk attach, the
 follow-main template) are on it; another tool adds its own by dropping a `*.toml` file in `~/.config/stile/units.d`
 (`%APPDATA%\stile\units.d` on Windows):

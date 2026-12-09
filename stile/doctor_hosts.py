@@ -731,7 +731,7 @@ def check_dl11(m, p, ctx):
     return _res("D-L11", p, "ok", f"linger is yes for the declared user units ({names})")
 
 
-# ---- the declared units (ADR 0007) --------------------------------------------------------------------------
+# ---- the declared units (ADR 0008) --------------------------------------------------------------------------
 
 def _unit_ctl(ctx, u, args: list[str]) -> str | None:
     """`systemctl <args>` for the unit's manager, or None when the user manager's bus cannot be reached. A caller with no

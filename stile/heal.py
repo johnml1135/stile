@@ -359,7 +359,7 @@ def user_env(env: dict) -> dict:
 
 def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
                env: dict | None = None, root: str = "/") -> list[dict]:
-    """Repair drift from the declared list (ADR 0007): a unit whose file is missing or differs from its template, that is
+    """Repair drift from the declared list (ADR 0008): a unit whose file is missing or differs from its template, that is
     not enabled or not running as its probe expects, or a task that is not registered, is converged by the same step
     `stile install` runs; a unit the list no longer declares is retired. A root-owned unit (wsl-system) is reported, since
     the heal timer does not run as root. A task's failing last run is doctor's to report (D-U1): running it again would
