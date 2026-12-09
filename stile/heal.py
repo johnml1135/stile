@@ -703,16 +703,31 @@ def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, 
     return acts
 
 
+def _holder_here(pid: int, began: float) -> bool:
+    """The claim's holder still runs: the pid exists and was not started after the claim (a reused pid is a new process)."""
+    from . import admit
+
+    if not admit._pid_alive(pid):
+        return False
+    ticks = admit.process_start(pid)
+    try:
+        btime = next(float(x.split()[1]) for x in admit._read("/proc/stat").splitlines() if x.startswith("btime "))
+        return btime + int(ticks) / os.sysconf("SC_CLK_TCK") <= began + 5.0
+    except (OSError, StopIteration, ValueError, TypeError):
+        return True  # cannot tell: keep it
+
+
 def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None,
-                        alive: Callable[[int], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
-    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone or whose 2 h have run
-    out are removed, one logged action each. A claim would take such a file over anyway; this clears them off disk so
-    nothing reads a dead holder as live. A file that cannot be read is removed only once a minute old (a claim writes it
-    just after creating it)."""
+                        alive: Callable[[int, float], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
+    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone (or was reused by a
+    process that started after the claim) are removed, one logged action each. A holder that still runs is never touched
+    here, however old the file: a claim past its 2 h is taken over by the next claim, and a live caller's own work is
+    judged by the idle rule of heal_admit_leases. A file that cannot be read is removed only once a minute old (a claim
+    writes it just after creating it)."""
     from . import admit
 
     d = state_dir or admit._admit_dir(p)
-    is_alive = alive or admit._pid_alive
+    is_here = alive or _holder_here
     try:
         names = sorted(n for n in os.listdir(d) if n.endswith(".lease") and n.startswith((admit.SEED_LEASE_KIND + ".", "release-blocker.")))
     except OSError:
@@ -725,12 +740,9 @@ def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None
             with open(path, encoding="utf-8") as f:
                 cur = json.load(f)
             pid, began = int(cur["pid"]), float(cur["start"])
-            if t - began >= admit.LEASE_SECONDS:
-                why = f"older than {admit.LEASE_SECONDS // 3600} h (holder pid {pid}, reason: {cur.get('reason', '')})"
-            elif not is_alive(pid):
-                why = f"holder pid {pid} is gone (held {int((t - began) // 60)} min, reason: {cur.get('reason', '')})"
-            else:
+            if is_here(pid, began):
                 continue
+            why = f"holder pid {pid} is gone (held {int((t - began) // 60)} min, reason: {cur.get('reason', '')})"
         except (ValueError, KeyError, TypeError):
             try:
                 if t - os.path.getmtime(path) < 60:

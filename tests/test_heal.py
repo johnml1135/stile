@@ -224,9 +224,9 @@ class ReleaseLeaseHealTest(unittest.TestCase):
         return path
 
     def heal(self, alive, dry=False):
-        return heal.heal_release_leases("wsl", dry, state_dir=self.d.name, alive=lambda pid: pid in alive, now=lambda: self.NOW)
+        return heal.heal_release_leases("wsl", dry, state_dir=self.d.name, alive=lambda pid, began: pid in alive, now=lambda: self.NOW)
 
-    def test_dead_and_expired_holders_go_live_ones_stay_each_logged(self):
+    def test_dead_holders_go_live_ones_stay_even_when_old_each_logged(self):
         self.put("release-blocker.alpha.lease", pid=10, reason="r1", start=self.NOW - 600)
         self.put("seed-priority.beta.lease", pid=11, reason="r2", start=self.NOW - 600)
         self.put("release-blocker.gamma.lease", pid=12, reason="r3", start=self.NOW - 3 * 3600)
@@ -234,11 +234,18 @@ class ReleaseLeaseHealTest(unittest.TestCase):
         self.put("lease.99.json", pid=99)  # a build lease: not this step's
         acts = self.heal(alive={12, 13})
         self.assertEqual(sorted(a["detail"].split(":")[0] for a in acts),
-                         ["removed release-blocker.alpha.lease", "removed release-blocker.gamma.lease",
-                          "removed seed-priority.beta.lease"])
+                         ["removed release-blocker.alpha.lease", "removed seed-priority.beta.lease"])
         self.assertTrue(all(a["status"] == "fixed" and a["kind"] == "release-lease" for a in acts))
         self.assertTrue(any("holder pid 10 is gone" in a["detail"] for a in acts))
-        self.assertEqual(sorted(os.listdir(self.d.name)), ["lease.99.json", "release-blocker.delta.lease"])
+        self.assertEqual(sorted(os.listdir(self.d.name)),  # gamma: alive though 3 h old, kept
+                         ["lease.99.json", "release-blocker.delta.lease", "release-blocker.gamma.lease"])
+
+    def test_a_reused_pid_is_a_gone_holder_by_its_start_time(self):
+        self.put("release-blocker.alpha.lease", pid=os.getpid(), reason="r", start=time.time())
+        self.assertEqual(heal.heal_release_leases("wsl", False, state_dir=self.d.name), [])  # this process began before
+        self.put("release-blocker.alpha.lease", pid=os.getpid(), reason="r", start=time.time() - 10 ** 7)
+        (act,) = heal.heal_release_leases("wsl", False, state_dir=self.d.name)  # claimed before it started: reused
+        self.assertIn("is gone", act["detail"])
 
     def test_dry_run_removes_nothing(self):
         self.put("release-blocker.alpha.lease", pid=10, reason="r", start=self.NOW - 600)
