@@ -8,7 +8,8 @@ from stile.guard import rules
 from stile.guard.decide import Call, evaluate
 from stile.guard.rules import GitFacts, derive_enforcers, parse_command
 from stile.guard.state import GuardState
-from stile.machine import Match, validate
+from stile.machine import Match
+from tests.fixtures import validate
 
 from tests.fixtures import git
 

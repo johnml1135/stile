@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from stile.guard import gen_claude, gen_codex, gen_shim, hook
-from stile.machine import validate
+from tests.fixtures import validate
 from stile.paths import paths_for
 
 HERE = os.path.dirname(__file__)

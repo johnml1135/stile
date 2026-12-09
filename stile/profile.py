@@ -123,7 +123,7 @@ def _repos(m: Machine, p: Placement) -> list[RepoFacts]:
 
 
 def f_repo_rows(m, p, ctx):
-    return "\n".join(f"| {r.name} | {r.merge} | {r.main_source(p)} |" for r in _repos(m, p))
+    return "\n".join(f"| {r.name} | {r.merge or "undeclared"} | {r.main_source(p)} |" for r in _repos(m, p))
 
 
 def _route(r: RepoFacts) -> str:

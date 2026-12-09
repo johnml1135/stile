@@ -62,20 +62,16 @@ floor_mb = 6144
 min_excess_mb = 256
 interval_s = 60
 
-# A repo whose main is merged on Windows and that keeps a warm build at the tip of main (WSL only).
+# A repo's land route, build modes, seed producer and required tools are not here: the repo declares them in its own
+# .stile/manifest.toml (examples/manifest.example.toml, docs/adr/0007).
 [[repos]]
 name = "example-app"
-merge = "windows"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-app"
-# ignore_paths: a bump touching only these builds nothing. quiet_seconds / max_stale_seconds: build once main has been
-# still 5 min, never later than 20 min after the first unseeded tip. See docs/build-seeds.md.
-follow_main = { worktree = "seed-main", command = ["pwsh", "-NoProfile", "-File", "./build.ps1"], jobs = 4, ignore_paths = ["docs/**", "*.md", ".github/**"], quiet_seconds = 300, max_stale_seconds = 1200 }
 
 # A repo landed through pull requests.
 [[repos]]
 name = "example-lib"
-merge = "pr"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
 

@@ -1,0 +1,16 @@
+schema = 1
+
+[land]
+route = "windows"
+
+[build.modes]
+seed = ["pwsh", "-NoProfile", "-File", "./build.ps1"]
+
+[seed]
+producer = "seed"
+worktree = "seed-main"
+jobs = 4
+ignore_paths = ["docs/**", "*.md", ".github/**", ".claude/**/*.md"]
+quiet_seconds = 300
+max_stale_seconds = 1200
+priority = true

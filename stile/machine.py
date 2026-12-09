@@ -124,15 +124,35 @@ class FollowMain(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class Tool(_Json):
+    """A tool a repo's build or tests need on PATH, declared in the repo's manifest; `stile doctor` checks it generically."""
+    name: str  # the executable's name, looked up on PATH
+    why: str = ""
+    fix: str = ""  # how to install it, shown as the doctor fix
+    placements: tuple[Placement, ...] = ("windows", "wsl")
+
+
+@dataclass(frozen=True, slots=True)
+class Manifest(_Json):
+    """The repo's own rules, read from `.stile/manifest.toml` at origin/main (docs/adr/0007)."""
+    route: Merge  # how work lands: pr, windows, wsl or direct
+    modes: Mapping[str, tuple[str, ...]] = MappingProxyType({})  # named build modes: mode -> argv
+    seed: FollowMain | None = None  # set when the repo declares a [seed] producer
+    tools: tuple[Tool, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class RepoFacts(_Json):
     name: str
-    merge: Merge
+    merge: Merge | None  # the manifest's land.route; None until the repo's manifest is read
     placements: tuple[Placement, ...]
     origin: str
     main: str
     worktrees: Mapping[Placement, str]
     note: str = ""  # optional per-repo instruction shown in the profile
-    follow_main: FollowMain | None = None  # set only for repos that opt in
+    follow_main: FollowMain | None = None  # the manifest's seed table; None when the repo declares none
+    manifest: Manifest | None = None
+    manifest_error: str = ""  # why the cached manifest was refused; the repo then has no route and no seed
 
     def clone(self, m: Machine, p: Placement) -> str:
         return _join(p, m.placements[p].repos_root, self.name)
@@ -145,7 +165,7 @@ class RepoFacts(_Json):
 
     def main_source(self, p: Placement) -> str:
         """Where local main comes from (spec 4.10.1): origin, or the merge placement's bridge remote."""
-        return "origin" if self.merge in ("pr", "direct", p) else self.merge
+        return "origin" if self.merge in (None, "pr", "direct", p) else self.merge
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,10 +253,14 @@ def digest_of(data: bytes) -> str:
     return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
-def load(path: str | None = None) -> Machine:
+def load(path: str | None = None, state: str | None = None) -> Machine:
+    """Read machine.toml, then each repo's cached manifest from `state` (default: this placement's state dir when
+    `path` is also the default). With an explicit `path` and no `state` no manifest is read."""
     if path is None:
         from .paths import paths_for
-        path = paths_for(detect(), os.environ).machine_file
+        paths = paths_for(detect(), os.environ)
+        path = paths.machine_file
+        state = state or paths.state
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -246,7 +270,11 @@ def load(path: str | None = None) -> Machine:
         raw = tomllib.loads(data.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise MachineError(path, "file", f"is not valid TOML: {e}") from e
-    return validate(raw, source=path, digest=digest_of(data))
+    m = validate(raw, source=path, digest=digest_of(data))
+    if state:
+        from . import manifest
+        m = manifest.attach_cached(m, detect(), state)
+    return m
 
 
 # ---------------------------------------------------------------- validation
@@ -266,6 +294,9 @@ _REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
 _REFUSED_ENV_PREFIX = ("STILE_",)
 _REQUIRED = object()
 
+# machine.toml keys that moved into the repo's manifest (docs/adr/0007); the value names the manifest key.
+MOVED_REPO_KEYS = {"merge": "`land.route`", "follow_main": "the `[seed]` table (and its build command under `[build.modes]`)"}
+
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
@@ -276,10 +307,15 @@ _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
 _GIT_STATE_PREDICATES = ("git_head_is_main", "branch_is_other")
 
 
-def validate(raw: dict, *, source: str, digest: str = "") -> Machine:
+def validate(raw: dict, *, source: str, digest: str = "", manifests: Mapping[str, str] | None = None) -> Machine:
     """Pure: turns a parsed machine.toml into a Machine or raises MachineError. It reads nothing from the
-    environment, so a file loads the same on Windows and on WSL."""
-    return _Validator(source).machine(raw, digest)
+    environment, so a file loads the same on Windows and on WSL. `manifests` maps a repo name to the text of its
+    `.stile/manifest.toml`; a repo without one has no land route and no seed."""
+    m = _Validator(source).machine(raw, digest)
+    if manifests:
+        from . import manifest
+        m = manifest.attach(m, manifests)
+    return m
 
 
 
@@ -566,15 +602,15 @@ class _Validator:
         out, seen = [], set()
         for i, t in enumerate(v):
             k = f"repos[{i}]"
-            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "follow_main"},
-                           ("name", "merge", "placements", "origin"))
+            for moved, home in MOVED_REPO_KEYS.items():
+                if isinstance(t, dict) and moved in t:
+                    self.fail(f"{k}.{moved}", f"moved to the repo's own manifest: declare it as {home} in .stile/manifest.toml (docs/adr/0007)")
+            t = self.table(t, k, {"name", "placements", "origin", "main", "worktrees", "note"},
+                           ("name", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
             if name in seen:
                 self.fail(f"{k}.name", f"duplicate repo {name!r}")
             seen.add(name)
-            merge = t["merge"]
-            if merge not in ("pr", "windows", "wsl", "direct"):
-                self.fail(f"{k}.merge", 'must be "pr", "windows", "wsl" or "direct"')
             listed = self.strlist(t["placements"], f"{k}.placements", nonempty=True)
             for pl in listed:
                 if pl not in PLACEMENTS:
@@ -583,8 +619,6 @@ class _Validator:
                     self.fail(f"{k}.placements", f"V5: {pl!r} is listed but [placements.{pl}] is not configured")
             if len(set(listed)) != len(listed):
                 self.fail(f"{k}.placements", "lists a placement twice")
-            if merge not in ("pr", "direct") and merge not in listed:  # V3
-                self.fail(f"{k}.merge", f"V3: merge = {merge!r} but the repo does not list that placement")
             origin = self.str_(t["origin"], f"{k}.origin")
             if not origin.startswith("https://github.com/"):
                 self.fail(f"{k}.origin", "must start with https://github.com/")
@@ -600,34 +634,9 @@ class _Validator:
             for pl in wt:
                 if pl not in listed:
                     self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
-            follow = self.get(t, "follow_main", k, lambda v, key: self.follow_main(v, key, listed)) if "follow_main" in t else None
-            out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
-                                 worktrees=MappingProxyType(worktrees), note=note, follow_main=follow))
+            out.append(RepoFacts(name=name, merge=None, placements=tuple(listed), origin=origin, main=main,
+                                 worktrees=MappingProxyType(worktrees), note=note))
         return tuple(out)
-
-    def follow_main(self, v, key: str, listed: tuple[str, ...]) -> FollowMain:
-        if "wsl" not in listed:
-            self.fail(key, "follow_main runs on the wsl placement, which the repo does not list")
-        t = self.table(v, key, {"worktree", "command", "jobs", "producer_admits", "seed_priority", "ignore_paths", "quiet_seconds", "max_stale_seconds"}, ("command",))
-        worktree = self.get(t, "worktree", key, lambda x, kk: self.str_(x, kk, _FOLLOW_NAME, "a plain folder name"), "seed-main")
-        command = self.strlist(t["command"], f"{key}.command", nonempty=True)
-        jobs = self.get(t, "jobs", key, lambda x, kk: self.int_(x, kk, 1, 64), 4)
-        admits = t.get("producer_admits", False)
-        if not isinstance(admits, bool):
-            self.fail(f"{key}.producer_admits", "must be true or false")
-        prio = t.get("seed_priority", False)
-        if not isinstance(prio, bool):
-            self.fail(f"{key}.seed_priority", "must be true or false")
-        ignore = self.strlist(t["ignore_paths"], f"{key}.ignore_paths") if "ignore_paths" in t else ()
-        quiet = self.get(t, "quiet_seconds", key, lambda x, kk: self.int_(x, kk, 0, 86400), 0)
-        stale = self.get(t, "max_stale_seconds", key, lambda x, kk: self.int_(x, kk, 0, 7 * 86400), 0)
-        for i, g in enumerate(ignore):
-            if not g.strip("*/") or re.search(r"[\[\]{}]", g) or g.startswith("/"):
-                self.fail(f"{key}.ignore_paths[{i}]", "must name a path; only `*`, `?` and `**` work as wildcards (no bare `**`, `[..]`, `{..}`, leading `/`)")
-        if stale and stale < quiet:
-            self.fail(f"{key}.max_stale_seconds", "must be at least quiet_seconds")
-        return FollowMain(worktree=worktree, command=command, jobs=jobs, producer_admits=admits, seed_priority=prio,
-                          ignore_paths=tuple(ignore), quiet_seconds=quiet, max_stale_seconds=stale)
 
     def worktree_root(self, v, key: str, p: Placement, facts: PlacementFacts) -> str:
         self.str_(v, key)
