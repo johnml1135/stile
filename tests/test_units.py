@@ -104,6 +104,7 @@ class TaskResultTest(unittest.TestCase):
             self.assertFalse(units.task_result_ok(code), code)
         self.assertEqual(units.task_result_text(-2147024894), "2147942402 (0x80070002)")
         self.assertEqual(units.task_result_text(1), "1 (0x1)")
+        self.assertEqual(units.task_result_text(267011), "ready, never run (267011)")
 
 
 if __name__ == "__main__":

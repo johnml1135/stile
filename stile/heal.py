@@ -369,7 +369,7 @@ def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subpro
     env = os.environ if env is None else env
     paths = paths_for(p, env, root)
     try:
-        declared = install.declared_units(m, p, paths)
+        declared, problems = install.declared_state(m, p, paths)
     except units.UnitError as e:
         return [_act("*", "units", "failed", str(e))]
     uenv = user_env(dict(env))
@@ -378,7 +378,8 @@ def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subpro
     def run(argv, **kw):  # noqa: F811 - every systemctl --user call shares the user manager's environment
         return base_run(argv, env=uenv, **kw)
 
-    acts: list[dict] = []
+    acts: list[dict] = [_act("*", "units", "failed", f"{why}; the readable entries are converged, nothing is retired")
+                        for why in problems]
     todo: list[tuple[units.Unit, str]] = []
     for u in declared:
         why = install.unit_drift(u, paths, run)
@@ -388,7 +389,7 @@ def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subpro
             acts.append(_act(u.name, "unit", "failed", f"{u.owner}: {why}; it is root-owned: run `stile install --system` as root"))
         else:
             todo.append((u, why))
-    held = install.retired_units(p, "user", declared, paths)
+    held = [] if problems else install.retired_units(p, "user", declared, paths)
     if not todo and not held:
         return acts
     if dry:
@@ -404,7 +405,9 @@ def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subpro
         left = install.unit_drift(u, paths, run)
         acts.append(_act(u.name, "unit", "fixed" if left is None else "failed",
                          f"{u.owner}: {why}; converged" if left is None else f"{u.owner}: {why}; still {left} after converging"))
-    acts += [_act(n, "unit", "fixed", f"{owner}: no longer declared; disabled and removed") for n, owner in held]
+    left = {n for n, _ in install.retired_units(p, "user", declared, paths)}
+    acts += [_act(n, "unit", "failed", f"{owner}: no longer declared; it would not disable, so its files stay and the next run retries")
+             if n in left else _act(n, "unit", "fixed", f"{owner}: no longer declared; disabled and removed") for n, owner in held]
     return acts
 
 

@@ -790,6 +790,17 @@ def declared_units(m: Machine, p: Placement, paths: Paths, scope: str | None = N
     return [u for u in got if scope in (None, u.scope)]
 
 
+def declared_state(m: Machine, p: Placement, paths: Paths, scope: str | None = None) -> tuple[list[Unit], list[str]]:
+    """`declared_units` that survives a bad drop-in: the units that could be read, and a problem line for each file or folder
+    that could not. With any problem the list is incomplete, so nothing may be retired from it. A vanished folder is a
+    problem when a manifest records contributed units."""
+    expect = any(rec.get("owner") != units.BUILTIN_OWNER
+                 for sc in ("user", "system") for rec in _read_manifest(units.manifest_path(sc, paths)).values())
+    got, problems = units.contributions(m, p, paths, expect)
+    both = units.check_unique(builtin_units(m, p, paths) + got)
+    return [u for u in both if scope in (None, u.scope)], problems
+
+
 def unit_outs(u: Unit, paths: Paths) -> list[Out]:
     return [Out(units.unit_path(u, paths), u.text, enc=u.enc), *(Out(path, text, mode=mode) for path, text, mode in u.extra)]
 
@@ -855,26 +866,30 @@ def _manifest_out(path: str, owned: dict[str, dict]) -> Out:
     return Out(path, json.dumps({"units": owned}, indent=1, sort_keys=True) + "\n")
 
 
-def _retire(run: Run, name: str, rec: dict, dry: bool, lines: list[str]) -> None:
-    """A unit the manifest holds and the list no longer declares: stop it, deregister it and delete the files stile wrote."""
-    if rec.get("placement") == "windows-task":
-        argv = [["schtasks", "/Delete", "/TN", name, "/F"]]
-    else:
-        sc = ["systemctl", *(["--user"] if rec.get("placement") == "wsl-user" else [])]
-        argv = [[*sc, "disable", "--now", name]]
+def _retire(run: Run, name: str, rec: dict, dry: bool, lines: list[str]) -> bool:
+    """A unit the manifest holds and the list no longer declares: stop it, deregister it and delete the files stile wrote.
+    Returns False when it would not stop or deregister: its files and record stay and the next run tries again."""
+    systemd = rec.get("placement") != "windows-task"
+    sc = ["systemctl", *(["--user"] if rec.get("placement") == "wsl-user" else [])]
+    argv = [*sc, "disable", "--now", name] if systemd else ["schtasks", "/Delete", "/TN", name, "/F"]
     if dry:
-        lines.append(f"run {' '.join(argv[0])} and remove {', '.join(rec.get('files', []))} ({rec.get('owner')} no longer declares {name})")
-        return
-    for a in argv:
-        _command(run, a, check=False)
+        lines.append(f"run {' '.join(argv)} and remove {', '.join(rec.get('files', []))} ({rec.get('owner')} no longer declares {name})")
+        return True
+    got = _command(run, argv, check=False)
+    if got.returncode != 0:
+        why = str(got.stderr or got.stdout or "").strip()[:200]
+        lines.append(f"could not retire {name} ({rec.get('owner')} no longer declares it): {' '.join(argv)} exited "
+                     f"{got.returncode}{': ' + why if why else ''}; its files and record stay, the next run tries again")
+        return False
     for f in rec.get("files", []):
         try:
             os.remove(f)
         except OSError:
             pass
-    if rec.get("placement") != "windows-task":
-        _command(run, ["systemctl", *(["--user"] if rec.get("placement") == "wsl-user" else []), "daemon-reload"], check=False)
+    if systemd:
+        _command(run, [*sc, "daemon-reload"], check=False)
     lines.append(f"removed {name} ({rec.get('owner')} no longer declares it)")
+    return True
 
 
 def unit_drift(u: Unit, paths: Paths, run: Run) -> str | None:
@@ -911,7 +926,8 @@ def step_units(scope: str) -> Callable[..., Step]:
         missing tasks, and retire the units the manifest holds that the list no longer declares."""
         lines: list[str] = []
         any_changed = False
-        wanted = declared_units(m, p, paths, scope)
+        wanted, problems = declared_state(m, p, paths, scope)
+        lines += [f"{why}; no unit is retired this run" for why in problems]
         mpath = units.manifest_path(scope, paths)
         held = _read_manifest(mpath)
         owned: dict[str, dict] = {}
@@ -926,7 +942,10 @@ def step_units(scope: str) -> Callable[..., Step]:
             any_changed = any_changed or changed or needed
             owned[u.name] = {"owner": u.owner, "placement": u.placement, "files": [o.path for o in outs]}
         for name in sorted(set(held) - set(owned)):
-            _retire(run, name, held[name], dry, lines)
+            if problems:  # the list is incomplete: keep what the manifest holds
+                owned[name] = held[name]
+            elif not _retire(run, name, held[name], dry, lines):
+                owned[name] = held[name]  # it would not go: keep its files and record, try again next run
             any_changed = True
         if wanted or held:
             changed, got = put([_manifest_out(mpath, owned)], dry)
@@ -947,7 +966,14 @@ def follow_unit_text(paths: Paths) -> str:
     return _template(followunits.TEMPLATE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
 
 
-def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+def step_follow_main_stop(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Disable the instances of repos that no longer have follow_main. It runs before the units step, which may retire the
+    template: an instance cannot be disabled once its template file is gone."""
+    return step_follow_main(m, p, dry, paths, run, stop_only=True)
+
+
+def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run, *,
+                     stop_only: bool = False) -> Step:
     """Enable and start stile-follow-main@<repo> for every repo with follow_main here; disable and stop the instances of
     repos that no longer have it. The template unit is on the declared list (builtin_units); this step handles the
     instances. Idempotent: a converged machine runs no systemctl command that changes anything."""
@@ -964,7 +990,7 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
     stale = sorted(listed - set(want))
     file_changed, acted = False, False
     reloaded = False
-    for repo in want:
+    for repo in [] if stop_only else want:
         unit = followunits.unit_name(repo)
         if os.path.lexists(followunits.pause_file(paths.state, repo)):
             lines.append(f"{unit} is paused ({followunits.resume_hint(repo)}); left alone")
@@ -990,7 +1016,7 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
         else:
             sc("disable", "--now", unit)
             lines.append(f"systemctl --user disable --now {unit} (no follow_main for {repo})")
-    return _step("follow_main", acted, lines)
+    return _step("follow_main_stop" if stop_only else "follow_main", acted, lines)
 
 
 # ---------------------------------------------------------------- orchestration
@@ -1000,7 +1026,7 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
                           step_wslconfig, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
-                      step_codex_roots, step_sccache, step_units_user, step_follow_main),
+                      step_codex_roots, step_sccache, step_follow_main_stop, step_units_user, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }
 

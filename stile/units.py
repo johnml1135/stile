@@ -151,35 +151,56 @@ def _entry(raw, i: int, where: str, base: str, vars_: dict[str, str]) -> Unit:
                 enc="utf-16" if placement == "windows-task" else "utf-8", source=where)
 
 
-def contributed(m, p: str, paths) -> list[Unit]:
-    """The entries other tools dropped in `paths.units_dir`, for this placement, in file then entry order. An entry
-    for the other placement is ignored; anything else wrong is an error naming the file."""
+def contributions(m, p: str, paths, expect: bool = False) -> tuple[list[Unit], list[str]]:
+    """The entries other tools dropped in `paths.units_dir`, for this placement, in file then entry order, and the problems
+    that kept some of them out. An entry for the other placement is ignored. A file that cannot be read or parsed, or holds a
+    bad entry, contributes nothing and is a problem; so is a folder that cannot be listed. A folder that does not exist is no
+    contributions, unless `expect` says the manifest records contributed units: then it vanished, which is a problem too.
+    Whoever sees a problem must not read the list as complete (retiring a unit on it would delete a live one)."""
     d = paths.units_dir
     try:
         names = sorted(n for n in os.listdir(d) if n.endswith(".toml"))
-    except OSError:
-        return []
+    except FileNotFoundError:
+        return [], ([f"{d}: the unit folder is gone, but the manifest records units it contributed"] if expect else [])
+    except OSError as e:
+        return [], [f"{d}: cannot be listed: {e}"]
     vars_ = variables(m, paths)
     mine = ("wsl-user", "wsl-system") if p == "wsl" else ("windows-task",)
     out: list[Unit] = []
+    problems: list[str] = []
     for fn in names:
         where = os.path.join(d, fn)
         try:
             with open(where, "rb") as f:
                 doc = tomllib.loads(f.read().decode("utf-8-sig"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-            raise UnitError(f"{where}: cannot be read as TOML: {e}") from e
-        for k in doc:
-            if k != "unit":
-                raise UnitError(f"{where}: {k}: unknown key (a unit file holds only [[unit]] tables)")
-        entries = doc.get("unit", [])
-        if not isinstance(entries, list):
-            raise UnitError(f"{where}: unit: must be an array of tables ([[unit]])")
-        for i, raw in enumerate(entries):
-            if isinstance(raw, dict) and raw.get("placement") in PLACEMENTS and raw["placement"] not in mine:
-                continue
-            out.append(_entry(raw, i, where, d, vars_))
-    return out
+            problems.append(f"{where}: cannot be read as TOML: {e}")
+            continue
+        try:
+            for k in doc:
+                if k != "unit":
+                    raise UnitError(f"{where}: {k}: unknown key (a unit file holds only [[unit]] tables)")
+            entries = doc.get("unit", [])
+            if not isinstance(entries, list):
+                raise UnitError(f"{where}: unit: must be an array of tables ([[unit]])")
+            got = []
+            for i, raw in enumerate(entries):
+                if isinstance(raw, dict) and raw.get("placement") in PLACEMENTS and raw["placement"] not in mine:
+                    continue
+                got.append(_entry(raw, i, where, d, vars_))
+        except UnitError as e:
+            problems.append(str(e))
+            continue
+        out += got
+    return out, problems
+
+
+def contributed(m, p: str, paths) -> list[Unit]:
+    """`contributions`, strict: the first problem is an error naming the file."""
+    got, problems = contributions(m, p, paths)
+    if problems:
+        raise UnitError(problems[0])
+    return got
 
 
 def check_unique(units: list[Unit]) -> list[Unit]:
@@ -197,7 +218,7 @@ def check_unique(units: list[Unit]) -> list[Unit]:
 
 # LastTaskResult values that are not failures: 0 success; 0x41300 ready; 0x41301 the task is running now;
 # 0x41303 the task has not run yet.
-TASK_OK = {0: "succeeded", 0x41300: "ready", 0x41301: "running now", 0x41303: "has not run yet"}
+TASK_OK = {0: "succeeded", 0x41300: "ready", 0x41301: "running now", 0x41303: "ready, never run"}
 
 
 def task_result_ok(code: int) -> bool:
@@ -206,4 +227,4 @@ def task_result_ok(code: int) -> bool:
 
 def task_result_text(code: int) -> str:
     code &= 0xFFFFFFFF
-    return f"{code} (0x{code:X})"
+    return (f"{TASK_OK[code]} ({code})" if code in TASK_OK else f"{code} (0x{code:X})")

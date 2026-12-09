@@ -831,10 +831,12 @@ def check_du1(m, p, ctx):
     from . import install, units
     paths = paths_mod.paths_for(p, ctx.env)
     try:
-        declared = install.declared_units(m, p, paths)
+        declared, problems = install.declared_state(m, p, paths)
     except units.UnitError as e:
         return _res("D-U1", p, "fail", f"the unit declarations are unusable: {e}", "fix or delete the named file")
-    return [_unit_result(m, p, ctx, paths, u) for u in declared] or _res("D-U1", p, "ok", "no unit is declared here")
+    bad = [_res("D-U1", p, "fail", f"the unit declarations are unusable: {why}", "fix or delete the named file; nothing is retired meanwhile")
+           for why in problems]
+    return bad + [_unit_result(m, p, ctx, paths, u) for u in declared] or _res("D-U1", p, "ok", "no unit is declared here")
 
 
 CHECKS = [
