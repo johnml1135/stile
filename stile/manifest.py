@@ -162,8 +162,18 @@ def read_key(state: str, repo: str) -> str | None:
 
 
 def confirmed(state: str, repo: str) -> bool:
-    """True when the cached manifest (or its absence) was read from a real origin/main; install never turns a unit off otherwise."""
-    return bool(_SHA.match(read_key(state, repo) or ""))
+    """True when the cached manifest (or its absence) was read from a real origin/main; install never turns a unit off otherwise.
+    The key alone is not enough: the cache file must exist and parse, or the repo's seed is unknown, not absent."""
+    if not _SHA.match(read_key(state, repo) or ""):
+        return False
+    text = read_cache(state, repo)
+    if text is None:
+        return False
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
 
 
 def _write(path: str, text: str) -> None:

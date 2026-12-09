@@ -257,6 +257,26 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
             if not disables:
                 self.assertIn("left as it is", step["detail"])
 
+    def test_a_sha_key_without_a_readable_cache_keeps_the_unit(self):
+        from tests.test_install import FakeRun
+        paths = paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "home")})
+        noseed = dataclasses.replace(self.m, repos=(dataclasses.replace(self.repo, follow_main=None),))
+        for damage in ("deleted", "garbled"):
+            manifest.write_cache(paths.state, "r", "", "a" * 40)
+            if damage == "deleted":
+                os.remove(manifest.cache_file(paths.state, "r"))
+            else:
+                with open(manifest.cache_file(paths.state, "r"), "w") as f:
+                    f.write("[[tools\n")
+            self.assertFalse(manifest.confirmed(paths.state, "r"), damage)
+            fr = FakeRun()
+            fr.enabled.add("stile-follow-main@r.service")
+            with mock.patch("stile.manifest.gitx.run_git", side_effect=OSError("git unreadable")):
+                step = install.step_follow_main(noseed, "wsl", False, paths, fr)
+            self.assertNotIn(["disable", "--now", "stile-follow-main@r.service"],
+                             [c[2:] for c in fr.calls if c[:2] == ["systemctl", "--user"]], damage)
+            self.assertIn("left as it is", step["detail"], damage)
+
     def test_install_user_and_heal_refresh_the_cache_on_both_placements(self):
         from tests.test_install import FakeRun
         self.publish(manifest_text({"command": ["true"], "jobs": 6}))
