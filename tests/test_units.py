@@ -1,5 +1,6 @@
 """The unit declaration format (ADR 0008): drop-in entries, their validation, and the task result rule."""
 import os
+import posixpath
 import tempfile
 import unittest
 
@@ -41,7 +42,7 @@ class ContributedTest(unittest.TestCase):
         (u,) = self.load()
         self.assertEqual((u.name, u.owner, u.placement, u.enabled, u.how, u.scope),
                          ("example-cleanup.timer", "example-tool", "wsl-user", True, "active", "user"))
-        self.assertIn(os.path.join(self.paths.bin, "stile") + " " + M.placements["wsl"].user, u.text)
+        self.assertIn(posixpath.join(self.paths.bin, "stile") + " " + M.placements["wsl"].user, u.text)
         self.assertNotIn("@@", u.text)
         self.assertTrue(units.unit_path(u, self.paths).endswith(".config/systemd/user/example-cleanup.timer"))
 
