@@ -1,107 +1,128 @@
 """One owner for worktree deletion (epic #1, ADR 0009): no module but stile/worktree_state.py removes a worktree.
 
-The scan reads every stile source file and fails on a call that removes a worktree folder (`shutil.rmtree`, `os.rmdir`,
-`os.removedirs`), runs `git worktree remove` or `prune`, `git branch -D` / `-d` / `--delete`, or `git update-ref -d`. A
-deletion that is not of a worktree (a staging folder, a lease file, a stile ref) is listed in ALLOWED with the reason it
-is safe, so adding another one is a visible, reviewed change. The owner module itself is not scanned.
+tests/scan_deletions.py reads every stile source file as an AST and finds code that deletes a folder or file
+(shutil.rmtree, os.remove, os.unlink, os.rmdir, Path.unlink/rmdir, through aliases and dynamic getattr), runs `git
+worktree remove` or `prune`, `git branch -D/-d`, `git update-ref -d/--stdin` (argv as lists, split strings or text), or
+shells out to rm / Remove-Item. Each hit outside the owner must be in ALLOWED with a count and the reason it is not a
+worktree or branch deletion, so adding one is a visible, reviewed change. It is a tripwire; review backs it up.
 """
-import ast
-import re
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
+
+from tests.scan_deletions import scan_source
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "stile"
 OWNER = "stile/worktree_state.py"
 
-_REMOVERS = {"rmtree", "rmdir", "removedirs"}
-_GIT_TEXT = re.compile(r"\bgit\b(\s+-C\s+\S+)?\s+(worktree\s+(remove|prune)|branch\s+(-D|-d|--delete)\b)")
-
-# (file, enclosing function) -> why it does not delete a worktree or a branch someone could miss.
+_LEASE = "removes stile's own lease or state file (a single file under its state dir), never a worktree"
+_TMP = "removes a temp or staging file or folder stile itself just created"
+# (file, function, kind) -> (count, why it does not delete a worktree or a branch someone could miss)
 ALLOWED = {
-    ("stile/adopt.py", "_orphan"): "removes adopt's own staging folder under .git/stile-tmp, never a worktree",
-    ("stile/adopt.py", "_retire"): "update-ref -d of the old clone's branch after the same commit is saved at refs/stile-adopted/heads/<branch>; the worktree is moved to another clone, not deleted",
-    ("stile/adopt.py", "rollback"): "update-ref -d, guarded by the old value, of the branch this same adopt run created in the target clone; nothing else held it",
-    ("stile/install.py", "_install_skill"): "replaces stile's own skill folder and its staging folders",
-    ("stile/install.py", "_sweep_skill_temps"): "sweeps stile's own skill staging folders",
-    ("stile/doctor_hosts.py", "check_dw3"): "asks the guard whether `git worktree prune` is blocked; it runs nothing",
-    ("stile/doctor_hosts.py", "_agent_config"): "asks codex's rules whether `git worktree prune` is forbidden; it runs nothing",
-    ("stile/twin.py", "new_twin"): "update-ref -d of a twin's own refs/stile/twin/<sha> ref on rollback, a stile ref and no branch",
-    ("stile/twin.py", "_remove_local"): "update-ref -d of a twin's own refs/stile/twin/<sha> ref, a stile ref and no branch; the twin's worktree goes through worktrees.remove_worktree",
+    ("stile/admit.py", "claim_release_lease", "os.remove"): (1, _LEASE),
+    ("stile/admit.py", "read_leases", "os.remove"): (2, _LEASE),
+    ("stile/admit.py", "release_lease", "os.remove"): (1, _LEASE),
+    ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
+    ("stile/adopt.py", "_orphan", "os.remove"): (1, "removes the .git pointer of adopt's own empty --no-checkout temp worktree"),
+    ("stile/adopt.py", "_orphan", "rmtree"): (1, "removes adopt's own staging folder under .git/stile-tmp"),
+    ("stile/adopt.py", "_retire", "update-ref delete"): (1, "update-ref -d of the old clone's branch after the same commit is saved at refs/stile-adopted/heads/<branch>; the worktree is moved to another clone, not deleted"),
+    ("stile/adopt.py", "_verify", "dynamic getattr"): (1, "compares two Snapshot dataclasses field by field"),
+    ("stile/adopt.py", "_windows_repair", "os.remove"): (1, "removes adopt's own '.stile-new' temp pointer or the admin dir's lock note it wrote"),
+    ("stile/adopt.py", "rollback", "os.remove"): (1, "removes adopt's own '.stile-new' temp pointer"),
+    ("stile/adopt.py", "rollback", "update-ref delete"): (1, "update-ref -d, guarded by the old value, of the branch this same adopt run created in the target clone; nothing else held it"),
+    ("stile/doctor_hosts.py", "_agent_config", "worktree remove/prune"): (1, "asks codex's rules whether `git worktree prune` is forbidden; it runs nothing"),
+    ("stile/doctor_hosts.py", "check_dw3", "git command text"): (1, "asks the guard whether `git worktree prune` is blocked; it runs nothing"),
+    ("stile/doctor_hosts.py", "check_dw3", "worktree remove/prune"): (1, "asks the guard whether `git worktree prune` is blocked; it runs nothing"),
+    ("stile/follow.py", "_remove", "os.remove"): (1, "removes follow-main's own marker or status file"),
+    ("stile/follow.py", "render_status", "worktree dynamic subcommand"): (1, "a label and value pair in a status table"),
+    ("stile/guard/state.py", "save", "os.remove"): (1, _TMP),
+    ("stile/heal.py", "heal_admit_leases", "os.remove"): (1, _LEASE),
+    ("stile/heal.py", "heal_dotnet_tool_cache", "os.remove"): (1, "removes a stale dotnet tool cache file"),
+    ("stile/heal.py", "heal_lock_files", "os.remove"): (1, "removes an index.lock or HEAD.lock a dead git left, found through worktree_state.git_locks"),
+    ("stile/install.py", "_install_skill", "os.rmdir"): (1, "removes the empty folder mkdtemp made for stile's own skill copy"),
+    ("stile/install.py", "_install_skill", "rmtree"): (2, "removes stile's own skill folder and its staging folder"),
+    ("stile/install.py", "_replace", "os.remove"): (1, _TMP),
+    ("stile/install.py", "_sweep_skill_temps", "rmtree"): (1, "sweeps stile's own skill staging folders"),
+    ("stile/install.py", "_write", "os.remove"): (1, _TMP),
+    ("stile/install.py", "remove_stale", "os.remove"): (1, "removes a file stile installed earlier"),
+    ("stile/machine.py", "_derive_enforcers", "dynamic getattr"): (1, "reads boolean predicates off a dataclass"),
+    ("stile/machine.py", "_jsonable", "dynamic getattr"): (1, "reads dataclass fields for JSON"),
+    ("stile/machine.py", "follow_main", "worktree dynamic subcommand"): (1, "a key set and a table lookup in the machine-file validator"),
+    ("stile/notice.py", "clear", "os.remove"): (1, "removes stile's own notice file"),
+    ("stile/twin.py", "_remove_local", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref, a stile ref and no branch; the twin's worktree goes through worktrees.remove_worktree"),
+    ("stile/twin.py", "new_twin", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref on rollback, a stile ref and no branch"),
 }
 
 
-def _strings(node: ast.AST) -> set[str]:
-    out = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Constant) and isinstance(child.value, str):
-            out.add(child.value)
-    return out
-
-
-def _hits(path: Path, rel: str | None = None) -> list[tuple[str, str, int, str]]:
-    rel = rel or path.relative_to(ROOT).as_posix()
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-    found = []
-
-    def visit(node: ast.AST, func: str) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func = node.name
-        if isinstance(node, ast.Call):
-            f = node.func
-            name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
-            if name in _REMOVERS:
-                found.append((rel, func, node.lineno, f"calls {name}"))
-            direct = {a.value for a in [*node.args, *[e for a in node.args if isinstance(a, (ast.List, ast.Tuple)) for e in a.elts]]
-                      if isinstance(a, ast.Constant) and isinstance(a.value, str)}
-            if "worktree" in direct and direct & {"remove", "prune"}:
-                found.append((rel, func, node.lineno, "runs git worktree remove/prune"))
-            if "branch" in direct and direct & {"-D", "-d", "--delete"}:
-                found.append((rel, func, node.lineno, "runs git branch -D/-d"))
-            if "update-ref" in direct and "-d" in direct:
-                found.append((rel, func, node.lineno, "runs git update-ref -d"))
-            for s in direct:
-                if _GIT_TEXT.search(s):
-                    found.append((rel, func, node.lineno, f"runs {s!r}"))
-        for child in ast.iter_child_nodes(node):
-            visit(child, func)
-    visit(tree, "<module>")
-    return found
-
-
-def scan() -> list[tuple[str, str, int, str]]:
-    out = []
+def scan() -> Counter:
+    counts: Counter = Counter()
     for path in sorted(PKG.rglob("*.py")):
-        if path.relative_to(ROOT).as_posix() != OWNER:
-            out.extend(_hits(path))
-    return out
+        rel = path.relative_to(ROOT).as_posix()
+        if rel != OWNER:
+            for hit in scan_source(path.read_text(encoding="utf-8"), rel):
+                counts[(hit[0], hit[1], hit[3])] += 1
+    return counts
 
 
 class SingleOwnerTest(unittest.TestCase):
     def test_no_module_but_the_owner_deletes_a_worktree(self):
-        stray = [h for h in scan() if (h[0], h[1]) not in ALLOWED]
-        self.assertEqual(stray, [], "worktree or branch deletion outside stile/worktree_state.py: route it through "
-                                    "worktree_state.verdict/remove, or list it in ALLOWED with the reason it is safe "
-                                    "(docs/review.md)")
+        stray = {k: n for k, n in scan().items() if k not in ALLOWED}
+        self.assertEqual(stray, {}, "deletion outside stile/worktree_state.py: route it through worktree_state."
+                                    "verdict/remove, or list it in ALLOWED with the reason it is safe (docs/review.md)")
 
-    def test_every_allowed_entry_still_exists(self):
-        live = {(h[0], h[1]) for h in scan()}
-        self.assertEqual(sorted(set(ALLOWED) - live), [], "ALLOWED lists a deletion that is gone; drop the entry")
-
-    def test_the_scan_sees_what_it_is_meant_to_see(self):
-        with tempfile.TemporaryDirectory() as d:
-            probe = Path(d, "probe.py")
-            probe.write_text("import shutil, os\n"
-                             "def a(p, run):\n    shutil.rmtree(p)\n    run(['git', 'worktree', 'remove', p])\n"
-                             "    run('git', 'branch', '-D', 'x')\n    run('git -C d worktree prune')\n"
-                             "    run('git', 'update-ref', '-d', 'r')\n    os.rmdir(p)\n", encoding="utf-8")
-            kinds = [h[3] for h in _hits(probe, "stile/probe.py")]
-        self.assertEqual(len(kinds), 6, kinds)
+    def test_allowed_counts_are_exact(self):
+        counts = scan()
+        wrong = {k: (counts.get(k, 0), n) for k, (n, _) in ALLOWED.items() if counts.get(k, 0) != n}
+        self.assertEqual(wrong, {}, "ALLOWED lists a deletion that changed or went; (found, listed)")
 
     def test_the_owner_module_is_the_one_that_deletes(self):
-        owner = _hits(ROOT / OWNER)
-        self.assertTrue(any("rmtree" in h[3] for h in owner) or any("worktree" in h[3] for h in owner), owner)
+        hits = scan_source((ROOT / OWNER).read_text(encoding="utf-8"), OWNER)
+        self.assertIn("rmtree", {h[3] for h in hits})
+
+    def test_the_scan_catches_every_evasion_the_review_found(self):
+        probe = '''
+import shutil, os, subprocess
+from shutil import rmtree as nuke
+def a(p, run, sub):
+    nuke(p)
+    rm = shutil.rmtree; rm(p)
+    getattr(shutil, "rm" + "tree")(p)
+    args = ["worktree", "remove", "--force", p]
+    run(*args)
+    run("worktree", sub, p)
+    subprocess.run(["rm", "-rf", p])
+    subprocess.run(["powershell", "-c", f"Remove-Item -Recurse -Force {p}"])
+    for r, ds, fs in os.walk(p):
+        for f in fs: os.unlink(os.path.join(r, f))
+    run("branch", "-Df", "x")
+    run("update-ref", "--stdin", input="delete refs/heads/x\\n")
+    run("git worktree remove " + p)
+'''
+        lines = {h[2]: h[3] for h in scan_source(probe, "stile/probe.py")}
+        for line, what in {5: "rmtree", 6: "rmtree", 7: "dynamic getattr", 8: "worktree remove/prune",
+                           10: "worktree dynamic subcommand", 11: "shell removal", 12: "shell removal",
+                           14: "os.unlink", 15: "branch delete", 16: "update-ref delete",
+                           17: "git command text"}.items():
+            self.assertIn(line, lines, f"line {line} ({what}) was not found: {sorted(lines.items())}")
+        self.assertEqual(lines[14], "os.unlink")
+
+    def test_more_spellings(self):
+        probe = '''
+import os as o
+from pathlib import Path
+import subprocess as sp
+def a(p, q):
+    o.remove(p)
+    Path(p).unlink()
+    q.rmdir()
+    sp.run(["git", "-C", p, "branch", "--delete", "x"])
+    sp.run(["git", "update-ref", "-d", "r"])
+    sp.run("git branch -D x", shell=True)
+'''
+        got = {h[2] for h in scan_source(probe, "stile/probe.py")}
+        self.assertEqual(got, {6, 7, 8, 9, 10, 11})
 
 
 if __name__ == "__main__":
