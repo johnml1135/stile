@@ -684,9 +684,9 @@ class PlacementTest(TmpCase):
         res = install.install_placements(M, "windows", "both", "all", dry=False, paths=None, run=run, root=False,
                                          local=self.stub(log))
         self.assertEqual(log, [("windows", "user", False), ("windows", "system", False)])  # W system has no steps
-        self.assertEqual(run.calls, [
-            ["wsl.exe", "-d", "Ubuntu", "-u", "root", "--exec", bin_, "install", "--placement", "wsl", "--system", "--json"],
-            ["wsl.exe", "-d", "Ubuntu", "--exec", bin_, "install", "--placement", "wsl", "--user", "--json"]])
+        self.assertEqual(run.calls, [  # user before system: --system refuses until the user install recorded the file
+            ["wsl.exe", "-d", "Ubuntu", "--exec", bin_, "install", "--placement", "wsl", "--user", "--json"],
+            ["wsl.exe", "-d", "Ubuntu", "-u", "root", "--exec", bin_, "install", "--placement", "wsl", "--system", "--json"]])
         self.assertTrue(res["changed"])
         self.assertEqual([s["id"] for r in res["placements"][1:] for s in r["steps"]], ["reclaim", "reclaim"])
         # from L (not root): local user, root --system through /mnt/c/Windows/System32/wsl.exe, then W --user

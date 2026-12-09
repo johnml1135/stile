@@ -511,7 +511,7 @@ def check_dl3(m, p, ctx):
         if cache_mb > rec.floor_mb + 2048:
             warns.append(f"the file cache is {cache_mb:.0f} MB, over floor + 2 GB ({rec.floor_mb + 2048})")
     if problems:
-        return _res("D-L3", p, "fail", "; ".join(problems + warns), "stile install --system")
+        return _res("D-L3", p, "fail", "; ".join(problems + warns), "stile install --all")
     if warns:
         return _res("D-L3", p, "warn", "; ".join(warns), "check the wsl-cache-trim.service log")
     return _res("D-L3", p, "ok", "wsl-cache-trim runs on time, FLOOR_MB matches and the cache is near the floor")
@@ -533,7 +533,7 @@ def check_dl4(m, p, ctx):
     if found != "/usr/local/bin/git":
         problems.append(f"command -v git is {found or 'empty'}, not /usr/local/bin/git")
     if problems:
-        return _res("D-L4", p, "fail", "; ".join(problems), "sudo stile install --system; stile install --user")
+        return _res("D-L4", p, "fail", "; ".join(problems), "stile install --all")
     return _res("D-L4", p, "ok", "the static shims and git-guard are current and git resolves to the shim")
 
 
@@ -552,7 +552,7 @@ def check_dl5(m, p, ctx):
     if state not in ("running", "degraded"):
         problems.append(f"systemctl is-system-running says {state or 'nothing'}")
     if problems:
-        return _res("D-L5", p, "fail", "; ".join(problems), "stile install --system, then wsl --shutdown")
+        return _res("D-L5", p, "fail", "; ".join(problems), "stile install --all, then wsl --shutdown")
     return _res("D-L5", p, "ok", f"wsl.conf is right and systemd is {state}")
 
 
@@ -642,7 +642,7 @@ def check_dl13(m, p, ctx):
     mount, fstype = wsl.work_mount, wsl.work_fstype
     r = ctx.run(["findmnt", "-n", "-o", "FSTYPE,TARGET,LABEL", "-T", mount], 15.0)
     cols = r.out.split()
-    fix = "stile heal (re-attaches and mounts it), or stile install --system then wsl --shutdown"
+    fix = "stile heal (re-attaches and mounts it), or stile install --all then wsl --shutdown"
     if r.code != 0 or len(cols) < 2:
         return _res("D-L13", p, "unknown", f"findmnt gave no answer for {mount}")
     got_type, target, label = cols[0], cols[1], cols[2] if len(cols) > 2 else ""

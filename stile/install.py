@@ -299,13 +299,17 @@ def step_record(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
     return _step("record", *put([Out(posixpath.join(paths.state, RECORD), m.digest + "\n")], dry))
 
 
+def check_home(m: Machine, paths: Paths) -> None:
+    if not os.path.isdir(paths.home):
+        raise Refused(f"refusing --system: the machine file's WSL user '{m.placements['wsl'].user}' has no home "
+                      f"directory {paths.home}; check machine.toml, nothing was written")
+
+
 def check_system(m: Machine, paths: Paths) -> None:
     """Refuse (before anything is written) a --system install whose static launchers would point at a user that has
     no home or no matching user install: that is how /usr/local/bin/stile ended up saying "No module named stile"."""
     user = m.placements["wsl"].user
-    if not os.path.isdir(paths.home):
-        raise Refused(f"refusing --system: the machine file's WSL user '{user}' has no home directory {paths.home}; "
-                      "check machine.toml, nothing was written")
+    check_home(m, paths)
     data = _read(posixpath.join(paths.state, RECORD))
     if data is None:
         raise Refused(f"refusing --system: no user install is recorded for '{user}' ({paths.state}); "
@@ -892,9 +896,7 @@ def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, 
     scopes = ("user", "system") if scope == "all" else (scope,)
     if p == "wsl" and "system" in scopes:
         if "user" in scopes:  # the user steps record this very file; only the home must already be there
-            if not os.path.isdir(paths.home):
-                raise Refused(f"refusing --system: the machine file's WSL user '{m.placements['wsl'].user}' has no "
-                              f"home directory {paths.home}; check machine.toml, nothing was written")
+            check_home(m, paths)
         else:
             check_system(m, paths)
     steps = [step(m, p, dry, paths, run) for s in scopes for step in STEPS[(p, s)]]
@@ -937,7 +939,7 @@ def install_placements(m: Machine, p: Placement, target: str, scope: Scope, *, d
                        run: Run = subprocess.run, root: bool | None = None,
                        local: Callable[..., dict] = install) -> dict:
     """The orchestration of 4.9.1. `target` is windows, wsl or both. This placement goes first (user, then system,
-    the system part through wsl.exe -u root when L is not already root); the other follows (system then user on L)."""
+    the system part through wsl.exe -u root when L is not already root); the other follows (user then system on L)."""
     root = is_root() if root is None else root
     want = ("user", "system") if scope == "all" else (scope,)
     results: list[dict] = []
@@ -951,7 +953,7 @@ def install_placements(m: Machine, p: Placement, target: str, scope: Scope, *, d
 
     def there() -> None:
         o = other(p)
-        for s in (reversed(want) if o == "wsl" else want):
+        for s in want:  # user first: --system refuses until a user install has recorded the machine file
             if o == "windows" and s == "system":
                 continue
             results.append(_call(run, _remote_install(m, p, o, s, dry), o, s))
