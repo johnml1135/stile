@@ -1,0 +1,214 @@
+"""Lifecycle callers on the worktree-state module (epic #1): twin remove, the follow-main seed, adopt, heal, reap.
+
+Every case runs on temp repos built by tests.fixtures; nothing here touches a real worktree. Each deletion path asserts
+that work survives: the command refused and the files are still there, or what went was disposable.
+"""
+import dataclasses
+import contextlib
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from stile import cli, twin, worktree_state as ws, worktrees
+from stile.errors import Refused
+from stile.machine import FollowMain, RepoFacts
+from tests.fixtures import git, two_clones
+
+
+class TwinPolicyTest(unittest.TestCase):
+    """#9: twin remove no longer forces; only the twin's own overrides remain."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, self.m = two_clones(self.tmp.name, self)
+        patch = mock.patch.object(RepoFacts, "bridge_url",
+                                  lambda s, m, served_by: self.win if served_by == "windows" else self.wsl)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.sha = git("rev-parse", "main", cwd=self.win)
+
+    def run_other(self, argv, **kw):
+        i = next(i for i, a in enumerate(argv) if a in ("fetch-other", "worktree", "twin"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch("stile.cli.detect", return_value="wsl"), \
+                mock.patch("stile.cli.load", return_value=self.m):
+            code = cli.main(list(argv[i:]))
+        return subprocess.CompletedProcess(argv, code, buf.getvalue(), "")
+
+    def make(self):
+        return twin.new_twin(self.m, "windows", "r", "main", run_other=self.run_other).paths["windows"]
+
+    def remove_local(self):
+        return twin.remove_twin(self.m, "windows", "r", self.sha, local_only=True)
+
+    def test_twin_remove_no_longer_passes_blanket_force(self):
+        seen = []
+        real = worktrees.remove_worktree
+
+        def spy(*a, **kw):
+            seen.append(kw)
+            return real(*a, **kw)
+        self.make()
+        with mock.patch("stile.worktrees.remove_worktree", spy):
+            self.remove_local()
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0]["force"])
+        self.assertEqual(seen[0]["allow"], twin.REMOVE_ALLOW)
+
+    def test_an_edit_in_a_twin_is_refused_and_kept(self):
+        path = self.make()
+        Path(path, "a.txt").write_text("edited by a person\n")
+        Path(path, "new.txt").write_text("untracked work\n")
+        with self.assertRaises(ws.RemovalRefused) as cm:
+            self.remove_local()
+        self.assertEqual({b.code for b in cm.exception.verdict.blockers}, {"dirty"})
+        self.assertEqual(Path(path, "a.txt").read_text(), "edited by a person\n")
+        self.assertEqual(Path(path, "new.txt").read_text(), "untracked work\n")
+
+    def test_a_commit_made_in_a_twin_is_refused_and_kept(self):
+        path = self.make()
+        Path(path, "c.txt").write_text("c\n")
+        git("add", "c.txt", cwd=path)
+        git("commit", "-q", "-m", "only here", cwd=path)
+        with self.assertRaises(ws.RemovalRefused) as cm:
+            self.remove_local()
+        self.assertIn("detached-unique", {b.code for b in cm.exception.verdict.blockers})
+        self.assertEqual(git("log", "-1", "--format=%s", cwd=path), "only here")
+
+    def test_a_busy_twin_is_refused(self):
+        path = twin.new_twin(self.m, "windows", "r", "main", run_other=self.run_other).paths["wsl"]
+        proc = os.path.join(self.tmp.name, "proc")
+        os.makedirs(os.path.join(proc, "42"))
+        try:
+            os.symlink(path, os.path.join(proc, "42", "cwd"), target_is_directory=True)
+        except OSError:
+            self.skipTest("no symlinks")
+        with self.assertRaises(ws.RemovalRefused) as cm:
+            worktrees.remove_worktree(self.m, "wsl", path, force=False, allow=twin.REMOVE_ALLOW, proc_root=proc,
+                                      busy_wait_s=0.0)
+        self.assertIn("busy", {b.code for b in cm.exception.verdict.blockers})
+        self.assertTrue(os.path.isdir(path))
+
+    def test_the_twins_own_override_covers_unknown_ignored_files_only(self):
+        path = self.make()
+        Path(path, "scratch.dat").write_text("build output the allowlist does not know\n")
+        exclude = git("rev-parse", "--git-path", "info/exclude", cwd=path)
+        exclude = exclude if os.path.isabs(exclude) else os.path.join(path, exclude)
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, "a") as f:
+            f.write("scratch.dat\n")
+        self.assertEqual([b.code for b in ws.verdict(ws.survey(self.m, "windows", path)).blockers], ["ignored-files"])
+        out = self.remove_local()
+        self.assertEqual(out["removed"][0], path)
+        self.assertFalse(os.path.exists(path))
+
+    def test_allow_never_overrides_what_force_cannot(self):
+        r = worktrees.new_worktree(self.m, "windows", "r", "b", start=None, path=None, detach=None)
+        git("worktree", "lock", "--reason", "mine", r.path, cwd=self.win)
+        every = frozenset(["locked", "busy", "keep", "worktree-refs", "unknown-refs", "main-checkout", "detached-unique"])
+        v = ws.verdict(ws.survey(self.m, "windows", r.path), allow=every)
+        self.assertEqual([b.code for b in v.blockers], ["locked"])
+
+
+STILE_KEEP = ".stile-keep"
+
+
+class SeedKeepTest(unittest.TestCase):
+    """#9: the follow-main seed worktree is a keep reason from machine config."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, m = two_clones(self.tmp.name, self)
+        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("x",), 4))
+        self.m = dataclasses.replace(m, repos=(repo,))
+
+    def seed(self):
+        head = git("rev-parse", "HEAD", cwd=self.wsl)
+        path = os.path.join(worktrees._worktree_root(self.m, "wsl", self.m.repos[0]), "seed-main")
+        return worktrees.new_worktree(self.m, "wsl", "r", None, start=None, path=path, detach=head).path
+
+    def test_the_seed_worktree_keeps_without_any_marker_file(self):
+        path = self.seed()
+        self.assertFalse(os.path.exists(os.path.join(path, STILE_KEEP)))
+        st = ws.survey(self.m, "wsl", path)
+        self.assertIn("follow-main seed worktree of r", st.keep)
+        for force in (False, True):
+            codes = [b.code for b in ws.verdict(st, force=force).blockers]
+            self.assertEqual(codes, ["keep"])
+        with self.assertRaises(ws.RemovalRefused):
+            ws.remove(self.m, "wsl", path, force=True)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_the_seed_is_kept_when_its_folder_is_missing(self):
+        path = self.seed()
+        os.rename(path, path + ".away")
+        st = ws.survey(self.m, "wsl", path)
+        self.assertIn("seed worktree", st.keep or "")
+        self.assertIn("keep", [b.code for b in ws.verdict(st, force=True).blockers])
+
+    def test_the_marker_file_is_still_a_second_signal(self):
+        repo = dataclasses.replace(self.m.repos[0], follow_main=None)
+        m = dataclasses.replace(self.m, repos=(repo,))
+        path = worktrees.new_worktree(m, "wsl", "r", "b", start=None, path=None, detach=None).path
+        Path(path, STILE_KEEP).write_text("")
+        self.assertIn(STILE_KEEP, ws.survey(m, "wsl", path).keep)
+
+    def test_another_worktree_of_the_repo_is_not_the_seed(self):
+        path = worktrees.new_worktree(self.m, "wsl", "r", "b", start=None, path=None, detach=None).path
+        self.assertIsNone(ws.survey(self.m, "wsl", path).keep)
+        self.assertEqual(ws.remove(self.m, "wsl", path).to_json()["removed"], path)
+
+    def test_a_seed_whose_manifest_could_not_be_confirmed_stays_protected(self):
+        for what in ({"manifest_unconfirmed": True}, {"manifest_error": "r .stile/manifest.toml: bad"}):
+            with self.subTest(what):
+                repo = dataclasses.replace(self.m.repos[0], follow_main=None, **what)
+                m = dataclasses.replace(self.m, repos=(repo,))
+                path = self.seed()
+                st = ws.survey(m, "wsl", path)
+                self.assertIn("seed-unknown", st.keep or "")
+                v = ws.verdict(st, force=True)
+                self.assertFalse(v.may_remove)
+                self.assertEqual([b.code for b in v.blockers], ["keep"])
+                with self.assertRaises(ws.RemovalRefused):
+                    ws.remove(m, "wsl", path, force=True)
+                self.assertTrue(os.path.isdir(path))
+                other = worktrees.new_worktree(m, "wsl", "r", "b" + str(len(what)), start=None, path=None, detach=None).path
+                self.assertIsNone(ws.survey(m, "wsl", other).keep)
+                ws.remove(m, "wsl", other)
+                os.rename(path, path + ".away")
+                self.assertIn("seed-unknown", ws.survey(m, "wsl", path).keep or "")  # kept even with its folder missing
+                os.rename(path + ".away", path)
+
+    def test_a_confirmed_manifest_without_a_seed_protects_no_folder_name(self):
+        repo = dataclasses.replace(self.m.repos[0], follow_main=None)
+        m = dataclasses.replace(self.m, repos=(repo,))
+        path = self.seed()
+        self.assertIsNone(ws.survey(m, "wsl", path).keep)
+
+    def test_load_marks_a_repo_unconfirmed_until_its_cache_and_key_are_there(self):
+        from stile import manifest
+        state = os.path.join(self.tmp.name, "state")
+        r = self.m.repos[0]
+        m = dataclasses.replace(self.m, repos=(r,))
+        manifest.write_cache(state, r.name, "", "a" * 40)
+        self.assertFalse(manifest.attach_cached(m, "wsl", state).repos[0].manifest_unconfirmed)
+        os.remove(manifest.cache_file(state, r.name))
+        self.assertTrue(manifest.attach_cached(m, "wsl", state).repos[0].manifest_unconfirmed)
+
+    def test_the_seed_sync_reads_the_modules_work_fact(self):
+        from stile import follow
+        path = self.seed()
+        sha = git("rev-parse", "HEAD", cwd=path)
+        Path(path, "scratch.txt").write_text("work\n")
+        self.assertEqual(ws.work_dirty(self.m, "wsl", path), 1)
+        with mock.patch("stile.worktree_state.work_dirty", return_value=1) as seen, self.assertRaises(Refused) as cm:
+            follow.ensure_worktree(self.m, "wsl", self.m.repos[0], self.m.repos[0].follow_main, sha)
+        seen.assert_called_once()
+        self.assertIn("uncommitted", str(cm.exception))
+        self.assertEqual(Path(path, "scratch.txt").read_text(), "work\n")

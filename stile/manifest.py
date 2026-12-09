@@ -107,7 +107,7 @@ def parse(text: str, repo: RepoFacts) -> Manifest:
 
 def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
     """`repo` carrying the facts its manifest text declares; blank or None text clears them."""
-    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="")
+    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="", manifest_unconfirmed=False)
     if not text or not text.strip():
         return base
     try:
@@ -198,24 +198,24 @@ def refresh_status(m: Machine, p: Placement, repo: RepoFacts, state: str) -> tup
     clone = repo.clone(m, p)
     ref = f"refs/remotes/origin/{repo.main}"
     if not os.path.isdir(clone):
-        return keep, "unconfirmed"
+        return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
     head = gitx.run_git(m, p, clone, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
     if head.code != 0:
         if head.code == 1 and not head.err.strip():  # git says the ref does not exist: remember that, so load() does not ask again
             if read_key(state, repo.name) != NO_ORIGIN or cached is None:
                 write_cache(state, repo.name, cached or "", NO_ORIGIN)
-        return keep, "unconfirmed"
+        return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
     sha = head.out.strip()
     if cached is not None and read_key(state, repo.name) == sha:
         return with_manifest(repo, cached), "ok"
     tree = gitx.run_git(m, p, clone, "ls-tree", "--name-only", sha, "--", MANIFEST_PATH, check=False)
     if tree.code != 0:
-        return keep, "unconfirmed"
+        return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
     text = ""
     if tree.out.strip():
         shown = gitx.run_git(m, p, clone, "show", f"{sha}:{MANIFEST_PATH}", check=False)
         if shown.code != 0:
-            return keep, "unconfirmed"
+            return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
         text = shown.out
     write_cache(state, repo.name, text, sha)
     return with_manifest(repo, text), "ok"
@@ -247,13 +247,14 @@ def attach_cached(m: Machine, p: Placement, state: str) -> Machine:
     out = []
     for r in m.repos:
         text = read_cache(state, r.name)
+        unconfirmed = p in r.placements and not confirmed(state, r.name)
         if text is None and p in r.placements:
             try:
                 out.append(refresh(m, p, r, state))
             except OSError:  # an unwritable state dir: the repo has no manifest facts, doctor says why
-                out.append(with_manifest(r, None))
+                out.append(dataclasses.replace(with_manifest(r, None), manifest_unconfirmed=True))
             continue
-        out.append(with_manifest(r, text))
+        out.append(dataclasses.replace(with_manifest(r, text), manifest_unconfirmed=unconfirmed))
     return dataclasses.replace(m, repos=tuple(out))
 
 

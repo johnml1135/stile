@@ -412,12 +412,13 @@ BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; 
 
 def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, rescue: bool = False,
                     proc_root: str = "/proc", busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
-                    clock=time.monotonic, base: str | None = None, deep: bool = False) -> dict:
+                    clock=time.monotonic, base: str | None = None, deep: bool = False,
+                    allow: frozenset[str] = frozenset()) -> dict:
     """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch when the
     "remove-branch" verdict says it has landed in `base` (default: the repo's default branch)."""
     from . import worktree_state
     return worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
-                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep).to_json()
+                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep, allow=allow).to_json()
 
 
 # ---- CLI ----
