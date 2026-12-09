@@ -47,6 +47,7 @@ class StateGoldenTest(unittest.TestCase):
         for real in {os.path.realpath(self.tmp.name), self.tmp.name}:
             for form in (real, real.replace("\\", "\\\\"), real.replace("\\", "/")):
                 text = text.replace(form, "<TMP>")
+        text = text.replace("\\\\", "/")  # a Windows path in JSON: the golden keeps one spelling
         text = re.sub(r"detached-[0-9a-f]{6,}", "detached-<SHA>", text)
         doc = json.loads(text)
         for w in doc["worktrees"]:

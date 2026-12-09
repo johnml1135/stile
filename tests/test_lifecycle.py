@@ -312,6 +312,7 @@ class SharedFactsTest(unittest.TestCase):
         self.assertFalse(os.path.exists(lock), acts)
         self.assertTrue(os.path.isdir(wt))  # only the lock file went
 
+    @unittest.skipUnless(os.path.isdir("/proc"), "reap reads /proc, which Windows has not")
     def test_reap_reads_comm_argv_and_cwd_through_the_modules_reader(self):
         from stile import reap
         with mock.patch("stile.worktree_state.proc_basics", wraps=ws.proc_basics) as seen:
@@ -365,6 +366,11 @@ class GoneFolderTest(unittest.TestCase):
     def common(self):
         return os.path.join(self.win, ".git")
 
+    def listed_set(self):
+        """The folders git lists, compared as stile compares them (real paths, case folded on Windows)."""
+        out = git("worktree", "list", "--porcelain", "-z", cwd=self.win).split("\0")
+        return {worktrees._norm(x[len("worktree "):]) for x in out if x.startswith("worktree ")}
+
     def test_a_prunable_registration_with_its_admin_dir_is_removed_alone(self):
         a = worktrees.new_worktree(self.m, "windows", "r", "a", start=None, path=None, detach=None).path
         b = worktrees.new_worktree(self.m, "windows", "r", "b", start=None, path=None, detach=None).path
@@ -373,10 +379,10 @@ class GoneFolderTest(unittest.TestCase):
             shutil_rmtree(x)
         self.assertTrue(ws.survey(self.m, "windows", a).registered)
         ws.remove(self.m, "windows", a)
-        listed = git("worktree", "list", "--porcelain", cwd=self.win)
-        self.assertNotIn(a, listed)
-        self.assertIn(b, listed)  # the other leftover registration was not pruned
-        self.assertIn(keep, listed)
+        listed = self.listed_set()
+        self.assertNotIn(worktrees._norm(a), listed)
+        self.assertIn(worktrees._norm(b), listed)  # the other leftover registration was not pruned
+        self.assertIn(worktrees._norm(keep), listed)
         self.assertTrue(os.path.isdir(keep))
 
     def test_the_same_works_when_the_clones_dot_git_is_a_file(self):
@@ -391,9 +397,9 @@ class GoneFolderTest(unittest.TestCase):
         st = ws.survey(self.m, "windows", a)
         self.assertEqual(st.worktree_refs, ())  # was unknown-refs: the admin dir was looked for in the wrong place
         ws.remove(self.m, "windows", a)
-        listed = git("worktree", "list", "--porcelain", cwd=self.win)
-        self.assertNotIn(a, listed)
-        self.assertIn(b, listed)
+        listed = self.listed_set()
+        self.assertNotIn(worktrees._norm(a), listed)
+        self.assertIn(worktrees._norm(b), listed)
 
     def gone_with_pointer(self, branch, rewrite):
         """A worktree holding a commit only in refs/worktree/precious, its folder deleted and its gitdir rewritten."""
@@ -421,7 +427,7 @@ class GoneFolderTest(unittest.TestCase):
             "nosuffix": lambda a, admin: a + "\n",
             "slash": lambda a, admin: a + "/.git/\n",
             "dslash": lambda a, admin: a.replace("/windows/", "//windows/") + "/.git\n",
-            "rel": lambda a, admin: os.path.relpath(os.path.join(a, ".git"), admin) + "\n",
+            "rel": lambda a, admin: os.path.relpath(os.path.join(a, ".git"), admin).replace(os.sep, "/") + "\n",  # git writes forward slashes
         }
         for name, rewrite in variants.items():
             with self.subTest(name):
