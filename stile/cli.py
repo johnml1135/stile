@@ -95,7 +95,10 @@ def run_other(argv: list[str]) -> dict:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=_OTHER_TIMEOUT_S, stdin=subprocess.DEVNULL,
                               **spawn.kw())
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        raise Unreachable(f"the other placement was still running after {_OTHER_TIMEOUT_S} s and did not answer "
+                          "(slow, not necessarily down)") from e
+    except OSError as e:
         raise Unreachable(f"the other placement did not answer ({type(e).__name__}: {e})") from e
     try:
         result = json.loads(proc.stdout)

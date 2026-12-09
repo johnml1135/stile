@@ -65,6 +65,21 @@ def _ini(text: str) -> dict[str, dict[str, str]]:
     return out
 
 
+_Q_BRIDGE_STATE = "(Get-ScheduledTask -TaskPath '\\stile\\' -TaskName 'bridge').State"
+_Q_DAEMON_CMDLINE = "(Get-CimInstance Win32_Process -Filter \"Name='git.exe' AND CommandLine LIKE '%daemon%'\").CommandLine"
+_Q_USER_PATH = "[Environment]::GetEnvironmentVariable('Path','User')"
+_Q_DEFENDER = "(Get-MpPreference).ExclusionPath -join \"`n\""
+_Q_DISK_GUARD = "(Get-ScheduledTask -TaskName 'HerdrDiskGuard' -ErrorAction SilentlyContinue).State"
+
+
+def _q_free(root: str) -> str:
+    return f"(Get-PSDrive -Name {root[:1]}).Free"
+
+
+def _q_size(vhdx: str) -> str:
+    return f"(Get-Item -LiteralPath '{vhdx}').Length"
+
+
 def _ps(ctx, cmd: str) -> str:
     out = ctx.powershell(cmd) or ""
     if _ELEVATION.search(out) and len(out) < 300:
@@ -100,8 +115,8 @@ def check_dw1(m, p, ctx):
     port = m.placements["windows"].bridge_port
     problems = []
     try:
-        state = _ps(ctx, "(Get-ScheduledTask -TaskPath '\\stile\\' -TaskName 'bridge').State").strip()
-        cmdline = _ps(ctx, "(Get-CimInstance Win32_Process -Filter \"Name='git.exe' AND CommandLine LIKE '%daemon%'\").CommandLine")
+        state = _ps(ctx, _Q_BRIDGE_STATE).strip()
+        cmdline = _ps(ctx, _Q_DAEMON_CMDLINE)
     except PermissionError as e:
         return _res("D-W1", p, "unknown", f"the bridge task could not be read without elevation ({e})")
     if state != "Running":
@@ -143,7 +158,7 @@ def check_dw3(m, p, ctx):
     pp = paths_mod.paths_for("windows", ctx.env)
     d8, problems = m.digest[:8], []
     try:
-        user_path = _ps(ctx, "[Environment]::GetEnvironmentVariable('Path','User')")
+        user_path = _ps(ctx, _Q_USER_PATH)
     except PermissionError as e:
         return _res("D-W3", p, "unknown", f"the User PATH could not be read ({e})")
     if _wn(pp.bin) not in [_wn(x.strip()) for x in user_path.split(";") if x.strip()]:
@@ -194,7 +209,7 @@ def check_dw4(m, p, ctx):
 
 
 def _free_gb(ctx, root: str) -> float | None:
-    n = _int(_ps(ctx, f"(Get-PSDrive -Name {root[:1]}).Free"))
+    n = _int(_ps(ctx, _q_free(root)))
     return None if n is None else n / GIB
 
 
@@ -209,7 +224,7 @@ def check_dw5(m, p, ctx):
     for vhdx, want_gb, key in disks:
         name = ntpath.basename(vhdx)
         try:
-            size = _int(_ps(ctx, f"(Get-Item -LiteralPath '{vhdx}').Length"))
+            size = _int(_ps(ctx, _q_size(vhdx)))
             free = _free_gb(ctx, vhdx)
         except PermissionError as e:
             return _res("D-W5", p, "unknown", f"{name} could not be read ({e})")
@@ -236,7 +251,7 @@ def check_dw6(m, p, ctx):
     if not want:
         return _res("D-W6", p, "ok", "no Defender exclusions are required")
     try:
-        out = _ps(ctx, "(Get-MpPreference).ExclusionPath -join \"`n\"")
+        out = _ps(ctx, _Q_DEFENDER)
     except PermissionError:
         return _res("D-W6", p, "unknown", "Get-MpPreference needs an elevated shell; doctor never self-elevates",
                     "run stile doctor --only D-W6 from an elevated prompt")
@@ -353,7 +368,7 @@ def check_dw10(m, p, ctx):
 
 def check_dw11(m, p, ctx):
     try:
-        out = _ps(ctx, "(Get-ScheduledTask -TaskName 'HerdrDiskGuard' -ErrorAction SilentlyContinue).State").strip()
+        out = _ps(ctx, _Q_DISK_GUARD).strip()
     except PermissionError as e:
         return _res("D-W11", p, "unknown", f"scheduled tasks could not be read ({e})")
     if out:
@@ -837,6 +852,113 @@ def check_du1(m, p, ctx):
     bad = [_res("D-U1", p, "fail", f"the unit declarations are unusable: {why}", "fix or delete the named file; nothing is retired meanwhile")
            for why in problems]
     return bad + [_unit_result(m, p, ctx, paths, u) for u in declared] or _res("D-U1", p, "ok", "no unit is declared here")
+
+
+# ---- one powershell.exe per doctor run ------------------------------------------------------------------------
+# Starting powershell.exe costs 0.5 to 8 s on a loaded Windows host and the checks used to start one per query, serially
+# (46 s in all). The queries each Windows check will make are known up front, so PsBatch runs them in ONE process the
+# first time any check asks, and answers every later ctx.powershell(cmd) from that cache. The checks are unchanged: they
+# still call _ps(ctx, cmd) and get the same stdout, or PermissionError, a separate process would have given them.
+
+_PS_BATCH = (
+    "$ErrorActionPreference='Continue';"
+    "$q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('@@B64@@'))|ConvertFrom-Json;"
+    "$pool=[runspacefactory]::CreateRunspacePool(1,8);$pool.Open();"
+    "$jobs=@(foreach($c in $q){$ps=[powershell]::Create();$ps.RunspacePool=$pool;[void]$ps.AddScript($c);"
+    "[pscustomobject]@{ps=$ps;h=$ps.BeginInvoke()}});"
+    "$res=@(foreach($j in $jobs){$o=@();$e=@();"
+    "try{$o=@($j.ps.EndInvoke($j.h))}catch{$e+=''+$_};"
+    "$e+=@($j.ps.Streams.Error|ForEach-Object{''+$_});"
+    "[pscustomobject]@{out=(($o|Out-String));err=($e -join [string][char]10)}});"
+    "$pool.Close();"
+    "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $res -Compress)))")
+
+
+def ps_batch_script(cmds: list[str]) -> str:
+    """The one PowerShell script that runs every cmd in its own runspace (the queries wait on WMI, so they overlap) and prints base64(UTF-8 JSON [{out, err}, ...])."""
+    import base64
+    return _PS_BATCH.replace("@@B64@@", base64.b64encode(json.dumps(cmds).encode("utf-8")).decode("ascii"))
+
+
+def parse_ps_batch(cmds: list[str], stdout: str) -> dict[str, tuple[str, str]] | None:
+    """{cmd: (stdout, stderr)} from the script's output; None when it did not answer one entry per command."""
+    import base64
+    try:
+        rows = json.loads(base64.b64decode(stdout.strip(), validate=True).decode("utf-8"))
+    except ValueError:
+        return None
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list) or len(rows) != len(cmds):
+        return None
+    return {c: (str(r.get("out") or ""), str(r.get("err") or "")) for c, r in zip(cmds, rows)}
+
+
+def windows_queries(m: Machine, p: Placement, env, only: set[str] | None = None) -> list[str]:
+    """Every PowerShell query the selected Windows checks will make, in order, without repeats."""
+    if p != "windows":
+        return []
+    use = lambda id: only is None or id in only  # noqa: E731
+    qs: list[str] = []
+    if use("D-W1"):
+        qs += [_Q_BRIDGE_STATE, _Q_DAEMON_CMDLINE]
+    if use("D-W3"):
+        qs.append(_Q_USER_PATH)
+    if use("D-W5") and "wsl" in m.placements:
+        wsl = m.placements["wsl"]
+        for vhdx in [wsl.vhdx] + ([wsl.work_vhdx] if wsl.work_vhdx else []):
+            qs += [_q_size(vhdx), _q_free(vhdx)]
+    if use("D-W6") and m.placements["windows"].defender_exclusions:
+        qs.append(_Q_DEFENDER)
+    if use("D-W9"):
+        qs += [_q_free(d.path) for d in m.placements[p].disks]
+    if use("D-W11"):
+        qs.append(_Q_DISK_GUARD)
+    if use("D-U1"):
+        from . import install
+        try:
+            declared, _ = install.declared_state(m, p, paths_mod.paths_for(p, env))
+            qs += [_task_query(u.name) for u in declared if u.is_task]
+        except Exception:  # noqa: BLE001 - the check reports it; these queries fall back to one process each
+            pass
+    return list(dict.fromkeys(qs))
+
+
+class PsBatch:
+    """ctx.powershell for the real Windows doctor: `fetch(cmds)` runs them in one process and returns {cmd: (out, err)}
+    (or None); a cmd outside the batch, or a batch that failed, runs alone through `single`. `misses` lists those."""
+
+    def __init__(self, wanted: Callable[[], list[str]], fetch: Callable[[list[str]], dict | None],
+                 single: Callable[[str], str]) -> None:
+        self._wanted, self._fetch, self._single = wanted, fetch, single
+        self._cache: dict | None = None
+        self._thread = None
+        self.misses: list[str] = []
+
+    def _load(self) -> None:
+        cmds = self._wanted()
+        self._cache = (self._fetch(cmds) if cmds else None) or {}
+
+    def start(self) -> None:
+        """Run the batch on a thread now; the first query waits for it."""
+        import threading
+        if self._thread is None and self._cache is None:
+            self._thread = threading.Thread(target=self._load, daemon=True)
+            self._thread.start()
+
+    def __call__(self, cmd: str) -> str:
+        if self._thread is not None:
+            self._thread.join()
+        if self._cache is None:
+            self._load()
+        hit = self._cache.get(cmd)
+        if hit is None:
+            self.misses.append(cmd)
+            return self._single(cmd)
+        out, err = hit
+        if err and re.search(r"administrator|access (is )?denied", err, re.I):
+            raise PermissionError(err.strip()[:200])
+        return out
 
 
 CHECKS = [

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from stile import doctor
+from stile import doctor, doctor_hosts
 from stile import paths as paths_mod
 from stile.doctor import Proc
 from tests.fixtures import validate
@@ -663,6 +663,86 @@ class SccacheServerChecks(unittest.TestCase):
     def test_not_installed_is_ok_unless_configured_as_the_wrapper(self):
         self.assertEqual("ok", self.status(None, version=False).status)
         self.assertEqual("fail", self.status(None, version=False, env={"RUSTC_WRAPPER": "C:\\bin\\sccache.exe"}).status)
+
+
+class PsBatchTests(unittest.TestCase):
+    """The Windows doctor asks PowerShell once per run, not once per query (#38)."""
+
+    def batched(self, host, only=None):
+        fetches, hits = [], []
+
+        def fetch(cmds):
+            fetches.append(list(cmds))
+            out = {}
+            for c in cmds:
+                try:
+                    out[c] = (host.powershell(c), "")
+                except PermissionError as e:
+                    out[c] = ("", str(e))
+            return out
+
+        batch = doctor_hosts.PsBatch(lambda: doctor_hosts.windows_queries(M, "windows", W_ENV, only), fetch,
+                                     lambda c: hits.append(c) or host.powershell(c))
+        return batch, fetches, hits
+
+    def test_every_windows_query_comes_from_one_fetch(self):
+        h = w_bridge(ps={"Get-Item": str(600 * GIB), "Get-PSDrive": str(500 * GIB)})
+        batch, fetches, singles = self.batched(h)
+        ctx = h.f.ctx(env=W_ENV, powershell=batch, probe=lambda host, port: (host, port) in h.ports)
+        ids = {"D-W1", "D-W3", "D-W5", "D-W6", "D-W9", "D-W11"}
+        with mock.patch("stile.doctor_hosts.shutil.which", return_value="codex"):
+            got = {r.id for r in doctor.run_checks(M, "windows", ctx, ids)}
+        self.assertEqual(got, ids)
+        self.assertEqual(len(fetches), 1)
+        self.assertEqual(singles, [], "a query the checks make is missing from windows_queries")
+
+    def test_scheduled_task_queries_join_the_batch(self):
+        qs = doctor_hosts.windows_queries(M, "windows", W_ENV, {"D-U1"})
+        self.assertEqual(len(qs), 2)
+        self.assertTrue(all("Get-ScheduledTask" in q for q in qs))
+
+    def test_a_failed_batch_falls_back_to_one_process_per_query(self):
+        calls = []
+        batch = doctor_hosts.PsBatch(lambda: ["a", "b"], lambda cmds: None, lambda c: calls.append(c) or c.upper())
+        self.assertEqual((batch("a"), batch("b")), ("A", "B"))
+        self.assertEqual(calls, ["a", "b"])
+
+    def test_elevation_text_on_stderr_is_a_permission_error(self):
+        batch = doctor_hosts.PsBatch(lambda: ["a"], lambda cmds: {"a": ("", "Access is denied")}, lambda c: "")
+        with self.assertRaises(PermissionError):
+            batch("a")
+
+    def test_script_round_trip(self):
+        import base64
+        cmds = ["(Get-Item 'x').Length", "a \"quoted\" \u00e9"]
+        script = doctor_hosts.ps_batch_script(cmds)
+        self.assertNotIn("\n", script)
+        b64 = script.split("FromBase64String('")[1].split("'")[0]
+        self.assertEqual(json.loads(base64.b64decode(b64)), cmds)
+        reply = base64.b64encode(json.dumps([{"out": "1\r\n", "err": ""}, {"out": "", "err": "e"}]).encode()).decode()
+        self.assertEqual(doctor_hosts.parse_ps_batch(cmds, reply), {cmds[0]: ("1\r\n", ""), cmds[1]: ("", "e")})
+        self.assertIsNone(doctor_hosts.parse_ps_batch(cmds, "not base64!"))
+        self.assertIsNone(doctor_hosts.parse_ps_batch(cmds[:1], reply))
+
+    def test_late_checks_run_last_but_report_in_place(self):
+        order = []
+        real = list(doctor.CHECKS)
+        ctx = Fake().ctx()
+        ctx = dataclasses.replace(ctx, late=frozenset({"D-W1"}))
+        fns = [(i, s, (lambda m, p, c, i=i: order.append(i) or doctor._res(i, p, "ok", i))) for i, s, _ in real
+               if i in ("D-W1", "D-W2", "D-W3")]
+        with mock.patch.object(doctor, "CHECKS", fns):
+            out = doctor.run_checks(M, "windows", ctx)
+        self.assertEqual(order, ["D-W2", "D-W3", "D-W1"])
+        self.assertEqual([r.id for r in out], ["D-W1", "D-W2", "D-W3"])
+
+    def test_doctor_json_carries_a_timing_line(self):
+        from stile import cli
+        args = mock.Mock(only="D-W11", repo=None, local=True, placement="windows")
+        with mock.patch.object(doctor, "default_ctx", return_value=Host(W_ENV).ctx()):
+            out = doctor.cmd_doctor(M, "windows", args)
+        self.assertIn("total_s", out["timing"])
+        self.assertEqual([t["id"] for t in out["timing"]["slowest"]], ["D-W11"])
 
 
 if __name__ == "__main__":
