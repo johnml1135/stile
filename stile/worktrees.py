@@ -407,52 +407,17 @@ def _busy(path: str, proc_root: str, *, git_only: bool = False) -> list[str]:
     return found
 
 
-def _delete_merged_branch(m: Machine, p: Placement, f: RepoFacts, branch: str) -> dict:
-    """git branch -d semantics (never -D): delete only a branch fully merged into main; else say why and keep it."""
-    clone = f.clone(m, p)
-    if branch == f.main:
-        return {"branch_kept": branch, "branch_reason": f"{branch} is the default branch"}
-    main = _rev(m, p, clone, f"refs/heads/{f.main}")
-    tip = _rev(m, p, clone, f"refs/heads/{branch}")
-    if tip is None:
-        return {"branch_kept": branch, "branch_reason": "the branch no longer exists"}
-    if main is None:
-        return {"branch_kept": branch, "branch_reason": f"local {f.main} not found; cannot tell if merged"}
-    elsewhere = next((r for r in registrations(m, p, f, clone) if r.branch == branch), None)
-    if elsewhere is not None:
-        return {"branch_kept": branch, "branch_reason": f"branch is checked out at {elsewhere.path}"}
-    unique = int(gitx.run_git(m, p, clone, "rev-list", "--count", f"{main}..{tip}").out.strip())
-    if unique:
-        if _content_in_main(m, p, clone, main, tip):
-            r = gitx.run_git(m, p, clone, "branch", "-D", branch, check=False)  # -d refuses a squash-merged branch
-            if r.code != 0:
-                return {"branch_kept": branch, "branch_reason": f"git branch -D refused: {(r.err or r.out).strip()}"}
-            return {"branch_deleted": branch, "branch_note": "content already in main (squash-merged)"}
-        return {"branch_kept": branch, "branch_reason": f"not fully merged into {f.main}: {_n(unique)} not on {f.main}"}
-    r = gitx.run_git(m, p, clone, "branch", "-d", branch, check=False)
-    if r.code != 0:
-        return {"branch_kept": branch, "branch_reason": f"git branch -d refused: {(r.err or r.out).strip()}"}
-    return {"branch_deleted": branch}
-
-
 BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; wait for it before refusing
 
 
 def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, rescue: bool = False,
                     proc_root: str = "/proc", busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
-                    clock=time.monotonic) -> dict:
-    """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch if merged."""
+                    clock=time.monotonic, base: str | None = None, deep: bool = False) -> dict:
+    """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch when the
+    "remove-branch" verdict says it has landed in `base` (default: the repo's default branch)."""
     from . import worktree_state
-    res = worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
-                                sleep=sleep, clock=clock)
-    out = res.to_json()
-    if delete_branch:
-        out.pop("branch_note", None)
-        if res.branch is None:
-            out.update(branch_kept=None, branch_reason="detached worktree; there is no branch")
-        else:
-            out.update(_delete_merged_branch(m, p, m.repo(res.repo), res.branch))
-    return out
+    return worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
+                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep).to_json()
 
 
 # ---- CLI ----
@@ -521,7 +486,11 @@ def _remove_args(sub: argparse.ArgumentParser) -> None:
                      help="a detached worktree holding commits on no branch, tag or remote: save them under "
                           "refs/stile/rescue/<name>-<sha12> before removing it")
     sub.add_argument("--delete-branch", action="store_true", dest="delete_branch",
-                     help="after removing, delete the branch only if fully merged into main (git branch -d)")
+                     help="after removing, delete the branch only if it has landed in the base (merged, squash-merged, "
+                          "rebased and merged, or with --deep a merged pull request); same verdict as "
+                          "`worktree state --action remove-branch`")
+    sub.add_argument("--base", help="the ref the branch must have landed in (default: the repo's default branch)")
+    sub.add_argument("--deep", action="store_true", help="also ask gh whether a pull request for the branch was merged")
 
 
 def resolve_user_path(p: Placement, path: str) -> str:
@@ -534,7 +503,7 @@ def resolve_user_path(p: Placement, path: str) -> str:
 
 def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     out = remove_worktree(m, p, resolve_user_path(p, args.path), force=bool(args.force), delete_branch=bool(args.delete_branch),
-                          rescue=bool(args.rescue))
+                          rescue=bool(args.rescue), base=args.base, deep=bool(args.deep))
     if args.delete_branch and not args.json:
         if "branch_deleted" in out:
             note = f"deleted branch {out['branch_deleted']} ({out.get('branch_note', 'fully merged into main')})"
@@ -550,25 +519,27 @@ def _state_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("paths", nargs="*", metavar="path")
     sub.add_argument("--repo", help="every worktree of this repo")
     sub.add_argument("--all", action="store_true", help="every worktree of every repo with a clone on this placement")
-    sub.add_argument("--base", help="not available yet: landing facts are not gathered")
-    sub.add_argument("--action", choices=("remove",), default="remove")
+    sub.add_argument("--base", help="the ref to measure landing against (default: the repo's default branch); "
+                     "with --action remove-branch the branch must have landed in it")
+    sub.add_argument("--action", choices=("remove", "remove-branch"), default="remove",
+                     help="remove-branch: may the worktree go and its branch be deleted too (refused unless landed)")
+    sub.add_argument("--deep", action="store_true", help="also ask gh whether a pull request for the branch was merged")
 
 
 def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     from . import worktree_state
-    if args.base is not None:
-        raise Usage("--base needs landing facts, which stile does not gather yet")
     if sum(map(bool, (args.paths, args.repo, args.all))) != 1:
         raise Usage("give paths, or --repo R, or --all (one of them)")
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
-    sv = worktree_state.Survey(m, p, procs)
+    sv = worktree_state.Survey(m, p, procs, landing=args.base is not None or args.action == "remove-branch",
+                               base=args.base, deep=bool(args.deep))
     if args.paths:
         paths = [resolve_user_path(p, x) for x in args.paths]
     else:
         if args.repo and args.repo not in {f.name for f in m.repos}:
             raise Usage(f"unknown repo {args.repo!r}")
         paths = [path for _, path in sv.all_paths(args.repo)]
-    rows = [worktree_state.state_json(st, worktree_state.verdict(st))
+    rows = [worktree_state.state_json(st, worktree_state.verdict(st, args.action))
             for st in (sv.state(path) for path in paths)]
     payload: dict = {"schema": 1, "worktrees": rows}
     if not args.json:

@@ -69,7 +69,7 @@ class StateJsonTest(unittest.TestCase):
         self.assertEqual(self.cli("worktree", "state")[0], 2)
         self.assertEqual(self.cli("worktree", "state", r.path, "--all")[0], 2)
         self.assertEqual(self.cli("worktree", "state", "--repo", "nope")[0], 2)
-        self.assertEqual(self.cli("worktree", "state", "--all", "--base", "main")[0], 2)
+        self.assertEqual(self.cli("worktree", "state", "--all", "--action", "nope")[0], 2)
         code, out = self.cli("worktree", "state", os.path.join(self.tmp.name, "windows", "nothing"), "--json")
         self.assertEqual(json.loads(out)["worktrees"][0]["verdict"]["blockers"][0]["code"], "unregistered")
         with mock.patch.object(worktrees, "registrations", side_effect=ws.GitError(

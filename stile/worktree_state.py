@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import bisect
 import os
+import json
 import re
 import subprocess
 import time
+import shutil
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
-from . import gitx, placement, worktrees
+from . import gitx, placement, spawn, worktrees
 from .errors import GitError, Refused
 from .machine import Machine, Placement
 
@@ -27,6 +29,9 @@ BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifac
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
 RESCUE_PREFIX = "refs/stile/rescue/"
+# How HEAD landed in the base. All but "unmerged" mean its work is in the base, so deleting the branch loses nothing.
+LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "unmerged")
+_GH_TIMEOUT_S = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +161,11 @@ class WorktreeState:
     keep: str | None = None  # why its build output must stay
     last_activity: float | None = None  # newest mtime among the worktree's git admin files
     detached_unique: int | None = None  # commits on HEAD in no branch, tag, remote or stile ref; None = unknown
+    landing: str | None = None  # HEAD against the base: one of LANDINGS; None = not asked or could not tell
+    landing_base: str | None = None  # the base ref the landing was measured against
+    landing_unique: int | None = None  # commits on HEAD that the base does not have
+    default_branch: str | None = None  # the repo's default branch (never deleted)
+    branch_elsewhere: str | None = None  # another worktree that has this branch checked out
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -239,10 +249,15 @@ class Survey:
     for, and one /proc snapshot (when `procs` is a once-snapshot) answers every holder question. Use one Survey per run;
     its caches are never refreshed, so `remove` surveys afresh instead."""
 
-    def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None):
+    def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
+                 base: str | None = None, deep: bool = False):
+        """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
+        deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
+        self.want_landing, self.base, self.deep = landing, base, deep
         self._regs: dict[str, list | None] = {}
         self._tips: dict[str, frozenset[str] | None] = {}
+        self._landed: dict[tuple, tuple[str, int | None] | None] = {}
 
     def repos(self) -> list:
         return [f for f in self.m.repos if self.p in f.placements and os.path.isdir(f.clone(self.m, self.p))]
@@ -263,6 +278,44 @@ class Survey:
                      "refs/heads", "refs/tags", "refs/remotes", "refs/stile")
             self._tips[f.name] = None if r is None else frozenset(r.out.split())
         return self._tips[f.name]
+
+    def landing(self, f, head: str, branch: str | None, base_ref: str) -> tuple[str, int | None] | None:
+        """(landing, commits not in the base) for `head` against `base_ref`, cached by repo, head, base and branch;
+        None when the base cannot be read or git cannot decide."""
+        clone = f.clone(self.m, self.p)
+        r = _git(self.m, self.p, clone, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}")
+        if r is None:
+            return None
+        base = r.out.strip()
+        key = (f.name, head, base, branch if self.deep else None)
+        if key not in self._landed:
+            self._landed[key] = self._measure(f, clone, head, base, branch)
+        return self._landed[key]
+
+    def _measure(self, f, clone: str, head: str, base: str, branch: str | None) -> tuple[str, int | None] | None:
+        m, p = self.m, self.p
+        if head == base:
+            return "at-base", 0
+        try:
+            anc = gitx.run_git(m, p, clone, "merge-base", "--is-ancestor", head, base, timeout_s=_GIT_TIMEOUT_S,
+                               check=False)
+        except (GitError, subprocess.TimeoutExpired):
+            return None
+        if anc.timed_out or anc.code not in (0, 1):
+            return None
+        if anc.code == 0:
+            return "merged", 0
+        unique = _count(_git(m, p, clone, "rev-list", "--count", f"{base}..{head}"))
+        mt = _git(m, p, clone, "merge-tree", "--write-tree", base, head)  # nothing to add to the base: squash-merged
+        tree = _git(m, p, clone, "rev-parse", "--verify", "--quiet", base + "^{tree}")
+        if mt is not None and tree is not None and mt.out.split()[:1] == [tree.out.strip()]:
+            return "squash-merged", unique
+        cherry = _git(m, p, clone, "cherry", base, head)  # every commit has an equivalent patch in the base: rebased
+        if cherry is not None and cherry.out.strip() and all(x.startswith("-") for x in cherry.out.splitlines()):
+            return "patch-merged", unique
+        if self.deep and branch and _pr_merged(clone, branch, head):
+            return "pr-merged", unique
+        return "unmerged", unique
 
     def state(self, path: str, *, work: bool = True, holders_waited_s: float = 0.0) -> WorktreeState:
         m, p = self.m, self.p
@@ -297,10 +350,19 @@ class Survey:
             dirty = worktrees._count_dirty(m, p, path)
         elif not exists:
             dirty, subs = 0, ()
+        landing = lbase = lunique = elsewhere = None
+        if self.want_landing:
+            lbase = self.base or f"refs/heads/{f.main}"
+            if row.head and (got := self.landing(f, row.head, row.branch, lbase)) is not None:
+                landing, lunique = got
+            if row.branch:
+                elsewhere = next((r.path for r in self.regs(f) or () if r.branch == row.branch
+                                  and worktrees._norm(r.path) != worktrees._norm(path)), None)
         return WorktreeState(
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
-            _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached)
+            _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached,
+            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -315,11 +377,27 @@ class Survey:
         return out
 
 
+def _pr_merged(clone: str, branch: str, head: str) -> bool:
+    """True when gh says a closed-merged pull request had exactly this branch at exactly this commit. Optional: any
+    failure (no gh, no network, no GitHub remote, not logged in) is False, never an error."""
+    gh = shutil.which("gh")
+    if gh is None:
+        return False
+    try:
+        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json", "headRefOid"],
+                           cwd=clone, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, check=False, **spawn.kw())
+        return r.returncode == 0 and any(x.get("headRefOid") == head for x in json.loads(r.stdout or "[]"))
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return False
+
+
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
-           holders_waited_s: float = 0.0) -> WorktreeState:
+           holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
+           deep: bool = False) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    return Survey(m, p, procs).state(path, work=work, holders_waited_s=holders_waited_s)
+    return Survey(m, p, procs, landing=landing, base=base, deep=deep).state(
+        path, work=work, holders_waited_s=holders_waited_s)
 
 
 def state_json(state: WorktreeState, v: Verdict) -> dict:
@@ -327,8 +405,11 @@ def state_json(state: WorktreeState, v: Verdict) -> dict:
 
 
 def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False) -> Verdict:
-    """May the worktree go? Every blocker that applies is listed, in the order the old remover checked them."""
-    if action != "remove":
+    """May the worktree go? Every blocker that applies is listed, in the order the old remover checked them. With action
+    "remove-branch" the question is whether the worktree and its branch may both go: the same blockers plus
+    branch_blockers, none of which force overrides (it speaks for the work in the tree, not for commits found nowhere
+    else)."""
+    if action not in ("remove", "remove-branch"):
         raise ValueError(f"unknown action {action!r}")
     path = state.path
     if not state.own_placement:
@@ -396,8 +477,37 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     elif state.branch is None and state.detached_unique and not rescue:
         add("detached-unique", f"{path} is detached with {worktrees._n(state.detached_unique)} on no branch, tag or "
             "remote; removing it loses them; use --rescue to keep them under refs/stile/rescue/", False)
+    if action == "remove-branch":
+        out.extend(branch_blockers(state))
     blockers = tuple(b for b in out if not (force and b.overridable))
     return Verdict(not blockers, blockers)
+
+
+def branch_blockers(state: WorktreeState) -> tuple[Blocker, ...]:
+    """Why the worktree's branch must be kept even once the worktree is gone: it is the default branch, another
+    worktree has it, or its commits are not known to be in the base. Needs a state surveyed with landing=True."""
+    path, b = state.path, state.branch
+    if b is None:
+        return (Blocker("no-branch", f"{path} is detached; there is no branch to delete", False),)
+    if b == state.default_branch:
+        return (Blocker("default-branch", f"{b} is the default branch", False),)
+    if state.branch_elsewhere:
+        return (Blocker("branch-elsewhere", f"branch is checked out at {state.branch_elsewhere}", False),)
+    base = state.landing_base or "its base"
+    if state.landing is None:
+        return (Blocker("unknown-landing", f"could not tell whether {b} is merged into {base}", False),)
+    if state.landing == "unmerged":
+        n = state.landing_unique
+        return (Blocker("branch-unmerged", f"not fully merged into {base}: "
+                        f"{worktrees._n(n) + ' not on ' + base if n is not None else 'commits not on ' + base}", False),)
+    return ()
+
+
+def _landing_note(state: WorktreeState) -> str | None:
+    base = (state.landing_base or "main").removeprefix("refs/heads/")
+    return {"squash-merged": f"content already in {base} (squash-merged)",
+            "patch-merged": f"every commit already in {base} as an equivalent patch (rebased)",
+            "pr-merged": "its pull request was merged"}.get(state.landing or "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,9 +518,13 @@ class Removed:
     head: str | None
     rescued: str | None = None
     branch_unpushed: int | None = None  # commits on the surviving branch that no remote has
+    branch_result: dict | None = None  # with delete_branch: branch_deleted/branch_note, or branch_kept/branch_reason
 
     def to_json(self) -> dict:
         out = {"removed": self.path, "branch": self.branch, "head": self.head}
+        if self.branch_result is not None:
+            out.update(self.branch_result)
+            return out
         if self.branch_unpushed:
             out["branch_unpushed"] = self.branch_unpushed
             out["branch_note"] = (f"branch {self.branch} kept: {worktrees._n(self.branch_unpushed)} "
@@ -438,10 +552,14 @@ LOCK_REASON = "stile: removing this worktree"
 
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
-           clock=time.monotonic, procs: _Procs | None = None) -> Removed:
+           clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
+           deep: bool = False) -> Removed:
     """Remove the worktree at `path` if its verdict allows. Facts are read again after any wait for holders; then the
     worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
-    the work still clean unless forced) before acting. A blocker raises RemovalRefused and nothing is touched."""
+    the work still clean unless forced) before acting. A blocker raises RemovalRefused and nothing is touched.
+    With delete_branch the worktree still goes on its own verdict, then the branch is deleted only if the
+    "remove-branch" verdict's branch blockers are empty (landed in `base`, default the repo's default branch);
+    otherwise it is kept and the reason reported."""
     if procs is None and p == "wsl":
         procs = ProcSnapshot(proc_root or "/proc")
     waited = 0.0
@@ -452,7 +570,8 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-    state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited)
+    kw = dict(landing=delete_branch, base=base, deep=deep)
+    state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
     v = verdict(state, force=force, rescue=rescue)
     if not v.may_remove:
         raise RemovalRefused(v)
@@ -464,7 +583,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     rescued = None
     locked = True
     try:
-        again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited)
+        again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
         if again.locked == LOCK_REASON:
             again = replace(again, locked=None)  # our own lock
         v = verdict(again, force=force, rescue=rescue)
@@ -494,10 +613,34 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         if locked:
             _unlock(m, p, clone, path)
         raise
+    if delete_branch:
+        return Removed(path, state.repo, state.branch, state.head, rescued,
+                       branch_result=_delete_branch(m, p, clone, again))
     unpushed = None
     if state.branch:
         unpushed = _count(_git(m, p, clone, "rev-list", "--count", f"refs/heads/{state.branch}", "--not", "--remotes"))
     return Removed(path, state.repo, state.branch, state.head, rescued, unpushed or None)
+
+
+def _delete_branch(m: Machine, p: Placement, clone: str, state: WorktreeState) -> dict:
+    """Delete the branch if the remove-branch verdict allows (judged on `state`, read before the worktree went); else
+    keep it and say why. The tip must still be the commit that was judged; git branch -D is safe only because of that."""
+    blockers = branch_blockers(state)
+    if blockers:
+        return {"branch_kept": state.branch, "branch_reason": blockers[0].detail} if state.branch else \
+            {"branch_kept": None, "branch_reason": "detached worktree; there is no branch"}
+    tip = _git(m, p, clone, "rev-parse", "--verify", "--quiet", f"refs/heads/{state.branch}")
+    if tip is None:
+        return {"branch_kept": state.branch, "branch_reason": "the branch no longer exists"}
+    if tip.out.strip() != state.head:
+        return {"branch_kept": state.branch, "branch_reason": "the branch moved after it was checked"}
+    r = gitx.run_git(m, p, clone, "branch", "-D", state.branch, check=False)
+    if r.code != 0:
+        return {"branch_kept": state.branch, "branch_reason": f"git branch -D refused: {(r.err or r.out).strip()}"}
+    out = {"branch_deleted": state.branch}
+    if note := _landing_note(state):
+        out["branch_note"] = note
+    return out
 
 
 def _unlock(m: Machine, p: Placement, clone: str, path: str) -> None:

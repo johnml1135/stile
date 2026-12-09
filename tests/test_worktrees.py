@@ -422,11 +422,12 @@ class WorktreesTest(unittest.TestCase):
 
     def test_delete_branch_kept_when_checked_out_elsewhere(self):
         r = self.new("shared")
-        reg = worktrees.registrations(self.m, "windows", self.m.repo("r"))
-        self.assertTrue(any(x.branch == "shared" for x in reg))
-        with mock.patch.object(worktrees, "registrations", return_value=reg):
-            out = worktrees._delete_merged_branch(self.m, "windows", self.m.repo("r"), "shared")
-        self.assertIn("checked out at", out["branch_reason"])
+        other = os.path.join(self.tmp.name, "windows", "other")
+        git("worktree", "add", "--force", other, "shared", cwd=self.win)
+        code, out = self.cli("worktree", "remove", r.path, "--delete-branch")
+        self.assertEqual(code, 0)
+        self.assertIn("checked out at", out)
+        git("rev-parse", "--verify", "refs/heads/shared", cwd=self.win)
 
     def test_busy_scan_refuses_on_wsl(self):
         proc = os.path.join(self.tmp.name, "proc")

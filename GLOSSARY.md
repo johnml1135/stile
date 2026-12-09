@@ -59,11 +59,11 @@ _Avoid_: Soft mode, dry run
 **Worktree state**:
 The facts `stile/worktree_state.py` gathers about one worktree: registration, uncommitted work, submodules (dirty, unpushed,
 stashed), processes holding it, keep reasons, last activity, and commits on a detached HEAD that no branch, tag, remote or
-`refs/stile/` ref holds. A fact git could not give is unknown, never assumed fine. `stile worktree state --json` publishes it (docs/worktree-state.md).
+`refs/stile/` ref holds. Given a base, also its landing: whether HEAD is at, merged into, squash-merged into, patch-merged into the base (or, with gh, in a merged pull request). A fact git could not give is unknown, never assumed fine. `stile worktree state --json` publishes it (docs/worktree-state.md).
 _Avoid_: Status (that is `git status`), health
 
 **Removal verdict**:
-The answer `verdict(state, "remove", force, rescue)` gives: may the worktree be removed, and the list of blockers if not.
+The answer `verdict(state, "remove" or "remove-branch", force, rescue)` gives: may the worktree be removed, and the list of blockers if not.
 `stile worktree remove` reads the facts again right before acting and refuses with the verdict when it says no.
 _Avoid_: Check, safety check
 
@@ -71,7 +71,7 @@ _Avoid_: Check, safety check
 One reason a worktree may not be removed, with a stable code (`dirty`, `submodule-dirty`, `submodule-unpushed`,
 `submodule-stash`, `detached-unique`, `locked`, `busy`, `keep`, `unknown-*` and so on), a sentence naming it, and whether
 `--force` overrides it. `--force` never overrides busy, keep, locked, an unregistered path or detached-unique;
-`--rescue` resolves detached-unique by writing `refs/stile/rescue/<name>-<sha12>` first.
+Branch blockers (`branch-unmerged`, `branch-elsewhere`, `default-branch`, `unknown-landing`, `no-branch`) apply only to the `remove-branch` action and are never overridden. `--rescue` resolves detached-unique by writing `refs/stile/rescue/<name>-<sha12>` first.
 _Avoid_: Warning, error
 
 **Keep reason**:
