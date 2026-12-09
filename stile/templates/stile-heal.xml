@@ -42,7 +42,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>@@PYTHONW@@</Command>
-      <Arguments>-P -m stile heal --json</Arguments>
+      <Arguments>@@ARGS@@</Arguments>
       <WorkingDirectory>@@APP@@</WorkingDirectory>
     </Exec>
   </Actions>

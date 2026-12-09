@@ -633,12 +633,23 @@ def _pythonw(python: str) -> str:
     return ntpath.join(d, "pythonw.exe") if name.lower() == "python.exe" else python
 
 
+# -P keeps the working directory off sys.path (a checkout must never shadow the installed app), so a task cannot rely on its
+# WorkingDirectory to find stile. This bootstrap puts the pinned app copy on sys.path explicitly, then runs the package.
+_TASK_BOOT = ("import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
+              "runpy.run_module('stile',run_name='__main__',alter_sys=True)")
+
+
+def task_arguments(app: str, tail: str) -> str:
+    return f'-P -c "{_TASK_BOOT}" "{app}" {tail}'
+
+
 def render_bridge_xml(m: Machine, paths: Paths) -> str:
     """The Task Scheduler definition: logon trigger, restart every minute up to 999 times, only while logged on."""
     pf = m.placements["windows"]
     user = ntpath.basename(paths.home.rstrip("\\/"))
     return (_template("stile-bridge.xml").replace("\n", "\r\n")
             .replace("@@USER@@", escape(user)).replace("@@PYTHONW@@", escape(_pythonw(pf.python)))
+            .replace("@@ARGS@@", escape(task_arguments(gen_shim.live_app("windows", paths), "bridge-serve")))
             .replace("@@APP@@", escape(gen_shim.live_app("windows", paths)))
             .replace("@@BASE@@", escape(pf.repos_root.replace("\\", "/")))
             .replace("@@PORT@@", str(pf.bridge_port)))
@@ -664,6 +675,7 @@ def render_heal_xml(m: Machine, paths: Paths) -> str:
     user = ntpath.basename(paths.home.rstrip("\\/"))
     return (_template("stile-heal.xml").replace("\n", "\r\n")
             .replace("@@USER@@", escape(user)).replace("@@PYTHONW@@", escape(_pythonw(pf.python)))
+            .replace("@@ARGS@@", escape(task_arguments(gen_shim.live_app("windows", paths), "heal --json")))
             .replace("@@APP@@", escape(gen_shim.live_app("windows", paths))))
 
 
