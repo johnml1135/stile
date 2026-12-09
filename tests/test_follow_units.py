@@ -248,6 +248,37 @@ class HealTest(unittest.TestCase):
         self.assertEqual(self.heal(sd), [])
         self.assertNotIn("restart", sd.verbs())
 
+    def test_heal_adds_a_missing_seed_marker_and_d_f5_turns_ok(self):
+        self.with_seed()
+        marker = os.path.join(self.seed, ".stile-keep")
+        other = os.path.join(self.seed, "keep-me.txt")
+        with open(other, "w") as f:
+            f.write("x")
+        with mock.patch("stile.follow.ignore_markers"):
+            dry = heal.heal_seed_markers(self.m, "wsl", True)
+            self.assertEqual([(a["kind"], a["status"]) for a in dry], [("seed-marker", "would")])
+            self.assertFalse(os.path.exists(marker))
+            acts = heal.heal_seed_markers(self.m, "wsl", False)
+            self.assertEqual([(a["kind"], a["status"]) for a in acts], [("seed-marker", "fixed")])
+            self.assertTrue(os.path.exists(marker))
+            self.assertTrue(os.path.exists(other))
+            self.assertEqual(heal.heal_seed_markers(self.m, "wsl", False), [])  # one act per file, then nothing
+        files = {status_file(): status(), self.seed: b"", **{p: b"" for p in (marker,) if os.path.exists(p)}}
+        self.assertEqual(one(run("D-F5", Fake(answers=answers(), files=files)), "D-F5").status, "ok")
+
+    def test_heal_leaves_a_missing_seed_alone_and_adds_every_listed_marker(self):
+        self.assertEqual(heal.heal_seed_markers(self.m, "wsl", False), [])
+        self.assertFalse(os.path.exists(self.seed))
+        raw = min_raw()
+        raw["repos"][0]["follow_main"] = {"command": ["true"]}
+        raw["lanes"] = {"keep_markers": [".example-keep"]}
+        m = machine_from_raw(raw)
+        self.with_seed()
+        with mock.patch("stile.follow.ignore_markers"):
+            acts = heal.heal_seed_markers(m, "wsl", False)
+        self.assertEqual(len(acts), 2)
+        self.assertEqual(sorted(a["detail"].split()[1].rstrip(":").rsplit("/", 1)[1] for a in acts), [".example-keep", ".stile-keep"])
+
     def test_existing_seed_is_never_removed(self):
         self.template()
         self.with_seed()

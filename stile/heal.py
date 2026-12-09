@@ -482,6 +482,41 @@ def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., 
     return acts
 
 
+def heal_seed_markers(m: Machine, p: Placement, dry: bool) -> list[dict]:
+    """Add every keep marker (`[lanes] markers`) an existing seed worktree lacks, so a seed made before the list changed is
+    protected from cleanup (D-F5). The seed is the manifest's `[seed]` worktree, or the default folder when the manifest
+    could not be confirmed. Only missing marker files are created, one act each; nothing is deleted or touched otherwise.
+    A missing seed worktree is heal_follow_main's job."""
+    from . import follow
+    acts: list[dict] = []
+    for repo in m.repos:
+        seed = worktree_state.seed_worktree(m, p, repo)
+        if seed is None or not os.path.isdir(seed[0]):
+            continue
+        path = seed[0]
+        added = False
+        for name in m.lanes.markers:
+            target = os.path.join(path, name)
+            if os.path.lexists(target):
+                continue
+            if dry:
+                acts.append(_act(repo.name, "seed-marker", "would", f"add {target}"))
+                continue
+            try:
+                open(target, "a").close()
+            except OSError as e:
+                acts.append(_act(repo.name, "seed-marker", "failed", f"could not add {target}: {e}"))
+                continue
+            added = True
+            acts.append(_act(repo.name, "seed-marker", "fixed", f"added {target}: the seed worktree is kept from cleanup"))
+        if added:
+            try:
+                follow.ignore_markers(m, p, repo)  # keep the seed's tree clean
+            except (OSError, StileError) as e:
+                acts.append(_act(repo.name, "seed-marker", "failed", f"could not git-ignore the markers: {e}"))
+    return acts
+
+
 WSL_EXE = "/mnt/c/Windows/System32/wsl.exe"
 WORK_UNIT_FILE = "/etc/systemd/system/work-attach.service"
 ATTACH_WAIT_S = 30.0
@@ -772,6 +807,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
             acts += heal_follow_main(m, p, dry)
         except StileError as e:
             acts.append(_act("*", "follow-main", "failed", str(e)))
+        acts += heal_seed_markers(m, p, dry)
     for repo in m.repos:
         if p not in repo.placements or (only and repo.name not in only):
             continue

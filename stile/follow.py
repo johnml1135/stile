@@ -466,6 +466,11 @@ def protect(m: Machine, p: Placement, repo: RepoFacts, path: str) -> None:
     saved only from a clean tree)."""
     for name in m.lanes.markers:
         open(os.path.join(path, name), "a").close()
+    ignore_markers(m, p, repo)
+
+
+def ignore_markers(m: Machine, p: Placement, repo: RepoFacts) -> None:
+    """Git-ignore every keep marker through the clone's info/exclude (only names not already listed are appended)."""
     clone = repo.clone(m, p)
     rel = _git(m, p, clone, "rev-parse", "--git-path", "info/exclude").out.strip()
     exclude = rel if os.path.isabs(rel) else os.path.join(clone, rel)
@@ -595,6 +600,12 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 else:
                     sha, lag = reach_tip(m, p, repo, tip, d)
                 t_sync = d.clock() - t0
+                seed_path = os.path.join(worktrees._worktree_root(m, p, repo), cfg.worktree)
+                if os.path.isdir(seed_path):  # every round, before any early return: a seed that exists keeps its markers
+                    try:
+                        protect(m, p, repo, seed_path)
+                    except (OSError, StileError) as e:
+                        d.log(f"could not write the keep markers in {seed_path}: {e}")
                 if sha == st.get("last_seeded_sha") and not now:
                     put(state="idle", lag=lag, last_result=f"skipped: {sha[:12]} is already seeded")
                     return {"ok": True, "result": "already-seeded", "sha": sha}

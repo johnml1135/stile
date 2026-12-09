@@ -452,6 +452,16 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(res["result"], "already-seeded")
         self.assertEqual(len(self.builds), 1)
 
+    def test_already_seeded_round_still_adds_a_missing_keep_marker(self):
+        self.round()
+        marker = os.path.join(self.repo.follow_main.worktree and follow.worktrees._worktree_root(self.m, "wsl", self.repo),
+                              self.repo.follow_main.worktree, ".stile-keep")
+        os.remove(marker)
+        gh = FakeGh([ok(SHA3), ok(self.tip)])
+        res = follow.run_round(self.m, "wsl", self.repo, self.paths, d=self.deps(gh), timeout_s=60)
+        self.assertEqual(res["result"], "already-seeded")
+        self.assertTrue(os.path.exists(marker))
+
     def test_admit_wait_defers_with_backoff_and_builds_only_the_newest_tip(self):
         self.admit = [False, False, True]
         first = self.tip
