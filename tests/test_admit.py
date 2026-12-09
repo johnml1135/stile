@@ -332,6 +332,33 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertTrue(self.seed(build_jobs=29)[0])
         self.assertFalse(self.seed(holder=1, build_jobs=29)[0])  # the slot is held: a second seed waits
 
+    def test_a_refused_seed_names_its_real_blocker_not_the_job_cap(self):
+        other = 1  # a live process that is not the seed's holder
+        admit.grant_lease("wsl", other, 1, time.time(), "/", state_dir=self.state.name)  # another run was just granted
+        ok, why, _ = self.seed(build_jobs=29)
+        self.assertFalse(ok)
+        self.assertIn("grant interval", why)
+        self.assertNotIn("build jobs", why)
+        ok, why, _ = self.seed(build_jobs=29, load1=41.0)
+        self.assertFalse(ok)
+        self.assertIn("load 41", why)
+        self.assertNotIn("build jobs", why)
+        ok, why, _ = self.seed(build_jobs=29, mem_available_gb=6.2)
+        self.assertFalse(ok)
+        self.assertIn("memory", why)
+        self.assertNotIn("build jobs", why)
+        ok, why, _ = self.seed(build_jobs=29, disks_free_gb={"root": 10.0})
+        self.assertFalse(ok)
+        self.assertIn("disk root", why)
+        self.assertNotIn("build jobs", why)
+        os.remove(admit._lease_path(self.state.name, other))
+        self.assertTrue(self.seed(build_jobs=29)[0])
+        os.remove(admit._lease_path(self.state.name, os.getpid()))  # keep the grant interval out of it
+        ok, why, _ = self.seed(holder=1, build_jobs=29)
+        self.assertFalse(ok)
+        self.assertIn("seed slot", why)
+        self.assertNotIn("build jobs", why)
+
     def test_a_held_seed_lease_counts_in_a_workers_job_total(self):
         self.assertTrue(self.seed(build_jobs=29)[0])  # leases 4 jobs to this process
         with mock.patch("os.getppid", return_value=1):  # the worker is another holder

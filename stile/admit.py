@@ -676,7 +676,9 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
             load = f"; load {reading.load1 / ceiling:.1f}x ceiling {ceiling:g}" if high else ""
             return True, f"elevated: seed (job cap exempt: {counted}/{facts.admit.max_jobs}{load}; {reason})", True
         return True, f"elevated: load ceiling doubled ({reason})", True
-    return False, v.reason, False
+    if not relaxed.start:
+        return False, relaxed.reason, False  # the relaxed check's own blocker, not the strict check's job-cap reason
+    return False, f"the seed slot for {repo} is held by another seed build; waiting for it to finish", False
 
 
 def log_release_admission(p: Placement, entry: dict, *, state_dir: str | None = None) -> None:
