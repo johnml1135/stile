@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from stile import cli, gitx, worktree_state as ws, worktrees
-from tests.fixtures import git, two_clones, posix_only
+from tests.fixtures import git, two_clones
 
 HERE = os.path.dirname(__file__)
 
@@ -34,7 +34,7 @@ class StateJsonTest(unittest.TestCase):
         """The JSON with this run's paths, shas and times replaced by placeholders."""
         text = json.dumps(doc, indent=1, sort_keys=True)
         for real, name in ((os.path.realpath(self.tmp.name), "<TMP>"), (self.tmp.name, "<TMP>")):
-            text = text.replace(real, name).replace(real.replace("\\", "\\\\"), name)
+            text = text.replace(real, name).replace(real.replace("\\", "\\\\"), name).replace(real.replace("\\", "/"), name)
         doc = json.loads(text)
         for w in doc["worktrees"]:
             w["head"] = "<HEAD>" if w["head"] else w["head"]
@@ -43,7 +43,6 @@ class StateJsonTest(unittest.TestCase):
             doc.pop(k, None)
         return doc
 
-    @posix_only
     def test_schema_golden(self):
         self.new("clean")
         dirty = self.new("dirty")

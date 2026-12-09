@@ -110,7 +110,6 @@ class WorktreesTest(unittest.TestCase):
             self.assertEqual((code, data["ok"], data["hook"]), (0, True, "ok: seeded"))
             self.assertNotIn("hook_failed", data)
 
-    @posix_only
     def test_repo_hook_text_is_read_from_the_default_branch(self):
         # The script is read from the default branch, not from a branch that carries its own.
         main = self.m.repo("r").main

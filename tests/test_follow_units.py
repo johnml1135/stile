@@ -260,7 +260,6 @@ class ProfileLineTest(unittest.TestCase):
 PAUSED = status_file().replace(".json", ".paused")
 
 
-@posix_only
 class PauseTest(unittest.TestCase):
     def test_doctor_reports_a_pause_as_one_warn_with_reason_and_resume(self):
         f = fake({PAUSED: json.dumps({"reason": "freeing CPU"}).encode()}, enabled=False, active="inactive", gh=False)
@@ -274,6 +273,7 @@ class PauseTest(unittest.TestCase):
     def test_unreadable_marker_still_pauses(self):
         self.assertEqual(one(run("D-F1", fake({PAUSED: b"?"}, enabled=False)), "D-F1").status, "warn")
 
+    @posix_only  # heal.heal_follow_main calls os.getuid()
     def test_install_and_heal_leave_a_paused_unit_alone(self):
         from stile import install
         from tests.test_install import FakeRun

@@ -263,9 +263,8 @@ class WorktreeStateTest(unittest.TestCase):
         row = next(x for x in worktrees.registrations(self.m, "windows", self.m.repo("r")) if x.path.endswith("theirs"))
         self.assertEqual(row.locked, "raced")
 
-    @posix_only
     def test_rescue_ref_name_is_made_safe_and_failure_after_rescue_names_the_ref(self):
-        path = os.path.join(self.tmp.name, "windows", "r.worktrees", "we ird~^:name")
+        path = os.path.join(self.tmp.name, "windows", "r.worktrees", "we ird~^:name" if os.name != "nt" else "we ird~name")  # : and ^ cannot be in a Windows file name
         r = worktrees.new_worktree(self.m, "windows", "r", None, start=None, detach=git("rev-parse", "main", cwd=self.win), path=path)
         Path(r.path, "x.txt").write_text("x")
         git("add", "-A", cwd=r.path)

@@ -11,7 +11,7 @@ from unittest import mock
 from stile import admit, cli
 from stile.admit import AdmitReaders, AdmitReading
 from stile.machine import AdmitFacts, DiskFact
-from tests.fixtures import machine_from_raw, min_raw, posix_only
+from tests.fixtures import machine_from_raw, min_raw
 
 FACTS = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=30, load_per_core=2.5)
 DISKS = (DiskFact("root", "/", warn_gb=75, block_gb=25),)
@@ -332,9 +332,8 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertTrue(self.seed(build_jobs=29)[0])
         self.assertFalse(self.seed(holder=1, build_jobs=29)[0])  # the slot is held: a second seed waits
 
-    @posix_only
     def test_a_refused_seed_names_its_real_blocker_not_the_job_cap(self):
-        other = 1  # a live process that is not the seed's holder
+        other = os.getppid()  # a live process that is not the seed's holder (the test runner's parent)
         admit.grant_lease("wsl", other, 1, time.time(), "/", state_dir=self.state.name)  # another run was just granted
         ok, why, _ = self.seed(build_jobs=29)
         self.assertFalse(ok)

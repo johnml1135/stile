@@ -185,6 +185,17 @@ From the repo root (the suite uses `tests/data/machine.toml`, a full fictional m
 python3 tests/run.py [-j N] [test_module ...]    # `python tests/run.py` on Windows
 ```
 
+The suite takes about 3 minutes. GitHub Actions runs it on Ubuntu and Windows, plus an install smoke job, on pushes to
+`main` and on pull requests. A versioned pre-push hook runs the same suite before a push leaves your machine and refuses
+the push when it fails. Enable it once per clone:
+
+```
+git config core.hooksPath scripts/hooks
+```
+
+Bypass it on purpose with `git push --no-verify`. `scripts/install-smoke.sh` installs into a throwaway HOME and runs
+only in GitHub Actions; it refuses everywhere else.
+
 ## Admit leases
 
 `stile admit --jobs N` alone is a point-in-time check and reserves nothing. `stile admit --jobs N --lease [--hold-pid PID]` also

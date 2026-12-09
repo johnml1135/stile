@@ -5,6 +5,10 @@ Pointers for agents working on stile itself. The command reference is in [README
 ## Tests
 - Run `python3 tests/run.py` from the repo root, in the foreground. It takes about 3 minutes.
 - Report its exit code (`python3 tests/run.py; echo $?`). `-j N` sets concurrency; module names run only those.
+- Enable the pre-push hook once per clone: `git config core.hooksPath scripts/hooks`. It runs the suite (about
+  3 minutes) and refuses a push on failure. CI runs the same suite on Ubuntu and Windows.
+- Never run `scripts/install-smoke.sh`, `install.sh` or `stile install` on a machine you use: they write system files.
+  The smoke script runs only in GitHub Actions.
 - Tests use `tests/data/machine.toml`, a fictional machine, and point every home directory at a temp dir.
 
 ## Public repo

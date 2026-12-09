@@ -2,9 +2,12 @@
 # Install smoke test for CI: installs stile into a throwaway HOME, runs the installed `stile --version` from inside a
 # checkout (it must name a commit, never "dev"), and `stile doctor` against examples/machine.example.toml (it must run
 # and return a structured result; the example machine need not pass).
+# It does not run the system step (it needs wsl.exe) and does not exercise follow_main unit rendering.
 # install.sh's last step reaches into the real system through wsl.exe, so this refuses to run outside CI.
 set -euo pipefail
-[ "${CI:-}" = true ] || { echo "install-smoke: runs only in CI (CI=true); install.sh would touch this machine's system files" >&2; exit 2; }
+[ "${CI:-}" = true ] && [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "install-smoke: runs only in GitHub Actions (CI, GITHUB_ACTIONS=true and RUNNER_TEMP set); install.sh would touch this machine's system files" >&2; exit 2; }
+# A real WSL machine has WSL_DISTRO_NAME; a runner does not. The script sets it below, so it must not be set already.
+[ -z "${WSL_DISTRO_NAME:-}" ] || { echo "install-smoke: WSL_DISTRO_NAME is set, so this looks like a real WSL machine" >&2; exit 2; }
 if command -v wsl.exe >/dev/null 2>&1 || [ -x /mnt/c/Windows/System32/wsl.exe ]; then
   echo "install-smoke: wsl.exe is reachable; install.sh would run the system step as root on this machine" >&2; exit 2
 fi
