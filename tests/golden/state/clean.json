@@ -26,6 +26,7 @@
    "path": "<TMP>/windows/r.worktrees/clean",
    "placement": "windows",
    "registered": true,
+   "registration_gone": false,
    "repo": "r",
    "submodules": [],
    "verdict": {

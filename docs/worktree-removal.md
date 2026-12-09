@@ -57,13 +57,24 @@ Any other ignored path blocks with `ignored-files`, listing up to five. `--force
 
 `refs/bisect/*`, `refs/worktree/*` and `refs/rewritten/*` live in the worktree's admin dir and would go with it. They
 block with `worktree-refs`; `--force` does not override it. The admin dir is found from the worktree's `.git` file, or,
-when the folder is missing, by the back-pointer in each `<clone>/.git/worktrees/<id>/gitdir`, so a missing folder is
+when the folder is missing, by the back-pointer in each `<common dir>/worktrees/<id>/gitdir` (the common dir comes from git, so a clone whose `.git` is a file works), so a missing folder is
 checked too. `--rescue` copies each ref, create-only, to
 `refs/stile/rescue/<name>-refs/<sha12 of the ref>/<ref without "refs/">` first; the sha in the name means a later
 rescue of a worktree with the same name cannot replace an earlier one. When the refs cannot be read (no admin dir
 found, or a reftable repo, whose refs are not read) the removal is refused as `unknown-refs`. The HEAD reflog of the
 worktree is not kept; the commits HEAD holds are covered by the branch or `detached-unique` checks, and a branch's
 reflog is shared and stays.
+
+## A registration with nothing behind it
+
+`git worktree list` can name a worktree whose folder and admin dir are both gone. `worktree state` reports it with
+`registration_gone: true` and no `unknown-refs`, and `stile worktree remove <path>` clears that one registration
+(`"registration_only": true` in the result). It does so only when all of this holds: git itself calls the row prunable;
+`lstat` says the folder is not found; its parent folder is readable and is not an empty folder on another device that is
+not a mount (a missing drive looks like that); no admin dir under the common dir points back at the path, so no
+per-worktree ref of it can remain; and the repo is not reftable. Anything unreadable counts as not proven and the
+`unknown-refs` refusal stands. The action is `git worktree lock`, `unlock` and `remove --force` on that path, never
+`git worktree prune`, and the clone's other registrations are listed before and after to prove none changed.
 
 ## After an interruption
 

@@ -8,7 +8,7 @@ removed. It changes nothing.
   "path", "placement", "own_placement", "registered", "repo", "branch", "head", "main_checkout", "exists",
   "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash"}], "holders": [{"pid", "kind"}],
   "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored_count", "ignored", "nested_repos", "worktree_refs",
-  "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere",
+  "registration_gone", "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere",
   "verdict": {"may_remove": bool, "blockers": [{"code", "detail", "overridable"}]}}]}
 ```
 
@@ -17,7 +17,7 @@ verdict treats it as a blocker (`unknown-*`). `overridable` says whether `stile 
 that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout`, `unregistered`, `other-placement` or
 `detached-unique`, `worktree-refs` and `unknown-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
 `ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are work, as `[path, kind]` with kind `dirty`, `stash`, `unpushed`, `ignored` or `unknown` (`nested-repo-<kind>`);
-`worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
+`registration_gone` is true when git lists the worktree but its folder and admin dir are both proven gone (docs/worktree-removal.md); `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
 
 `keep` is the first keep reason found: the repo's follow-main seed worktree (machine.toml `follow_main`), an `adopt_keep` entry, a `.herdr-keep-build` marker
