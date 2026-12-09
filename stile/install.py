@@ -251,7 +251,13 @@ def render_static_stile(m: Machine, paths: Paths) -> str:
             f"# managed by stile {__version__}: static launcher; do not edit. User copy: {user}\n"
             f"U={gen_shim._quote_sh(user)}\n"
             '[ -x "$U" ] && exec "$U" "$@"\n'  # the user copy, when it is installed
-            f"HOME={gen_shim._quote_sh(paths.home)} PYTHONPATH={gen_shim._quote_sh(paths.app + '/current')} "
+            f"A={gen_shim._quote_sh(paths.app + '/current')}\n"
+            '[ -d "$A/stile" ] || {\n'
+            f'  echo "stile: not installed for {m.placements["wsl"].user} ($A/stile is missing); '
+            'run: stile install --user" >&2\n'
+            "  exit 127\n"
+            "}\n"
+            f"HOME={gen_shim._quote_sh(paths.home)} PYTHONPATH=\"$A\" "
             f'exec {gen_shim._quote_sh(m.placements["wsl"].python)} -P -m stile "$@"\n')  # else python, args untouched
 
 
@@ -263,6 +269,11 @@ def render_static_git(m: Machine, paths: Paths) -> str:
             f"# managed by stile: static shim. The digest-carrying guard is {guard}\n"
             f"G={gen_shim._quote_sh(guard)}\n"
             '[ -x "$G" ] && exec "$G" "$@"\n'
+            f'[ -d {gen_shim._quote_sh(paths.home)} ] || {{\n'
+            f'  echo "stile: git guard not installed and {paths.home} does not exist; '
+            'run: stile install --user" >&2\n'
+            "  exit 127\n"
+            "}\n"
             f'exec {real} "$@"\n')
 
 
@@ -278,6 +289,30 @@ def step_state(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = sub
     os.makedirs(paths.state, exist_ok=True)
     guard_state.create(paths, time.time())
     return _step("state", True, [f"wrote {path}"])
+
+
+RECORD = "installed-machine.sha256"
+
+
+def step_record(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Record the digest of the machine file this user install ran with, so --system can refuse a different one."""
+    return _step("record", *put([Out(posixpath.join(paths.state, RECORD), m.digest + "\n")], dry))
+
+
+def check_system(m: Machine, paths: Paths) -> None:
+    """Refuse (before anything is written) a --system install whose static launchers would point at a user that has
+    no home or no matching user install: that is how /usr/local/bin/stile ended up saying "No module named stile"."""
+    user = m.placements["wsl"].user
+    if not os.path.isdir(paths.home):
+        raise Refused(f"refusing --system: the machine file's WSL user '{user}' has no home directory {paths.home}; "
+                      "check machine.toml, nothing was written")
+    data = _read(posixpath.join(paths.state, RECORD))
+    if data is None:
+        raise Refused(f"refusing --system: no user install is recorded for '{user}' ({paths.state}); "
+                      "run stile install --user with this machine file first, nothing was written")
+    if data.decode("utf-8", "replace").strip() != m.digest:
+        raise Refused("refusing --system: this machine file differs from the one the user install recorded; "
+                      "rerun stile install --user with it first, nothing was written")
 
 
 def step_launcher(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
@@ -846,7 +881,7 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
     ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_skills, step_codex,
                           step_wslconfig, step_bridge_task, step_heal_task),
     ("windows", "system"): (),  # the Defender check is report-only
-    ("wsl", "user"): (step_state, step_launcher, step_shim, step_claude, step_skills, step_codex,
+    ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
                       step_codex_roots, step_sccache, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_work_attach, step_bridge_service, step_reclaim, step_heal_timer),
 }
@@ -855,6 +890,13 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
 def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, run: Run = subprocess.run) -> dict:
     """Run this placement's steps for `scope` here. `all` is user, then system."""
     scopes = ("user", "system") if scope == "all" else (scope,)
+    if p == "wsl" and "system" in scopes:
+        if "user" in scopes:  # the user steps record this very file; only the home must already be there
+            if not os.path.isdir(paths.home):
+                raise Refused(f"refusing --system: the machine file's WSL user '{m.placements['wsl'].user}' has no "
+                              f"home directory {paths.home}; check machine.toml, nothing was written")
+        else:
+            check_system(m, paths)
     steps = [step(m, p, dry, paths, run) for s in scopes for step in STEPS[(p, s)]]
     return {"placement": p, "scope": scope, "dry_run": dry, "steps": steps,
             "changed": any(s["changed"] for s in steps)}

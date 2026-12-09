@@ -20,7 +20,8 @@ from stile.paths import Paths, paths_for
 
 HERE = os.path.dirname(__file__)
 with open(os.path.join(HERE, "data", "machine.toml"), "rb") as _f:
-    M = validate(tomllib.loads(_f.read().decode("utf-8")), source="machine.toml", digest="8d41e0b2" + "0" * 56)
+    M_TEXT = _f.read().decode("utf-8")
+M = validate(tomllib.loads(M_TEXT), source="machine.toml", digest="8d41e0b2" + "0" * 56)
 ON_NT = os.name == "nt"
 
 
@@ -96,6 +97,14 @@ def files_under(root):
                   for d, _, fs in os.walk(root) for f in fs)
 
 
+def ready(paths, m=None):
+    """What a user install leaves behind: the home directory and the recorded machine digest (temp roots only)."""
+    m = m or M
+    os.makedirs(paths.state, exist_ok=True)
+    with open(os.path.join(paths.state, install.RECORD), "w") as f:
+        f.write(m.digest + "\n")
+
+
 class TmpCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -125,7 +134,8 @@ class DryRunTest(TmpCase):
         r = install.install(M, "wsl", "user", dry=True, paths=paths, run=self.run_)
         self.assertEqual(files_under(self.tmp), [])
         self.assertEqual(would_write(r, self.tmp), {
-            "home/.local/state/stile/guard/state.json", "home/.local/share/stile/bin/stile",
+            "home/.local/state/stile/guard/state.json", "home/.local/state/stile/" + install.RECORD,
+            "home/.local/share/stile/bin/stile",
             "home/.local/share/stile/bin/git-guard", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service"} | skill_files())
@@ -133,8 +143,9 @@ class DryRunTest(TmpCase):
 
     def test_dry_run_file_set_wsl_system(self):
         paths = wsl_paths(self.tmp)
+        ready(paths)
         r = install.install(M, "wsl", "system", dry=True, paths=paths, run=self.run_)
-        self.assertEqual(files_under(self.tmp), [])
+        self.assertEqual(files_under(self.tmp), ["home/.local/state/stile/" + install.RECORD])
         self.assertEqual(would_write(r, self.tmp), {
             "root/usr/local/bin/git", "root/usr/local/bin/stile", "root/etc/systemd/system/stile-bridge.service",
             "root/usr/local/sbin/wsl-cache-trim", "root/etc/default/wsl-cache-trim",
@@ -149,6 +160,7 @@ class DryRunTest(TmpCase):
         self.assertIn("/dev/disk/by-label/work ", text)
         self.assertNotIn("@@", text)
         paths = wsl_paths(self.tmp)
+        ready(paths)
         install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
         with open(os.path.join(paths.root, "etc/systemd/system/work-attach.service")) as f:
             self.assertEqual(f.read(), text)
@@ -156,6 +168,7 @@ class DryRunTest(TmpCase):
 
     def test_dry_run_shows_a_diff(self):
         paths = wsl_paths(self.tmp)
+        ready(paths)
         r = install.install(M, "wsl", "system", dry=True, paths=paths, run=self.run_)
         detail = "\n".join(s["detail"] for s in r["steps"])
         self.assertIn("+OnUnitActiveSec=60s", detail)
@@ -165,6 +178,7 @@ class DryRunTest(TmpCase):
 class IdempotenceTest(TmpCase):
     def test_second_run_all_unchanged(self):
         paths = wsl_paths(self.tmp)
+        os.makedirs(paths.home)
         first = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
         self.assertTrue(first["changed"])
         self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache")))
@@ -196,6 +210,7 @@ class IdempotenceTest(TmpCase):
 
     def test_a_failed_enable_is_retried_by_the_next_run(self):
         paths = wsl_paths(self.tmp)
+        ready(paths)
         self.run_.fail.append(["systemctl", "enable", "--now", "stile-bridge.service"])
         with self.assertRaises(Exception):
             install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
@@ -211,6 +226,7 @@ class IdempotenceTest(TmpCase):
 
     def test_a_stopped_timer_is_enabled_although_its_files_are_current(self):
         paths = wsl_paths(self.tmp)
+        ready(paths)
         install.install(M, "wsl", "system", dry=False, paths=paths, run=self.run_)
         self.run_.enabled.discard("wsl-cache-trim.timer")
         before = len(self.run_.mutating())
@@ -628,6 +644,7 @@ class LauncherTest(TmpCase):
         os.chmod(launcher, 0o755)
         evil = ["a b", "$(touch pwned)", "x;y", "`id`", "-c", "it's", "", "*"]
         want = "[-P][-m][stile]" + "".join(f"[{a}]" for a in evil)
+        os.makedirs(os.path.join(wsl_paths(self.tmp).app, "current", "stile"))  # the app copy the fallback needs
         # no user copy yet: the static file execs python itself
         out = subprocess.run([launcher, *evil], capture_output=True, text=True, cwd=self.tmp, env=env).stdout
         self.assertEqual(out, want)
@@ -826,3 +843,61 @@ class FollowMainStepTest(TmpCase):
         self.run_.fail.append(["systemctl", "enable", "--now"])
         with self.assertRaises(install.StileError):
             self.user()
+
+
+class SystemGuardTest(TmpCase):
+    """--system must refuse, writing nothing, when its static launchers would point at nothing. Temp roots and fakes only."""
+
+    def refuse(self, paths, text):
+        before = files_under(self.tmp)
+        run_ = FakeRun()
+        for dry in (True, False):
+            with self.assertRaises(install.Refused) as cm:
+                install.install(M, "wsl", "system", dry=dry, paths=paths, run=run_)
+            self.assertIn(text, str(cm.exception))
+        self.assertEqual(files_under(self.tmp), before)  # nothing written
+        self.assertEqual(run_.calls, [])  # nothing run
+
+    def test_refuses_when_the_machine_users_home_is_missing(self):
+        paths = wsl_paths(self.tmp)  # home/ was never created
+        self.refuse(paths, "has no home directory")
+        self.assertFalse(os.path.exists(os.path.join(paths.root, "usr")))
+
+    def test_refuses_when_the_machine_file_differs_from_the_recorded_one(self):
+        paths = wsl_paths(self.tmp)
+        other = validate(tomllib.loads(M_TEXT), source="machine.toml", digest="f" * 64)
+        ready(paths, other)
+        self.refuse(paths, "differs from the one the user install recorded")
+
+    def test_refuses_when_no_user_install_is_recorded(self):
+        paths = wsl_paths(self.tmp)
+        os.makedirs(paths.home)
+        self.refuse(paths, "no user install is recorded")
+
+    def test_all_scope_refuses_a_missing_home_before_any_user_step(self):
+        paths = wsl_paths(self.tmp)
+        with self.assertRaises(install.Refused):
+            install.install(M, "wsl", "all", dry=False, paths=paths, run=FakeRun())
+        self.assertEqual(files_under(self.tmp), [])
+
+    def test_user_install_records_the_digest_and_system_then_proceeds(self):
+        paths = wsl_paths(self.tmp)
+        os.makedirs(paths.home)
+        install.install(M, "wsl", "user", dry=False, paths=paths, run=FakeRun())
+        with open(os.path.join(paths.state, install.RECORD)) as f:
+            self.assertEqual(f.read().strip(), M.digest)
+        install.install(M, "wsl", "system", dry=False, paths=paths, run=FakeRun())
+        self.assertTrue(os.path.exists(os.path.join(paths.root, "usr/local/bin/stile")))
+
+    @unittest.skipUnless(shutil.which("sh") and os.name != "nt", "needs sh")
+    def test_static_launchers_fail_clearly_when_the_user_is_not_installed(self):
+        paths = wsl_paths(self.tmp)  # no app copy, no home
+        for name, text in (("stile", install.render_static_stile(M, paths)), ("git", install.render_static_git(M, paths))):
+            f = os.path.join(self.tmp, name)
+            with open(f, "w", newline="\n") as fh:
+                fh.write(text)
+            os.chmod(f, 0o755)
+            r = subprocess.run([f, "--version"], capture_output=True, text=True, cwd=self.tmp)
+            self.assertEqual(r.returncode, 127)
+            self.assertIn("run: stile install --user", r.stderr)
+            self.assertNotIn("No module named", r.stderr)
