@@ -45,3 +45,12 @@ def read(path: str, *, keep: int = KEEP) -> Iterator[dict]:
                 continue
             if isinstance(d, dict):
                 yield d
+
+
+def truncated_before(path: str, since: float, *, keep: int = KEEP) -> float | None:
+    """When rotation has dropped entries older than `since`: the time of the oldest entry still held (the window the
+    log really covers starts there). None when nothing was dropped or the log reaches back far enough."""
+    if not os.path.exists(f"{path}.1"):
+        return None  # never rotated: it holds everything ever written
+    first = min((d["time"] for d in read(path, keep=keep) if isinstance(d.get("time"), (int, float))), default=None)
+    return first if first is not None and first > since else None

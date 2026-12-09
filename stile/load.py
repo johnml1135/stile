@@ -139,7 +139,8 @@ def build_report(samples: list[dict], per_core: float, *, since_s: float, decisi
                   "max_cpu_pct": a["cpu_max"], "cwd": a["cwd"]} for a in top]
     d = decisions or []
     return {"since_s": since_s, "samples": len(samples), "load": rows, "uncounted": uncounted,
-            "decisions": {"grants": sum(1 for x in d if x.get("start")), "refusals": sum(1 for x in d if not x.get("start"))}}
+            "decisions": {"grants": sum(1 for x in d if x.get("start")),
+                          "refusals": sum(x.get("count", 1) for x in d if not x.get("start"))}}
 
 
 def report_text(r: dict) -> str:
@@ -149,6 +150,9 @@ def report_text(r: dict) -> str:
     for label, row in r["load"].items():
         lines.append(f"  {label:>6}: peak {row['peak']:g}, over the limit {row['limit']:g} for {row['over_pct']:g}% of samples")
     lines.append(f"admit answers: {r['decisions']['grants']} granted, {r['decisions']['refusals']} refused")
+    for what, first in r.get("truncated", {}).items():
+        lines.append(f"warning: the {what} log was cut by rotation; it starts {time.strftime('%Y-%m-%d %H:%M', time.localtime(first))}, "
+                     f"after the start of this window")
     if r["uncounted"]:
         lines.append("busiest processes no admit lease covers (by CPU summed over samples):")
         lines += [f"  {u['name']}: in {u['samples']} samples, avg {u['avg_cpu_pct']:g}%, max {u['max_cpu_pct']:g}% of a core"
@@ -164,8 +168,12 @@ def cmd_report(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     since_s = parse_since(args.since)
     t0 = time.time() - since_s
     samples = [x for x in jsonlog.read(samples_path(p)) if x.get("time", 0) >= t0]
-    decisions = [x for x in jsonlog.read(os.path.join(admit._admit_dir(p), admit.DECISIONS_FILE)) if x.get("time", 0) >= t0]
+    d = admit._admit_dir(p)
+    dpath = os.path.join(d, admit.DECISIONS_FILE)
+    decisions = [x for x in [*jsonlog.read(dpath), *admit.pending_entries(d)] if x.get("last_time", x.get("time", 0)) >= t0]
     r = build_report(samples, m.placements[p].admit.load_per_core, since_s=since_s, decisions=decisions)
+    r["truncated"] = {k: v for k, v in (("samples", jsonlog.truncated_before(samples_path(p), t0)),
+                                       ("decisions", jsonlog.truncated_before(dpath, t0))) if v is not None}
     return dict(r, placement=p, text=report_text(r))
 
 

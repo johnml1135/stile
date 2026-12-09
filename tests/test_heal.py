@@ -224,7 +224,7 @@ class ReleaseLeaseHealTest(unittest.TestCase):
         return path
 
     def heal(self, alive, dry=False):
-        return heal.heal_release_leases("wsl", dry, state_dir=self.d.name, alive=lambda pid, began: pid in alive, now=lambda: self.NOW)
+        return heal.heal_release_leases("wsl", dry, state_dir=self.d.name, alive=lambda claim: claim['pid'] in alive, now=lambda: self.NOW)
 
     def test_dead_holders_go_live_ones_stay_even_when_old_each_logged(self):
         self.put("release-blocker.alpha.lease", pid=10, reason="r1", start=self.NOW - 600)
@@ -240,12 +240,23 @@ class ReleaseLeaseHealTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.d.name)),  # gamma: alive though 3 h old, kept
                          ["lease.99.json", "release-blocker.delta.lease", "release-blocker.gamma.lease"])
 
-    def test_a_reused_pid_is_a_gone_holder_by_its_start_time(self):
-        self.put("release-blocker.alpha.lease", pid=os.getpid(), reason="r", start=time.time())
-        self.assertEqual(heal.heal_release_leases("wsl", False, state_dir=self.d.name), [])  # this process began before
-        self.put("release-blocker.alpha.lease", pid=os.getpid(), reason="r", start=time.time() - 10 ** 7)
-        (act,) = heal.heal_release_leases("wsl", False, state_dir=self.d.name)  # claimed before it started: reused
-        self.assertIn("is gone", act["detail"])
+    def test_pid_reuse_is_judged_by_the_recorded_process_start(self):
+        from stile import admit
+        me = admit.process_start(os.getpid())
+        self.put("release-blocker.alpha.lease", pid=os.getpid(), reason="r", start=1.0, pid_start=me)
+        self.put("release-blocker.beta.lease", pid=os.getpid(), reason="r", start=1.0, pid_start="1")  # another process had it
+        self.put("release-blocker.gamma.lease", pid=2 ** 22 + 1, reason="r", start=1.0, pid_start="5")  # nobody runs
+        self.put("release-blocker.delta.lease", pid=2 ** 22 + 2, reason="r", start=1.0)  # old claim: no identity, kept
+        acts = heal.heal_release_leases("wsl", False, state_dir=self.d.name)
+        self.assertEqual(sorted(a["detail"].split(":")[0] for a in acts),
+                         ["removed release-blocker.beta.lease", "removed release-blocker.gamma.lease"])
+        self.assertEqual(sorted(os.listdir(self.d.name)), ["release-blocker.alpha.lease", "release-blocker.delta.lease"])
+
+    def test_a_new_claim_records_the_holders_start_identity(self):
+        from stile import admit
+        self.assertTrue(admit.claim_release_lease("wsl", "r", os.getpid(), "why", 1.0, state_dir=self.d.name))
+        with open(os.path.join(self.d.name, "release-blocker.r.lease")) as f:
+            self.assertEqual(json.load(f)["pid_start"], admit.process_start(os.getpid()))
 
     def test_dry_run_removes_nothing(self):
         self.put("release-blocker.alpha.lease", pid=10, reason="r", start=self.NOW - 600)

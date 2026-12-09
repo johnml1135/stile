@@ -275,15 +275,66 @@ class DecisionLogTest(unittest.TestCase):
     def test_a_grant_and_a_refusal_are_each_logged_with_the_numbers(self):
         self.assertEqual(self.run_main("--jobs", "2", load1=3.0, load5=2.0, load15=1.0, build_jobs=4), 0)
         self.assertEqual(self.run_main(load1=3.0, load5=2.5, load15=1.5, mem_available_gb=4.1), 10)
-        ok, no = self.lines()
+        (ok,) = self.lines()  # the refusal is still being counted for its caller
+        (no,) = admit.pending_entries(self.state.name)
         self.assertEqual((ok["start"], ok["jobs"], ok["reason"], ok["kind"]), (True, 2, "ok", "plain"))
         self.assertEqual((ok["load1"], ok["load5"], ok["load15"], ok["counted_jobs"]), (3.0, 2.0, 1.0, 4))
         self.assertEqual((ok["argv0"], ok["placement"], ok["cwd"]), ("build.sh", "wsl", os.getcwd()))
         self.assertEqual(ok["mem_available_gb"], 40.0)
         self.assertEqual(ok["disks_free_gb"], {"root": 200.0})
+        self.assertIn("recent_grant_jobs", ok)
         self.assertIn("time", ok)
         self.assertFalse(no["start"])
         self.assertIn("memory", no["reason"])
+
+    def test_admit_from_a_deleted_directory_still_grants_and_logs_a_question_mark(self):
+        gone = tempfile.mkdtemp()
+        old = os.getcwd()
+        os.chdir(gone)
+        os.rmdir(gone)
+        try:
+            self.assertEqual(self.run_main(), 0)
+            (row,) = self.lines()
+        finally:
+            os.chdir(old)
+        self.assertEqual(row["cwd"], "?")
+
+    def test_repeated_refusals_of_one_caller_are_one_row_with_a_count_flushed_on_the_grant(self):
+        for _ in range(5):
+            self.assertEqual(self.run_main(mem_available_gb=4.1), 10)
+        self.assertFalse(os.path.exists(os.path.join(self.state.name, admit.DECISIONS_FILE)))
+        (pend,) = admit.pending_entries(self.state.name)
+        self.assertEqual(pend["count"], 5)
+        self.assertLessEqual(pend["time"], pend["last_time"])
+        self.assertEqual(self.run_main(), 0)
+        no, ok = self.lines()
+        self.assertEqual((no["count"], no["start"], ok["start"]), (5, False, True))
+        self.assertEqual(admit.pending_entries(self.state.name), [])
+
+    def test_another_reason_or_another_caller_starts_a_new_row(self):
+        self.run_main(mem_available_gb=4.1)
+        self.run_main(mem_available_gb=4.1)
+        self.run_main(readonly_root=True)  # another reason flushes the first run
+        (first,) = self.lines()
+        self.assertEqual(first["count"], 2)
+        (second,) = admit.pending_entries(self.state.name)
+        self.assertEqual(second["count"], 1)
+
+    def test_a_dead_callers_run_is_flushed_by_the_next_admit(self):
+        entry = {"time": 1.0, "last_time": 5.0, "count": 9, "start": False, "reason": "x"}
+        with open(os.path.join(self.state.name, "refusals.4242.json"), "w") as f:
+            json.dump({"start": "old", "entry": entry}, f)
+        self.run_main()  # pid 4242 runs with no such start identity here
+        rows = self.lines()
+        self.assertEqual([r.get("count") for r in rows], [9, None])
+        self.assertFalse(os.path.exists(os.path.join(self.state.name, "refusals.4242.json")))
+
+    def test_a_day_of_polling_fits_the_cap(self):
+        # 24 h of 5 s polls by a few waiters is a few rows, not 17,000 per waiter
+        for _ in range(200):
+            self.run_main(mem_available_gb=4.1)
+        self.run_main()
+        self.assertEqual(len(self.lines()), 2)
 
     def test_a_release_does_not_log(self):
         with mock.patch("os.getppid", return_value=os.getpid()):
@@ -329,7 +380,7 @@ class ReleaseBlockerTest(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def lease_files(self):
-        return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE]
+        return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE and not n.startswith(admit.PENDING_PREFIX)]
 
     def log(self):
         with open(os.path.join(self.state.name, "release-blocker.jsonl"), encoding="utf-8") as f:
