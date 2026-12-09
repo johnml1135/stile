@@ -540,11 +540,15 @@ class LockBusy(Exception):
     """The lease lock stayed held too long (Windows locking gives up after about 10 s): the answer is wait."""
 
 
-@contextlib.contextmanager
 def _state_lock(d: str):
     """One writer at a time over the lease directory: admission is decided and recorded as one step."""
+    return _flock(d, "admit.lock")
+
+
+@contextlib.contextmanager
+def _flock(d: str, name: str):
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "admit.lock"), "a+b") as f:
+    with open(os.path.join(d, name), "a+b") as f:
         if os.name == "nt":
             import msvcrt
             f.seek(0)
@@ -820,7 +824,7 @@ def caller_argv0(ppid: int | None = None) -> str:
 
 
 def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: float, cwd: str,
-                   argv0: str) -> dict:
+                   argv0: str, cmd: str = "") -> dict:
     """One line of the decision log for an admit answer: when, who asked, what was asked, the verdict and the numbers behind it."""
     r = payload.get("reading") or {}
     counted = r.get("committed_jobs")
@@ -828,32 +832,53 @@ def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: f
         counted = r.get("build_jobs")
     kind = ("seed" if payload.get("seed_producer") else
             "release-blocker" if args.release_blocker is not None else "lease" if args.lease else "plain")
-    return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "jobs": args.jobs, "kind": kind,
+    return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "caller_cmd": cmd, "jobs": args.jobs, "kind": kind,
             "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
             "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"), "counted_jobs": counted, "recent_grant_jobs": r.get("recent_grant_jobs"),
             "mem_available_gb": r.get("mem_available_gb"), "disks_free_gb": r.get("disks_free_gb")}
 
 
-PENDING_PREFIX = "refusals."  # <state>/admit/refusals.<caller pid>.json: the refusal run being counted for one caller
+PENDING_PREFIX = "refusals."  # <state>/admit/refusals.<key>.json: a refusal run being counted
+PENDING_LOCK = "refusals.lock"
 PENDING_IDLE_S = 600.0  # a refusal run with no new refusal for this long is a finished one
 
 
-def _pending_path(d: str, pid: int) -> str:
-    return os.path.join(d, f"{PENDING_PREFIX}{pid}.json")
+def caller_cmd(ppid: int | None = None) -> str:
+    """The command line of the process that ran `stile admit` (its parent), arguments joined by spaces, cut at 300
+    characters; "" where it cannot be read."""
+    try:
+        raw = _read(f"/proc/{os.getppid() if ppid is None else ppid}/cmdline")
+    except OSError:
+        return ""
+    return " ".join(x for x in raw.split("\0") if x)[:300]
+
+
+def _digest(*parts: object) -> str:
+    import hashlib
+    return hashlib.sha1("\0".join(str(x) for x in parts).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _asker(entry: dict) -> str:
+    """Who is asking, stable across a fresh shell per poll: the directory, the caller's command line and the jobs asked."""
+    return _digest(entry["cwd"], entry.get("caller_cmd", ""), entry["jobs"])
 
 
 def _flush(d: str, pending: dict) -> None:
     jsonlog.append(os.path.join(d, DECISIONS_FILE), pending["entry"])
 
 
-def pending_entries(d: str) -> list[dict]:
-    """The refusal runs not yet written to the log (callers still waiting), for readers of the log."""
-    out = []
+def _pending_files(d: str) -> list[str]:
     try:
-        names = [n for n in os.listdir(d) if n.startswith(PENDING_PREFIX) and n.endswith(".json")]
+        return sorted(n for n in os.listdir(d) if n.startswith(PENDING_PREFIX) and n.endswith(".json"))
     except OSError:
-        return out
-    for n in names:
+        return []
+
+
+def pending_entries(d: str) -> list[dict]:
+    """The refusal runs not yet written to the log, for readers of the log. A run whose asker never asks again stays here
+    until some later admit sweeps it as idle: it is not lost, `load report` counts it."""
+    out = []
+    for n in _pending_files(d):
         try:
             out.append(json.loads(_read(os.path.join(d, n)))["entry"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -861,60 +886,52 @@ def pending_entries(d: str) -> list[dict]:
     return out
 
 
-def record_decision(d: str, entry: dict, *, caller_pid: int | None = None,
-                    start_of: Callable[[int], str | None] | None = None) -> None:
-    """Append `entry` to the decision log. A refusal repeating the previous one of the same caller (pid and start time) and
-    reason is counted in that caller's pending record (`count`, first time, `last_time`) instead of a new line; the run is
-    written when the caller is granted, asks for something else, goes quiet, or exits (the next admit sweeps the pending
-    records of dead callers). Never raises: a log that cannot be written must not stop an admit."""
+def record_decision(d: str, entry: dict) -> None:
+    """Append `entry` to the decision log. A refusal repeating an earlier one with the same (cwd, caller command line, jobs
+    asked, reason) is counted in one pending record (`count`, first time, `last_time`; `caller_pid` is the first caller's)
+    instead of a new line, whatever shell each poll runs in. The run is written when that asker is granted or refused for
+    another reason, or once it has been quiet for PENDING_IDLE_S (any later admit sweeps). Every read-modify-write and flush
+    holds one lock, so parallel admits lose no count and flush a run once. Never raises: a log that cannot be written must
+    not stop an admit."""
     try:
-        _record(d, entry, os.getppid() if caller_pid is None else caller_pid, start_of or process_start)
+        with _flock(d, PENDING_LOCK):
+            _record(d, entry)
     except Exception:  # noqa: BLE001 - see the docstring
         pass
 
 
-def _record(d: str, entry: dict, pid: int, start_of: Callable[[int], str | None]) -> None:
+def _record(d: str, entry: dict) -> None:
     now = entry["time"]
-    try:
-        names = [n for n in os.listdir(d) if n.startswith(PENDING_PREFIX) and n.endswith(".json")]
-    except OSError:
-        names = []
-    mine = _pending_path(d, pid)
-    for n in names:  # finished runs: caller gone (or its pid reused), or quiet for PENDING_IDLE_S
+    asker = _asker(entry)
+    mine = f"{PENDING_PREFIX}{asker}.{_digest(entry['reason'])}.json"
+    for n in _pending_files(d):
         path = os.path.join(d, n)
         try:
             cur = json.loads(_read(path))
-            who = int(n[len(PENDING_PREFIX):-len(".json")])
         except (OSError, ValueError, TypeError):
             continue
-        if path != mine and (start_of(who) != cur.get("start") or now - cur["entry"]["last_time"] > PENDING_IDLE_S):
+        # this asker's run ends when it is granted or refused for another reason; any run ends when it goes quiet
+        ends = ((n.startswith(f"{PENDING_PREFIX}{asker}.") and (entry["start"] or n != mine))
+                or now - cur["entry"]["last_time"] > PENDING_IDLE_S)
+        if ends:
             _flush(d, cur)
             with contextlib.suppress(OSError):
                 os.remove(path)
-    start = start_of(pid)
-    try:
-        cur = json.loads(_read(mine))
-    except (OSError, ValueError):
-        cur = None
-    same = (cur is not None and cur.get("start") == start and not entry["start"]
-            and cur["entry"]["reason"] == entry["reason"] and now - cur["entry"]["last_time"] <= PENDING_IDLE_S)
-    if cur is not None and not same:
-        _flush(d, cur)
-        with contextlib.suppress(OSError):
-            os.remove(mine)
     if entry["start"]:
         jsonlog.append(os.path.join(d, DECISIONS_FILE), entry)
         return
-    if same:
+    path = os.path.join(d, mine)
+    try:
+        cur = json.loads(_read(path))
         cur["entry"]["count"] += 1
         cur["entry"]["last_time"] = now
         new = cur
-    else:
-        new = {"start": start, "entry": dict(entry, caller_pid=pid, count=1, last_time=now)}
-    tmp = f"{mine}.{os.getpid()}.tmp"
+    except (OSError, ValueError, KeyError, TypeError):
+        new = {"entry": dict(entry, caller_pid=os.getppid(), count=1, last_time=now)}
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(new, f)
-    os.replace(tmp, mine)
+    os.replace(tmp, path)
 
 
 def _holder(args: argparse.Namespace) -> int:
@@ -952,7 +969,7 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if not args.json:
             payload["text"] = f"waiting: {payload['reason']}\n"
     with contextlib.suppress(Exception):  # the log is a record, never a reason to fail an admit
-        record_decision(d, decision_entry(p, args, payload, time.time(), safe_cwd(), caller_argv0()))
+        record_decision(d, decision_entry(p, args, payload, time.time(), safe_cwd(), caller_argv0(), caller_cmd()))
     return payload
 
 

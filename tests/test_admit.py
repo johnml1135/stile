@@ -327,14 +327,57 @@ class DecisionLogTest(unittest.TestCase):
         (second,) = admit.pending_entries(self.state.name)
         self.assertEqual(second["count"], 1)
 
-    def test_a_dead_callers_run_is_flushed_by_the_next_admit(self):
+    def test_a_quiet_run_is_flushed_by_the_next_admit(self):
         entry = {"time": 1.0, "last_time": 5.0, "count": 9, "start": False, "reason": "x"}
         with open(os.path.join(self.state.name, "refusals.4242.json"), "w") as f:
-            json.dump({"start": "old", "entry": entry}, f)
-        self.run_main()  # pid 4242 runs with no such start identity here
+            json.dump({"entry": entry}, f)
+        self.run_main()  # last refusal at time 5.0: long past the idle window
         rows = self.lines()
         self.assertEqual([r.get("count") for r in rows], [9, None])
         self.assertFalse(os.path.exists(os.path.join(self.state.name, "refusals.4242.json")))
+
+    def entry(self, **kw):
+        base = {"time": time.time(), "cwd": "/w", "caller_cmd": "bash poll.sh", "jobs": 1, "start": False, "reason": "load 60 > 50",
+                "placement": "wsl"}
+        return dict(base, **kw)
+
+    def test_50_refusals_from_50_fresh_shells_collapse_to_one_row(self):
+        with mock.patch("stile.admit.caller_cmd", return_value="bash poll.sh"):
+            for shell in range(1000, 1050):  # each poll runs in a new subshell: a new parent pid
+                with mock.patch("os.getppid", return_value=shell):
+                    self.assertEqual(self.run_main(mem_available_gb=4.1), 10)
+            self.assertEqual(self.run_main(), 0)
+        no, ok = self.lines()
+        self.assertEqual((no["count"], no["caller_pid"], no["caller_cmd"]), (50, 1000, "bash poll.sh"))
+        self.assertTrue(ok["start"])
+
+    def test_another_command_or_directory_or_jobs_is_another_run(self):
+        for kw in ({}, {"caller_cmd": "bash other.sh"}, {"cwd": "/v"}, {"jobs": 2}):
+            admit.record_decision(self.state.name, self.entry(**kw))
+        self.assertEqual(len(admit.pending_entries(self.state.name)), 4)
+
+    def test_parallel_admits_lose_no_count_and_flush_a_run_once(self):
+        import threading
+        d = self.state.name
+        admit.record_decision(d, self.entry())
+        old = self.entry(time=1.0)  # a quiet run for another asker, swept by everyone at once
+        old["cwd"] = "/old"
+        admit.record_decision(d, old)
+
+        def hammer():
+            for _ in range(40):
+                admit.record_decision(d, self.entry())
+        ts = [threading.Thread(target=hammer) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        (run,) = [e for e in admit.pending_entries(d) if e["cwd"] == "/w"]
+        self.assertEqual(run["count"], 1 + 8 * 40)
+        admit.record_decision(d, self.entry(start=True, reason="ok"))
+        rows = self.lines()
+        self.assertEqual(sorted((r["cwd"], r["count"]) for r in rows if not r["start"]), [("/old", 1), ("/w", 321)])
+        self.assertEqual(len(rows), 3)  # each run once, plus the grant
 
     def test_a_day_of_polling_fits_the_cap(self):
         # 24 h of 5 s polls by a few waiters is a few rows, not 17,000 per waiter
