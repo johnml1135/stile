@@ -15,12 +15,13 @@ scheduling").
   `load()`, `examples/machine.example.toml`). Nothing else in stile hard-codes a path, port or disk size.
 - Repos declare their own rules in `.stile/` inside the repo. One already works this way: `.stile/on-worktree-new`
   (run from the default branch, never the new worktree's branch, by `stile worktree new`).
-- New repo-specific settings go in `.stile/`, not in `machine.toml` and not in stile's code. Epic #3 moves the
-  remaining ones (`follow_main` keys such as `ignore_paths`, required tools, the land route) there.
+- New repo-specific settings go in `.stile/`, not in `machine.toml` and not in stile's code. Epic #3 moved the
+  remaining ones (`follow_main` keys such as `ignore_paths`, required tools, the land route) there: see
+  [0007](0007-repo-manifest.md).
 
 ## Consequences
 - A repo changes its build, seed producer or ignore list in its own pull request, reviewed by people who know it.
-- stile can read a repo's declaration only where it has a clone or a cached copy; epic #3 covers reading it from
+- stile can read a repo's declaration only where it has a clone or a cached copy; [0007](0007-repo-manifest.md) reads it from
   origin/main before any checkout exists.
-- Today `follow_main` settings still live in `machine.toml`. That is the state to remove, not a precedent.
+- `follow_main` and `merge` no longer live in `machine.toml`; it rejects them ([0007](0007-repo-manifest.md)).
 - `stile doctor` stays generic: it checks declared things, with no checks written for one repo.
