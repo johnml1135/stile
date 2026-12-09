@@ -713,22 +713,128 @@ def check_dl10(m, p, ctx):
 
 
 def check_dl11(m, p, ctx):
-    # From systemctl --user list-timers JSON and loginctl only.
-    wanted = ("herdr-wsl-cleanup.timer",)
+    """Linger: without it the systemd user manager, and every declared wsl-user unit, stops when the last session ends.
+    Required only when some enabled user unit is declared; which units those are is the declared list's business."""
+    from . import install, units
     user = m.placements["wsl"].user
-    timers = _user_timers(ctx, user)
-    have = {u: r for u, r in (timers or {}).items() if isinstance(r.get("next"), (int, float)) and r["next"] > 0}
-    problems = [] if timers is None else [f"{u} is not active" for u in wanted if u not in have]
+    try:
+        mine = [u for u in install.declared_units(m, p, paths_mod.paths_for("wsl", ctx.env), "user") if u.enabled]
+    except units.UnitError as e:
+        return _res("D-L11", p, "unknown", f"the declared units could not be read ({e})")
+    if not mine:
+        return _res("D-L11", p, "ok", "no enabled user unit is declared, so linger is not needed")
     linger = ctx.run(["loginctl", "show-user", user, "--property=Linger"], 15.0).out.strip()
+    names = ", ".join(u.name for u in mine)
     if linger != "Linger=yes":
-        problems.append("linger is not yes")
-    if timers is None and not problems:
-        return _res("D-L11", p, "unknown", "the systemd user manager could not be reached (no user bus)",
-                    "run stile doctor from a WSL shell")
+        return _res("D-L11", p, "warn", f"linger is not yes, so the user units stop with the last session ({names})",
+                    f"loginctl enable-linger {user}")
+    return _res("D-L11", p, "ok", f"linger is yes for the declared user units ({names})")
+
+
+# ---- the declared units (ADR 0007) --------------------------------------------------------------------------
+
+def _unit_ctl(ctx, u, args: list[str]) -> str | None:
+    """`systemctl <args>` for the unit's manager, or None when the user manager's bus cannot be reached. A caller with no
+    XDG_RUNTIME_DIR (the W-to-L wsl.exe --exec relay) gets it supplied from the uid."""
+    if u.placement != "wsl-user":
+        return ctx.systemctl(args)
+    if ctx.env.get("XDG_RUNTIME_DIR"):
+        return ctx.systemctl(["--user", *args])
+    uid = ctx.run(["id", "-u"], 15.0).out.strip()
+    if not uid.isdigit():
+        return None
+    return ctx.run(["env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user", *args], 30.0).out
+
+
+def _unit_fix(u) -> str:
+    return {"wsl-user": "stile install --user", "wsl-system": "stile install --system",
+            "windows-task": "stile install --placement windows"}[u.placement]
+
+
+def _task_query(name: str) -> str:
+    path, leaf = ntpath.split(name)
+    return (f"$t = Get-ScheduledTask -TaskPath '{path}\\' -TaskName '{leaf}' -ErrorAction SilentlyContinue; "
+            "if ($t) { $i = $t | Get-ScheduledTaskInfo; "
+            "\"$($t.State)|$($i.LastTaskResult)|$($i.LastRunTime.ToString('o'))\" }")
+
+
+def _task_status(ctx, u) -> tuple[str, str, dict]:
+    """(status, problem, detail) for a registered task: it exists, is not disabled, and its last run did not fail."""
+    from . import units
+    try:
+        raw = _ps(ctx, _task_query(u.name)).strip()
+    except PermissionError as e:
+        return "unknown", f"task {u.name} could not be read without elevation ({e})", {}
+    if not raw:
+        return "fail", f"task {u.name} is not registered", {"registered": False}
+    state, _, rest = raw.partition("|")
+    code_s, _, when = rest.partition("|")
+    code = _int(code_s)
+    detail = {"registered": True, "state": state, "last_run": when or None,
+              "last_result": None if code is None else code & 0xFFFFFFFF}
+    if state == "Disabled":
+        return "fail", f"task {u.name} is disabled", detail
+    if code is None:
+        return "unknown", f"task {u.name} gave no last result ({raw!r})", detail
+    if not units.task_result_ok(code):
+        return "fail", (f"task {u.name} last ran at {when or 'an unknown time'} and failed with {units.task_result_text(code)}"), detail
+    return "ok", "", detail
+
+
+def _unit_result(m, p, ctx, paths, u) -> "CheckResult":
+    from . import install, units
+    who = f"{u.name} ({u.owner})"
+    detail = {"unit": u.name, "owner": u.owner, "placement": u.placement, "probe": u.how}
+    problems: list[str] = []
+    outs = install.unit_outs(u, paths)
+    missing = [o.path for o in outs if ctx.read_file(o.path) is None]
+    stale = [o.path for o in outs if o.path not in missing and ctx.read_file(o.path) != o.data]
+    detail.update(present=not missing, current=not missing and not stale)
+    if missing:
+        problems.append(f"{missing[0]} is missing")
+    elif stale:
+        problems.append(f"{stale[0]} differs from its template")
+    status = "fail" if problems else "ok"
+    if u.is_task:
+        tstatus, why, extra = _task_status(ctx, u)
+        detail.update(extra)
+        if why:
+            problems.append(why)
+        if tstatus == "fail":
+            status = "fail"
+        elif tstatus == "unknown" and status == "ok":
+            status = "unknown"
+    elif u.how in ("enabled", "active") and not missing:
+        en = _unit_ctl(ctx, u, ["is-enabled", u.name])
+        ac = _unit_ctl(ctx, u, ["is-active", u.name]) if en is not None else None
+        if en is None:
+            return _res("D-U1", p, "unknown", f"{who}: the systemd user manager could not be reached (no user bus)",
+                        "run stile doctor from a WSL shell", **detail)
+        detail.update(enabled=en.strip() in ("enabled", "enabled-runtime"), active=(ac or "").strip() in ("active", "activating"))
+        if not detail["enabled"]:
+            problems.append(f"{u.name} is not enabled ({en.strip() or 'unknown'})")
+        elif u.how == "active" and not detail["active"]:
+            problems.append(f"{u.name} is not active ({(ac or '').strip() or 'unknown'})")
+        if problems:
+            status = "fail"
     if problems:
-        return _res("D-L11", p, "warn", "; ".join(problems),
-                    f"loginctl enable-linger {user}; systemctl --user enable --now herdr-wsl-cleanup.timer")
-    return _res("D-L11", p, "ok", "herdr-wsl-cleanup.timer is active and linger is yes")
+        return _res("D-U1", p, status, f"{who}: " + "; ".join(problems), _unit_fix(u), **detail)
+    bits = ["present", "current"] + (["enabled", "active"] if u.how == "active" else ["enabled"] if u.how == "enabled" else [])
+    if u.is_task:
+        bits.append(f"last result {units.task_result_text(detail['last_result'])}" if detail.get("last_result") is not None else "registered")
+    return _res("D-U1", p, "ok", f"{who}: " + ", ".join(bits), **detail)
+
+
+def check_du1(m, p, ctx):
+    """Every declared unit (stile's own and the entries other tools contributed) with its owner: present, current, enabled,
+    active, and for a scheduled task its registration and last run result."""
+    from . import install, units
+    paths = paths_mod.paths_for(p, ctx.env)
+    try:
+        declared = install.declared_units(m, p, paths)
+    except units.UnitError as e:
+        return _res("D-U1", p, "fail", f"the unit declarations are unusable: {e}", "fix or delete the named file")
+    return [_unit_result(m, p, ctx, paths, u) for u in declared] or _res("D-U1", p, "ok", "no unit is declared here")
 
 
 CHECKS = [
@@ -736,8 +842,9 @@ CHECKS = [
     ("D-W4", "windows", check_dw4), ("D-W5", "windows", check_dw5), ("D-W6", "windows", check_dw6),
     ("D-W7", "windows", check_dw7), ("D-W9", "windows", check_dw9),
     ("D-W10", "windows", check_dw10), ("D-W11", "windows", check_dw11), ("D-W12", "windows", check_dw12),
+    ("D-U1", "windows", check_du1),
     ("D-L1", "wsl", check_dl1), ("D-L2", "wsl", check_dl2), ("D-L3", "wsl", check_dl3), ("D-L4", "wsl", check_dl4),
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
-    ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13),
+    ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-U1", "wsl", check_du1),
 ]

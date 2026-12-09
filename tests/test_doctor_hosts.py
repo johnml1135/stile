@@ -2,10 +2,13 @@
 systemd, VHDX or port is ever read."""
 import dataclasses
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
 from stile import doctor
+from stile import paths as paths_mod
 from stile.doctor import Proc
 from stile.machine import validate
 from tests.fixtures import min_raw
@@ -471,45 +474,148 @@ class WslChecks(unittest.TestCase):
         self.assertEqual(result(Host(L_ENV, files={k: v for k, v in self.l10().f.files.items()
                                                    if not k.endswith("config.toml")}), "wsl", "D-L10").status, "fail")
 
-    def l11(self, linger="Linger=yes\n", units=("herdr-wsl-cleanup.timer",), nxt=2, env=None):
-        rows = json.dumps([{"unit": u, "last": 1, "next": nxt} for u in units])
-        return Host(env or L_BUS, sysd={"--user list-timers --output=json": rows},
-                    run={"show-user you --property=Linger": ok(linger)})
+    def units_home(self, entries=()):
+        """A HOME whose units.d holds one contributed wsl-user entry per (name, enabled) pair."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = os.path.join(tmp.name, ".config", "stile", "units.d")
+        os.makedirs(d)
+        text = "".join(f'[[unit]]\nname = "{n}"\nowner = "example-tool"\nplacement = "wsl-user"\n'
+                       f'enabled = {str(en).lower()}\ntemplate = "{n}"\n' for n, en in entries)
+        with open(os.path.join(d, "example.toml"), "w") as f:
+            f.write(text)
+        for n, _ in entries:
+            with open(os.path.join(d, n), "w") as f:
+                f.write(f"# {n}\n")
+        return {**L_BUS, "HOME": tmp.name}
 
-    def test_dl11_reads_systemctl_json_only(self):
-        ctx = self.l11().ctx()
-        calls = []
+    def l11(self, linger="Linger=yes\n", entries=(("example-cleanup.timer", True),)):
+        return Host(self.units_home(entries), run={"show-user you --property=Linger": ok(linger)})
 
-        def no_files(path):
-            calls.append(path)
-            return None
-        ctx = dataclasses.replace(ctx, read_file=no_files)
-        out = doctor.run_checks(M, "wsl", ctx, {"D-L11"})
-        self.assertEqual(out[0].status, "ok")
-        self.assertEqual(calls, [])
-        self.assertEqual(result(self.l11(units=("other-disk-tracker.timer", "other-disk-cleanup.timer")), "wsl", "D-L11").status, "warn")
-        self.assertEqual(result(self.l11(linger="Linger=no\n"), "wsl", "D-L11").status, "warn")
+    def test_dl11_asks_for_linger_only_when_an_enabled_user_unit_is_declared(self):
+        self.assertEqual(result(self.l11(), "wsl", "D-L11").status, "ok")
+        r = result(self.l11(linger="Linger=no\n"), "wsl", "D-L11")
+        self.assertEqual((r.status, r.fix), ("warn", "loginctl enable-linger you"))
+        self.assertIn("example-cleanup.timer", r.summary)
+        for entries in ((), (("example-cleanup.timer", False),)):
+            r = result(self.l11(linger="Linger=no\n", entries=entries), "wsl", "D-L11")
+            self.assertEqual(r.status, "ok", entries)
 
-    def test_dl11_stopped_timer_is_not_active(self):
-        # `list-timers --all` lists loaded but stopped timers, with no next elapse
-        self.assertEqual(result(self.l11(nxt=0), "wsl", "D-L11").status, "warn")
-        self.assertEqual(result(self.l11(nxt=None), "wsl", "D-L11").status, "warn")
+    def test_dl11_names_no_other_tools_unit(self):
+        r = result(self.l11(linger="Linger=no\n", entries=()), "wsl", "D-L11")
+        self.assertNotIn("herdr", r.summary + (r.fix or ""))
 
-    def test_dl11_without_a_user_bus_sets_xdg_runtime_dir(self):
-        # the W-to-L relay (wsl.exe --exec) has no user session env: doctor supplies it from the uid
-        key = "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user list-timers --output=json"
-        rows = json.dumps([{"unit": u, "next": 5} for u in ("herdr-wsl-cleanup.timer",)])
-        h = Host(L_ENV, run={"-u": ok("1000\n"), key: ok(rows), "show-user you --property=Linger": ok("Linger=yes\n")})
-        self.assertEqual(result(h, "wsl", "D-L11").status, "ok")
+    def du1_host(self, env=None, entries=(("example-cleanup.timer", True),), sysd=None, drop=(), stale=()):
+        """Every declared unit present and current, enabled and active, unless the arguments break one."""
+        from stile import install
+        env = env or self.units_home(entries)
+        declared = install.declared_units(M, "wsl", paths_mod.paths_for("wsl", env))
+        files = {o.path: o.data for u in declared for o in install.unit_outs(u, paths_mod.paths_for("wsl", env))}
+        for path in drop:
+            files.pop(next(k for k in files if k.endswith(path)))
+        for path in stale:
+            files[next(k for k in files if k.endswith(path))] = b"# edited by hand\n"
+        answers = {}
+        for u in declared:
+            if u.how != "present":
+                pre = "--user " if u.placement == "wsl-user" else ""
+                answers[f"{pre}is-enabled {u.name}"] = "enabled\n"
+                answers[f"{pre}is-active {u.name}"] = "active\n"
+        answers.update(sysd or {})
+        return Host(env, files=files, sysd=answers)
 
-    def test_dl11_no_user_bus_is_unknown_not_not_active(self):
-        err = "Failed to connect to bus: No medium found"
-        key = "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user list-timers --output=json"
-        h = Host(L_ENV, run={"-u": ok("1000\n"), key: Proc(1, "", err), "show-user you --property=Linger": ok("Linger=yes\n")})
-        r = result(h, "wsl", "D-L11")
-        self.assertEqual(r.status, "unknown")
-        h2 = Host(L_BUS, sysd={"--user list-timers --output=json": err}, run={"show-user you --property=Linger": ok("Linger=yes\n")})
-        self.assertEqual(result(h2, "wsl", "D-L11").status, "unknown")
+    def test_du1_reports_every_declared_unit_with_its_owner(self):
+        out = doctor.run_checks(M, "wsl", self.du1_host().ctx(), {"D-U1"})
+        self.assertEqual({r.status for r in out}, {"ok"})
+        names = {r.detail["unit"]: r.detail["owner"] for r in out}
+        self.assertEqual(names["example-cleanup.timer"], "example-tool")
+        self.assertEqual(names["stile-heal.timer"], "stile")
+        self.assertEqual(names["wsl-cache-trim.timer"], "stile")
+        mine = next(r for r in out if r.detail["unit"] == "example-cleanup.timer")
+        self.assertIn("example-cleanup.timer (example-tool): present, current, enabled, active", mine.summary)
+
+    def test_du1_a_missing_stale_disabled_or_stopped_unit_fails_and_names_its_owner_and_fix(self):
+        cases = {
+            "missing": (dict(drop=("example-cleanup.timer",)), "is missing", "stile install --user"),
+            "stale": (dict(stale=("stile-heal.timer",)), "differs from its template", "stile install --system"),
+            "disabled": (dict(sysd={"--user is-enabled example-cleanup.timer": "disabled\n"}), "is not enabled",
+                         "stile install --user"),
+            "stopped": (dict(sysd={"is-active stile-bridge.service": "failed\n"}), "is not active", "stile install --system"),
+        }
+        for what, (kw, needle, fix) in cases.items():
+            with self.subTest(what):
+                out = doctor.run_checks(M, "wsl", self.du1_host(**kw).ctx(), {"D-U1"})
+                bad = [r for r in out if r.status != "ok"]
+                self.assertEqual(len(bad), 1, [r.summary for r in bad])
+                self.assertEqual((bad[0].status, bad[0].fix), ("fail", fix))
+                self.assertIn(needle, bad[0].summary)
+                self.assertRegex(bad[0].summary, r"\((stile|example-tool)\)")
+
+    def test_du1_a_unit_that_is_not_enabled_by_default_needs_only_its_file(self):
+        h = self.du1_host(entries=(("example-cleanup.timer", False),))
+        out = doctor.run_checks(M, "wsl", h.ctx(), {"D-U1"})
+        self.assertEqual({r.status for r in out}, {"ok"})
+
+    def test_du1_a_broken_declaration_fails_loudly(self):
+        env = self.units_home()
+        with open(os.path.join(env["HOME"], ".config", "stile", "units.d", "example.toml"), "w") as f:
+            f.write("[[unit]]\nname = 1\n")
+        out = doctor.run_checks(M, "wsl", Host(env).ctx(), {"D-U1"})
+        self.assertEqual((len(out), out[0].status), (1, "fail"))
+        self.assertIn("example.toml", out[0].summary)
+
+    def test_du1_without_a_user_bus_is_unknown_for_user_units(self):
+        env = {k: v for k, v in self.units_home((("example-cleanup.timer", True),)).items() if k != "XDG_RUNTIME_DIR"}
+        h = self.du1_host(env=env)
+        out = doctor.run_checks(M, "wsl", h.ctx(), {"D-U1"})
+        user = next(r for r in out if r.detail["unit"] == "example-cleanup.timer")
+        self.assertEqual(user.status, "unknown")
+
+    # -- Windows scheduled tasks (#28)
+
+    def tasks(self, heal="Ready|0|2026-12-01T10:00:00.0000000+00:00", bridge="Running|267009|2026-12-01T10:00:00.0000000+00:00",
+              drop=()):
+        from stile import install
+        paths = paths_mod.paths_for("windows", W_ENV)
+        files = {o.path: o.data for u in install.declared_units(M, "windows", paths) for o in install.unit_outs(u, paths)
+                 if not any(o.path.endswith(d) for d in drop)}
+        ps = {"-TaskName 'heal'": heal, "-TaskName 'bridge'": bridge}
+        return Host(W_ENV, files=files, ps={k: v for k, v in ps.items() if v is not None})
+
+    def test_du1_healthy_tasks_are_ok_and_report_the_last_result(self):
+        out = doctor.run_checks(M, "windows", self.tasks().ctx(), {"D-U1"})
+        self.assertEqual([(r.detail["unit"], r.status) for r in out], [("\\stile\\bridge", "ok"), ("\\stile\\heal", "ok")])
+        self.assertIn("last result 267009 (0x41301)", out[0].summary)  # still running is healthy
+
+    def test_du1_a_task_whose_last_run_failed_is_named_with_code_and_fix(self):
+        out = doctor.run_checks(M, "windows", self.tasks(heal="Ready|1|2026-12-01T10:00:00.0000000+00:00").ctx(), {"D-U1"})
+        bad = next(r for r in out if r.status != "ok")
+        self.assertEqual(bad.status, "fail")
+        self.assertEqual(bad.detail["unit"], "\\stile\\heal")
+        self.assertIn("\\stile\\heal", bad.summary)
+        self.assertIn("failed with 1 (0x1)", bad.summary)
+        self.assertIn("2026-12-01T10:00:00", bad.summary)
+        self.assertEqual(bad.fix, "stile install --placement windows")
+        self.assertEqual([r.status for r in out if r is not bad], ["ok"])
+
+    def test_du1_task_results_never_run_and_ready_are_not_failures(self):
+        for heal in ("Ready|267011|1999-11-30T00:00:00", "Ready|267008|x", "Ready|0|x"):
+            out = doctor.run_checks(M, "windows", self.tasks(heal=heal).ctx(), {"D-U1"})
+            self.assertEqual({r.status for r in out}, {"ok"}, heal)
+
+    def test_du1_a_missing_disabled_or_unreadable_task(self):
+        for heal, status, needle in (("", "fail", "is not registered"), ("Disabled|0|x", "fail", "is disabled"),
+                                     (PermissionError("access denied"), "unknown", "elevation"),
+                                     ("Ready|2147942402|x", "fail", "2147942402 (0x80070002)")):
+            out = doctor.run_checks(M, "windows", self.tasks(heal=heal).ctx(), {"D-U1"})
+            bad = next(r for r in out if r.detail["unit"] == "\\stile\\heal")
+            self.assertEqual(bad.status, status, heal)
+            self.assertIn(needle, bad.summary)
+
+    def test_du1_a_task_definition_that_drifted_fails_even_when_its_last_run_was_fine(self):
+        out = doctor.run_checks(M, "windows", self.tasks(drop=("stile-heal.xml",)).ctx(), {"D-U1"})
+        bad = next(r for r in out if r.status != "ok")
+        self.assertIn("is missing", bad.summary)
 
     def test_scopes_run_only_on_their_placement(self):
         ids = lambda p: {r.id for r in doctor.run_checks(M, p, Host(W_ENV if p == "windows" else L_ENV).ctx(),
