@@ -87,8 +87,8 @@ def manifest_path(scope: str, paths) -> str:
     return (ntpath if "\\" in paths.state else posixpath).join(paths.state, "units.json")
 
 
-def variables(m, paths) -> dict[str, str]:
-    win = "\\" in paths.state
+def variables(m, paths, p: str) -> dict[str, str]:
+    win = p == "windows"  # the placement decides, not the separators in a path: a WSL placement can be built from a host path
     j = ntpath.join if win else posixpath.join
     user = ntpath.basename(paths.home.rstrip("\\/")) if win else (m.placements["wsl"].user or "")
     return {"STILE": j(paths.bin, "stile.cmd" if win else "stile"), "HOME": paths.home, "USER": user,
@@ -164,7 +164,7 @@ def contributions(m, p: str, paths, expect: bool = False) -> tuple[list[Unit], l
         return [], ([f"{d}: the unit folder is gone, but the manifest records units it contributed"] if expect else [])
     except OSError as e:
         return [], [f"{d}: cannot be listed: {e}"]
-    vars_ = variables(m, paths)
+    vars_ = variables(m, paths, p)
     mine = ("wsl-user", "wsl-system") if p == "wsl" else ("windows-task",)
     out: list[Unit] = []
     problems: list[str] = []
