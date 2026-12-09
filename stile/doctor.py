@@ -368,11 +368,21 @@ def check_dr6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     for repo in _repos_here(m, p):
         clone = repo.clone(m, p)
         base = _wt_admin(m, p, clone)
+        from .worktree_state import LOCK_REASON
         locked = []
+        interrupted = []  # locked by an interrupted `stile worktree remove`
         for name in ctx.listdir(base):
             raw = ctx.read_file(_mod(p).join(base, name, "locked"))
             if raw is not None and raw.decode("utf-8", "replace").strip() in PLACEMENTS:
                 locked.append(name)
+            elif raw is not None and raw.decode("utf-8", "replace").strip() == LOCK_REASON:
+                interrupted.append(name)
+        leftovers = []  # <worktree>.stile-removing-<pid>: the tree an interrupted removal moved aside
+        for line in _git(ctx, m, p, clone, "worktree", "list", "--porcelain").out.splitlines():
+            if line.startswith("worktree "):
+                wt = line[len("worktree "):]
+                parent, leaf = _mod(p).split(wt)
+                leftovers += [_mod(p).join(parent, n) for n in ctx.listdir(parent) if n.startswith(leaf + ".stile-removing-")]
         expire = _config(ctx, m, p, clone, "gc.worktreePruneExpire")
         problems = []
         if locked:
@@ -383,6 +393,16 @@ def check_dr6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
             out.append(_res("D-R6", p, "fail", f"{repo.name}: " + "; ".join(problems),
                             "git worktree unlock <path>; git config --unset gc.worktreePruneExpire",
                             repo=repo.name, locked=locked))
+        elif interrupted or leftovers:
+            what = []
+            if interrupted:
+                what.append(f"worktree(s) {', '.join(interrupted)} still locked by an interrupted removal")
+            if leftovers:
+                what.append(f"leftover tree(s) {', '.join(leftovers)}")
+            out.append(_res("D-R6", p, "warn", f"{repo.name}: " + "; ".join(what),
+                            "if the leftover tree is whole, move it back to the worktree path; else delete it; then "
+                            "git worktree unlock <path> and stile worktree remove <path> (docs/worktree-removal.md)",
+                            repo=repo.name, interrupted=interrupted, leftovers=leftovers))
         else:
             out.append(_res("D-R6", p, "ok", f"{repo.name}: no placement locks, prune expiry unset", repo=repo.name))
     return out

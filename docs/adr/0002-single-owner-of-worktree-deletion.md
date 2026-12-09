@@ -13,24 +13,29 @@ squash-merge handling and the submodule fix reached some and not others (epic #1
 - A fact stile could not learn is `None` and fails closed: it blocks (`unknown-*`).
 - Every blocker has a stable code and says whether `--force` overrides it. `--force` never overrides `busy`, `keep`,
   `locked`, `main-checkout`, `unregistered`, `other-placement`, `unknown-registration`, `detached-unique`,
-  `unknown-detached`, `worktree-refs` and `unknown-worktree-refs`. `--force` does override `dirty`, `unknown-dirty`, the `submodule-*` blockers and
-  `unknown-submodules`, `ignored-files` and `unknown-ignored`: a person who forces accepts losing that work. `--rescue` resolves `detached-unique` by
+  `unknown-detached`, `worktree-refs` and `unknown-refs`. `--force` does override `dirty`, `unknown-dirty`, the `submodule-*` blockers and
+  `unknown-submodules`, `ignored-files`, `nested-repo-dirty`, `nested-repo-unpushed` and `unknown-ignored`: a person who forces accepts losing that work. `--rescue` resolves `detached-unique` by
   writing `refs/stile/rescue/<name>-<sha12>` first, and `worktree-refs` by copying each per-worktree ref (`refs/bisect`,
   `refs/worktree`, `refs/rewritten`) under `refs/stile/rescue/<name>-refs/` first. Branch blockers (`branch-unmerged`, `branch-elsewhere`,
   `default-branch`, `unknown-landing`, `no-branch`) are never overridden; `verdict()` holds the full list.
 - Callers add schedule and policy only. External sweepers read the same verdict from
   `stile worktree state --json` (schema 1, `docs/worktree-state.md`).
 - Ignored files: git deletes them unasked, and some are work (a local `.env`, a database). Chosen: an allowlist of
-  disposable names and suffixes (`DISPOSABLE_NAMES`, `DISPOSABLE_SUFFIXES`: build dirs and tool caches, the same build
-  names the keep-marker rule uses); any other ignored path blocks as `ignored-files`. Why this way round: a denylist of
-  "precious" patterns would miss the file nobody predicted, and a wrongly blocked removal costs one `--force` or a move,
-  while a wrongly deleted secret cannot be undone. `--force` overrides it, like other uncommitted work.
+  disposable directory names, file names and suffixes (`DISPOSABLE_DIRS`, `DISPOSABLE_FILES`, `DISPOSABLE_SUFFIXES`: build
+  dirs and tool caches); a directory counts only when git reports it wholly ignored, so a build-named parent never makes
+  a child disposable; secrets (`.env*`, keys, credentials, tokens) are never disposable; an ignored nested git repo is
+  judged by its own state (clean and pushed: disposable; else `nested-repo-dirty` / `nested-repo-unpushed`); any other
+  ignored path blocks as `ignored-files`. Why this way round: a denylist of "precious" patterns would miss the file
+  nobody predicted, and a wrongly blocked removal costs one `--force` or a move, while a wrongly deleted secret cannot
+  be undone. `--force` overrides these, like other uncommitted work. The state JSON gives a count and the first 20 paths.
 - Per-worktree refs (`refs/bisect`, `refs/worktree`, `refs/rewritten`) can hold the only pointer to a commit and go with
-  the admin dir: they block and `--rescue` keeps them; `--force` does not override. The worktree's HEAD reflog is not kept.
+  the admin dir: they block and `--rescue` keeps them (create-only, sha in the name, so a rescue never overwrites an
+  earlier one); `--force` does not override. Refs that cannot be read (reftable, no admin dir) block as `unknown-refs`.
+  The worktree's HEAD reflog is not kept.
 - Removal locks the worktree, fingerprints its files, surveys again, then renames the tree aside (atomic), fingerprints
   it again and deletes only if nothing changed; otherwise it renames back and refuses. Stile deletes the tree and the
-  admin dir itself, so `--force` has no unguarded window and git's own `worktree remove` is no longer the last guard.
-  Detail in `docs/worktree-removal.md`.
+  admin dir itself, so the check-and-delete has no gap for a write by path, and git's own `worktree remove` is no longer the last guard.
+  A process holding a file open from before can still write until the delete. Detail in `docs/worktree-removal.md`.
 - Changes to deletion run `docs/review.md` and `tests/test_no_loss.py`.
 
 ## Consequences

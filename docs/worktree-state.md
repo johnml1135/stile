@@ -7,7 +7,7 @@ removed. It changes nothing.
 {"schema": 1, "worktrees": [{
   "path", "placement", "own_placement", "registered", "repo", "branch", "head", "main_checkout", "exists",
   "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash"}], "holders": [{"pid", "kind"}],
-  "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored", "worktree_refs",
+  "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored_count", "ignored", "nested_repos", "worktree_refs",
   "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere",
   "verdict": {"may_remove": bool, "blockers": [{"code", "detail", "overridable"}]}}]}
 ```
@@ -15,8 +15,8 @@ removed. It changes nothing.
 `--json` wraps this in stile's usual `ok`, `placement` and `stile` keys. A fact stile could not learn is `null`, and the
 verdict treats it as a blocker (`unknown-*`). `overridable` says whether `stile worktree remove --force` would override
 that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout`, `unregistered`, `other-placement` or
-`detached-unique`, `worktree-refs` and `unknown-worktree-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
-`ignored` lists ignored paths that are not build output or cache (`ignored-files` blocks on them; `--force` overrides);
+`detached-unique`, `worktree-refs` and `unknown-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
+`ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are dirty, unpushed or unknown as `[path, kind]` (`nested-repo-dirty`, `nested-repo-unpushed`);
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
 
