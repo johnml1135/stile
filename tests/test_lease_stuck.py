@@ -42,6 +42,17 @@ class StuckLeaseHeal(unittest.TestCase):
                        "time": time.time() - age}, f)
         return p, path
 
+    def settle(self, pid):
+        """Poll until the tree's activity reads equal twice 0.2 s apart (interpreter start-up is done)."""
+        last = None
+        for _ in range(100):
+            cur = admit.tree_activity(pid)
+            if cur is not None and cur == last:
+                return
+            last = cur
+            time.sleep(0.2)
+        self.fail("holder never settled")
+
     def wait_state(self, pid, states):
         for _ in range(200):
             if admit.process_state(pid) in states:
@@ -110,7 +121,7 @@ class StuckLeaseHeal(unittest.TestCase):
     # long-idle holders: past the lease ttl AND no CPU in its tree between heal runs 15 min apart
     def test_idle_holder_past_ttl_is_released_with_the_reason(self):
         p, path = self.holder(age=3 * 3600)
-        time.sleep(0.5)  # interpreter start-up burns CPU; let it settle
+        self.settle(p.pid)
         t0 = time.time()
         self.assertEqual(self.heal(now=t0), [])  # first look: ticks recorded
         self.assertEqual(self.heal(now=t0 + 14 * 60), [])
@@ -151,10 +162,48 @@ class StuckLeaseHeal(unittest.TestCase):
         for q in subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split():
             os.kill(int(q), signal.SIGKILL)
 
+    def test_idle_holder_with_an_idle_live_child_is_kept(self):
+        code = ("import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+                "time.sleep(300)")
+        p, path = self.holder(code, age=3 * 3600)
+        time.sleep(0.5)
+        t0 = time.time()
+        self.heal(now=t0)
+        self.assertEqual(self.heal(now=t0 + 30 * 60), [])
+        self.assertTrue(os.path.exists(path))
+        for q in subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split():
+            os.kill(int(q), signal.SIGKILL)
+
+    def test_io_only_activity_is_kept(self):
+        # no CPU worth counting, but the holder keeps writing and syncing to disk
+        code = ("import os, time\n"
+                f"f = open({os.path.join(self.tmp.name, 'io.dat')!r}, 'wb')\n"
+                "while True:\n"
+                "    f.write(b'x' * 1048576); f.flush(); os.fsync(f.fileno()); f.truncate(0); f.seek(0); time.sleep(0.05)")
+        p, path = self.holder(code, age=3 * 3600)
+        time.sleep(0.5)
+        t0 = time.time()
+        self.heal(now=t0)
+        time.sleep(0.5)
+        self.assertEqual(self.heal(now=t0 + 15 * 60), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_unreadable_io_is_not_idle(self):
+        p, path = self.holder(age=3 * 3600)
+        real = admit._read
+
+        def read(f):
+            if f.endswith("/io"):
+                raise OSError("denied")
+            return real(f)
+        with mock.patch.object(admit, "_read", side_effect=read):
+            self.assertIsNone(admit.tree_activity(p.pid))
+
     def test_unreadable_cpu_never_releases(self):
         p, path = self.holder(age=3 * 3600)
         kw = dict(state_dir=self.tmp.name, stopped_path=os.path.join(self.tmp.name, "s.json"),
-                  idle_path=os.path.join(self.tmp.name, "i.json"), ticks_of=lambda pid: None)
+                  idle_path=os.path.join(self.tmp.name, "i.json"), activity_of=lambda pid: None)
         heal.heal_admit_leases("wsl", False, now=lambda: 1.0, **kw)
         self.assertEqual(heal.heal_admit_leases("wsl", False, now=lambda: 9e5, **kw), [])
         self.assertTrue(os.path.exists(path))
