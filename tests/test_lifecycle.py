@@ -219,8 +219,14 @@ class SeedKeepTest(unittest.TestCase):
         m = dataclasses.replace(self.m, repos=(r,))
         manifest.write_cache(state, r.name, "", "a" * 40)
         self.assertFalse(manifest.attach_cached(m, "wsl", state).repos[0].manifest_unconfirmed)
+        manifest.write_cache(state, r.name, "not [valid toml", "a" * 40)  # a refused cache is unknown, not absent
+        bad = manifest.attach_cached(m, "wsl", state).repos[0]
+        self.assertTrue(bad.manifest_unconfirmed)
+        self.assertTrue(bad.manifest_error)
+        os.remove(manifest.cache_file(state, r.name))  # a lost cache with its key still there
+        manifest.write_cache(state, r.name, "", "a" * 40)
         os.remove(manifest.cache_file(state, r.name))
-        self.assertTrue(manifest.attach_cached(m, "wsl", state).repos[0].manifest_unconfirmed)
+        self.assertFalse(manifest.confirmed(state, r.name))
 
     def test_the_seed_sync_reads_the_modules_work_fact(self):
         from stile import follow
