@@ -86,7 +86,7 @@ class StateGoldenTest(unittest.TestCase):
 
     def test_keep_marker_is_not_overridable(self):
         r = self.new("k")
-        Path(r.path, ".herdr-keep-build").write_text("")
+        Path(r.path, ".stile-keep").write_text("")
         self.check("keep-marker", self.state(r.path))
 
     def test_detached_commits_on_no_branch(self):
