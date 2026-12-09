@@ -795,7 +795,7 @@ def declared_state(m: Machine, p: Placement, paths: Paths, scope: str | None = N
     that could not. With any problem the list is incomplete, so nothing may be retired from it. A vanished folder is a
     problem when a manifest records contributed units."""
     expect = any(rec.get("owner") != units.BUILTIN_OWNER
-                 for sc in ("user", "system") for rec in _read_manifest(units.manifest_path(sc, paths)).values())
+                 for sc in ("user", "system") for rec in _read_manifest(units.manifest_path(sc, paths, p)).values())
     got, problems = units.contributions(m, p, paths, expect)
     both = units.check_unique(builtin_units(m, p, paths) + got)
     return [u for u in both if scope in (None, u.scope)], problems
@@ -915,7 +915,7 @@ def unit_drift(u: Unit, paths: Paths, run: Run) -> str | None:
 
 def retired_units(p: Placement, scope: str, declared: list[Unit], paths: Paths) -> list[tuple[str, str]]:
     """(name, owner) of the units the manifest holds for `scope` that the list no longer declares."""
-    held = _read_manifest(units.manifest_path(scope, paths))
+    held = _read_manifest(units.manifest_path(scope, paths, p))
     gone = sorted(set(held) - {u.name for u in declared if u.scope == scope})
     return [(n, str(held[n].get("owner", "?"))) for n in gone]
 
@@ -928,7 +928,7 @@ def step_units(scope: str) -> Callable[..., Step]:
         any_changed = False
         wanted, problems = declared_state(m, p, paths, scope)
         lines += [f"{why}; no unit is retired this run" for why in problems]
-        mpath = units.manifest_path(scope, paths)
+        mpath = units.manifest_path(scope, paths, p)
         held = _read_manifest(mpath)
         owned: dict[str, dict] = {}
         for u in wanted:

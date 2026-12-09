@@ -81,10 +81,11 @@ def task_file(name: str) -> str:
     return name.strip("\\").replace("\\", "-").lower().replace(" ", "-") + ".xml"
 
 
-def manifest_path(scope: str, paths) -> str:
+def manifest_path(scope: str, paths, p: str) -> str:
+    """The placement decides the separators, not the characters in paths.state: a WSL placement can be built from a host path."""
     if scope == "system":
         return posixpath.join(paths.root, "etc", "stile", "units.json")
-    return (ntpath if "\\" in paths.state else posixpath).join(paths.state, "units.json")
+    return (ntpath if p == "windows" else posixpath).join(paths.state, "units.json")
 
 
 def variables(m, paths, p: str) -> dict[str, str]:

@@ -12,7 +12,7 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 
-from stile import install, skills, units
+from stile import followunits, install, skills, units
 from stile.cli import build_parser
 from stile.guard import state as guard_state
 from stile import manifest
@@ -800,6 +800,21 @@ class FollowMainStepTest(TmpCase):
         repos = tuple(dataclasses.replace(r, follow_main=None) for r in M.repos)
         return dataclasses.replace(M, repos=repos)
 
+    def test_one_instance_list_serves_the_template_the_stop_step_and_the_start_step(self):
+        """The seed comes only from the manifest: the repos it declares are the units' instances, in every step."""
+        seeded = {r.name for r in M.repos if r.follow_main is not None}
+        self.assertEqual(seeded, {r.name for r in followunits.wanted(M, "wsl")})
+        paths = wsl_paths(self.tmp)
+        names = {u.name for u in install.builtin_units(M, "wsl", paths)}
+        self.assertIn("stile-follow-main@.service", names)
+        self.run_.enabled.add(self.UNIT)
+        for stop_only in (True, False):  # a declared instance is never stopped, by either step
+            install.step_follow_main(M, "wsl", False, paths, self.run_, stop_only=stop_only)
+        self.assertNotIn(["systemctl", "--user", "disable", "--now", self.UNIT], self.run_.calls)
+        bare = self.without_follow()  # the manifest declares no seed: no template, and the instance goes
+        self.assertEqual(set(), {r.name for r in followunits.wanted(bare, "wsl")})
+        self.assertNotIn("stile-follow-main@.service", {u.name for u in install.builtin_units(bare, "wsl", paths)})
+
     def test_enables_and_starts_the_instance_and_writes_the_template(self):
         step = self.user()
         self.assertTrue(step["changed"])
@@ -840,6 +855,8 @@ class FollowMainStepTest(TmpCase):
 
     def test_no_follow_main_repo_writes_no_template_and_stops_old_instances(self):
         self.run_.enabled.add(self.UNIT)
+        for repo in M.repos:  # origin/main was read and declares no seed (an unread manifest keeps the unit)
+            manifest.write_cache(wsl_paths(self.tmp).state, repo.name, "", "a" * 40)
         r = install.install(self.without_follow(), "wsl", "user", dry=False, paths=wsl_paths(self.tmp), run=self.run_)
         self.assertTrue(next(s for s in r["steps"] if s["id"] == "follow_main_stop")["changed"])
         self.assertIn(["systemctl", "--user", "disable", "--now", self.UNIT], self.run_.calls)
@@ -850,6 +867,13 @@ class FollowMainStepTest(TmpCase):
         self.run_.fail.append(["systemctl", "enable", "--now"])
         with self.assertRaises(install.StileError):
             self.user()
+
+
+class ManifestPathTest(unittest.TestCase):
+    def test_the_placement_picks_the_separators_not_the_state_path(self):
+        paths = dataclasses.replace(wsl_paths("/t"), state="C:\\Users\\x\\state")  # a WSL placement built from a host path
+        self.assertEqual(units.manifest_path("user", paths, "wsl"), posixpath.join(paths.state, "units.json"))
+        self.assertEqual(units.manifest_path("user", paths, "windows"), ntpath.join(paths.state, "units.json"))
 
 
 class SystemGuardTest(TmpCase):
@@ -1015,7 +1039,7 @@ template = "t.service"
         self.assertNotIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
         self.assertTrue(os.path.exists(os.path.join(d, self.TIMER)))
         self.assertTrue(os.path.exists(os.path.join(d, "fresh.timer")))  # the readable entry was converged
-        manifest = json.load(open(units.manifest_path("user", paths)))["units"]
+        manifest = json.load(open(units.manifest_path("user", paths, "wsl")))["units"]
         self.assertIn(self.TIMER, manifest)
         os.remove(os.path.join(paths.units_dir, "broken.toml"))  # fixed: the list is complete and retirement resumes
         self.units_detail(paths)
@@ -1047,10 +1071,10 @@ template = "t.service"
         unit = os.path.join(paths.home, ".config/systemd/user", self.SERVICE)
         self.assertIn(f"could not retire {self.SERVICE}", detail)
         self.assertTrue(os.path.exists(unit))
-        self.assertIn(self.SERVICE, json.load(open(units.manifest_path("user", paths)))["units"])
+        self.assertIn(self.SERVICE, json.load(open(units.manifest_path("user", paths, "wsl")))["units"])
         self.assertIn(f"removed {self.SERVICE}", self.units_detail(paths))  # the next run retries and succeeds
         self.assertFalse(os.path.exists(unit))
-        self.assertNotIn(self.SERVICE, json.load(open(units.manifest_path("user", paths)))["units"])
+        self.assertNotIn(self.SERVICE, json.load(open(units.manifest_path("user", paths, "wsl")))["units"])
 
     def test_a_task_that_will_not_delete_keeps_its_file(self):
         f = os.path.join(self.tmp, "t.xml")
