@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from enum import StrEnum
 from typing import Literal
 
-from . import cli, gitx, placement, spawn, worktrees
+from . import cli, gitx, placement, spawn, worktree_state, worktrees
 from .errors import Refused, StileError, Usage
 from .machine import Machine, Placement, RepoFacts
 
@@ -245,27 +245,16 @@ def _pointer_owner(g: str, admin: str) -> Placement | None:
     return None
 
 
-def _keep_key(path: str) -> str:
-    """One spelling for a keep-list match: forward slashes, /mnt/<x> as x:, the drive letter lower case."""
-    t = path.replace("\\", "/").rstrip("/")
-    mnt = _MNT.match(t)
-    if mnt:
-        t = f"{mnt.group(1)}:" + t[mnt.end():]
-    if _DRIVE.match(t + "/"):
-        t = t[0].lower() + t[1:]
-    return t
-
-
 def _kept(g: str, admin: str, keep: tuple[str, ...] | list[str]) -> bool:
     """machine.toml adopt_keep: the folder `gitdir` names, in either placement's spelling, is on the list."""
     if not keep:
         return False
     if _is_abs(g):
-        folders = {_keep_key(os.path.dirname(g.replace("\\", "/")))}
+        folders = [os.path.dirname(g.replace("\\", "/"))]
     else:
         local = os.path.dirname(os.path.normpath(os.path.join(admin, g)))
-        folders = {_keep_key(x) for x in (spell(local, "wsl"), spell(local, "windows")) if x}
-    return any(_keep_key(k) in folders for k in keep)
+        folders = [x for x in (spell(local, "wsl"), spell(local, "windows")) if x]
+    return worktree_state.on_adopt_keep(keep, folders)
 
 
 def _probe(path: str, stat: Callable = os.stat) -> Literal["exists", "absent", "unknown"]:
@@ -748,10 +737,8 @@ def _on_mnt(path: str) -> bool:
 def _check(m: Machine, p: Placement, ctx: _Ctx, l_busy: Callable[[str], bool],
            cmdlines: Callable[[], list[str] | None]) -> None:
     P, A = ctx.worktree, ctx.A
-    locks = [os.path.join(A, "index.lock"), os.path.join(A, "HEAD.lock"), os.path.join(ctx.T, ".git", "index.lock")]
-    if ctx.branch:
-        locks.append(_ref_path(os.path.join(ctx.S, ".git", "refs", "heads"), ctx.branch) + ".lock")
-    if any(os.path.exists(x) for x in locks):
+    ref_lock = [_ref_path(os.path.join(ctx.S, ".git", "refs", "heads"), ctx.branch) + ".lock"] if ctx.branch else []
+    if worktree_state.git_locks([A, os.path.join(ctx.T, ".git")], ref_lock):
         raise _Busy("busy")
     if p == "wsl" and l_busy(P):
         raise _Busy("busy")
@@ -1157,7 +1144,7 @@ def _adopted(ctx: _Ctx) -> dict:
 def _retire_blocker(ctx: _Ctx) -> str | None:
     """I5: a git that resolved A before A5 may still have written it after VERIFY."""
     A = ctx.A
-    if any(os.path.exists(os.path.join(A, n)) for n in ("index.lock", "HEAD.lock")):
+    if worktree_state.git_locks([A]):
         return "the source admin directory is locked by a running git"
     if ctx.index_sha256 is not None and _sha256(os.path.join(A, "index")) != ctx.index_sha256:
         return "the source index changed after verify"
@@ -1322,7 +1309,7 @@ def _windows_repair(m: Machine, p: Placement, plan_: AdoptPlan) -> tuple[str, di
              "locked": os.path.join(A, "locked")}
     step = AdoptStep.CHECK
     try:
-        if any(os.path.exists(os.path.join(A, n)) for n in ("index.lock", "HEAD.lock")):
+        if worktree_state.git_locks([A]):
             ctx.record(step, "skipped", "busy")
             return "busy", {}
         before = _snapshot(m, p, P, git_dir=A, index=os.path.join(A, "index"))
@@ -1530,7 +1517,7 @@ def adopt(m: Machine, p: Placement, plans: list[AdoptPlan], *, dry_run: bool, bu
     Fix round 1: the run holds each repo's adopt lock throughout (a second run is refused, exit 1), and first
     finishes or rolls back every adoption the journal shows unfinished, before any new one starts."""
     windows_busy = windows_busy or windows_git_cmdlines
-    l_busy = l_busy or (lambda path: bool(worktrees._busy(path, proc_root, git_only=True)))
+    l_busy = l_busy or (lambda path: bool(worktree_state.ProcSnapshot(proc_root).git_holders(path)))
     out: dict = {"adopted": [], "skipped": [], "failed": [], "warnings": [], STUCK: []}
     if dry_run:
         out["planned"] = []

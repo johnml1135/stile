@@ -20,7 +20,7 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
 
-`keep` is the first keep reason found: the repo's follow-main seed worktree (machine.toml `follow_main`), a `.herdr-keep-build` marker
+`keep` is the first keep reason found: the repo's follow-main seed worktree (machine.toml `follow_main`), an `adopt_keep` entry, a `.herdr-keep-build` marker
 at the root, or a `.keep` file in a build dir. A caller with its own policy (`twin remove`) may accept named overridable blockers through
 `allow`; it never reaches `busy`, `keep`, `locked` or the refs blockers.
 

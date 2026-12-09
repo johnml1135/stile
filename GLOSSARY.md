@@ -75,6 +75,6 @@ Branch blockers (`branch-unmerged`, `branch-elsewhere`, `default-branch`, `unkno
 _Avoid_: Warning, error
 
 **Keep reason**:
-Why a worktree's files must stay whole: machine config (the repo's manifest `[seed]` worktree), a `.stile-keep` marker or a `[lanes] keep_markers` file at its root, or a `.keep` file inside a build
+Why a worktree's files must stay whole: machine config (the repo's manifest `[seed]` worktree, or an `adopt_keep` entry), a `.stile-keep` marker or a `[lanes] keep_markers` file at its root, or a `.keep` file inside a build
 directory under it. It is a blocker that nothing overrides until the marker is deleted. The search never enters `node_modules` or `.venv` (markers there are not honoured),; everything else is searched to depth 6.
 _Avoid_: Pin, lock (a git worktree lock is its own blocker)

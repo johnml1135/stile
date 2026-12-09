@@ -15,14 +15,13 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cli, clones, confine, gitx, manifest, placement, spawn
+from . import cli, clones, confine, gitx, manifest, placement, spawn, worktree_state
 from .errors import StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
 
 STALE_LOCK_S = 30 * 60
 DIGEST_S = 24 * 3600
-LOCK_NAMES = ("index.lock", "HEAD.lock")
 
 
 def git_running(p: Placement) -> bool:
@@ -31,14 +30,7 @@ def git_running(p: Placement) -> bool:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq git.exe", "/NH"], capture_output=True, text=True,
                            timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
         return "git.exe" in r.stdout.lower()
-    for comm in glob.glob("/proc/[0-9]*/comm"):
-        try:
-            with open(comm, encoding="utf-8", errors="replace") as f:
-                if f.read().strip() == "git":
-                    return True
-        except OSError:
-            continue
-    return False
+    return worktree_state.ProcSnapshot().git_running()
 
 
 def boot_time(p: Placement) -> float | None:
@@ -124,8 +116,7 @@ def heal_lock_files(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: 
     booted = boot_time(p) if booted is None else booted
     found, dead = [], []
     for d in [common, *glob.glob(os.path.join(common, "worktrees", "*"))]:
-        for name in LOCK_NAMES:
-            f = os.path.join(d, name)
+        for f in worktree_state.git_locks([d]):
             try:
                 mtime = os.path.getmtime(f)
             except OSError:
