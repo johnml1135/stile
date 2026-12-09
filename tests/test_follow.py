@@ -117,6 +117,9 @@ class GlobTest(unittest.TestCase):
         self.assertTrue(follow.all_ignored(["docs/a/b.txt", "README.md", ".github/w/x.yml"], pats))
         self.assertFalse(follow.all_ignored(["docs/a.md", "src/x.cs"], pats))  # one build input builds
         self.assertFalse(follow.all_ignored(["src/Help/a.md"], pats))  # *.md stays at the root
+        self.assertFalse(follow.all_ignored(["src/SIL.Motif.Help/Content/x.md"], ("*.md",)))  # nested build-input .md is never ignored
+        self.assertFalse(follow.all_ignored(["README.md", "a/b/c/x.md"], ("*.md", ".github/**")))
+        self.assertTrue(follow.all_ignored(["README.md", "CHANGELOG.md"], ("*.md",)))
         self.assertFalse(follow.all_ignored(["docs/a.md"], ()))  # empty list builds
         self.assertFalse(follow.all_ignored([], pats))
         self.assertTrue(follow.all_ignored(["a/b/c.md", "d.md"], ("**/*.md",)))
