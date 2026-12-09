@@ -23,13 +23,13 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 Landing facts are gathered only with `--base REF` or `--action remove-branch` (the base defaults to the repo's default
 branch). `landing` says how HEAD reached `landing_base`: `at-base` (same commit), `merged` (an ancestor),
 `squash-merged` (merging it would change nothing: the base already holds its content), `patch-merged` (`git cherry`
-finds every commit's patch in the base: rebased, then merged), `pr-merged` (only with `--deep`, and only when `gh` is
+finds every commit's patch in the base: rebased, then merged), `pr-merged` (`patch-merged` is always on; only this gh check needs `--deep`, and it runs only when `gh` is
 installed and reports a merged pull request for this branch at exactly this commit; `gh` is never required and a
-failed lookup is simply "not merged"), or `unmerged`. `landing_unique` counts commits the base lacks. `null` means it was
+failed lookup is simply "not merged"), `pushed-unmerged` or `unpushed` (not landed; the branch tip is on some remote ref, or on none). `patch-merged` and `squash-merged` need a branch with no merge commits (a merge commit can hold content no patch shows). A branch that is net-zero (a commit and its revert, or an empty commit) is `squash-merged`: no content is lost. With no `--base`, landing in the local default branch or in `origin/<default>` counts. `pr-merged` also needs the pull request's base to be the base branch and not to come from a fork. `landing_unique` counts commits the base lacks. `null` means it was
 not asked or git could not tell. Results are cached per run by (repo, head, base).
 
 `--action remove-branch` asks whether the worktree and its branch may both go. It adds blockers that `--force` never
-overrides: `no-branch`, `default-branch`, `branch-elsewhere` (another worktree has it), `unknown-landing` and
+overrides: `no-branch`, `default-branch`, `branch-elsewhere` (another worktree has it), `unknown-landing` (git failed or timed out) and
 `branch-unmerged`. A branch is deleted only once landed, so a commit found nowhere else is never lost.
 `stile worktree remove --delete-branch [--base REF] [--deep]` removes the worktree on its own `remove` verdict, then
 deletes the branch exactly when this verdict's branch blockers are empty; otherwise it keeps the branch and says why.

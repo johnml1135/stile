@@ -29,8 +29,8 @@ BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifac
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
 RESCUE_PREFIX = "refs/stile/rescue/"
-# How HEAD landed in the base. All but "unmerged" mean its work is in the base, so deleting the branch loses nothing.
-LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "unmerged")
+# How HEAD landed in the base. All but the last two (not landed; on a remote or on none) mean its work is in the base, so deleting the branch loses nothing.
+LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "pushed-unmerged", "unpushed")
 _GH_TIMEOUT_S = 20
 
 
@@ -250,14 +250,14 @@ class Survey:
     its caches are never refreshed, so `remove` surveys afresh instead."""
 
     def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
-                 base: str | None = None, deep: bool = False):
+                 base: str | None = None, deep: bool = False, landed: dict | None = None):
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
         self.want_landing, self.base, self.deep = landing, base, deep
         self._regs: dict[str, list | None] = {}
         self._tips: dict[str, frozenset[str] | None] = {}
-        self._landed: dict[tuple, tuple[str, int | None] | None] = {}
+        self._landed: dict[tuple, tuple[str, int | None] | None] = landed if landed is not None else {}
 
     def repos(self) -> list:
         return [f for f in self.m.repos if self.p in f.placements and os.path.isdir(f.clone(self.m, self.p))]
@@ -279,20 +279,43 @@ class Survey:
             self._tips[f.name] = None if r is None else frozenset(r.out.split())
         return self._tips[f.name]
 
-    def landing(self, f, head: str, branch: str | None, base_ref: str) -> tuple[str, int | None] | None:
-        """(landing, commits not in the base) for `head` against `base_ref`, cached by repo, head, base and branch;
-        None when the base cannot be read or git cannot decide."""
+    def landing(self, f, head: str, branch: str | None, base_ref: str | None) -> tuple[str, int | None, str] | None:
+        """(landing, commits not in the base, base ref) for `head`; None when git cannot decide. With no explicit base the
+        branch counts as landed if it landed in the local default branch or in origin/<default>; the first that says
+        so is reported. Cached by repo, head, base commit and branch, so a repeat asks git nothing."""
         clone = f.clone(self.m, self.p)
-        r = _git(self.m, self.p, clone, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}")
-        if r is None:
-            return None
-        base = r.out.strip()
-        key = (f.name, head, base, branch if self.deep else None)
-        if key not in self._landed:
-            self._landed[key] = self._measure(f, clone, head, base, branch)
-        return self._landed[key]
+        refs = [base_ref] if base_ref else [f"refs/heads/{f.main}", f"refs/remotes/origin/{f.main}"]
+        first = None
+        unknown = False
+        for ref in refs:
+            r = _git(self.m, self.p, clone, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+            if r is None:
+                unknown = unknown or ref == refs[0]  # a missing optional origin ref is not a failure
+                continue
+            base = r.out.strip()
+            key = (f.name, head, base, branch if self.deep else None)
+            if key not in self._landed:
+                self._landed[key] = self._measure(f, clone, head, base, branch, self._base_branch(f, clone, ref))
+            got = self._landed[key]
+            if got is None:
+                unknown = True
+            elif got[0] not in ("pushed-unmerged", "unpushed"):
+                return got[0], got[1], ref
+            elif first is None:
+                first = (got[0], got[1], ref)
+        return None if unknown or first is None else first
 
-    def _measure(self, f, clone: str, head: str, base: str, branch: str | None) -> tuple[str, int | None] | None:
+    def _base_branch(self, f, clone: str, ref: str) -> str | None:
+        """The branch name a pull request would have been merged into for this base, or None (not a branch)."""
+        for pre in ("refs/heads/", "refs/remotes/origin/"):
+            if ref.startswith(pre):
+                return ref[len(pre):]
+        if ref.startswith("origin/"):
+            return ref[len("origin/"):]
+        return ref if _git(self.m, self.p, clone, "rev-parse", "--verify", "--quiet", f"refs/heads/{ref}") else None
+
+    def _measure(self, f, clone: str, head: str, base: str, branch: str | None,
+                 base_branch: str | None) -> tuple[str, int | None] | None:
         m, p = self.m, self.p
         if head == base:
             return "at-base", 0
@@ -306,16 +329,33 @@ class Survey:
         if anc.code == 0:
             return "merged", 0
         unique = _count(_git(m, p, clone, "rev-list", "--count", f"{base}..{head}"))
-        mt = _git(m, p, clone, "merge-tree", "--write-tree", base, head)  # nothing to add to the base: squash-merged
-        tree = _git(m, p, clone, "rev-parse", "--verify", "--quiet", base + "^{tree}")
-        if mt is not None and tree is not None and mt.out.split()[:1] == [tree.out.strip()]:
-            return "squash-merged", unique
-        cherry = _git(m, p, clone, "cherry", base, head)  # every commit has an equivalent patch in the base: rebased
-        if cherry is not None and cherry.out.strip() and all(x.startswith("-") for x in cherry.out.splitlines()):
-            return "patch-merged", unique
-        if self.deep and branch and _pr_merged(clone, branch, head):
+        merges = _count(_git(m, p, clone, "rev-list", "--merges", "--count", f"{base}..{head}"))
+        if unique is None or merges is None:
+            return None
+        if not merges:  # a merge commit can hold content no other commit shows (and git cherry skips it)
+            try:
+                mt = gitx.run_git(m, p, clone, "merge-tree", "--write-tree", base, head, timeout_s=_GIT_TIMEOUT_S,
+                                  check=False)
+            except (GitError, subprocess.TimeoutExpired):
+                return None
+            if mt.timed_out or mt.code not in (0, 1):
+                return None
+            tree = _git(m, p, clone, "rev-parse", "--verify", "--quiet", base + "^{tree}")
+            if tree is None:
+                return None
+            if mt.code == 0 and mt.out.split()[:1] == [tree.out.strip()]:
+                return "squash-merged", unique  # merging it would change nothing (also a commit and its revert)
+            cherry = _git(m, p, clone, "cherry", base, head)  # every patch is in the base: rebased, then merged
+            if cherry is None:
+                return None
+            if cherry.out.strip() and all(x.startswith("-") for x in cherry.out.splitlines()):
+                return "patch-merged", unique
+        if self.deep and branch and base_branch and _pr_merged(clone, branch, head, base_branch):
             return "pr-merged", unique
-        return "unmerged", unique
+        pushed = _git(m, p, clone, "branch", "-r", "--contains", head)
+        if pushed is None:
+            return None
+        return ("pushed-unmerged" if pushed.out.strip() else "unpushed"), unique
 
     def state(self, path: str, *, work: bool = True, holders_waited_s: float = 0.0) -> WorktreeState:
         m, p = self.m, self.p
@@ -353,8 +393,8 @@ class Survey:
         landing = lbase = lunique = elsewhere = None
         if self.want_landing:
             lbase = self.base or f"refs/heads/{f.main}"
-            if row.head and (got := self.landing(f, row.head, row.branch, lbase)) is not None:
-                landing, lunique = got
+            if row.head and (got := self.landing(f, row.head, row.branch, self.base)) is not None:
+                landing, lunique, lbase = got
             if row.branch:
                 elsewhere = next((r.path for r in self.regs(f) or () if r.branch == row.branch
                                   and worktrees._norm(r.path) != worktrees._norm(path)), None)
@@ -377,26 +417,29 @@ class Survey:
         return out
 
 
-def _pr_merged(clone: str, branch: str, head: str) -> bool:
-    """True when gh says a closed-merged pull request had exactly this branch at exactly this commit. Optional: any
-    failure (no gh, no network, no GitHub remote, not logged in) is False, never an error."""
+def _pr_merged(clone: str, branch: str, head: str, base_branch: str) -> bool:
+    """True when gh says a merged pull request in this repo, from this branch at exactly this commit, went into
+    `base_branch`. Optional: any failure (no gh, no network, no GitHub remote, not logged in) is False, never an error."""
     gh = shutil.which("gh")
     if gh is None:
         return False
     try:
-        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json", "headRefOid"],
+        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json",
+                            "headRefOid,baseRefName,isCrossRepository"],
                            cwd=clone, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, check=False, **spawn.kw())
-        return r.returncode == 0 and any(x.get("headRefOid") == head for x in json.loads(r.stdout or "[]"))
+        return r.returncode == 0 and any(
+            x.get("headRefOid") == head and x.get("baseRefName") == base_branch and x.get("isCrossRepository") is False
+            for x in json.loads(r.stdout or "[]"))
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
         return False
 
 
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
-           deep: bool = False) -> WorktreeState:
+           deep: bool = False, landed: dict | None = None) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    return Survey(m, p, procs, landing=landing, base=base, deep=deep).state(
+    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed).state(
         path, work=work, holders_waited_s=holders_waited_s)
 
 
@@ -496,10 +539,12 @@ def branch_blockers(state: WorktreeState) -> tuple[Blocker, ...]:
     base = state.landing_base or "its base"
     if state.landing is None:
         return (Blocker("unknown-landing", f"could not tell whether {b} is merged into {base}", False),)
-    if state.landing == "unmerged":
+    if state.landing in ("pushed-unmerged", "unpushed"):
         n = state.landing_unique
+        where = "; it is on no remote" if state.landing == "unpushed" else ""
         return (Blocker("branch-unmerged", f"not fully merged into {base}: "
-                        f"{worktrees._n(n) + ' not on ' + base if n is not None else 'commits not on ' + base}", False),)
+                        f"{worktrees._n(n) + ' not on ' + base if n is not None else 'commits not on ' + base}{where}",
+                        False),)
     return ()
 
 
@@ -570,7 +615,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-    kw = dict(landing=delete_branch, base=base, deep=deep)
+    kw = dict(landing=delete_branch, base=base, deep=deep, landed={})  # one cache: gh is asked once
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
     v = verdict(state, force=force, rescue=rescue)
     if not v.may_remove:

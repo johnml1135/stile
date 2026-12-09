@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from stile import cli, worktree_state as ws, worktrees
+from tests import fixtures
 from tests.fixtures import git, two_clones
 
 
@@ -21,10 +22,19 @@ class LandingTest(unittest.TestCase):
     def new(self, branch):
         return worktrees.new_worktree(self.m, "windows", "r", branch, start=None, path=None, detach=None)
 
-    def commit(self, cwd, name, text="x\n"):
+    _tick = 0
+
+    def commit(self, cwd, name, text="x\n", msg=None):
         Path(cwd, name).write_text(text)
         git("add", ".", cwd=cwd)
-        git("commit", "-m", name, cwd=cwd)
+        self._commit(cwd, msg or name)
+
+    def _commit(self, cwd, msg, *extra):
+        import subprocess
+        LandingTest._tick += 1  # distinct dates: two commits with equal trees must not collapse to one sha
+        d = f"2030-01-01T00:00:{LandingTest._tick % 60:02d}+0000"
+        env = {**os.environ, **fixtures._GIT_ENV, "GIT_AUTHOR_DATE": d, "GIT_COMMITTER_DATE": d}
+        subprocess.run([fixtures.GIT, "commit", "-q", *extra, "-m", msg], cwd=cwd, env=env, check=True, capture_output=True)
 
     def cli(self, *argv):
         buf = io.StringIO()
@@ -64,8 +74,43 @@ class LandingTest(unittest.TestCase):
     def test_squash_merged(self):
         r = self.new("a")
         self.commit(r.path, "w.txt", "w\n")
-        self.commit(self.win, "w.txt", "w\n")
+        self.commit(self.win, "w.txt", "w\n", msg="squash of a")
         self.assertEqual(self.row(r.path)["landing"], "squash-merged")
+
+    def test_multi_commit_squash(self):
+        r = self.new("a")
+        self.commit(r.path, "one.txt", "1\n")
+        self.commit(r.path, "two.txt", "2\n")
+        self.commit(r.path, "one.txt", "1b\n")
+        Path(self.win, "one.txt").write_text("1b\n")
+        Path(self.win, "two.txt").write_text("2\n")
+        git("add", ".", cwd=self.win)
+        self.commit(self.win, "z.txt", "z\n", msg="squash of a")
+        w = self.row(r.path)
+        self.assertEqual((w["landing"], w["landing_unique"]), ("squash-merged", 3))
+
+    def test_net_zero_branch_counts_as_squash_merged(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt", "w\n")
+        git("rm", "-q", "w.txt", cwd=r.path)
+        self.commit(r.path, "gone.txt", "g\n")
+        git("rm", "-q", "gone.txt", cwd=r.path)
+        git("commit", "-q", "-m", "revert", cwd=r.path)
+        self.assertEqual(self.row(r.path)["landing"], "squash-merged")
+
+    def test_evil_merge_commit_is_not_patch_merged(self):
+        r = self.new("a")
+        self.commit(r.path, "a1.txt", "a\n")
+        self.commit(self.win, "old.txt")
+        old = git("rev-parse", "main", cwd=self.win)
+        self.commit(self.win, "a1.txt", "a\n", msg="squash of a")  # main squash-merges the branch's one commit
+        git("merge", "--no-commit", "--no-ff", old, cwd=r.path)  # the branch merges an ancestor of main ...
+        Path(r.path, "secret.txt").write_text("secret\n")  # ... and hides content in the merge commit
+        git("add", ".", cwd=r.path)
+        self._commit(r.path, "merge")
+        self.assertEqual(git("rev-list", "--merges", "--count", "main..a", cwd=self.win), "1")
+        w = self.row(r.path)
+        self.assertEqual((w["landing"], self.codes(w)), ("unpushed", ["branch-unmerged"]))
 
     def test_rebased_then_merged_is_patch_merged(self):
         r = self.new("a")
@@ -86,7 +131,7 @@ class LandingTest(unittest.TestCase):
         r = self.new("a")
         self.commit(r.path, "w.txt")
         w = self.row(r.path)
-        self.assertEqual((w["landing"], w["landing_unique"]), ("unmerged", 1))
+        self.assertEqual((w["landing"], w["landing_unique"]), ("unpushed", 1))
         self.assertEqual(self.codes(w), ["branch-unmerged"])
         sv = ws.Survey(self.m, "windows", landing=True)
         v = ws.verdict(sv.state(r.path), "remove-branch", force=True)
@@ -135,15 +180,16 @@ class LandingTest(unittest.TestCase):
     def test_closed_merged_pr_counts_only_when_deep_and_head_matches(self):
         r = self.new("a")
         self.commit(r.path, "w.txt")
-        self.assertEqual(self.row(r.path)["landing"], "unmerged")
+        self.assertEqual(self.row(r.path)["landing"], "unpushed")
         with mock.patch.object(ws, "_pr_merged", return_value=True) as pr:
-            self.assertEqual(self.row(r.path)["landing"], "unmerged")
+            self.assertEqual(self.row(r.path)["landing"], "unpushed")
             pr.assert_not_called()
             self.assertEqual(self.row(r.path, "--deep")["landing"], "pr-merged")
+            self.assertEqual(pr.call_args.args[1:], ("a", self.row(r.path)["head"], "main"))
 
     def test_pr_lookup_without_gh_is_just_false(self):
         with mock.patch.object(ws.shutil, "which", return_value=None):
-            self.assertFalse(ws._pr_merged(self.win, "a", "0" * 40))
+            self.assertFalse(ws._pr_merged(self.win, "a", "0" * 40, "main"))
 
     def test_landing_is_cached_by_head_and_base(self):
         r = self.new("a")
@@ -154,3 +200,53 @@ class LandingTest(unittest.TestCase):
             sv.state(r.path)
             self.assertNotIn("merge-tree", [c.args[4] for c in g.call_args_list if len(c.args) > 4])
             self.assertNotIn("cherry", [c.args[4] for c in g.call_args_list if len(c.args) > 4])
+
+    def test_pr_merged_requires_base_branch_and_same_repo(self):
+        def gh(rows):
+            return mock.Mock(returncode=0, stdout=json.dumps(rows))
+        ok = {"headRefOid": "h", "baseRefName": "main", "isCrossRepository": False}
+        with mock.patch.object(ws.shutil, "which", return_value="gh"):
+            for row, want in ((ok, True), ({**ok, "baseRefName": "release"}, False),
+                              ({**ok, "isCrossRepository": True}, False), ({**ok, "headRefOid": "x"}, False)):
+                with mock.patch.object(ws.subprocess, "run", return_value=gh([row])):
+                    self.assertEqual(ws._pr_merged(self.win, "a", "h", "main"), want)
+
+    def test_pushed_unmerged_and_unpushed(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt")
+        self.assertEqual(self.row(r.path)["landing"], "unpushed")
+        git("push", "-q", "origin", "a", cwd=r.path)
+        w = self.row(r.path)
+        self.assertEqual(w["landing"], "pushed-unmerged")
+        self.assertEqual(self.codes(w), ["branch-unmerged"])
+
+    def test_landed_on_origin_main_counts(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt", "w\n")
+        git("push", "-q", "origin", "a:main", cwd=r.path)
+        git("fetch", "-q", "origin", cwd=self.win)
+        w = self.row(r.path)
+        self.assertEqual((w["landing"], w["landing_base"]), ("at-base", "refs/remotes/origin/main"))
+
+    def test_detached_worktree_has_no_branch_to_delete(self):
+        sha = git("rev-parse", "main", cwd=self.win)
+        r = worktrees.new_worktree(self.m, "windows", "r", None, start=None, path=None, detach=sha)
+        self.assertEqual(self.codes(self.row(r.path)), ["no-branch"])
+
+    def test_git_failure_is_unknown_not_unmerged(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt")
+        real = ws._git
+
+        def broken(m, p, cwd, *args):
+            return None if args and args[0] == "cherry" else real(m, p, cwd, *args)
+        with mock.patch.object(ws, "_git", broken):
+            w = self.row(r.path)
+        self.assertEqual((w["landing"], self.codes(w)), (None, ["unknown-landing"]))
+
+    def test_remove_asks_gh_once(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt")
+        with mock.patch.object(ws, "_pr_merged", return_value=False) as pr:
+            self.cli("worktree", "remove", r.path, "--delete-branch", "--deep")
+        self.assertEqual(pr.call_count, 1)

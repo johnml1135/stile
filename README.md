@@ -68,7 +68,7 @@ new worktree (a non-zero exit or a 300 s timeout (the hook runs in its own proce
 `stile twin new` treats a failed hook on either side as a twin failure and rolls both sides back.
 `stile doctor` (D-X8) and `stile worktree adopt` list such copies.
 
-If the branch already exists, `stile worktree new` says so (`reused existing branch <b> at <sha8>, N commits behind main, M commits not on main`; JSON `reuse`). A leftover (N > 0, M == 0) is refused: use a new name, or pass `--reset-to-main` to fast-forward it (refused when M > 0). A branch with its own commits (M > 0) is reused as a resume. `stile worktree remove <path> --delete-branch` also deletes the branch, only when fully merged into main (`git branch -d`); otherwise it reports why and keeps it.
+If the branch already exists, `stile worktree new` says so (`reused existing branch <b> at <sha8>, N commits behind main, M commits not on main`; JSON `reuse`). A leftover (N > 0, M == 0) is refused: use a new name, or pass `--reset-to-main` to fast-forward it (refused when M > 0). A branch with its own commits (M > 0) is reused as a resume. `stile worktree remove <path> --delete-branch [--base REF] [--deep]` also deletes the branch, only when it has landed in the base (default: local main or origin/main): an ancestor, squash-merged (merging it would change nothing; a commit plus its revert counts, no content is lost), rebased and merged (every patch in the base, and no merge commits on the branch), or with `--deep` a merged pull request that `gh` reports for exactly that commit. Otherwise it reports why and keeps it.
 
 ### Following main (warm build seeds)
 
