@@ -686,4 +686,26 @@ class HealUnitsTest(unittest.TestCase):
         with open(os.path.join(self.paths.units_dir, "e.toml"), "w") as f:
             f.write("[[unit]]\nname = 1\n")
         _, acts = self.heal_units()
-        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("units", "failed")])
+        bad = [a for a in acts if a["kind"] == "units"]
+        self.assertEqual([a["status"] for a in bad], ["failed"])
+        self.assertIn("e.toml", bad[0]["detail"])
+
+    def test_an_unreadable_folder_retires_nothing_but_the_rest_converges(self):
+        self.heal_units()
+        with open(os.path.join(self.paths.units_dir, "e.toml"), "w") as f:
+            f.write("[[unit\n")
+        self.run_.calls.clear()
+        _, acts = self.heal_units()
+        self.assertTrue(any(a["kind"] == "units" and a["status"] == "failed" for a in acts))
+        self.assertNotIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
+        self.assertTrue(os.path.exists(os.path.join(self.paths.home, ".config/systemd/user", self.TIMER)))
+
+    def test_a_unit_that_will_not_disable_is_a_failed_act_and_is_retried(self):
+        self.heal_units()
+        os.remove(os.path.join(self.paths.units_dir, "e.toml"))
+        self.run_.fail.append(["systemctl", "disable"])
+        (a,) = self.own(self.heal_units()[1])
+        self.assertEqual(a["status"], "failed")
+        self.assertTrue(os.path.exists(os.path.join(self.paths.home, ".config/systemd/user", self.TIMER)))
+        (a,) = self.own(self.heal_units()[1])
+        self.assertEqual(a["status"], "fixed")

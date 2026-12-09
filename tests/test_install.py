@@ -12,7 +12,7 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 
-from stile import install, skills
+from stile import install, skills, units
 from stile.cli import build_parser
 from stile.guard import state as guard_state
 from stile.machine import validate
@@ -183,7 +183,7 @@ class IdempotenceTest(TmpCase):
         os.makedirs(paths.home)
         first = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
         self.assertTrue(first["changed"])
-        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache")))
+        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache", "follow_main_stop")))
         before = {f: os.path.getmtime(os.path.join(self.tmp, f)) for f in files_under(self.tmp)}
         calls = len(self.run_.mutating())
         second = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
@@ -837,8 +837,8 @@ class FollowMainStepTest(TmpCase):
 
     def test_no_follow_main_repo_writes_no_template_and_stops_old_instances(self):
         self.run_.enabled.add(self.UNIT)
-        step = self.user(self.without_follow())
-        self.assertTrue(step["changed"])
+        r = install.install(self.without_follow(), "wsl", "user", dry=False, paths=wsl_paths(self.tmp), run=self.run_)
+        self.assertTrue(next(s for s in r["steps"] if s["id"] == "follow_main_stop")["changed"])
         self.assertIn(["systemctl", "--user", "disable", "--now", self.UNIT], self.run_.calls)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "home/.config/systemd/user/stile-follow-main@.service")))
         self.assertFalse(self.user(self.without_follow())["changed"])
@@ -991,6 +991,79 @@ template = "t.service"
             self.user(paths)
         self.assertEqual(self.run_.mutating(), [])
         self.assertFalse(os.path.exists(os.path.join(paths.home, ".config/systemd/user", self.TIMER)))
+
+    def units_detail(self, paths):
+        return next(s for s in self.user(paths)["steps"] if s["id"] == "units")["detail"]
+
+    def test_a_malformed_drop_in_file_retires_nothing_but_the_readable_entries_converge(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        self.user(paths)
+        with open(os.path.join(paths.units_dir, "broken.toml"), "w") as f:
+            f.write("[[unit\n")
+        os.remove(os.path.join(paths.units_dir, "example.toml"))  # its entries are gone: the list is incomplete, not empty
+        with open(os.path.join(paths.units_dir, "new.toml"), "w") as f:
+            f.write('[[unit]]\nname = "fresh.timer"\nowner = "example-tool"\nplacement = "wsl-user"\ntemplate = "t.timer"\n')
+        self.run_.calls.clear()
+        detail = self.units_detail(paths)
+        d = os.path.join(paths.home, ".config/systemd/user")
+        self.assertIn("broken.toml", detail)
+        self.assertIn("no unit is retired", detail)
+        self.assertNotIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
+        self.assertTrue(os.path.exists(os.path.join(d, self.TIMER)))
+        self.assertTrue(os.path.exists(os.path.join(d, "fresh.timer")))  # the readable entry was converged
+        manifest = json.load(open(units.manifest_path("user", paths)))["units"]
+        self.assertIn(self.TIMER, manifest)
+        os.remove(os.path.join(paths.units_dir, "broken.toml"))  # fixed: the list is complete and retirement resumes
+        self.units_detail(paths)
+        self.assertIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
+        self.assertFalse(os.path.exists(os.path.join(d, self.TIMER)))
+
+    def test_a_vanished_drop_in_folder_is_not_an_empty_list_but_one_that_never_existed_is(self):
+        paths = wsl_paths(self.tmp)
+        self.assertNotIn("gone", self.units_detail(paths))  # a folder that never existed is no contributions
+        self.drop(paths)
+        self.user(paths)
+        shutil.rmtree(paths.units_dir)
+        self.run_.calls.clear()
+        detail = self.units_detail(paths)
+        self.assertIn("the unit folder is gone", detail)
+        self.assertNotIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
+        self.assertTrue(os.path.exists(os.path.join(paths.home, ".config/systemd/user", self.TIMER)))
+        os.makedirs(paths.units_dir)  # an existing, empty folder is an owner who removed every entry
+        self.units_detail(paths)
+        self.assertIn(["systemctl", "--user", "disable", "--now", self.TIMER], self.run_.calls)
+
+    def test_a_unit_that_will_not_disable_keeps_its_files_and_record_and_is_retried(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        self.user(paths)
+        self.drop(paths, with_service=False)
+        self.run_.fail.append(["systemctl", "disable"])
+        detail = self.units_detail(paths)
+        unit = os.path.join(paths.home, ".config/systemd/user", self.SERVICE)
+        self.assertIn(f"could not retire {self.SERVICE}", detail)
+        self.assertTrue(os.path.exists(unit))
+        self.assertIn(self.SERVICE, json.load(open(units.manifest_path("user", paths)))["units"])
+        self.assertIn(f"removed {self.SERVICE}", self.units_detail(paths))  # the next run retries and succeeds
+        self.assertFalse(os.path.exists(unit))
+        self.assertNotIn(self.SERVICE, json.load(open(units.manifest_path("user", paths)))["units"])
+
+    def test_a_task_that_will_not_delete_keeps_its_file(self):
+        f = os.path.join(self.tmp, "t.xml")
+        open(f, "w").write("x")
+        self.run_.fail.append(["schtasks", "/Delete"])
+        lines: list[str] = []
+        rec = {"owner": "example-tool", "placement": "windows-task", "files": [f]}
+        self.assertFalse(install._retire(self.run_, "\\ex\\t", rec, False, lines))
+        self.assertTrue(os.path.exists(f))
+        self.assertIn("could not retire", lines[0])
+        self.assertTrue(install._retire(self.run_, "\\ex\\t", rec, False, lines))
+        self.assertFalse(os.path.exists(f))
+
+    def test_the_follow_main_instances_are_disabled_before_the_template_is_retired(self):
+        order = [s.__name__ for s in install.STEPS[("wsl", "user")]]
+        self.assertLess(order.index("step_follow_main_stop"), order.index("step_units_user"))
 
     def test_dropping_the_reclaim_table_retires_the_reclaim_timer(self):
         paths = wsl_paths(self.tmp)

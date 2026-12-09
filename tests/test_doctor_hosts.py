@@ -561,8 +561,9 @@ class WslChecks(unittest.TestCase):
         with open(os.path.join(env["HOME"], ".config", "stile", "units.d", "example.toml"), "w") as f:
             f.write("[[unit]]\nname = 1\n")
         out = doctor.run_checks(M, "wsl", Host(env).ctx(), {"D-U1"})
-        self.assertEqual((len(out), out[0].status), (1, "fail"))
-        self.assertIn("example.toml", out[0].summary)
+        bad = [r for r in out if r.status == "fail" and "example.toml" in r.summary]
+        self.assertEqual(len(bad), 1)  # the bad file is named; the readable units are still reported
+        self.assertGreater(len(out), 1)
 
     def test_du1_without_a_user_bus_is_unknown_for_user_units(self):
         env = {k: v for k, v in self.units_home((("example-cleanup.timer", True),)).items() if k != "XDG_RUNTIME_DIR"}
@@ -585,7 +586,7 @@ class WslChecks(unittest.TestCase):
     def test_du1_healthy_tasks_are_ok_and_report_the_last_result(self):
         out = doctor.run_checks(M, "windows", self.tasks().ctx(), {"D-U1"})
         self.assertEqual([(r.detail["unit"], r.status) for r in out], [("\\stile\\bridge", "ok"), ("\\stile\\heal", "ok")])
-        self.assertIn("last result 267009 (0x41301)", out[0].summary)  # still running is healthy
+        self.assertIn("last result running now (267009)", out[0].summary)  # still running is healthy
 
     def test_du1_a_task_whose_last_run_failed_is_named_with_code_and_fix(self):
         out = doctor.run_checks(M, "windows", self.tasks(heal="Ready|1|2026-12-01T10:00:00.0000000+00:00").ctx(), {"D-U1"})
@@ -597,6 +598,10 @@ class WslChecks(unittest.TestCase):
         self.assertIn("2026-12-01T10:00:00", bad.summary)
         self.assertEqual(bad.fix, "stile install --placement windows")
         self.assertEqual([r.status for r in out if r is not bad], ["ok"])
+
+    def test_du1_a_never_run_task_is_printed_as_words(self):
+        out = doctor.run_checks(M, "windows", self.tasks(heal="Ready|267011|x").ctx(), {"D-U1"})
+        self.assertIn("last result ready, never run (267011)", next(r for r in out if r.detail["unit"] == "\\stile\\heal").summary)
 
     def test_du1_task_results_never_run_and_ready_are_not_failures(self):
         for heal in ("Ready|267011|1999-11-30T00:00:00", "Ready|267008|x", "Ready|0|x"):
