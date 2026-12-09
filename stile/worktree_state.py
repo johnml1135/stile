@@ -87,29 +87,62 @@ class Holder:
     kind: str  # "cwd" | "exe" | "map"
 
 
+def proc_basics(root: str, pid: str | int) -> tuple[str, list[str], str] | None:
+    """(comm, argv, cwd) of one process read from a /proc-shaped directory, or None when it is gone or unreadable
+    (cwd is "" when only that is unreadable). The one reader of these files: the snapshot below and `stile reap` use it."""
+    base = os.path.join(root, str(pid))
+    try:
+        with open(os.path.join(base, "comm"), encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip()
+        with open(os.path.join(base, "cmdline"), "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return None
+    try:
+        cwd = os.readlink(os.path.join(base, "cwd")).removeprefix("\\\\?\\")
+    except OSError:
+        cwd = ""
+    return comm, argv, cwd
+
+
+GIT_LOCK_NAMES = ("index.lock", "HEAD.lock")  # git's own lock files in a git dir while it writes the index or HEAD
+
+
+def git_locks(dirs, extra=()) -> list[str]:
+    """Git lock files that exist now: index.lock and HEAD.lock in each of `dirs`, and each path in `extra`. A lock may be
+    live (a git is writing) or left by a dead one; deciding which is the caller's policy."""
+    paths = [os.path.join(d, n) for d in dirs for n in GIT_LOCK_NAMES] + list(extra)
+    return [x for x in paths if os.path.exists(x)]
+
+
 class ProcSnapshot:
-    """A view of /proc (or a fake dir in tests): which processes hold a path. By default each `holders` call reads the
-    directory afresh, so callers that wait take a new look each poll. With once=True the first call reads /proc and every
-    later call answers from that one scan (a survey of many worktrees); `scans` counts the reads."""
+    """A view of /proc (or a fake dir in tests): which processes hold a path, and which git processes run. By default each
+    call reads the directory afresh, so callers that wait take a new look each poll. With once=True the first call reads
+    /proc and every later call answers from that one scan (a survey of many worktrees); `scans` counts the reads."""
 
     def __init__(self, root: str = "/proc", *, once: bool = False):
         self.root = root
         self.once = once
         self.scans = 0
         self._index: list[tuple[str, str, str]] | None = None
+        self._gits: list[tuple[str, list[str], str]] = []
 
-    def _scan(self) -> list[tuple[str, str, str]]:
-        """Every (path, pid, kind) any process holds, sorted by path, so one path's holders are a prefix range."""
+    def _scan(self) -> tuple[list[tuple[str, str, str]], list[tuple[str, list[str], str]]]:
+        """Every (path, pid, kind) any process holds, sorted by path, so one path's holders are a prefix range; and every
+        git process as (pid, argv, cwd)."""
         self.scans += 1
         out: list[tuple[str, str, str]] = []
+        gits: list[tuple[str, list[str], str]] = []
         try:
             entries = os.listdir(self.root)
         except OSError:
-            return out
+            return out, gits
         for pid in entries:
             if not pid.isdigit() or int(pid) == os.getpid():
                 continue
             d = os.path.join(self.root, pid)
+            if (basics := proc_basics(self.root, pid)) is not None and basics[0] == "git":
+                gits.append((pid, basics[1], worktrees._norm(basics[2]) if basics[2] else ""))
             try:  # exe, then maps: unreadable ones (other users', non-dumpable) are skipped, as in herdr's procs.py
                 out.append((worktrees._norm(os.readlink(os.path.join(d, "exe")).removesuffix(" (deleted)")), pid, "exe"))
             except OSError:
@@ -130,16 +163,19 @@ class ProcSnapshot:
                 continue
             out.append((worktrees._norm(cwd).rstrip(os.sep) + os.sep, pid, "cwd"))
         out.sort()
-        return out
+        return out, gits
+
+    def _load(self) -> list[tuple[str, str, str]]:
+        if self.once and self._index is not None:
+            return self._index
+        index, self._gits = self._scan()
+        if self.once:
+            self._index = index
+        return index
 
     def holders(self, path: str) -> tuple[Holder, ...]:
         base = worktrees._norm(path).rstrip(os.sep) + os.sep
-        if self.once:
-            if self._index is None:
-                self._index = self._scan()
-            index = self._index
-        else:
-            index = self._scan()
+        index = self._load()
         rank = {"exe": 0, "map": 1, "cwd": 2}
         best: dict[str, str] = {}
         for i in range(bisect.bisect_left(index, (base,)), len(index)):
@@ -149,6 +185,20 @@ class ProcSnapshot:
             if pid not in best or rank[kind] < rank[best[pid]]:
                 best[pid] = kind
         return tuple(Holder(pid, kind) for pid, kind in best.items())
+
+    def git_holders(self, path: str) -> tuple[str, ...]:
+        """Pids of git processes working in `path`: its cwd is inside it, or a command-line argument names it. Adopt's
+        busy test (spec 4.10.4): a git that resolved the old admin dir may still write it."""
+        self._load()
+        base = worktrees._norm(path).rstrip(os.sep) + os.sep
+        named = path.rstrip("/\\")
+        return tuple(pid for pid, argv, cwd in self._gits
+                     if any(named in a for a in argv) or (cwd and (cwd.rstrip(os.sep) + os.sep).startswith(base)))
+
+    def git_running(self) -> bool:
+        """Is any git process running (a lock file may then be live)?"""
+        self._load()
+        return bool(self._gits)
 
 
 class _Procs(Protocol):
@@ -213,14 +263,39 @@ def seed_worktree(m: Machine, p: Placement, repo) -> tuple[str, bool] | None:
     return None
 
 
+_KEEP_MNT = re.compile(r"^/mnt/([A-Za-z])(?=/|$)")
+_KEEP_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def keep_key(path: str) -> str:
+    """One spelling for an adopt_keep match: forward slashes, /mnt/<x> as x:, the drive letter lower case."""
+    t = path.replace("\\", "/").rstrip("/")
+    mnt = _KEEP_MNT.match(t)
+    if mnt:
+        t = f"{mnt.group(1)}:" + t[mnt.end():]
+    if _KEEP_DRIVE.match(t + "/"):
+        t = t[0].lower() + t[1:]
+    return t
+
+
+def on_adopt_keep(keep, folders) -> bool:
+    """Is any of these spellings of one worktree folder on machine.toml's `adopt_keep` list (`keep`)?"""
+    wanted = {keep_key(x) for x in folders}
+    return any(keep_key(k) in wanted for k in keep)
+
+
 def keep_reason(m: Machine, p: Placement, repo, path: str, exists: bool = True) -> str | None:
-    """Why `path` must stay, first match wins: the repo's seed worktree (manifest `[seed]`), then a marker file.
-    The seed speaks even when the folder is missing; markers need the folder."""
+    """Why `path` must stay, first match wins: machine config (the repo's manifest `[seed]` worktree, then adopt_keep), then a
+    marker file. Config speaks even when the folder is missing; markers need the folder."""
     seed = seed_worktree(m, p, repo)
     if seed is not None and worktrees._norm(seed[0]) == worktrees._norm(path):
         if seed[1]:
             return f"the follow-main seed worktree of {repo.name} (its manifest [seed])"
         return f"seed-unknown: {repo.name}'s manifest could not be confirmed, so its default seed folder {DEFAULT_SEED_WORKTREE} is kept"
+    if m.adopt_keep:
+        from . import adopt  # lazy: adopt imports this module; it owns the placement spellings
+        if on_adopt_keep(m.adopt_keep, [path, *(x for x in (adopt.spell(path, "wsl"), adopt.spell(path, "windows")) if x)]):
+            return "an entry in machine.toml adopt_keep"
     return _keep_marker(path, m.lanes.markers) if exists else None
 
 

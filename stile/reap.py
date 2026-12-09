@@ -21,7 +21,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from . import cli, spawn
+from . import cli, spawn, worktree_state
 from .errors import NotGone, Refused, Usage
 from .machine import Machine, Placement
 from .paths import paths_for
@@ -54,8 +54,12 @@ class Proc:
 
 
 def read_proc(pid: int) -> Proc | None:
-    """One process from /proc, or None when it is gone or unreadable."""
+    """One process from /proc, or None when it is gone or unreadable. comm, argv and cwd come from the same reader the
+    worktree snapshot uses (worktree_state.proc_basics); the rest (state, times, owner) is reap's own."""
     base = f"/proc/{pid}"
+    if (basics := worktree_state.proc_basics("/proc", pid)) is None:
+        return None
+    comm, argv, cwd = basics
     try:
         with open(f"{base}/stat", encoding="utf-8", errors="replace") as f:
             stat = f.read()
@@ -65,18 +69,10 @@ def read_proc(pid: int) -> Proc | None:
         with open(f"{base}/status", encoding="utf-8", errors="replace") as f:
             status = f.read()
         uid = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("Uid:"))
-        with open(f"{base}/comm", encoding="utf-8", errors="replace") as f:
-            comm = f.read().strip()
-        with open(f"{base}/cmdline", "rb") as f:
-            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
         with open("/proc/stat", encoding="utf-8") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime"))
     except (OSError, ValueError, StopIteration, IndexError):
         return None
-    try:
-        cwd = os.readlink(f"{base}/cwd")
-    except OSError:
-        cwd = ""
     try:
         import pwd
         user = pwd.getpwuid(uid).pw_name

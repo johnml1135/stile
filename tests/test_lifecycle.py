@@ -212,3 +212,115 @@ class SeedKeepTest(unittest.TestCase):
         seen.assert_called_once()
         self.assertIn("uncommitted", str(cm.exception))
         self.assertEqual(Path(path, "scratch.txt").read_text(), "work\n")
+
+
+class SharedFactsTest(unittest.TestCase):
+    """#10: adopt, heal and reap read worktree facts from the module."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, self.m = two_clones(self.tmp.name, self)
+
+    def proc(self, pid, comm, argv=(), cwd=None):
+        root = os.path.join(self.tmp.name, "proc")
+        os.makedirs(os.path.join(root, str(pid)), exist_ok=True)
+        Path(root, str(pid), "comm").write_text(comm + "\n")
+        Path(root, str(pid), "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        if cwd:
+            os.symlink(cwd, os.path.join(root, str(pid), "cwd"), target_is_directory=True)
+        return root
+
+    def test_one_scan_answers_holders_git_holders_and_git_running(self):
+        inside = os.path.join(self.tmp.name, "wt")
+        os.makedirs(inside)
+        root = self.proc(5, "git", ["git", "status"], cwd=inside)
+        self.proc(6, "git", ["git", "-C", os.path.join(self.tmp.name, "elsewhere"), "log"])
+        self.proc(7, "bash", ["bash"], cwd=inside)
+        snap = ws.ProcSnapshot(root, once=True)
+        self.assertEqual({h.pid for h in snap.holders(inside)}, {"5", "7"})
+        self.assertEqual(snap.git_holders(inside), ("5",))
+        self.assertEqual(snap.git_holders(os.path.join(self.tmp.name, "elsewhere")), ("6",))
+        self.assertTrue(snap.git_running())
+        self.assertEqual(snap.scans, 1)
+
+    def test_a_git_naming_a_sibling_folder_prefix_still_counts_by_name_only(self):
+        root = self.proc(8, "git", ["git", "-C", "/x/feat-two"])
+        self.assertEqual(ws.ProcSnapshot(root).git_holders("/x/feat"), ("8",))  # adopt's rule: the name is in the command line
+        self.assertEqual(ws.ProcSnapshot(root).git_holders("/y/other"), ())
+
+    def test_no_git_process_means_git_is_not_running(self):
+        root = self.proc(9, "bash", ["bash"])
+        self.assertFalse(ws.ProcSnapshot(root).git_running())
+
+    def test_git_locks_lists_only_the_ones_that_exist(self):
+        d = os.path.join(self.tmp.name, "admin")
+        os.makedirs(d)
+        extra = os.path.join(self.tmp.name, "ref.lock")
+        self.assertEqual(ws.git_locks([d], [extra]), [])
+        Path(d, "HEAD.lock").write_text("")
+        Path(extra).write_text("")
+        self.assertEqual(ws.git_locks([d], [extra]), [os.path.join(d, "HEAD.lock"), extra])
+
+    def test_heal_git_running_reads_the_snapshot(self):
+        from stile import heal
+        with mock.patch.object(ws.ProcSnapshot, "git_running", return_value=True):
+            self.assertTrue(heal.git_running("wsl"))
+        with mock.patch.object(ws.ProcSnapshot, "git_running", return_value=False):
+            self.assertFalse(heal.git_running("wsl"))
+
+    def test_heal_leaves_a_fresh_lock_while_a_git_runs(self):
+        from stile import heal
+        wt = worktrees.new_worktree(self.m, "windows", "r", "b", start=None, path=None, detach=None).path
+        admin = os.path.join(self.win, ".git", "worktrees", os.path.basename(wt))
+        lock = os.path.join(admin, "index.lock")
+        Path(lock).write_text("")
+        old = 1000.0
+        os.utime(lock, (old, old))
+        repo = self.m.repos[0]
+        acts = heal.heal_lock_files(self.m, "windows", repo, self.win, False, busy=lambda p: True, now=old + 7200, booted=0.0)
+        self.assertTrue(os.path.exists(lock), acts)
+        self.assertEqual(acts[0]["status"], "skipped")
+        acts = heal.heal_lock_files(self.m, "windows", repo, self.win, False, busy=lambda p: False, now=old + 7200, booted=0.0)
+        self.assertFalse(os.path.exists(lock), acts)
+        self.assertTrue(os.path.isdir(wt))  # only the lock file went
+
+    def test_reap_reads_comm_argv_and_cwd_through_the_modules_reader(self):
+        from stile import reap
+        with mock.patch("stile.worktree_state.proc_basics", wraps=ws.proc_basics) as seen:
+            me = reap.read_proc(os.getpid())
+        self.assertIsNotNone(me)
+        seen.assert_called_once_with("/proc", os.getpid())
+        self.assertEqual(me.cwd, os.readlink(f"/proc/{os.getpid()}/cwd"))
+        self.assertIsNone(reap.read_proc(2 ** 22 + 12345))
+
+
+class AdoptKeepIsAKeepReasonTest(unittest.TestCase):
+    """#10: machine.toml adopt_keep keeps a worktree from removal as well as from adopt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.win, self.wsl, m = two_clones(self.tmp.name, self)
+        self.path = worktrees.new_worktree(m, "windows", "r", "deploy", start=None, path=None, detach=None).path
+        self.other = worktrees.new_worktree(m, "windows", "r", "scratch", start=None, path=None, detach=None).path
+        self.m = dataclasses.replace(m, adopt_keep=(self.path,))
+
+    def test_a_listed_worktree_is_kept_and_force_does_not_override(self):
+        st = ws.survey(self.m, "windows", self.path)
+        self.assertEqual(st.keep, "an entry in machine.toml adopt_keep")
+        for force in (False, True):
+            self.assertEqual([b.code for b in ws.verdict(st, force=force).blockers], ["keep"])
+        with self.assertRaises(ws.RemovalRefused):
+            ws.remove(self.m, "windows", self.path, force=True)
+        self.assertTrue(os.path.isdir(self.path))
+
+    def test_an_unlisted_worktree_goes(self):
+        self.assertIsNone(ws.survey(self.m, "windows", self.other).keep)
+        ws.remove(self.m, "windows", self.other)
+        self.assertFalse(os.path.exists(self.other))
+
+    def test_the_listing_matches_in_either_placement_spelling(self):
+        self.assertTrue(ws.on_adopt_keep(["D:\\repos\\r.worktrees\\deploy"], ["d:/repos/r.worktrees/deploy"]))
+        self.assertTrue(ws.on_adopt_keep(["/mnt/d/repos/x"], ["D:\\repos\\x"]))
+        self.assertFalse(ws.on_adopt_keep(["/mnt/d/repos/x"], ["D:/repos/xy"]))

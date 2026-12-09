@@ -307,6 +307,25 @@ class AdoptTest(unittest.TestCase):
             self.assertIsNone(adopt.windows_git_cmdlines())
         self.assertEqual(seen[0][0], "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 
+    def test_default_busy_test_reads_the_worktree_state_snapshot(self):
+        """No injected l_busy: adopt asks worktree_state.ProcSnapshot for git processes working in the folder."""
+        P, before = self.make("feat")
+        proc = os.path.join(self.root, "proc")
+        os.makedirs(os.path.join(proc, "77"))
+        write(os.path.join(proc, "77", "comm"), "git\n")
+        with open(os.path.join(proc, "77", "cmdline"), "wb") as f:
+            f.write(b"git\0-C\0" + P.encode() + b"\0status\0")
+        plans = [adopt.plan(self.m, "wsl", P, source=self.S)]
+        res = adopt.adopt(self.m, "wsl", plans, dry_run=False, busy_retry=0, sleep=lambda s: None,
+                          windows_busy=lambda: [], proc_root=proc)
+        self.assertEqual(res["skipped"], [{"worktree": P, "reason": "busy"}])
+        self.assertEqual(read_bytes(os.path.join(P, ".git")), self.gitfile[P])
+        write(os.path.join(proc, "77", "comm"), "vim\n")  # not a git process any more
+        plans = [adopt.plan(self.m, "wsl", P, source=self.S)]
+        adopt.adopt(self.m, "wsl", plans, dry_run=False, busy_retry=0, sleep=lambda s: None,
+                    windows_busy=lambda: [], proc_root=proc)
+        self.assert_adopted(P, before, "feat")
+
     def test_adopt_keep_is_never_adopted(self):
         H, _ = self.make("deploy", where="H", lock="wsl")
         m = dataclasses.replace(self.m, adopt_keep=(r"D:\repos\r.worktrees\deploy",))

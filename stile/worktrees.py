@@ -373,40 +373,6 @@ def list_worktrees(m: Machine, p: Placement, repo: str | None, *, dirty: bool) -
     return rows
 
 
-def _busy(path: str, proc_root: str, *, git_only: bool = False) -> list[str]:
-    """Pids with their cwd inside `path`, from a /proc scan. With git_only (adopt's A1 test, spec 4.10.4) only
-    processes whose comm is git count, and such a process also counts when its command line names `path`."""
-    base = _norm(path)
-    found = []
-    try:
-        entries = os.listdir(proc_root)
-    except OSError:
-        return found
-    for pid in entries:
-        if not pid.isdigit():
-            continue
-        if git_only:
-            try:
-                with open(os.path.join(proc_root, pid, "comm"), "rb") as f:
-                    if f.read().strip() != b"git":
-                        continue
-                with open(os.path.join(proc_root, pid, "cmdline"), "rb") as f:
-                    args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
-            except OSError:
-                continue
-            if any(path.rstrip("/\\") in a for a in args):
-                found.append(pid)
-                continue
-        try:
-            cwd = os.readlink(os.path.join(proc_root, pid, "cwd")).removeprefix("\\\\?\\")
-        except OSError:
-            continue
-        c = _norm(cwd)
-        if c == base or c.startswith(base.rstrip(os.sep) + os.sep):
-            found.append(pid)
-    return found
-
-
 BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; wait for it before refusing
 
 
