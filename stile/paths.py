@@ -24,6 +24,7 @@ class Paths:
     bin: str
     machine_file: str
     claude_settings: tuple[str, ...]
+    claude_skills: tuple[str, ...]  # one skills folder per Claude config dir
     codex_home: str
     wslconfig: str | None
     pwsh_profile: str | None
@@ -47,6 +48,7 @@ def paths_for(p: Placement, env: Mapping[str, str], root: str = "/") -> Paths:
             home=home, state=j(stile, "state"), app=j(stile, "app"), bin=j(stile, "bin"),
             machine_file=j(_need(env, "APPDATA"), "stile", "machine.toml"),
             claude_settings=(j(home, ".claude", "settings.json"), j(home, ".claude-personal", "settings.json")),
+            claude_skills=(j(home, ".claude", "skills"), j(home, ".claude-personal", "skills")),
             codex_home=j(home, ".codex"), wslconfig=j(home, ".wslconfig"),
             pwsh_profile=j(home, "Documents", "PowerShell", "profile.ps1"),
             git_bash_bin=j(home, "bin"), root=root)
@@ -57,4 +59,5 @@ def paths_for(p: Placement, env: Mapping[str, str], root: str = "/") -> Paths:
         home=home, state=j(home, ".local", "state", "stile"), app=j(share, "app"), bin=j(share, "bin"),
         machine_file=j(home, ".config", "stile", "machine.toml"),
         claude_settings=(j(home, ".claude", "settings.json"), j(home, ".claude-personal", "settings.json")),
+        claude_skills=(j(home, ".claude", "skills"), j(home, ".claude-personal", "skills")),
         codex_home=j(home, ".codex"), wslconfig=None, pwsh_profile=None, git_bash_bin=None, root=root)

@@ -461,6 +461,30 @@ def check_dx10(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
                 "(and, on Ubuntu with AppArmor, kernel.apparmor_restrict_unprivileged_userns=0)")
 
 
+def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
+    """The skills stile ships are installed and current in each Claude skills folder (a skill of the owner's own is left alone)."""
+    from . import skills
+
+    shipped = skills.shipped()
+    if not shipped:
+        return _res("D-X12", p, "unknown", f"no shipped skills found at {skills.source_dir()}")
+    j = _mod(p).join
+    bad, foreign = [], []
+    for root in paths_mod.paths_for(p, ctx.env).claude_skills:
+        for name, files in shipped.items():
+            base = j(root, name)
+            st = skills.state(files, lambda rel, base=base: ctx.read_file(j(base, *rel.split("/"))),
+                              ctx.exists(base) or ctx.read_file(j(base, "SKILL.md")) is not None)
+            if st in ("missing", "outdated"):
+                bad.append(f"{base} is {st}")
+            elif st == "foreign":
+                foreign.append(base)
+    if bad:
+        return _res("D-X12", p, "warn", "; ".join(bad), "stile install --user", missing_or_outdated=bad, foreign=foreign)
+    note = f" ({len(foreign)} of the owner's own skills left alone)" if foreign else ""
+    return _res("D-X12", p, "ok", f"{len(shipped)} stile skill(s) installed and current{note}", foreign=foreign)
+
+
 def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     """Live `stile admit --lease` leases: what they reserve, and which are dead or older than LEASE_WARN_HOURS."""
     from . import admit
@@ -686,7 +710,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X1", "machine", check_dx1), ("D-X2", "machine", check_dx2), ("D-X3", "machine", check_dx3),
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
     ("D-X7", "each", check_dx7), ("D-X8", "each", check_dx8), ("D-X9", "wsl", check_dx9),
-    ("D-X10", "wsl", check_dx10), ("D-X11", "each", check_dx11), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
+    ("D-X10", "wsl", check_dx10), ("D-X11", "each", check_dx11), ("D-X12", "each", check_dx12), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
     ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),

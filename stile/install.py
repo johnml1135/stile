@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, cli, followunits, spawn
+from . import __version__, cli, followunits, skills, spawn
 from .errors import Refused, StileError, Usage
 from .guard import gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -352,6 +352,43 @@ def step_claude(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
             changed = True
             lines.append(f"wrote {path}")
     return _step("claude", changed, lines)
+
+
+def step_skills(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Copy the shipped skills into each Claude skills folder. A folder stile did not write (no marker) is the owner's
+    own skill of that name: it is skipped with a warning and never touched."""
+    j = ntpath.join if p == "windows" else posixpath.join
+    shipped = skills.shipped()
+    if not shipped:
+        raise Refused(f"no skills found at {skills.source_dir()}; run install.sh or install.ps1 from a full checkout")
+    outs: list[Out] = []
+    lines: list[str] = []
+    removals: list[str] = []
+    for root in paths.claude_skills:
+        for name, files in shipped.items():
+            base = j(root, name)
+            st = skills.state(files, lambda rel, base=base: _read(j(base, *rel.split("/"))), os.path.isdir(base))
+            if st == "foreign":
+                lines.append(f"warning: skipped {base}: it is not a stile skill (no {skills.MARKER}); "
+                             "rename or remove it to install the stile one")
+                continue
+            if st == "current":
+                continue
+            if st == "outdated":
+                for here, _, names in os.walk(base):
+                    for n in names:
+                        rel = os.path.relpath(os.path.join(here, n), base).replace(os.sep, "/")
+                        if rel not in files and rel != skills.MARKER:
+                            removals.append(os.path.join(here, n))
+            outs.extend(Out(j(base, *rel.split("/")), "", blob=data) for rel, data in sorted(files.items()))
+            outs.append(Out(j(base, skills.MARKER), skills.marker_text(files)))  # last: a half copy reads as outdated
+    changed, wrote = put(outs, dry)
+    for path in removals:
+        changed = True
+        if not dry:
+            os.remove(path)
+        wrote.append(f"{'remove' if dry else 'removed'} {path}")
+    return _step("skills", changed, wrote + lines)
 
 
 def step_codex(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
@@ -774,11 +811,11 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
 # ---------------------------------------------------------------- orchestration
 
 STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
-    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_codex, step_wslconfig,
-                          step_bridge_task, step_heal_task),
+    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_skills, step_codex,
+                          step_wslconfig, step_bridge_task, step_heal_task),
     ("windows", "system"): (),  # the Defender check is report-only
-    ("wsl", "user"): (step_state, step_launcher, step_shim, step_claude, step_codex, step_codex_roots,
-                      step_sccache, step_follow_main),
+    ("wsl", "user"): (step_state, step_launcher, step_shim, step_claude, step_skills, step_codex,
+                      step_codex_roots, step_sccache, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_work_attach, step_bridge_service, step_reclaim, step_heal_timer),
 }
 

@@ -37,14 +37,16 @@ else
   sha="local"
 fi
 copy="$app/$sha"
-mkdir -p "$copy/stile" "$copy/bin" "$share/bin"                                      # L1: the package, and the launchers install reads
+mkdir -p "$copy/stile" "$copy/bin" "$copy/skills" "$share/bin"                       # L1: the package, the launchers install reads, the skills it links
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete --exclude __pycache__ "$repo/stile/" "$copy/stile/"
   rsync -a --delete "$repo/bin/" "$copy/bin/"
+  rsync -a --delete "$repo/skills/" "$copy/skills/"
 else
-  rm -rf "$copy/stile" "$copy/bin" && mkdir -p "$copy/stile" "$copy/bin"
+  rm -rf "$copy/stile" "$copy/bin" "$copy/skills" && mkdir -p "$copy/stile" "$copy/bin" "$copy/skills"
   cp -a "$repo/stile/." "$copy/stile/" && find "$copy/stile" -name __pycache__ -prune -exec rm -rf {} +
   cp -a "$repo/bin/." "$copy/bin/"
+  cp -a "$repo/skills/." "$copy/skills/"
 fi
 sed -i "s/^__version__ = .*/__version__ = \"$sha\"/" "$copy/stile/__init__.py"
 touch "$copy"

@@ -36,7 +36,7 @@ function Install-Stile {
     if (-not $sha) { throw "stile: git rev-parse failed in $Repo" }
     if (& git.exe -C $Repo status --porcelain -- stile bin) { $sha = "$sha-dirty" }
 
-    # W3 app copy: <app>\<sha>\stile (the package) and <app>\<sha>\bin (the launchers, which install reads)
+    # W3 app copy: <app>\<sha>\stile (the package) and <app>\<sha>\bin (the launchers, which install reads) and <app>\<sha>\skills
     $root = Join-Path $env:LOCALAPPDATA 'stile'
     $app  = Join-Path $root 'app'
     $copy = Join-Path $app $sha
@@ -44,6 +44,8 @@ function Install-Stile {
     if ($LASTEXITCODE -ge 8) { throw "stile: robocopy of the package failed ($LASTEXITCODE)" }
     & robocopy "$Repo\bin" "$copy\bin" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "stile: robocopy of the launchers failed ($LASTEXITCODE)" }
+    & robocopy "$Repo\skills" "$copy\skills" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "stile: robocopy of the skills failed ($LASTEXITCODE)" }
     $init = "$copy\stile\__init__.py"
     $text = [IO.File]::ReadAllText($init) -replace '(?m)^__version__ = .*$', "__version__ = `"$sha`""
     [IO.File]::WriteAllText($init, $text, (New-Object Text.UTF8Encoding $false))

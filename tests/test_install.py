@@ -12,7 +12,7 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 
-from stile import install
+from stile import install, skills
 from stile.cli import build_parser
 from stile.guard import state as guard_state
 from stile.machine import validate
@@ -22,6 +22,12 @@ HERE = os.path.dirname(__file__)
 with open(os.path.join(HERE, "data", "machine.toml"), "rb") as _f:
     M = validate(tomllib.loads(_f.read().decode("utf-8")), source="machine.toml", digest="8d41e0b2" + "0" * 56)
 ON_NT = os.name == "nt"
+
+
+def skill_files():
+    """Every file `stile install` writes for the shipped skills, under both Claude config dirs."""
+    return {f"home/{d}/skills/{n}/{rel}" for d in (".claude", ".claude-personal") for n, fs in skills.shipped().items()
+            for rel in [*fs, skills.MARKER]}
 
 
 def wsl_paths(tmp: str) -> Paths:
@@ -110,7 +116,7 @@ class DryRunTest(TmpCase):
             "home/Documents/PowerShell/profile.ps1", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.wslconfig", "lad/stile/state/stile-bridge.xml",
-            "lad/stile/state/stile-heal.xml"})
+            "lad/stile/state/stile-heal.xml"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])  # the task query is read-only; no /Create in a dry run
         self.assertTrue(r["changed"])
 
@@ -122,7 +128,7 @@ class DryRunTest(TmpCase):
             "home/.local/state/stile/guard/state.json", "home/.local/share/stile/bin/stile",
             "home/.local/share/stile/bin/git-guard", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
-            "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service"})
+            "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])
 
     def test_dry_run_file_set_wsl_system(self):
