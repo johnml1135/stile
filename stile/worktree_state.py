@@ -28,6 +28,7 @@ _GIT_TIMEOUT_S = 60
 BUSY_WAIT_S = worktrees.BUSY_WAIT_S
 
 KEEP_FILE = ".keep"
+DEFAULT_SEED_WORKTREE = "seed-main"  # the manifest's default `[seed] worktree`
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
@@ -197,6 +198,32 @@ class WorktreeState:
         return d
 
 
+def seed_worktree(m: Machine, p: Placement, repo) -> tuple[str, bool] | None:
+    """The folder follow-main keeps warm for `repo` on this placement, as (path, known), or None when the repo has no seed.
+    The seed is the repo manifest's `[seed]` table, the same source `followunits.wanted()` reads. When the manifest could
+    not be confirmed (no cache, a refused cache, a lost key) the seed is unknown, so the manifest's default folder name
+    is protected as a precaution: a read error never drops protection."""
+    if p != "wsl" or p not in repo.placements:
+        return None
+    root = worktrees._worktree_root(m, p, repo)
+    if repo.follow_main is not None:
+        return os.path.join(root, repo.follow_main.worktree), True
+    if repo.manifest_unconfirmed or repo.manifest_error:
+        return os.path.join(root, DEFAULT_SEED_WORKTREE), False
+    return None
+
+
+def keep_reason(m: Machine, p: Placement, repo, path: str, exists: bool = True) -> str | None:
+    """Why `path` must stay, first match wins: the repo's seed worktree (manifest `[seed]`), then a marker file.
+    The seed speaks even when the folder is missing; markers need the folder."""
+    seed = seed_worktree(m, p, repo)
+    if seed is not None and worktrees._norm(seed[0]) == worktrees._norm(path):
+        if seed[1]:
+            return f"the follow-main seed worktree of {repo.name} (its manifest [seed])"
+        return f"seed-unknown: {repo.name}'s manifest could not be confirmed, so its default seed folder {DEFAULT_SEED_WORKTREE} is kept"
+    return _keep_marker(path, m.lanes.markers) if exists else None
+
+
 def _keep_marker(path: str, markers: tuple[str, ...], depth: int = 6) -> str | None:
     """Why `path` must not be removed whole: one of the machine's root markers (`.stile-keep` and the `[lanes] keep_markers`)
     at its root, or .keep in a build dir under it."""
@@ -228,6 +255,12 @@ def _git(m: Machine, p: Placement, cwd: str, *args: str):
     except (GitError, subprocess.TimeoutExpired):
         return None
     return None if r.timed_out or r.code != 0 else r
+
+
+def work_dirty(m: Machine, p: Placement, path: str) -> int | None:
+    """Uncommitted changes in the tree at `path` (None = could not tell): the one work fact, read by survey and by
+    callers such as the follow-main seed sync that must not touch a tree holding work."""
+    return worktrees._count_dirty(m, p, path)
 
 
 def _count(r) -> int | None:
@@ -681,7 +714,7 @@ class Survey:
         wrefs = _worktree_refs(admin)
         if work and exists:
             subs = _submodules(m, p, path)
-            dirty = worktrees._count_dirty(m, p, path)
+            dirty = work_dirty(m, p, path)
             got = _ignored(m, p, path)
             if got is not None:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
@@ -698,7 +731,7 @@ class Survey:
         return WorktreeState(
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
-            _keep_marker(path, m.lanes.markers) if exists else None, _last_activity(path) if exists else None, detached,
+            keep_reason(m, p, f, path, exists), _last_activity(path) if exists else None, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
@@ -744,11 +777,13 @@ def state_json(state: WorktreeState, v: Verdict) -> dict:
     return {**state.to_json(), "verdict": v.to_json()}
 
 
-def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False) -> Verdict:
+def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False,
+            allow: frozenset[str] = frozenset()) -> Verdict:
     """May the worktree go? Every blocker that applies is listed, in the order the old remover checked them. With action
     "remove-branch" the question is whether the worktree and its branch may both go: the same blockers plus
     branch_blockers, none of which force overrides (it speaks for the work in the tree, not for commits found nowhere
-    else)."""
+    else). `allow` names blocker codes a caller with its own policy accepts (a twin's build output): it overrides only
+    blockers that `--force` could override too, never busy, keep, locked, refs or any branch blocker."""
     if action not in ("remove", "remove-branch"):
         raise ValueError(f"unknown action {action!r}")
     path = state.path
@@ -772,8 +807,8 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         note = "" if state.locked == "locked" else f": {state.locked}"
         add("locked", f"{path} is locked by git{note}; run git worktree unlock first", False)
     if state.keep:
-        add("keep", f"{path} has {state.keep} (its build output is meant to stay); delete the marker first to remove it",
-            False)
+        add("keep", f"{path} is kept: {state.keep} (its build output is meant to stay); delete the marker or the "
+            "machine.toml entry first to remove it", False)
     if state.holders:
         waited = f" (still there after {state.holders_waited_s:g} s)" if state.holders_waited_s else ""
         files = [h for h in state.holders if h.kind in ("exe", "map")]
@@ -843,7 +878,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             "remote; removing it loses them; use --rescue to keep them under refs/stile/rescue/", False)
     if action == "remove-branch":
         out.extend(branch_blockers(state))
-    blockers = tuple(b for b in out if not (force and b.overridable))
+    blockers = tuple(b for b in out if not (b.overridable and (force or b.code in allow)))
     return Verdict(not blockers, blockers)
 
 
@@ -968,8 +1003,9 @@ LOCK_REASON = "stile: removing this worktree"
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
-           deep: bool = False) -> Removed:
-    """Remove the worktree at `path` if its verdict allows. Facts are read again after any wait for holders; then the
+           deep: bool = False, allow: frozenset[str] = frozenset()) -> Removed:
+    """Remove the worktree at `path` if its verdict allows (`allow`: blocker codes the caller accepts, see `verdict`).
+    Facts are read again after any wait for holders; then the
     worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
     the work still clean unless forced) before acting. A blocker raises RemovalRefused and nothing is touched.
     With delete_branch the worktree still goes on its own verdict, then the branch is deleted only if the
@@ -986,8 +1022,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
     kw = dict(landing=delete_branch, base=base, deep=deep, landed={})  # one cache: gh is asked once
+    vkw = dict(force=force, rescue=rescue, allow=allow)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
-    v = verdict(state, force=force, rescue=rescue)
+    v = verdict(state, **vkw)
     if not v.may_remove:
         raise RemovalRefused(v)
     clone = m.repo(state.repo).clone(m, p)
@@ -1018,7 +1055,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
         if again.locked == LOCK_REASON:
             again = replace(again, locked=None)  # our own lock
-        v = verdict(again, force=force, rescue=rescue)
+        v = verdict(again, **vkw)
         if not v.may_remove:
             raise RemovalRefused(v)
         if again.head != state.head:

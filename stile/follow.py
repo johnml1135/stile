@@ -439,6 +439,7 @@ def reach_tip(m: Machine, p: Placement, repo: RepoFacts, tip: str, d: Deps, *, r
 
 def ensure_worktree(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, sha: str) -> tuple[str, str | None, bool]:
     """Create the detached worktree at `sha`, or fast-forward a clean existing one. Returns (path, hook note, created)."""
+    from . import worktree_state  # lazy: cli loads follow while worktree_state is still importing
     path = os.path.join(worktrees._worktree_root(m, p, repo), cfg.worktree)
     clone = repo.clone(m, p)
     regs = worktrees.registrations(m, p, repo, clone)
@@ -448,7 +449,7 @@ def ensure_worktree(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, 
         return res.path, (res.hook if res.hook_failed else None), True
     if mine.branch is not None:
         raise Refused(f"{path} is on branch {mine.branch}; follow-main keeps a detached worktree there. Remove it with `stile worktree remove {path}`")
-    dirty = worktrees._count_dirty(m, p, path)
+    dirty = worktree_state.work_dirty(m, p, path)
     if dirty is None:
         raise Refused(f"{path}: cannot read its status; refusing to move it")
     if dirty:
