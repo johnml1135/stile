@@ -232,12 +232,12 @@ class WorktreeStateTest(unittest.TestCase):
 
     def test_an_edit_after_the_recheck_is_refused_by_git_and_nothing_is_lost(self):
         r = self.new("late")
-        real = gitx.run_git
-        def edit_before_remove(m, p, cwd, *args, **kw):
-            if args[:2] == ("worktree", "remove"):
+        real = os.rename
+        def edit_before_move(src, dst):
+            if src == r.path:
                 Path(r.path, "late.txt").write_text("precious")
-            return real(m, p, cwd, *args, **kw)
-        with mock.patch("stile.gitx.run_git", edit_before_remove), self.assertRaises(Refused) as cm:
+            return real(src, dst)
+        with mock.patch("stile.worktree_state.os.rename", edit_before_move), self.assertRaises(Refused) as cm:
             ws.remove(self.m, "windows", r.path)
         self.assertIn("changed after it was checked", str(cm.exception))
         self.assertEqual(Path(r.path, "late.txt").read_text(), "precious")
@@ -270,12 +270,9 @@ class WorktreeStateTest(unittest.TestCase):
         git("add", "-A", cwd=r.path)
         git("commit", "-q", "-m", "only here", cwd=r.path)
         sha = git("rev-parse", "HEAD", cwd=r.path)
-        real = gitx.run_git
-        def fail_remove(m, p, cwd, *args, **kw):
-            if args[:2] == ("worktree", "remove"):
-                raise GitError(gitx.GitResult(("git",) + args, 1, "", "boom", False))
-            return real(m, p, cwd, *args, **kw)
-        with mock.patch("stile.gitx.run_git", fail_remove), self.assertRaises(Refused) as cm:
+        def fail_move(src, dst):
+            raise OSError("boom")
+        with mock.patch("stile.worktree_state.os.rename", fail_move), self.assertRaises(Refused) as cm:
             ws.remove(self.m, "windows", r.path, rescue=True)
         self.assertIn(f"refs/stile/rescue/we-ird-name-{sha[:12]}", str(cm.exception))
         self.assertTrue(os.path.exists(r.path))

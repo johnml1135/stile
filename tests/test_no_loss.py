@@ -4,7 +4,7 @@ Every case drives `stile worktree remove` (with --delete-branch, --rescue, --for
 remove-branch` through cli.main and then asserts that no commit and no file content is gone. Work survives in one of two
 ways: the command refused (the worktree and branch are still there), or the content is held by a ref that outlives the
 command (a branch, a refs/stile/rescue/ ref, or the default branch). A case that loses work today is marked
-a known_loss test naming its issue; the product code is not fixed here.
+a known_loss test naming its issue (none is open now).
 """
 import functools
 import contextlib
@@ -301,28 +301,65 @@ class UncommittedTest(NoLossCase):
         self.assertFalse(os.path.exists(r.path))
         self.assertCommitsKept(tip)
 
-    def test_ignored_file_is_deleted_today(self):
-        # Current behaviour, tracked by issue #12: ignored files are not inspected, so an ignored but precious file
-        # (a local .env, a database) is deleted without a blocker. This test pins today's behaviour so a change is seen.
+    def ignored_worktree(self, rel, text="secret-config\n", ignore="*.env\nout-cache/\n"):
         r = self.new()
-        self.commit(r.path, ".gitignore", "*.env\n")
-        Path(r.path, "local.env").write_text("secret-config\n")
+        self.commit(r.path, ".gitignore", ignore)
+        Path(r.path, rel).parent.mkdir(parents=True, exist_ok=True)
+        Path(r.path, rel).write_text(text)
         self.assertEqual(git("status", "--porcelain", cwd=r.path), "")
-        code, out = self.remove(r.path)
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.exists(os.path.join(r.path, "local.env")))
+        return r
 
-    @known_loss("#22")
-    def test_ignored_precious_file_should_block_removal(self):
-        # LOSS today, issue #22: worktree remove deletes ignored files without warning (related to #12).
-        r = self.new()
-        self.commit(r.path, ".gitignore", "*.env\n")
-        Path(r.path, "local.env").write_text("secret-config\n")
+    def test_ignored_precious_file_blocks_removal(self):
+        # Issue #23 (and #12): a local .env is ignored, so git would delete it without a word; stile refuses.
+        r = self.ignored_worktree("local.env")
         code, out = self.remove(r.path)
-        if code == 0 and not os.path.exists(os.path.join(r.path, "local.env")):
-            raise LossObserved("local.env was deleted")
+        self.assertRefused(code, out)
+        self.assertIn("local.env", out["error"]["message"])
+        self.assertEqual(self.read(os.path.join(r.path, "local.env")), "secret-config\n")
+        code, out = self.remove(r.path, "--rescue")  # rescue is for commits and refs, not files
         self.assertRefused(code, out)
         self.assertEqual(self.read(os.path.join(r.path, "local.env")), "secret-config\n")
+
+    def test_ignored_precious_file_in_a_wholly_ignored_dir_blocks(self):
+        r = self.ignored_worktree("out-cache/db.sqlite", ignore="out-cache/\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "out-cache/db.sqlite")))
+
+    def test_ignored_build_output_does_not_block(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "bin/\nobj/\n__pycache__/\n*.pyc\n")
+        for rel in ("bin/Debug/x.dll", "obj/y.o", "pkg/__pycache__/m.pyc", "m.pyc"):
+            Path(r.path, rel).parent.mkdir(parents=True, exist_ok=True)
+            Path(r.path, rel).write_text("build\n")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_force_overrides_ignored_files_by_design(self):
+        r = self.ignored_worktree("local.env")
+        code, out = self.remove(r.path, "--force")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_per_worktree_refs_block_and_rescue_keeps_them(self):
+        r = self.new()
+        self.commit(r.path, "w.txt", "w\n")
+        tip = self.sha("HEAD", r.path)
+        git("update-ref", "refs/worktree/notes", tip, cwd=r.path)
+        git("update-ref", "refs/bisect/bad", tip, cwd=r.path)
+        for flags in ((), ("--force",)):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.isdir(r.path))
+            self.assertEqual(self.sha("refs/worktree/notes", r.path), tip)
+        code, out = self.remove(r.path, "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+        refs = git("for-each-ref", "--format=%(refname) %(objectname)", "refs/stile/rescue", cwd=self.win).splitlines()
+        self.assertEqual(sorted(x.split()[0].rsplit("/", 2)[-2:][0] + "/" + x.split()[0].rsplit("/", 1)[1]
+                                for x in refs), ["bisect/bad", "worktree/notes"])
+        self.assertTrue(all(x.split()[1] == tip for x in refs))
 
     def test_edit_after_survey_is_refused_not_deleted(self):
         # An edit that lands after the second survey (the lock window) is caught by git's own clean check.
@@ -357,10 +394,8 @@ class UncommittedTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertEqual(self.read(os.path.join(r.path, "a.txt")), "edited\n")
 
-    @known_loss("#23")
-    def test_forced_removal_loses_an_edit_in_the_last_window(self):
-        # LOSS by documented design (docs/worktree-removal.md): with --force a write after the second survey is lost.
-        # Issue #23: --force removal has an unguarded window after unlock.
+    def test_forced_removal_refuses_an_edit_in_the_last_window(self):
+        # Issue #22: with --force a write after the second survey used to be deleted with the tree.
         r = self.new()
         real = ws.survey
         calls = []
@@ -372,9 +407,24 @@ class UncommittedTest(NoLossCase):
                 Path(r.path, "late.txt").write_text("late\n")
             return st
         with mock.patch.object(ws, "survey", survey_then_edit):
-            self.remove(r.path, "--force")
-        if not os.path.exists(os.path.join(r.path, "late.txt")):
-            raise LossObserved("late.txt, written after the second survey, was deleted")
+            code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "late.txt")), "late\n")
+        self.assertEqual(git("worktree", "list", "--porcelain", cwd=self.win).count("locked"), 0)
+
+    def test_forced_removal_refuses_an_edit_that_lands_just_before_the_move(self):
+        r = self.new()
+        real = os.rename
+
+        def edit_then_move(src, dst):
+            if src == r.path:
+                Path(r.path, "late.txt").write_text("late\n")
+            return real(src, dst)
+        with mock.patch("stile.worktree_state.os.rename", edit_then_move):
+            code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertEqual(self.read(os.path.join(r.path, "late.txt")), "late\n")
+        self.assertEqual(git("worktree", "list", "--porcelain", cwd=self.win).count("locked"), 0)
 
     def test_head_moving_between_surveys_refuses(self):
         r = self.new()

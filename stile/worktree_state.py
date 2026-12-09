@@ -28,6 +28,14 @@ KEEP_FILE = ".keep"
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
+# Ignored content that is reproducible and so may go with the worktree: any path with one of these as a component (the
+# build dirs above plus tool caches), or a file with one of these suffixes. Every other ignored path (a local .env, a
+# database, notes) is treated as work: it blocks removal until it is moved or the person forces.
+DISPOSABLE_NAMES = BUILD_NAMES | {".tox", ".nox", ".ruff_cache", ".gradle", ".cache", ".next", ".nuxt", "coverage",
+                                  ".nyc_output", ".DS_Store", "Thumbs.db"}
+DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".egg-info")
+# Ref namespaces git keeps per worktree: they live in the worktree's admin dir and go when it does.
+PER_WORKTREE_REFS = ("refs/bisect", "refs/worktree", "refs/rewritten")
 RESCUE_PREFIX = "refs/stile/rescue/"
 # How HEAD landed in the base. All but the last two (not landed; on a remote or on none) mean its work is in the base, so deleting the branch loses nothing.
 LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "pushed-unmerged", "unpushed")
@@ -166,6 +174,8 @@ class WorktreeState:
     landing_unique: int | None = None  # commits on HEAD that the base does not have
     default_branch: str | None = None  # the repo's default branch (never deleted)
     branch_elsewhere: str | None = None  # another worktree that has this branch checked out
+    ignored: tuple[str, ...] | None = None  # ignored paths that are not disposable build output; None = not gathered or unknown
+    worktree_refs: tuple[tuple[str, str], ...] | None = None  # (ref, sha) in refs/bisect, refs/worktree, refs/rewritten; None = unknown
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -226,6 +236,71 @@ def _submodules(m: Machine, p: Placement, path: str) -> tuple[SubmoduleFact, ...
             _count(_git(m, p, sub, "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes")),
             None if stash is None else len([x for x in stash.out.splitlines() if x.strip()])))
     return tuple(facts)
+
+
+def is_disposable(rel: str) -> bool:
+    """Is an ignored path (as `git ls-files --ignored` prints it) reproducible build output or cache?"""
+    parts = [x for x in rel.replace("\\", "/").split("/") if x]
+    return any(x in DISPOSABLE_NAMES or x.endswith(DISPOSABLE_SUFFIXES) for x in parts)
+
+
+def _ignored(m: Machine, p: Placement, path: str) -> tuple[str, ...] | None:
+    """Ignored paths in the worktree that are not disposable (a wholly ignored dir is one entry, ending in "/")."""
+    r = _git(m, p, path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    if r is None:
+        return None
+    out: list[str] = []
+    for x in r.out.split("\0"):
+        if not x or is_disposable(x):
+            continue
+        if x.endswith("/"):  # a wholly ignored dir may hold only build output: look inside before calling it work
+            inner = _git(m, p, path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", x)
+            if inner is None:
+                out.append(x)
+                continue
+            out.extend(f for f in inner.out.split("\0") if f and not is_disposable(f))
+        else:
+            out.append(x)
+    return tuple(out)
+
+
+def _worktree_refs(path: str) -> tuple[tuple[str, str], ...] | None:
+    """(ref, sha) for each loose ref under the worktree's admin dir in the per-worktree namespaces; sha is "" when the
+    file is not a plain object id. Read from disk so a survey of many worktrees costs git nothing."""
+    dotgit = os.path.join(path, ".git")
+    if os.path.isdir(dotgit):  # the main checkout
+        admin = dotgit
+    else:
+        try:
+            with open(dotgit, encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+        except OSError:
+            return None
+        if not first.startswith("gitdir:"):
+            return None
+        admin = os.path.normpath(first[len("gitdir:"):].strip())
+    out = []
+    for ns in PER_WORKTREE_REFS:
+        root = os.path.join(admin, *ns.split("/"))
+        stack = [root] if os.path.lexists(root) else []
+        while stack:
+            d = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                return None
+            for e in entries:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                elif not e.name.endswith(".lock"):
+                    try:
+                        with open(e.path, encoding="utf-8", errors="replace") as f:
+                            sha = f.read().strip()
+                    except OSError:
+                        return None
+                    rel = os.path.relpath(e.path, admin).replace(os.sep, "/")
+                    out.append((rel, sha if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) else ""))
+    return tuple(sorted(out))
 
 
 def _last_activity(path: str) -> float | None:
@@ -384,12 +459,16 @@ class Survey:
         else:
             detached = _count(_git(m, p, f.clone(m, p), "rev-list", "--count", row.head, "--not", "--branches",
                                    "--tags", "--remotes", "--glob=refs/stile/*"))
-        dirty = subs = None
+        dirty = subs = ignored = None
+        wrefs = ()
+        if exists:
+            wrefs = _worktree_refs(path)
         if work and exists:
             subs = _submodules(m, p, path)
             dirty = worktrees._count_dirty(m, p, path)
+            ignored = _ignored(m, p, path)
         elif not exists:
-            dirty, subs = 0, ()
+            dirty, subs, ignored = 0, (), ()
         landing = lbase = lunique = elsewhere = None
         if self.want_landing:
             lbase = self.base or f"refs/heads/{f.main}"
@@ -402,7 +481,7 @@ class Survey:
             path, p, True, True, f.name, row.branch, row.head, is_main, exists, row.locked, dirty, subs,
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             _keep_marker(path) if exists else None, _last_activity(path) if exists else None, detached,
-            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere)
+            landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, ignored, wrefs)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -514,6 +593,19 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --force to remove it anyway")
     elif state.dirty:
         add("dirty", f"{path} has {state.dirty} uncommitted change(s); use --force to remove it anyway")
+    if state.ignored is None:
+        add("unknown-ignored", f"{path}: could not list its ignored files; use --force to remove it anyway")
+    elif state.ignored:
+        shown = ", ".join(state.ignored[:5]) + (f" and {len(state.ignored) - 5} more" if len(state.ignored) > 5 else "")
+        add("ignored-files", f"{path} has {len(state.ignored)} ignored path(s) that are not build output ({shown}); "
+            "git would delete them, move them out first or use --force to remove it anyway")
+    if state.worktree_refs is None:
+        add("unknown-worktree-refs", f"{path}: could not list its per-worktree refs (bisect, worktree, rewritten)",
+            False)
+    elif state.worktree_refs and not rescue:
+        names = ", ".join(r for r, _ in state.worktree_refs[:5])
+        add("worktree-refs", f"{path} has per-worktree ref(s) ({names}) that go with it; use --rescue to keep them "
+            f"under {RESCUE_PREFIX}<name>-refs/", False)
     if state.branch is None and state.detached_unique is None:
         add("unknown-detached", f"{path}: could not tell whether its detached HEAD holds commits that are on no "
             "branch", False)
@@ -579,13 +671,73 @@ class Removed:
         return out
 
 
-def _rescue_ref(m: Machine, p: Placement, clone: str, state: WorktreeState) -> str:
+def _admin_dir(path: str, clone: str) -> str | None:
+    """The worktree's admin dir (<clone .git>/worktrees/<id>) from its .git file, or None when it is not one we can trust."""
+    try:
+        with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
+            first = f.readline().strip()
+    except OSError:
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    admin = os.path.normpath(first[len("gitdir:"):].strip())
+    if os.path.basename(os.path.dirname(admin)) != "worktrees" or not os.path.isdir(admin):
+        return None
+    try:
+        with open(os.path.join(admin, "gitdir"), encoding="utf-8", errors="replace") as f:
+            back = f.read().strip()
+    except OSError:
+        return None
+    if worktrees._norm(os.path.dirname(back)) != worktrees._norm(path):
+        return None
+    return admin
+
+
+def _fingerprint(path: str) -> dict[str, tuple[int, int, int]]:
+    """(size, mtime_ns, mode) of every file and symlink under `path`, except .git and disposable build dirs. Two equal
+    fingerprints mean no file was added, removed or written in between."""
+    out: dict[str, tuple[int, int, int]] = {}
+    stack = [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            entries = list(os.scandir(os.path.join(path, rel)))
+        except OSError:
+            out[rel + "/?"] = (-1, 0, 0)
+            continue
+        for e in entries:
+            r = os.path.join(rel, e.name)
+            if not rel and e.name == ".git":
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name not in BUILD_NAMES:
+                        stack.append(r)
+                    continue
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                out[r] = (-1, 0, 0)
+                continue
+            out[r] = (st.st_size, st.st_mtime_ns, st.st_mode)
+    return out
+
+
+def _delete_tree(path: str) -> None:
+    def writable(fn, p_, exc):  # read-only files (Windows, git objects) must not stop the delete
+        os.chmod(p_, 0o700)
+        fn(p_)
+    shutil.rmtree(path, onerror=writable)
+
+
+def _rescue_ref(m: Machine, p: Placement, clone: str, state: WorktreeState, refs: bool = False) -> str:
     """refs/stile/rescue/<name>-<sha12> with the worktree's name made safe for a ref; the sha alone if even that fails."""
     sha = (state.head or "")[:12]
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(state.path.rstrip("/\\")))
     name = re.sub(r"\.{2,}", ".", name).strip(".-")
     if name.endswith(".lock"):
         name = name[:-5].rstrip(".-")
+    if refs:  # the base of the per-worktree refs' copies; "-refs" cannot clash with a "-<sha>" rescue ref
+        sha = "refs"
     for ref in ((f"{RESCUE_PREFIX}{name}-{sha}",) if name else ()) + (f"{RESCUE_PREFIX}{sha}",):
         if _git(m, p, clone, "check-ref-format", ref) is not None:
             return ref
@@ -627,7 +779,10 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         raise Refused(f"{path}: could not lock it for removal (is it already locked?): {e}") from e
     rescued = None
     locked = True
+    moved: str | None = None
     try:
+        admin = _admin_dir(path, clone) if os.path.isdir(path) else None
+        before = _fingerprint(path)  # taken under the lock and before the re-survey: any later write shows in `after`
         again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
         if again.locked == LOCK_REASON:
             again = replace(again, locked=None)  # our own lock
@@ -637,23 +792,57 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         if again.head != state.head:
             raise Refused(f"{path}: its HEAD moved from {(state.head or '')[:12]} to {(again.head or '')[:12]} while "
                           "it was being checked; nothing was removed")
+        if os.path.isdir(path) and admin is None:
+            raise Refused(f"{path}: could not find its git admin dir; nothing was removed")
         if rescue and again.branch is None and again.detached_unique:
             rescued = _rescue_ref(m, p, clone, again)
             gitx.run_git(m, p, clone, "update-ref", rescued, again.head)
-        # The lock has done its job; unlock so git's own clean check is the last guard when the caller did not force
-        # (git refuses a worktree holding submodules without one --force; the checks above proved them clean).
-        gitx.run_git(m, p, clone, "worktree", "unlock", path)
-        locked = False
-        gitx.run_git(m, p, clone, "worktree", "remove", *(("--force",) if force or again.submodules else ()), path)
+        if rescue and again.worktree_refs:
+            base_ref = _rescue_ref(m, p, clone, again, refs=True)
+            for name, sha in again.worktree_refs:
+                if not sha and (got := _git(m, p, path, "rev-parse", "--verify", name)) is not None:
+                    sha = got.out.strip()
+                if not sha:
+                    raise Refused(f"{path}: could not read the per-worktree ref {name}; nothing was removed")
+                gitx.run_git(m, p, clone, "update-ref", f"{base_ref}/{name.removeprefix('refs/')}", sha)
+            rescued = rescued or base_ref
+        if os.path.isdir(path):
+            # Move the tree aside (one atomic rename: after it no write can reach it by its old path), then check
+            # that nothing changed since `before`, and only then delete it. A change is moved back and refused.
+            moved = f"{path.rstrip('/' + os.sep)}.stile-removing-{os.getpid()}"
+            try:
+                os.rename(path, moved)
+            except OSError as e:
+                raise Refused(f"{path}: could not move it aside to remove it (is something holding it open?): {e}"
+                              + (f"; the commits were saved first at {rescued}" if rescued else "")) from e
+            if _fingerprint(moved) != before:
+                os.rename(moved, path)
+                moved = None
+                raise Refused(f"{path}: it changed after it was checked (an edit or new file landed while it was "
+                              "being removed); nothing was removed")
+            _delete_tree(moved)
+            moved = None
+        if admin is not None:
+            _delete_tree(admin)  # its lock file goes with it
+            locked = False
+        else:
+            gitx.run_git(m, p, clone, "worktree", "unlock", path)
+            locked = False
+            gitx.run_git(m, p, clone, "worktree", "remove", "--force", path)
     except GitError as e:
         if locked:
             _unlock(m, p, clone, path)
         if rescued:
             raise Refused(f"{e}; the commits were saved first at {rescued}") from e
-        if not force:
-            raise Refused(f"{path}: git refused to remove it, so it changed after it was checked "
-                          f"(uncommitted or untracked work?): {e}") from e
         raise
+    except OSError as e:
+        if moved is not None:
+            raise Refused(f"{path}: removal stopped part way: {e}; what is left of the files is at {moved}"
+                          + (f"; the commits were saved first at {rescued}" if rescued else "")) from e
+        if locked:
+            _unlock(m, p, clone, path)
+        raise Refused(f"{path}: removal failed: {e}" + (f"; the commits were saved first at {rescued}"
+                                                       if rescued else "")) from e
     except BaseException:
         if locked:
             _unlock(m, p, clone, path)

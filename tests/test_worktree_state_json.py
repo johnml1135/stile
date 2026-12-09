@@ -98,7 +98,7 @@ class StateJsonTest(unittest.TestCase):
             states = [sv.state(path) for path in paths]
         self.assertEqual(len(states), n + 2)  # main checkout, 60 branches, one detached
         self.assertTrue(all(ws.verdict(s).may_remove or s.main_checkout for s in states))
-        self.assertLessEqual(len(calls), 2 * len(states) + 4, calls[:10])
+        self.assertLessEqual(len(calls), 3 * len(states) + 4, calls[:10])
         self.assertEqual(sum(a[:2] == ("worktree", "list") for a in calls), 1)
         self.assertEqual(sum(a[0] == "for-each-ref" for a in calls), 1)
         self.assertEqual(sum(a[0] == "rev-list" for a in calls), 0)  # the detached head is some branch's tip
