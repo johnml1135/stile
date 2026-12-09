@@ -530,6 +530,7 @@ class WslChecks(unittest.TestCase):
         names = {r.detail["unit"]: r.detail["owner"] for r in out}
         self.assertEqual(names["example-cleanup.timer"], "example-tool")
         self.assertEqual(names["stile-heal.timer"], "stile")
+        self.assertEqual(names["stile-load.timer"], "stile")
         self.assertEqual(names["wsl-cache-trim.timer"], "stile")
         mine = next(r for r in out if r.detail["unit"] == "example-cleanup.timer")
         self.assertIn("example-cleanup.timer (example-tool): present, current, enabled, active", mine.summary)

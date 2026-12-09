@@ -779,6 +779,9 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     service = (_template("stile-heal.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))
     out.append(Unit("stile-heal.service", own, "wsl-system", service, enabled=False))
     out.append(Unit("stile-heal.timer", own, "wsl-system", _template("stile-heal.timer")))
+    load = (_template("stile-load.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))
+    out.append(Unit("stile-load.service", own, "wsl-system", load, enabled=False))  # `stile load sample`, run by the timer
+    out.append(Unit("stile-load.timer", own, "wsl-system", _template("stile-load.timer")))
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     return out

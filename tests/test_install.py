@@ -154,6 +154,7 @@ class DryRunTest(TmpCase):
             "root/usr/local/sbin/wsl-cache-trim", "root/etc/default/wsl-cache-trim",
             "root/etc/systemd/system/wsl-cache-trim.service", "root/etc/systemd/system/wsl-cache-trim.timer",
             "root/etc/systemd/system/stile-heal.service", "root/etc/systemd/system/stile-heal.timer",
+            "root/etc/systemd/system/stile-load.service", "root/etc/systemd/system/stile-load.timer",
             "root/etc/systemd/system/work-attach.service", "root/etc/stile/units.json"})
         self.assertEqual(self.run_.mutating(), [])  # no systemctl change in a dry run
 
@@ -196,6 +197,7 @@ class IdempotenceTest(TmpCase):
         self.assertIn(["systemctl", "enable", "--now", "stile-bridge.service"], self.run_.calls)
         self.assertIn(["systemctl", "enable", "--now", "wsl-cache-trim.timer"], self.run_.calls)
         self.assertIn(["systemctl", "enable", "--now", "stile-heal.timer"], self.run_.calls)
+        self.assertIn(["systemctl", "enable", "--now", "stile-load.timer"], self.run_.calls)
         self.assertIn(["systemctl", "daemon-reload"], self.run_.calls)
 
     @unittest.skipUnless(ON_NT, "the Windows placement's paths are Windows paths")

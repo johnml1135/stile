@@ -1,0 +1,10 @@
+# managed by stile
+[Unit]
+Description=stile load sample: record the machine load and who is not asking admit
+
+[Service]
+Type=oneshot
+User=@@USER@@
+ExecStart=@@STILE@@ load sample --json
+Nice=10
+IOSchedulingClass=idle
