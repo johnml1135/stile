@@ -14,8 +14,12 @@ export HOME; HOME=$(mktemp -d)
 # wsl.exe guard above has already shown nothing here can reach a real Windows host.
 export WSL_DISTRO_NAME=ci-smoke
 log=$(mktemp)
+# The example machine turns follow_main on, which makes the user part enable a systemd unit for it; a CI runner has no
+# user systemd instance, so smoke-test with a copy of the example that has no follow_main line.
+machine=$HOME/machine.toml
+grep -v '^follow_main' "$repo/examples/machine.example.toml" >"$machine"
 # A CI runner has no wsl.exe, so install.sh ends with its wsl.exe error after the user part; anything else is a failure.
-if ! "$repo/install.sh" --machine "$repo/examples/machine.example.toml" >"$log" 2>&1; then
+if ! "$repo/install.sh" --machine "$machine" >"$log" 2>&1; then
   grep -q 'wsl.exe not found' "$log" || { cat "$log"; echo "install-smoke: install.sh failed" >&2; exit 1; }
 fi
 stile="$HOME/.local/share/stile/bin/stile"
