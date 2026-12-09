@@ -67,5 +67,50 @@ class SampleTest(unittest.TestCase):
         self.assertTrue(path.endswith(os.path.join("load", "samples.jsonl")))
 
 
+def sample(t, l1, l5, l15, unc=()):
+    return {"time": t, "load1": l1, "load5": l5, "load15": l15, "cores": 20, "lease_jobs": 0, "uncounted": list(unc)}
+
+
+class ReportTest(unittest.TestCase):
+    def test_peak_and_percent_over_the_limit_for_each_average(self):
+        bfs = {"name": "bfs", "pid": 1, "cpu_pct": 22.0, "cwd": "/"}
+        scr = {"name": "screen", "pid": 2, "cpu_pct": 84.0, "cwd": "/w"}
+        s = [sample(1, 40, 30, 20, [bfs]), sample(2, 60, 51, 20, [bfs, scr]), sample(3, 45, 55, 52, [scr]),
+             sample(4, 10, 10, 10)]
+        r = load.build_report(s, 2.5, since_s=86400, decisions=[{"start": True}, {"start": False}, {"start": False}])
+        self.assertEqual(r["load"]["1 min"], {"peak": 60, "limit": 50.0, "over_pct": 25.0})
+        self.assertEqual(r["load"]["5 min"]["over_pct"], 50.0)
+        self.assertEqual((r["load"]["15 min"]["peak"], r["load"]["15 min"]["over_pct"]), (52, 25.0))
+        self.assertEqual([u["name"] for u in r["uncounted"]], ["screen", "bfs"])
+        self.assertEqual((r["uncounted"][0]["samples"], r["uncounted"][0]["avg_cpu_pct"]), (2, 84.0))
+        self.assertEqual(r["decisions"], {"grants": 1, "refusals": 2})
+        self.assertIn("1 min: peak 60, over the limit 50 for 25% of samples", load.report_text(r))
+
+    def test_since_parses_units_and_rejects_the_rest(self):
+        self.assertEqual(load.parse_since("24h"), 86400)
+        self.assertEqual(load.parse_since("90m"), 5400)
+        for bad in ("", "h", "24", "0h", "1w"):
+            with self.assertRaises(Exception):
+                load.parse_since(bad)
+
+    def test_the_command_reads_the_window_only(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        now = __import__("time").time()
+        with mock.patch.dict(os.environ, {"HOME": d.name}):
+            path = load.samples_path("wsl")
+            jsonlog.append(path, sample(now - 7200, 99, 99, 99))
+            jsonlog.append(path, sample(now - 60, 10, 10, 10))
+            from tests.fixtures import machine_from_raw, min_raw
+            m = machine_from_raw(min_raw())
+            out = load.cmd_report(m, "wsl", mock.Mock(since="1h"))
+        self.assertEqual(out["samples"], 1)
+        self.assertEqual(out["load"]["1 min"]["peak"], 10)
+
+    def test_an_empty_window_says_how_to_get_samples(self):
+        r = load.build_report([], 2.5, since_s=3600)
+        self.assertIn("no load samples", load.report_text(r))
+
+
 if __name__ == "__main__":
     unittest.main()

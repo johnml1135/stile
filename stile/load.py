@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from . import admit, cli, jsonlog
+from .errors import Usage
 from .machine import Machine, Placement
 from .paths import paths_for
 
@@ -104,4 +105,69 @@ def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
                     f"{len(s['uncounted'])} uncounted busy"}
 
 
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_since(text: str) -> float:
+    """Seconds in `24h`, `90m`, `2d` or `30s`."""
+    t = text.strip().lower()
+    if len(t) < 2 or t[-1] not in _UNITS or not t[:-1].isdigit() or int(t[:-1]) == 0:
+        raise Usage(f"--since wants a number and a unit s, m, h or d (e.g. 24h); got {text!r}")
+    return int(t[:-1]) * _UNITS[t[-1]]
+
+
+def build_report(samples: list[dict], per_core: float, *, since_s: float, decisions: list[dict] | None = None) -> dict:
+    """Per average (1, 5, 15 min): peak, and the share of samples whose value was over per_core x cores; the processes
+    most often busy outside every lease; the admit answers over the same window."""
+    rows: dict[str, dict] = {}
+    for key, label in (("load1", "1 min"), ("load5", "5 min"), ("load15", "15 min")):
+        vals = [(x[key], per_core * x.get("cores", 1)) for x in samples if isinstance(x.get(key), (int, float))]
+        over = sum(1 for v, lim in vals if v > lim)
+        rows[label] = {"peak": max((v for v, _ in vals), default=None),
+                       "limit": vals[-1][1] if vals else None,
+                       "over_pct": round(100.0 * over / len(vals), 1) if vals else None}
+    agg: dict[str, dict] = {}
+    for x in samples:
+        for u in x.get("uncounted", []):
+            a = agg.setdefault(u["name"], {"name": u["name"], "samples": 0, "cpu_sum": 0.0, "cpu_max": 0.0, "cwd": ""})
+            a["samples"] += 1
+            a["cpu_sum"] += u["cpu_pct"]
+            if u["cpu_pct"] >= a["cpu_max"]:
+                a["cpu_max"], a["cwd"] = u["cpu_pct"], u.get("cwd", "")
+    top = sorted(agg.values(), key=lambda a: (-a["cpu_sum"], a["name"]))[:TOP_UNCOUNTED]
+    uncounted = [{"name": a["name"], "samples": a["samples"], "avg_cpu_pct": round(a["cpu_sum"] / a["samples"], 1),
+                  "max_cpu_pct": a["cpu_max"], "cwd": a["cwd"]} for a in top]
+    d = decisions or []
+    return {"since_s": since_s, "samples": len(samples), "load": rows, "uncounted": uncounted,
+            "decisions": {"grants": sum(1 for x in d if x.get("start")), "refusals": sum(1 for x in d if not x.get("start"))}}
+
+
+def report_text(r: dict) -> str:
+    if not r["samples"]:
+        return "no load samples in this window (is the stile-load timer running? stile install)"
+    lines = [f"load over the last {r['since_s'] / 3600:g} h, {r['samples']} samples"]
+    for label, row in r["load"].items():
+        lines.append(f"  {label:>6}: peak {row['peak']:g}, over the limit {row['limit']:g} for {row['over_pct']:g}% of samples")
+    lines.append(f"admit answers: {r['decisions']['grants']} granted, {r['decisions']['refusals']} refused")
+    if r["uncounted"]:
+        lines.append("busiest processes no admit lease covers (by CPU summed over samples):")
+        lines += [f"  {u['name']}: in {u['samples']} samples, avg {u['avg_cpu_pct']:g}%, max {u['max_cpu_pct']:g}% of a core"
+                  f"{', in ' + u['cwd'] if u['cwd'] else ''}" for u in r["uncounted"]]
+    return "\n".join(lines)
+
+
+def _report_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--since", default="24h", help="the window, a number and s, m, h or d (default 24h)")
+
+
+def cmd_report(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    since_s = parse_since(args.since)
+    t0 = time.time() - since_s
+    samples = [x for x in jsonlog.read(samples_path(p)) if x.get("time", 0) >= t0]
+    decisions = [x for x in jsonlog.read(os.path.join(admit._admit_dir(p), admit.DECISIONS_FILE)) if x.get("time", 0) >= t0]
+    r = build_report(samples, m.placements[p].admit.load_per_core, since_s=since_s, decisions=decisions)
+    return dict(r, placement=p, text=report_text(r))
+
+
+cli.register("load report", _report_args, cmd_report, read_only=True)
 cli.register("load sample", lambda sub: None, cmd_sample)
