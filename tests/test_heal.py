@@ -41,6 +41,10 @@ class HealTest(unittest.TestCase):
         patcher = mock.patch("stile.heal._log", lambda p: log)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # nor the real machine's agents
+        no_agents = mock.patch("stile.heal.heal_agents", lambda *a, **k: [])
+        no_agents.start()
+        self.addCleanup(no_agents.stop)
         # nor the test user's declared units
         no_units = mock.patch("stile.heal.heal_units", lambda *a, **k: [])
         no_units.start()
