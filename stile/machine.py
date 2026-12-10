@@ -229,6 +229,30 @@ class LaneFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class AgentOwner(_Json):
+    """Who is responsible for work in one domain: a repo (its clone and worktrees) or a path prefix, never the pane that
+    started it."""
+    target: str  # what `notify` receives as {target}, for example a pane id
+    repo: str | None = None
+    path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentsFacts(_Json):
+    """Where `stile agents` looks and how it judges (the optional `[agents]` table); every field has a default."""
+    config_dirs: tuple[str, ...] = ("~/.claude",)  # Claude config roots; a leading ~ is the user's home
+    pane_env: tuple[str, ...] = ("HERDR_PANE_ID",)  # environment variables that name the pane (terminal slot) a process runs in, first set wins
+    notify: tuple[str, ...] = ()  # argv template for --notify, {target} (or {pane}) and {text} replaced; empty = digest file only
+    owners: tuple[AgentOwner, ...] = ()  # domain -> responsible target; the longest path prefix wins, then the repo
+    default_target: str | None = None  # responsible for items no owner entry claims; with none they are listed as "no owner"
+    idle_hours: float = 6.0  # a live session with no write for this long is idle-session
+    working_minutes: float = 30.0  # a write or running tool within this long is working
+    lost_idle_hours: float = 1.0  # a subagent with no handback and a live parent is lost after this long without a write
+    window_hours: float = 72.0  # subagent transcripts untouched for longer than this are not read
+    reap_after_minutes: float = 10.0  # a wait-loop orphan must be this old before --reap-orphans signals it
+
+
+@dataclass(frozen=True, slots=True)
 class Machine(_Json):
     schema: int
     machine: str
@@ -239,6 +263,7 @@ class Machine(_Json):
     digest: str  # sha256 of the file bytes
     adopt_keep: tuple[str, ...] = ()  # worktree folders adopt classification always keeps (Task 8 fix round 2)
     lanes: LaneFacts = LaneFacts()
+    agents: AgentsFacts = AgentsFacts()
 
     def repo(self, name: str) -> RepoFacts:
         for r in self.repos:
@@ -416,7 +441,7 @@ class _Validator:
 
     # -- top level
     def machine(self, raw: dict, digest: str) -> Machine:
-        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes"},
+        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes", "agents"},
                        ("schema", "machine", "placements"))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
@@ -431,8 +456,57 @@ class _Validator:
         guard = self.guardrails(t.get("guardrails", {}))
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
         lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
+        agents = self.agents(t.get("agents", {}), {r.name for r in repos})
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
-                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes)
+                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents)
+
+    def agents(self, v, repo_names: set[str] = frozenset()) -> AgentsFacts:
+        t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "owners", "default_target", "idle_hours", "working_minutes",
+                                     "lost_idle_hours", "window_hours", "reap_after_minutes"})
+        d = AgentsFacts()
+
+        def home_or_abs(x, key):
+            self.str_(x, key)
+            if not (x == "~" or x.startswith("~/") or x.startswith("/")):
+                self.fail(key, "must be an absolute path or start with ~/")
+            return x
+
+        def notify(x, key):
+            argv = self.strlist(x, key, nonempty=True)
+            if not any("{text}" in a for a in argv):
+                self.fail(key, "must contain {text}, which is replaced by the message")
+            return argv
+
+        def positive(x, key):
+            return self.num(x, key, 0, lo_open=True)
+
+        def owners(x, key):
+            if not isinstance(x, list):
+                self.fail(key, "must be a list of tables")
+            out = []
+            for i, e in enumerate(x):
+                k = f"{key}[{i}]"
+                et = self.table(e, k, {"repo", "path", "target"}, ("target",))
+                if ("repo" in et) == ("path" in et):
+                    self.fail(k, "needs exactly one of repo and path")
+                repo = self.get(et, "repo", k, self.str_, None)
+                if repo is not None and repo not in repo_names:
+                    self.fail(f"{k}.repo", "is not a repo the machine file declares")
+                path = self.get(et, "path", k, home_or_abs, None)
+                out.append(AgentOwner(self.str_(et["target"], f"{k}.target"), repo, path))
+            return tuple(out)
+        return AgentsFacts(
+            owners=self.get(t, "owners", "agents", owners, d.owners),
+            default_target=self.get(t, "default_target", "agents", self.str_, d.default_target),
+            config_dirs=self.get(t, "config_dirs", "agents", lambda x, key: self.strlist(x, key, home_or_abs, True), d.config_dirs),
+            pane_env=self.get(t, "pane_env", "agents", lambda x, key: self.strlist(
+                x, key, lambda y, k: self.str_(y, k, _ENV_KEY, "an environment variable name")), d.pane_env),
+            notify=self.get(t, "notify", "agents", notify, d.notify),
+            idle_hours=self.get(t, "idle_hours", "agents", positive, d.idle_hours),
+            working_minutes=self.get(t, "working_minutes", "agents", positive, d.working_minutes),
+            lost_idle_hours=self.get(t, "lost_idle_hours", "agents", positive, d.lost_idle_hours),
+            window_hours=self.get(t, "window_hours", "agents", positive, d.window_hours),
+            reap_after_minutes=self.get(t, "reap_after_minutes", "agents", positive, d.reap_after_minutes))
 
     def lanes(self, v, repo_names: set[str] = frozenset()) -> LaneFacts:
         t = self.table(v, "lanes", {"env", "keep_markers", "stale_days", "repo_stale_days"})
