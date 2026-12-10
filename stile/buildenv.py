@@ -15,8 +15,10 @@ def build_env(m: Machine, p: Placement) -> dict:
         wrap += ["nice", "-n", str(facts.nice)]
     if facts.ionice_class is not None:
         wrap += ["ionice", "-c", str(facts.ionice_class)]
-    return {"env": {**facts.env, "MAX_BUILD_JOBS": str(facts.max_build_jobs)}, "wrap": wrap,
-            "max_build_jobs": facts.max_build_jobs}
+    env = {**facts.env, "MAX_BUILD_JOBS": str(facts.max_build_jobs), "SCCACHE_SERVER_PORT": str(facts.sccache_port)}
+    if facts.sccache_dir:
+        env["SCCACHE_DIR"] = facts.sccache_dir
+    return {"env": env, "wrap": wrap, "max_build_jobs": facts.max_build_jobs}
 
 
 def _quote(value: str) -> str:

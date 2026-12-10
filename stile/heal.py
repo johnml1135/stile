@@ -317,21 +317,63 @@ def heal_strays(m: Machine, p: Placement, dry: bool, only: set[str] | None = Non
     return acts
 
 
+def sccache_builds(p: Placement, run) -> list[str] | None:
+    """Compile processes on this placement: cargo, rustc and sccache clients (an sccache with arguments; the bare
+    server is not one). None when the process list cannot be read."""
+    if p == "windows":
+        argv = ["powershell.exe", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(cargo|rustc|sccache)(\\.exe)?$' } | "
+                "ForEach-Object { $_.Name + '|' + $_.CommandLine }"]
+    else:
+        argv = ["ps", "-eo", "comm=,args="]
+    r = run(argv, 60.0)
+    if r.code != 0:
+        return None
+    found = []
+    for line in r.out.splitlines():
+        if p == "windows":
+            name, _, cmd = line.partition("|")
+            cmd = cmd.strip()
+            rest = cmd.split('"', 2)[2] if cmd.startswith('"') and cmd.count('"') >= 2 else cmd.partition(" ")[2]
+            args = len(rest.split())
+        else:
+            parts = line.split(None, 1)
+            if not parts:
+                continue
+            name, cmd = parts[0], parts[1] if len(parts) > 1 else ""
+            args = len(cmd.split()) - 1
+        stem = name.lower().removesuffix(".exe")
+        if stem in ("cargo", "rustc") or (stem == "sccache" and args > 0):
+            found.append(stem)
+    return found
+
+
 def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> list[dict]:
-    """A broken sccache server fails every compile that goes through it (doctor D-W12 / D-L12). Only when the probe
-    fails: stop the server, start it, check `--show-stats` again. A healthy server is never restarted, since that
-    would kill the compiles in flight. A timeout is confirmed once more before acting, as a busy server is slow."""
+    """A broken sccache server fails every compile that goes through it (doctor D-W12 / D-L12), and so does one that
+    caches in the wrong directory. Only then: stop the server, start it with this placement's port and cache dir, check
+    `--show-stats` again. A healthy server is never restarted, since that would kill the compiles in flight, and neither
+    is one while cargo, rustc or an sccache client runs on this placement ("deferred: builds running"). A server of the
+    other placement on this port is reported, never stopped. A timeout is confirmed once more before acting, as a busy
+    server is slow."""
     from . import doctor, doctor_hosts as dh
     run, env = run or doctor._run, os.environ if env is None else env
     state, detail, exe = dh.sccache_probe(m, p, run, env)
     if state == "broken" and "timed out" in detail:
         state, detail, exe = dh.sccache_probe(m, p, run, env)
-    if state != "broken":
+    if state == "wrong-placement":
+        return [_act("sccache", "server", "failed", f"{detail}; not stopped, set a distinct build.sccache_port per placement")]
+    if state not in ("broken", "wrong-dir"):
         return []
+    busy = sccache_builds(p, run)
+    if busy is None:
+        return [_act("sccache", "server", "skipped", f"deferred: cannot tell whether builds are running ({detail})")]
+    if busy:
+        return [_act("sccache", "server", "skipped", f"deferred: builds running ({len(busy)} compile processes) ({detail})")]
     if dry:
         return [_act("sccache", "server", "would", f"restart: {detail}")]
-    run([exe, "--stop-server"], 60.0)
-    started = run([exe, "--start-server"], 60.0)
+    cenv = dh.sccache_client_env(m, p)
+    run([exe, "--stop-server"], 60.0, env=cenv)
+    started = run([exe, "--start-server"], 60.0, env=cenv)
     state, after, _ = dh.sccache_probe(m, p, run, env)
     if state == "ok":
         return [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]

@@ -35,7 +35,7 @@ class Fake:
         self.clones = clones or []
         self.calls = []
 
-    def run(self, argv, timeout_s=60.0):
+    def run(self, argv, timeout_s=60.0, env=None):
         self.calls.append(list(argv))
         key = " ".join(argv[3:] if len(argv) > 2 and argv[1] == "-C" else argv[1:])
         if key in self.answers:

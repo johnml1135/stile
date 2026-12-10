@@ -53,6 +53,8 @@ class BuildFacts(_Json):
     ionice_class: int | None
     max_build_jobs: int
     env: Mapping[str, str]
+    sccache_port: int = 4226  # SCCACHE_SERVER_PORT: each placement has its own, since mirrored networking shares loopback
+    sccache_dir: str | None = None  # the cache directory this placement's server must report (doctor D-W12 / D-L12)
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +329,7 @@ _WIN_ROOT = re.compile(r"^[A-Za-z]:[\\/]?$")
 _NOTE = re.compile(r"^[^\x00-\x1f]{1,300}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MARKER = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
-_REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+_REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "SCCACHE_SERVER_PORT")  # the last is build.sccache_port
 _REFUSED_ENV_PREFIX = ("STILE_",)
 _REQUIRED = object()
 
@@ -457,6 +459,9 @@ class _Validator:
             placements["wsl"] = self.wsl(pt["wsl"])
             if placements["windows"].bridge_port == placements["wsl"].bridge_port:  # V1
                 self.fail("placements.wsl.bridge_port", "V1: must differ from the windows bridge_port")
+            if placements["windows"].build.sccache_port == placements["wsl"].build.sccache_port:  # V1b: shared loopback
+                self.fail("placements.wsl.build.sccache_port",
+                          "must differ from the windows sccache_port: mirrored networking shares loopback, so one placement's sccache server would serve the other")
         repos = self.repos(t.get("repos", []), placements)
         guard = self.guardrails(t.get("guardrails", {}))
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
@@ -570,7 +575,7 @@ class _Validator:
         return MappingProxyType(dict(v))
 
     def common(self, t: dict, p: Placement, k: str, user: str | None):
-        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env"})
+        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env", "sccache_port", "sccache_dir"})
         for only_l in ("nice", "ionice_class"):
             if p == "windows" and only_l in build_t:
                 self.fail(f"{k}.build.{only_l}", "applies to the wsl placement only")
@@ -581,7 +586,11 @@ class _Validator:
                                   3 if p == "wsl" else None),
             max_build_jobs=self.get(build_t, "max_build_jobs", bk, lambda v, key: self.int_(v, key, 1),
                                     8 if p == "windows" else 12),
-            env=self.get(build_t, "env", bk, self.build_env, MappingProxyType({})))
+            env=self.get(build_t, "env", bk, self.build_env, MappingProxyType({})),
+            sccache_port=self.get(build_t, "sccache_port", bk, lambda v, key: self.int_(v, key, 1024, 65535),
+                                  4326 if p == "windows" else 4226),
+            sccache_dir=self.get(build_t, "sccache_dir", bk, lambda v, key: self.str_(v, key, re.compile(r"\S.*"), "a directory path"),
+                                 None))
         at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "per_job_mem_mb", "max_jobs", "load_per_core", "grant_interval_s"})
         ak = f"{k}.admit"
         admit = AdmitFacts(
