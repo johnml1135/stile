@@ -69,6 +69,7 @@ class DoctorCtx:
     mtime: Callable[[str], float | None]
     exists: Callable[[str], bool]
     guard_status: Callable[[], dict | None] = lambda: None
+    agents_survey: Callable[[], dict | None] = lambda: None  # `stile agents` result; None = not asked (tests) or unreadable
     repo_machine_path: str | None = None  # the tracked copy named by placements.windows.machine_source (read on W)
     # Host-check fakes (doctor_hosts.py). See that module's docstring for each contract.
     registry: Callable[[str], dict | None] = lambda key: None
@@ -846,6 +847,21 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
 
 # ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
 
+def check_da1(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
+    """D-A1: subagents that never handed back, or orphans burning CPU after their owning session died."""
+    got = ctx.agents_survey()
+    if got is None:
+        return None
+    lost = got["counts"].get("lost-subagent", 0)
+    burning = [r for r in got["items"] if r["class"] == "orphan-process" and r.get("burning")]
+    if lost or burning:
+        bits = ([f"{lost} subagent(s) never handed back"] if lost else []) + \
+               ([f"{len(burning)} orphan process tree(s) burn CPU with no live owner"] if burning else [])
+        return _res("D-A1", p, "warn", "; ".join(bits), "stile agents  (then message the responsible lead)",
+                    lost=lost, burning=[r["pid"] for r in burning])
+    return _res("D-A1", p, "ok", "no lost subagents and no CPU-burning orphans")
+
+
 def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     """A repo's cached manifest, when it has one, is valid. No manifest is not a finding."""
     out = []
@@ -887,7 +903,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8),
-    ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
+    ("D-A1", "wsl", check_da1), ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
 ]
 
 from . import doctor_hosts  # noqa: E402 - registered after CHECKS exists; doctor_hosts imports doctor lazily
@@ -1057,7 +1073,18 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
                      other_doctor=None if local else other_doctor, env=os.environ, listdir=_listdir,
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
-                     powershell=powershell, which=shutil.which, late=late)
+                     powershell=powershell, which=shutil.which, late=late,
+                     agents_survey=lambda: _agents_survey(m, p))
+
+
+def _agents_survey(m: Machine, p: Placement) -> dict | None:
+    if p != "wsl":
+        return None
+    try:
+        from . import agents
+        return agents.survey(m, p)
+    except Exception:  # noqa: BLE001 - unknown, not a doctor crash
+        return None
 
 
 # ---- the command ---------------------------------------------------------------------------------------------

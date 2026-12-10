@@ -785,6 +785,30 @@ def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None
     return acts
 
 
+def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None) -> list[dict]:
+    """Reap pure wait-loop orphans whose owning session is dead (the one safe class of `stile agents`), and say in one
+    line when subagents were lost. Builds, tests and batches are never touched."""
+    if p != "wsl":
+        return []
+    from . import agents
+    acts: list[dict] = []
+    try:
+        result = (survey or agents.survey)(m, p)
+        if not dry:
+            for g in (reaper or agents.reap_orphans)(result, p, False):
+                for r in g["results"]:
+                    if r["status"] in ("reaped", "survived", "refused"):
+                        acts.append(_act("*", "agents-orphan", "fixed" if r["status"] == "reaped" else "failed",
+                                         f"wait-loop orphan pid {r['pid']} with a dead owner: {r['status']}"))
+        lost = result["counts"].get("lost-subagent", 0)
+        if lost:
+            acts.append(_act("*", "agents-lost", "skipped",
+                             f"{lost} subagent(s) never handed back; see `stile agents`"))
+    except StileError as e:
+        acts.append(_act("*", "agents", "failed", str(e)))
+    return acts
+
+
 def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -> list[dict]:
     acts: list[dict] = heal_work_disk(m, p, dry)
     if any(a["status"] == "failed" for a in acts):
@@ -803,6 +827,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_units(m, p, dry)
         acts += heal_admit_leases(p, dry)
         acts += heal_release_leases(p, dry)
+        acts += heal_agents(m, p, dry)
         try:
             acts += heal_follow_main(m, p, dry)
         except StileError as e:
