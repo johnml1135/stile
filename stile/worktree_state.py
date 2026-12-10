@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import shutil
+import stat
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Protocol
 
@@ -47,12 +48,13 @@ DISPOSABLE_DIRS = ANYWHERE_DIRS | BESIDE_PROJECT_DIRS | BESIDE_PACKAGE_JSON_DIRS
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
-# They match by suffix, never by substring: a name is data when it ends with a DATA_BASES entry, or with one followed by a
-# sidecar or backup suffix (so `Microsoft.Data.Sqlite.dll` is not data and `x.sqlite-wal` is). Bare `-wal`/`-shm`/`-journal`
-# names are SQLite sidecars of a database with any name and stay data.
+# A name is data when it holds a base at a dot boundary, followed by any tail or none (`x.fwbackup.1`, `p.fwdata.2026-12-09`,
+# `x.sqlite-wal`, `x.fwdata~`), unless its final extension is one of code, binary or package types (`Microsoft.Data.Sqlite.dll`).
+# Bare `-wal`/`-shm`/`-journal` names are SQLite sidecars of a database with any name and stay data.
 DATA_BASES = (".sqlite", ".sqlite3", ".db", ".fwdata", ".fwbackup", ".motif.db", ".mdb")
-DATA_SIDECARS = ("-wal", "-shm", "-journal", ".bak", ".zip", ".orig", ".old", ".tmp")
-DATA_SUFFIXES = DATA_BASES + tuple(b + s for b in DATA_BASES for s in DATA_SIDECARS) + ("-wal", "-shm", "-journal")
+NOT_DATA_EXTENSIONS = frozenset((
+    "dll exe pdb so dylib a lib o obj xml json nupkg nuspec targets props cs fs vb rs py ts js md txt html resx config deps "
+    "runtimeconfig cache sha512 metadata").split())
 # A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
 # `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
 PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
@@ -524,7 +526,13 @@ def _build_dir_here(path: str, rel: str, outputs: frozenset[str], cache: dict) -
 
 def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
     low = name.lower()
-    return low.endswith(DATA_SUFFIXES) or any(fnmatch.fnmatchcase(low, pat.lower()) for pat in extra)
+    if any(fnmatch.fnmatchcase(low, pat.lower()) for pat in extra):
+        return True
+    if low.endswith(("-wal", "-shm", "-journal")):
+        return True
+    if "." in low and low.rsplit(".", 1)[1] in NOT_DATA_EXTENSIONS:
+        return False
+    return any(b in low for b in DATA_BASES)
 
 
 def _is_nuget_cache(parent: str, name: str) -> bool:
@@ -532,48 +540,99 @@ def _is_nuget_cache(parent: str, name: str) -> bool:
     return name == "packages" and os.path.basename(parent.rstrip("/\\")) == ".nuget"
 
 
+def _is_package_version_dir(path: str, strict: bool = True) -> bool:
+    """`.nuget/packages/<pkg>/<ver>` holding `.nupkg.metadata` or `<pkg>.nuspec`: restored package content, not user data."""
+    parts = path.replace("\\", "/").rstrip("/").split("/")
+    if len(parts) < 4 or (strict and (parts[-3] != "packages" or parts[-4] != ".nuget")):
+        return False
+    try:
+        names = {n.lower() for n in os.listdir(path)}
+    except OSError:
+        return False
+    return ".nupkg.metadata" in names or f"{parts[-2]}.nuspec".lower() in names
+
+
 def _skip_tree(parent: str, name: str) -> bool:
-    return name in PACKAGE_TREES or _is_nuget_cache(parent, name)
+    return name in PACKAGE_TREES or (name != "" and _is_package_version_dir(os.path.join(parent, name)))
+
+
+_INDEX_CAP = 500_000  # files listed per cache; past it the list is incomplete and a file not found is simply not a twin
+_USER_INDEX: list = []  # one slot: [root, index] for the user's cache, built once per process
+
+
+def _version_dirs(root: str) -> list[str]:
+    out = []
+    try:
+        for pkg in os.scandir(root):
+            if pkg.is_dir(follow_symlinks=False):
+                out += [v.path for v in os.scandir(pkg.path) if v.is_dir(follow_symlinks=False)]
+    except OSError:
+        pass
+    return out
+
+
+def _index_cache(root: str, index: dict[str, list[tuple[str, int]]]) -> None:
+    """List the files of every package version dir (`<root>/<pkg>/<ver>`) in a cache; a file elsewhere is not package content."""
+    n = 0
+    for ver in _version_dirs(root):
+        if not _is_package_version_dir(ver, strict=False):
+            continue
+        for d, _, files in os.walk(ver):
+            for f in files:
+                full = os.path.join(d, f)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    index.setdefault(f.lower(), []).append((full, st.st_size))
+                    n += 1
+            if n >= _INDEX_CAP:
+                return
+
+
+def _user_index() -> dict[str, list[tuple[str, int]]]:
+    root = os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
+    if not _USER_INDEX or _USER_INDEX[0] != root:
+        index: dict[str, list[tuple[str, int]]] = {}
+        if os.path.isdir(root):
+            _index_cache(root, index)
+        _USER_INDEX[:] = [root, index]
+    return _USER_INDEX[1]
 
 
 class _NugetTwins:
     """Is a data-named file in a build dir a byte-identical copy of a file in a NuGet package cache (one in the worktree,
-    `**/.nuget/packages`, or the user's: $NUGET_PACKAGES, else ~/.nuget/packages)? Each cache is listed once, by name only;
-    a file is read only when a listed file has its name and size."""
+    `**/.nuget/packages`, or the user's: $NUGET_PACKAGES, else ~/.nuget/packages)? The user's cache is listed once per
+    process, the worktree's when first asked, both by name only; a file is read only when a listed file has its name and
+    size. A symlink is never a copy."""
 
     def __init__(self, root: str):
         self.root = root
-        self._index: dict[str, list[tuple[str, int]]] | None = None
+        self._local: dict[str, list[tuple[str, int]]] | None = None
 
-    def _build(self) -> dict[str, list[tuple[str, int]]]:
-        roots = []
-        user = os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
-        if os.path.isdir(user):
-            roots.append(user)
+    def _build_local(self) -> dict[str, list[tuple[str, int]]]:
+        index: dict[str, list[tuple[str, int]]] = {}
         for d, dirs, _ in os.walk(self.root):
             if ".git" in dirs:
                 dirs.remove(".git")
             dirs[:] = [x for x in dirs if x not in PACKAGE_TREES]
             if "packages" in dirs and _is_nuget_cache(d, "packages"):
-                roots.append(os.path.join(d, "packages"))
+                _index_cache(os.path.join(d, "packages"), index)
                 dirs.remove("packages")
-        index: dict[str, list[tuple[str, int]]] = {}
-        for r in roots:
-            for d, _, files in os.walk(r):
-                for f in files:
-                    full = os.path.join(d, f)
-                    try:
-                        index.setdefault(f.lower(), []).append((full, os.lstat(full).st_size))
-                    except OSError:
-                        pass
         return index
 
     def same(self, full: str, name: str, size: int) -> bool:
-        if size < 0:
+        try:
+            st = os.lstat(full)
+        except OSError:
             return False
-        if self._index is None:
-            self._index = self._build()
-        cands = [c for c, sz in self._index.get(name.lower(), ()) if sz == size]
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+            return False
+        if self._local is None:
+            self._local = self._build_local()
+        low = name.lower()
+        cands = [c for idx in (self._local, _user_index()) for c, sz in idx.get(low, ()) if sz == size]
         if not cands:
             return False
         try:
