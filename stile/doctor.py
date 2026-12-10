@@ -15,7 +15,9 @@ import posixpath
 import re
 import shutil
 import subprocess
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
@@ -74,6 +76,9 @@ class DoctorCtx:
     powershell: Callable[[str], str] = lambda cmd: ""
     which: Callable[[str], str | None] = lambda name: None  # an executable on PATH (D-M2)
     late: frozenset = frozenset()  # check ids that wait on a background prefetch: run after the others, reported in place
+    # One run's shared git reads: (kind, clone) -> Future of a Proc. Filled by the first reader or the prefetch pool.
+    git_facts: dict = field(default_factory=dict)
+    git_lock: Any = field(default_factory=threading.Lock)
 
 
 # ---- helpers -------------------------------------------------------------------------------------------------
@@ -90,9 +95,97 @@ def _git(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, *args: str) -> Pr
     return ctx.run([gitx.real_git(m, p), "-C", clone, *args], 60.0)
 
 
+_FACT_ARGS = {"config": ("config", "--list", "-z", "--includes"),
+              "refs": ("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"),
+              "worktrees": ("worktree", "list", "--porcelain")}
+# which shared git read each repo check needs, so run_checks can start them together before the checks need them
+_FACTS_NEEDED = {"D-R2": ("config",), "D-R4": ("config",), "D-R5": ("config", "refs"),
+                 "D-R6": ("config", "worktrees"), "D-R7": ("worktrees",), "D-R8": ("refs",)}
+_GIT_POOL = 8
+
+
+def _fact(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, kind: str) -> Proc:
+    """One local git read of a clone (config list, branch refs or worktree list), run once per doctor run.
+
+    Whoever asks first runs it; the others wait for that answer. Never touches the network."""
+    key = (kind, clone)
+    with ctx.git_lock:
+        fut = ctx.git_facts.get(key)
+        mine = fut is None
+        if mine:
+            fut = ctx.git_facts[key] = Future()
+    if mine:
+        try:
+            fut.set_result(_git(ctx, m, p, clone, *_FACT_ARGS[kind]))
+        except BaseException as e:  # noqa: BLE001 - re-raised to every reader of this fact
+            fut.set_exception(e)
+    return fut.result()
+
+
+def _start_facts(ctx: DoctorCtx, m: Machine, p: Placement, ids: set[str]) -> ThreadPoolExecutor | None:
+    """Start the shared git reads of every clone that the selected repo checks need, on a small thread pool.
+
+    git on Windows is bound by process start, so the reads of different repos and kinds overlap."""
+    wanted = sorted({(k, r.clone(m, p)) for i in ids for k in _FACTS_NEEDED.get(i, ()) for r in _repos_here(m, p)
+                     if ctx.exists(r.clone(m, p))})
+    if not wanted:
+        return None
+    pool = ThreadPoolExecutor(max_workers=min(_GIT_POOL, len(wanted)), thread_name_prefix="doctor-git")
+    for kind, clone in wanted:
+        pool.submit(_fact, ctx, m, p, clone, kind)
+    pool.shutdown(wait=False)
+    return pool
+
+
+def _config_map(ctx: DoctorCtx, m: Machine, p: Placement, clone: str) -> tuple[Proc, list[tuple[str, str]]]:
+    r = _fact(ctx, m, p, clone, "config")
+    entries = []
+    if r.code == 0:
+        for item in r.out.split("\0"):
+            if not item:
+                continue
+            k, _, v = item.partition("\n")
+            entries.append((_config_key(k), v))
+    return r, entries
+
+
+def _config_key(key: str) -> str:
+    """git's list spelling of a key: section and variable lowercased, subsection as written."""
+    head, dot, tail = key.partition(".")
+    if "." in tail:
+        sub, _, var = tail.rpartition(".")
+        return f"{head.lower()}.{sub}.{var.lower()}"
+    return f"{head.lower()}{dot}{tail.lower()}"
+
+
+def _config_get(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, key: str, all_: bool) -> Proc:
+    """What `git -C clone config --get[-all] key` answers, read from the shared config list."""
+    r, entries = _config_map(ctx, m, p, clone)
+    if r.code != 0:
+        return Proc(r.code, "", r.err)
+    values = [v for k, v in entries if k == _config_key(key)]
+    if not values:
+        return Proc(1, "", "")
+    return Proc(0, "".join(v + "\n" for v in (values if all_ else values[-1:])), "")
+
+
 def _config(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, key: str, *, all_: bool = False) -> list[str] | None:
-    r = _git(ctx, m, p, clone, "config", "--get-all" if all_ else "--get", key)
+    r = _config_get(ctx, m, p, clone, key, all_)
     return [ln.strip() for ln in r.out.splitlines() if ln.strip()] if r.code == 0 else None
+
+
+def _refs(ctx: DoctorCtx, m: Machine, p: Placement, clone: str) -> dict[str, str]:
+    """{full refname: commit} for the local branches and remote-tracking branches of a clone."""
+    out = {}
+    for line in _fact(ctx, m, p, clone, "refs").out.splitlines():
+        sha, _, name = line.partition(" ")
+        if name:
+            out[name] = sha
+    return out
+
+
+def _worktree_listing(ctx: DoctorCtx, m: Machine, p: Placement, clone: str) -> str:
+    return _fact(ctx, m, p, clone, "worktrees").out
 
 
 def _repos_here(m: Machine, p: Placement) -> list[RepoFacts]:
@@ -316,7 +409,10 @@ def check_dr4(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
         clone = repo.clone(m, p)
 
         def run(*args: str, clone=clone) -> tuple[int, str, str]:
-            r = _git(ctx, m, p, clone, *args)
+            if len(args) == 3 and args[0] == "config" and args[1] in ("--get", "--get-all"):
+                r = _config_get(ctx, m, p, clone, args[2], args[1] == "--get-all")
+            else:
+                r = _git(ctx, m, p, clone, *args)
             return r.code, r.out, r.err
 
         try:
@@ -343,8 +439,9 @@ def check_dr5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
         clone, main, source = repo.clone(m, p), repo.main, repo.main_source(p)
         base = {"repo": repo.name, "source": source}
         ff = _config(ctx, m, p, clone, "pull.ff")
-        local = _rev(ctx, m, p, clone, f"refs/heads/{main}")
-        remote = _rev(ctx, m, p, clone, f"refs/remotes/{source}/{main}")
+        refs = _refs(ctx, m, p, clone)
+        local = refs.get(f"refs/heads/{main}")
+        remote = refs.get(f"refs/remotes/{source}/{main}")
         if ff is None or ff[0] != "only":
             out.append(_res("D-R5", p, "fail", f"{repo.name}: pull.ff is {ff[0] if ff else 'unset'}, want only",
                             f"git -C {clone} config pull.ff only", **base))
@@ -382,7 +479,7 @@ def check_dr6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
             elif raw is not None and raw.decode("utf-8", "replace").strip() == LOCK_REASON:
                 interrupted.append(name)
         leftovers = []  # <worktree>.stile-removing-<pid>: the tree an interrupted removal moved aside
-        for line in _git(ctx, m, p, clone, "worktree", "list", "--porcelain").out.splitlines():
+        for line in _worktree_listing(ctx, m, p, clone).splitlines():
             if line.startswith("worktree "):
                 wt = line[len("worktree "):]
                 parent, leaf = _mod(p).split(wt)
@@ -415,7 +512,7 @@ def check_dr6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
 def check_dr7(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     out = []
     for repo in _repos_here(m, p):
-        listing = _git(ctx, m, p, repo.clone(m, p), "worktree", "list", "--porcelain").out
+        listing = _worktree_listing(ctx, m, p, repo.clone(m, p))
         old = []
         for line in listing.splitlines():
             if not line.startswith("worktree "):
@@ -442,10 +539,10 @@ def check_dr8(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
         if len(repo.placements) != 2:
             continue
         clone = repo.clone(m, p)
-        heads = set(_git(ctx, m, p, clone, "for-each-ref", "--format=%(refname:short)", "refs/heads").out.split())
-        theirs = {r.split("/", 1)[1] for r in
-                  _git(ctx, m, p, clone, "for-each-ref", "--format=%(refname:short)", "refs/remotes/wsl").out.split()
-                  if "/" in r}
+        refs = _refs(ctx, m, p, clone)
+        heads = {n[len("refs/heads/"):] for n in refs if n.startswith("refs/heads/")}
+        theirs = {n[len("refs/remotes/wsl/"):] for n in refs
+                  if n.startswith("refs/remotes/wsl/") and n != "refs/remotes/wsl/HEAD"}
         overlap = sorted(heads & theirs - {repo.main})
         if overlap:
             out.append(_res("D-R8", p, "warn", f"{repo.name}: branch(es) {', '.join(overlap)} exist on both "
@@ -790,6 +887,9 @@ def run_checks(m: Machine, p: Placement, ctx: DoctorCtx, only: set[str] | None =
     todo = [(id, scope, fn) for id, scope, fn in CHECKS
             if (only is None or id in only) and not (scope in PLACEMENTS and scope != p)]
     done: dict[int, list[CheckResult]] = {}
+    with ctx.git_lock:
+        ctx.git_facts.clear()  # the shared git reads belong to this run
+    _start_facts(ctx, repo_machine, p, {id for id, _, _ in todo})
     for late in (False, True):
         for i, (id, scope, fn) in enumerate(todo):
             if (id in ctx.late) is not late:

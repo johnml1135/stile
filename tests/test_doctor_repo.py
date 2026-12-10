@@ -38,7 +38,38 @@ class Fake:
     def run(self, argv, timeout_s=60.0):
         self.calls.append(list(argv))
         key = " ".join(argv[3:] if len(argv) > 2 and argv[1] == "-C" else argv[1:])
+        if key in self.answers:
+            return self.answers[key]
+        if key.startswith("config --list"):
+            return self.config_list()
+        if key.startswith("for-each-ref --format=%(objectname) %(refname)"):
+            return self.ref_list()
         return self.answers.get(key, Proc(1, "", ""))
+
+    def config_list(self):
+        """`config --list -z`, assembled from the scripted `config --get[-all] KEY` answers."""
+        out, bad = [], None
+        for key, got in self.answers.items():
+            words = key.split()
+            if len(words) == 3 and words[0] == "config" and words[1] in ("--get", "--get-all"):
+                if got.code not in (0, 1):
+                    bad = bad or got
+                out += [f"{words[2]}\n{ln.strip()}\0" for ln in got.out.splitlines() if got.code == 0 and ln.strip()]
+        return Proc(bad.code, "", bad.err) if bad else Proc(0, "".join(out), "")
+
+    def ref_list(self):
+        """`for-each-ref` of heads and remotes, assembled from the scripted rev-parse and short-name answers."""
+        out = []
+        for key, got in self.answers.items():
+            words = key.split()
+            if got.code != 0:
+                continue
+            if words[:3] == ["rev-parse", "--verify", "--quiet"] and words[3].endswith("^{commit}"):
+                out.append(f"{got.out.strip()} {words[3][:-len('^{commit}')]}")
+            elif words[:2] == ["for-each-ref", "--format=%(refname:short)"]:
+                prefix = {"refs/heads": "refs/heads/", "refs/remotes/wsl": "refs/remotes/"}[words[2]]
+                out += [f"0 {prefix}{n}" for n in got.out.split()]
+        return Proc(0, "\n".join(out) + "\n", "")
 
     def ctx(self, **kw):
         def other():
@@ -482,3 +513,43 @@ class BwrapCheck(unittest.TestCase):
         self.assertEqual(failing.status, "warn")
         self.assertIn("No permissions to create new namespace", failing.summary)
         self.assertIn("unprivileged_userns_clone", failing.fix)
+
+
+class SharedGitReads(unittest.TestCase):
+    """The D-R checks share one git read per repo and kind, and never touch the network."""
+
+    def run_all(self):
+        fake = Fake(answers={
+            "config --list -z --includes": ok("remote.origin.url\nhttps://github.com/example/r.git\0pull.ff\nonly\0"
+                                              "remote.wsl.fetch\n+refs/heads/*:refs/remotes/wsl/*\0"
+                                              "remote.wsl.fetch\nother\0"),
+            "for-each-ref --format=%(objectname) %(refname) refs/heads refs/remotes":
+                ok("a1 refs/heads/main\na1 refs/remotes/origin/main\nb2 refs/heads/x\nb2 refs/remotes/wsl/x\n"
+                   "b2 refs/remotes/wsl/HEAD\n"),
+            "worktree list --porcelain": ok("worktree D:/repos/r\n"),
+        }, dirs={CLONE_W: []})
+        got = doctor.run_checks(machine(), "windows", fake.ctx(), {"D-R2", "D-R5", "D-R6", "D-R7", "D-R8"})
+        return fake, got
+
+    def test_one_call_per_kind(self):
+        fake, got = self.run_all()
+        reads = [" ".join(c[3:]) for c in fake.calls]
+        self.assertEqual(sorted(reads), sorted(set(reads)), reads)
+        self.assertEqual(len(reads), 3, reads)
+        self.assertFalse([c for c in fake.calls if {"fetch", "ls-remote"} & set(c)])
+
+    def test_results_come_from_the_shared_reads(self):
+        _, got = self.run_all()
+        self.assertEqual(one(got, "D-R2").status, "ok")
+        self.assertEqual(one(got, "D-R5").status, "ok")
+        self.assertEqual(one(got, "D-R6").status, "ok")
+        r = one(got, "D-R8")
+        self.assertEqual((r.status, r.detail["branches"]), ("warn", ["x"]))
+
+    def test_config_keys_read_like_git_get(self):
+        ctx = Fake(answers={"config --list -z --includes": ok("Core.Foo\n1\0remote.wsl.fetch\na\0remote.wsl.fetch\nb\0")}).ctx()
+        m = machine()
+        self.assertEqual(doctor._config(ctx, m, "windows", CLONE_W, "core.foo"), ["1"])
+        self.assertEqual(doctor._config(ctx, m, "windows", CLONE_W, "remote.wsl.fetch"), ["b"])
+        self.assertEqual(doctor._config(ctx, m, "windows", CLONE_W, "remote.wsl.fetch", all_=True), ["a", "b"])
+        self.assertIsNone(doctor._config(ctx, m, "windows", CLONE_W, "pull.ff"))
