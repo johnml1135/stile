@@ -34,11 +34,11 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - Build output is a short built-in list plus the repo's `[build] outputs`; data files are never build output wherever they sit, except under
   fetched package trees (`node_modules`, `.venv`, and NuGet package version dirs, which are not entered). A name is data when it contains `.sqlite`, `.sqlite3`, `.db`, `.fwdata`,
   `.fwbackup`, `.motif.db` or `.mdb` followed by any tail or none (`x.fwbackup.1`, `p.fwdata.2026-12-09`, `x.sqlite-wal`, `x.fwdata~`, `x.sqlite.gz`), or ends `-wal`, `-shm` or `-journal`,
-  or matches `[build] data` as written, case-insensitive, unless its final extension is code, binary or package type (`dll exe pdb so dylib a lib o obj xml json nupkg nuspec targets props cs fs vb rs py ts js md txt html resx config
-  deps runtimeconfig cache sha512 metadata`): a deny-list, because a missed backup suffix is data loss while a missed code suffix is only a refusal. So `Microsoft.Data.Sqlite.dll` is not data.
-  Package content is not user data: a `.nuget/packages/<pkg>/<ver>` dir holding `.nupkg.metadata` or `<pkg>.nuspec` is not entered (a live database elsewhere under `.nuget` still blocks), and a data-named
-  regular file (never a symlink) in a build directory that is byte-identical to a file in such a version dir of a NuGet cache (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`, else
-  `~/.nuget/packages`; size first, then SHA-256; the user's cache listed once per process) is disposable too, while a modified copy still blocks.
+  or matches `[build] data` as written, case-insensitive, unless its final extension is a code, binary or package type (`dll exe pdb so dylib a lib o obj nupkg nuspec sha512 metadata targets props cs fs vb rs py ts js deps runtimeconfig resx`; exports and dumps such as `.json`, `.xml`, `.txt`, `.cache` stay data): a deny-list, because a missed backup suffix is data loss while a missed code suffix is only a refusal. So `Microsoft.Data.Sqlite.dll` is not data.
+  Package content is proven by the package, never by a directory's shape: a data-named file in `.nuget/packages/<pkg>/<ver>/` is package content only if that dir's `.nupkg` holds an entry at the same relative
+  path with the same bytes (size, then zip CRC32, then SHA-256), and a data-named regular file (never a symlink) in a build directory is disposable only if it is byte-identical to an entry of a `.nupkg` in a NuGet cache
+  (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`, else `~/.nuget/packages`; the zip directories are read lazily, the user's once per process). A doc-comment `Foo.xml` beside a regular `Foo.dll` is not data. A forged
+  version dir (an empty `.nuspec` beside a live database) excuses nothing, and a modified template still blocks.
 - Project data blocks every removal (`project-data`, never overridable, not by `--force`, not by `--rescue`, not for a
   twin). Any file matching a data pattern (the suffix rule above), untracked, ignored, or tracked and different from HEAD, anywhere in the tree
   except `node_modules` and `.venv` (not entered), blocks the removal, and so does the directory holding it. The refusal names every file and its size and says to
