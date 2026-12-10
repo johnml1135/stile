@@ -370,12 +370,12 @@ class RescueCompleteTest(NoLossCase):
         for flag in ("--assume-unchanged", "--skip-worktree"):
             with self.subTest(flag):
                 r, f = self.hidden_case(flag)
-                Path(f).write_text("edited behind git's back\n")
+                Path(f).write_bytes(b"edited behind git's back\n")
                 self.assertEqual(git("status", "--porcelain", cwd=r.path), "")
                 for flags in ((), ("--force",)):
                     code, out = self.remove(r.path, *flags)
                     self.assertRefused(code, out)
-                    self.assertEqual(Path(f).read_text(), "edited behind git's back\n")
+                    self.assertEqual(Path(f).read_bytes(), b"edited behind git's back\n")
                 code, out = self.remove(r.path, "--force", "--rescue")
                 self.assertEqual(code, 0, out)
                 self.assertEqual(self.blob(out["files_rescued"]["ref"], "tracked.txt"), b"edited behind git's back\n")
