@@ -1,6 +1,7 @@
 """Issue #44: a rescue is complete or the removal refuses; a file no rescue can hold is never deleted."""
 import glob
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -787,6 +788,52 @@ class RoundTwoTest(NoLossCase):
         ref = out["files_rescued"]["ref"]
         self.assertEqual(self.blob(ref + "^1", "t.txt"), b"staged only\n")
         self.assertEqual(self.blob(ref, "t.txt"), b"original\n")
+
+    def test_a_mid_merge_worktree_is_rescued_with_the_other_side_reachable(self):  # round 5, P2-8
+        import subprocess
+        from tests import fixtures
+        r = self.new()
+        self.commit(r.path, "t.txt", "base\n")
+        git("branch", "other", cwd=r.path)
+        self.commit(r.path, "t.txt", "ours\n")
+        git("checkout", "-q", "other", cwd=r.path)
+        self.commit(r.path, "t.txt", "theirs\n")
+        theirs = git("rev-parse", "HEAD", cwd=r.path)
+        git("checkout", "-q", "a", cwd=r.path)
+        subprocess.run([fixtures.GIT, "merge", "other"], cwd=r.path, env={**os.environ, **fixtures._GIT_ENV},
+                       capture_output=True)
+        self.assertIn("UU", git("status", "--porcelain", cwd=r.path))
+        marked = Path(r.path, "t.txt").read_bytes()
+        self.assertIn(b"<<<<<<<", marked)
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        code, out = self.remove(r.path, "--rescue", "--force")
+        self.assertEqual(code, 0, out)
+        ref = out["files_rescued"]["ref"]
+        self.assertEqual(self.blob(ref, "t.txt"), marked)
+        self.assertIn(theirs, git("rev-list", ref, cwd=self.win).split())
+
+    @unittest.skipIf(os.name == "nt", "the hung git is a shell script")
+    def test_a_hung_cat_file_filter_keeps_the_block(self):  # round 5, P2-9
+        from stile import gitx
+        hung = os.path.join(self.tmp.name, "hung-git")
+        Path(hung).write_text("#!/bin/sh\nsleep 30\n")
+        os.chmod(hung, 0o755)
+        self.committed_fixtures(1)
+        r = self.new()
+        f = os.path.join(r.path, "tests/fx0/project.fwdata")
+        Path(f).write_bytes(b"<xml/>\r\n")
+        real = ws.threading.Timer
+
+        class Instant(real):
+            def __init__(self, interval, fn, *a, **k):
+                super().__init__(0, fn, *a, **k)
+        with mock.patch.object(ws.threading, "Timer", Instant), \
+                mock.patch.object(ws, "_GIT_TIMEOUT_S", 0), mock.patch.object(gitx, "real_git", return_value=hung):
+            t = time.monotonic()
+            self.assertFalse(ws._same_as_head(self.m, "windows", r.path, "tests/fx0/project.fwdata", f, 8,
+                                              ("6", "0" * 40), "sha1"))
+            self.assertLess(time.monotonic() - t, 10)
 
 
 if __name__ == "__main__":
