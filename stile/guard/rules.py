@@ -1213,6 +1213,12 @@ def _paths(argv: Sequence[str], p: Placement) -> tuple[list[str], int, bool]:
     return out, npos, named
 
 
+_FIND_SELECTIVE = {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-newer",
+                   "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-size", "-empty", "-perm", "-user", "-group",
+                   "-links", "-samefile", "-inum", "-anewer", "-cnewer", "-newerat", "-newerct", "-newermt"}
+# -type, -mindepth, -maxdepth, -depth, -xdev, -mount, -follow, -L, -P, -H and -print* do not narrow what is deleted
+
+
 def _find_targets(argv: Sequence[str]) -> list[str]:
     """The start paths of a `find` that deletes (`-delete`, or `-exec`/`-execdir`/`-ok` of a remover); none otherwise."""
     rest = list(argv[1:])
@@ -1222,11 +1228,14 @@ def _find_targets(argv: Sequence[str]) -> list[str]:
     start = i
     while i < len(rest) and not (rest[i].startswith("-") or rest[i] in ("(", "!", ",")) :
         i += 1
-    paths, expr = rest[start:i], rest[i:]
-    deleting = "-delete" in expr or any(
-        e in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(expr) and norm0(expr[j + 1]) in _REMOVERS
-        for j, e in enumerate(expr))
-    return paths if deleting else []
+    paths, expr = rest[start:i] or ["."], rest[i:]  # no start path means `.`
+    for j, e in enumerate(expr):
+        if e in _FIND_SELECTIVE:
+            return []  # a filter before the action narrows it: not a wipe of the whole tree
+        if e == "-delete" or (e in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(expr)
+                              and norm0(expr[j + 1]) in _REMOVERS):
+            return paths
+    return []
 
 
 def _delete_targets(s: Simple, p: Placement) -> tuple[list[str], bool]:

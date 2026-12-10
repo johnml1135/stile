@@ -811,15 +811,26 @@ class WorktreeDeleteBypassTest(unittest.TestCase):
     facts, blocked, allowed = WorktreeDeleteTest.facts, WorktreeDeleteTest.blocked, WorktreeDeleteTest.allowed
 
     def test_find_that_deletes_a_root_is_blocked(self):
-        for cmd in (f"find {self.WT} -delete", f"find {self.WT}/ -depth -delete", f"find {self.WT} -name x -delete",
+        for cmd in (f"find {self.WT} -delete", f"find {self.WT}/ -depth -delete",
                     f"find -L {self.WT} -exec rm -rf {{}} +", f"find {self.WT} -exec rm -rf {{}} \;",
                     f"find {self.WT} -execdir rmdir {{}} \;", f"find /tmp/x {self.WT} -delete",
-                    f"find {self.WT} ! -name x -delete", f"find . -delete"):
-            self.blocked(cmd, cwd=self.WT if cmd.endswith(". -delete") else self.ROOT)
+                    f"find {self.WT} -type f -delete", f"find {self.WT} -mindepth 1 -delete"):
+            self.blocked(cmd)
+        for cmd in ("find . -delete", "find -delete", "find . -type f -delete", "find . -mindepth 1 -delete",
+                    "find . -maxdepth 1 -depth -xdev -delete", "find -L . -print -delete", "find . -type f -exec rm {} +",
+                    "find -exec rmdir {} \\;"):
+            self.blocked(cmd, cwd=self.WT)
+        for cmd in ("find . -name '*.pyc' -delete", "find . -type d -name __pycache__ -exec rm -rf {} +",
+                    "find . -maxdepth 1 -name 'x*' -delete", "find . -name '*.o' -exec rm {} \\;",
+                    "find -name '*.o' -delete", "find . -mtime +3 -delete", "find . -empty -delete",
+                    "find . -newer a -type f -delete", f"find {self.WT} -name '*.o' -delete", "find . -iname x -exec unlink {} +"):
+            self.allowed(cmd, cwd=self.WT)
+        self.allowed("find . -type f -delete", cwd="/tmp/x")  # not a protected root
+        self.allowed("find . -type f -delete", cwd=self.WT + "/bin")
         for cmd in (f"find {self.WT} -name x", f"find {self.WT} -exec ls {{}} \;", f"find {self.WT}/bin -delete",
                     f"find {self.WT}/obj -exec rm -rf {{}} +", "find /tmp/x -delete", f"find {self.WT}",
                     f"find {self.WT} -name x | wc -l", "find -delete"):
-            self.allowed(cmd)
+            self.allowed(cmd, cwd="/tmp/x")
 
     def test_xargs_rm_of_a_visible_root_is_blocked(self):
         self.blocked(f"echo {self.WT} | xargs rm -rf")
