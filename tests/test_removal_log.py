@@ -114,6 +114,65 @@ class RemovalLogTest(unittest.TestCase):
         self.assertTrue(all(len(x["args"]) <= removal_log.ARGS_MAX for x in c["chain"]))
         self.assertEqual(c["env"], {"INVOCATION_ID": "inv"})
 
+    def test_redact_masks_flags_pairs_bearer_and_url_credentials(self):
+        r = removal_log._redact
+        self.assertEqual(r("tool --password hunter2 --x"), "tool --password=*** --x")
+        self.assertEqual(r("tool --token=abc123 go"), "tool --token=*** go")
+        self.assertEqual(r("tool --api-key k1 go"), "tool --api-key=*** go")
+        self.assertEqual(r("TOKEN=abc cmd"), "TOKEN=*** cmd")
+        self.assertEqual(r("db_password=p cmd"), "db_password=*** cmd")
+        self.assertEqual(r('curl -H "Authorization: Bearer abc.def" u'), 'curl -H "Authorization: Bearer ***" u')
+        self.assertEqual(r("fatal: https://me:pw@host.example/r.git"), "fatal: https://***@host.example/r.git")
+        self.assertEqual(r("stile worktree remove /p --force"), "stile worktree remove /p --force")
+        for secret in ("hunter2", "abc123", "k1", "abc", "pw"):
+            self.assertNotIn(secret, r(f"--password {secret} --token={secret} KEY={secret} https://u:{secret}@h"))
+
+    def test_the_writer_redacts_every_field_and_the_file_is_private(self):
+        rec = removal_log.Record("windows", "worktree", {"path": "/p", "error": "https://u:s3cret@h/x"})
+        rec.caller = {"chain": [{"args": "x --password s3cret"}]}
+        rec.begin()
+        rec.finish("failed", error="remote https://a:b@h token=zzz")
+        text = Path(self.log).read_text()
+        for secret in ("s3cret", "a:b@", "zzz"):
+            self.assertNotIn(secret, text)
+        if os.name == "posix":
+            self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
+
+    def test_windows_chain_comes_from_the_snapshot_without_args(self):
+        procs = {10: (9, "a.exe"), 9: (8, "b.exe"), 8: (7, "c.exe"), 7: (6, "d.exe"), 6: (5, "e.exe")}
+        with mock.patch.object(os, "getppid", return_value=10):
+            c = removal_log.caller({}, windows_procs=procs)
+        self.assertEqual([x["comm"] for x in c["chain"]], ["a.exe", "b.exe", "c.exe", "d.exe"])
+        self.assertTrue(all(x["args"] == "" for x in c["chain"]))
+        self.assertEqual(removal_log._chain_windows({1: (2, "x"), 2: (1, "y")}, 1)[-1]["comm"], "y")  # a cycle ends
+
+    def test_rotation_keeps_the_log_readable_across_files(self):
+        with mock.patch.object(jsonlog, "MAX_BYTES", 1), mock.patch.object(jsonlog, "append", wraps=jsonlog.append) as ap:
+            for i in range(3):
+                removal_log.Record("windows", "branch", {"path": f"/p{i}"}).begin()
+        self.assertTrue(ap.called)
+        got = [x for x in jsonlog.read(self.log)]
+        self.assertTrue(os.path.exists(self.log + ".1") or len(got) == 3)
+
+    def test_twin_ref_removal_is_recorded(self):
+        from stile import twin
+        sha = git("rev-parse", "main", cwd=self.win)
+        git("update-ref", twin.twin_ref(sha), sha, cwd=self.win)
+        twin._remove_local(self.m, "windows", self.m.repo("r"), sha)
+        recs = [x for x in self.records() if x["kind"] == "twin-ref"]
+        self.assertEqual([(x["phase"], x.get("outcome")) for x in recs], [("intent", None), ("result", "removed")])
+        self.assertEqual(recs[0]["head"], sha)
+
+    def test_interrupt_during_the_size_scan_is_not_started_and_the_tree_is_put_back(self):
+        from stile import worktree_state
+        r = self.new()
+        with mock.patch.object(removal_log, "tree_bytes", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            worktree_state.remove(self.m, "windows", r.path)
+        last = self.records()[-1]
+        self.assertEqual((last["phase"], last["outcome"]), ("result", "not-removed"))
+        self.assertTrue(os.path.isdir(r.path))
+
 
 if __name__ == "__main__":
     unittest.main()
