@@ -11,7 +11,7 @@ Read-only by default. It joins three sources, each read as plain files:
   now started after the process (pid reuse) or its record's procStart differs. The parent pid is never used: the
   harness re-parents live work to a reaper.
 
-Every field the files may lack is treated as unknown, never as a verdict. Classes: working, quiet, idle-session,
+Every field the files may lack is treated as unknown, never as a verdict. Classes: working, quiet, idle-session, idle-subagent (live parent, information only),
 lost-subagent, orphan-process, stale-record, pinned-worktree. The only action is `--reap-orphans`, which signals a pure
 wait loop (sleep, until/while with sleep, tail --pid, timeout around those) whose owner is dead and that is older than
 `reap_after_minutes`, through reap's protected-process rules. Claude's own files are never touched and no claude process
@@ -33,7 +33,8 @@ from .errors import Refused, Usage
 from .machine import AgentsFacts, Machine, Placement
 from .paths import paths_for
 
-CLASSES = ("lost-subagent", "orphan-process", "idle-session", "pinned-worktree", "stale-record", "quiet", "working")
+CLASSES = ("lost-subagent", "orphan-process", "idle-session", "pinned-worktree", "stale-record", "idle-subagent", "quiet",
+           "working")
 BURN_CPU_PCT = 25.0  # an orphan tree whose lifetime average CPU is at least this is "burning" (doctor D-A1)
 NOTIFY_DEDUP_S = 24 * 3600
 TAIL_BYTES = 1 << 20
@@ -694,7 +695,7 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         parent_live = sf.session_id in live
         idle_s = now - sf.mtime
         kind, _ = last_state(tail)
-        lost = (not parent_live) or idle_s >= cfg.lost_idle_hours * 3600
+        lost = not parent_live  # a live parent may be holding it on purpose: never lost, at most idle-subagent
         cwd, branch = _entry_cwd(tail)
         pane = pane_of_session.get(sf.session_id)
         row = {"kind": "subagent", "id": sf.agent_id, "session": sf.session_id, "account": _label(sf.root),
@@ -703,13 +704,16 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
                "description": meta.get("description") if isinstance(meta.get("description"), str) else None,
                "last_entry": kind}
         if not lost:
-            add("working", detail="subagent running", **row)
+            if idle_s >= cfg.idle_subagent_hours * 3600:
+                add("idle-subagent", detail="parent session is live; reported for information, never as lost work", **row)
+            else:
+                add("working", detail="subagent running", **row)
             continue
         head = read_head(sf.path)
         info = trees.lookup(cwd)
         add("lost-subagent", age_s=round(now - (_stamp(head) or sf.mtime)), branch=branch or (info and info["branch"]),
             landed=info and info["landed"], prompt=first_prompt_line(head), last=last_message(tail),
-            detail="no handback; parent session " + ("is live but the subagent is quiet" if parent_live else "is dead"),
+            detail="no handback; parent session is dead",
             **row)
         pin("subagent", sf.agent_id, cwd, pane, {"session": sf.session_id})
 
@@ -803,6 +807,9 @@ def render(result: dict) -> str:
                 lines.append(f"      last: {r.get('last') or '?'}")
                 if _where(r):
                     lines.append(f"      {_where(r)}")
+            elif cls == "idle-subagent":
+                lines.append(f"  {r['id'][:12]} [{r['account']}] {r.get('agent_type') or '?'} idle {_age(r.get('idle_s'))}, "
+                             f"parent session {r['session'][:8]} is live; {r.get('description') or ''}")
             elif cls == "orphan-process":
                 t = r["children"]
                 flag = " [reapable]" if r["reapable"] else (" [burning cpu]" if r["burning"] else "")
