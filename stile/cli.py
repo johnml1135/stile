@@ -19,7 +19,7 @@ from .machine import PLACEMENTS, Machine, Placement, load
 from .placement import detect, other_placement_argv
 
 # Command modules register on import; later tasks append theirs here.
-COMMAND_MODULES = ("clones", "fetch", "worktrees", "removal_log", "twin", "land", "adopt", "buildenv", "admit", "load", "notice", "profile", "doctor", "guard.hook", "install", "heal", "reap", "agents", "follow", "run", "manifest")
+COMMAND_MODULES = ("clones", "fetch", "worktrees", "removal_log", "twin", "land", "adopt", "buildenv", "admit", "load", "notice", "profile", "doctor", "guard.hook", "install", "heal", "reap", "agents", "usage", "follow", "run", "manifest")
 
 Handler = Callable[[Machine, Placement, argparse.Namespace], dict]
 

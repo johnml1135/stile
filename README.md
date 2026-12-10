@@ -125,7 +125,21 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo whose manifest has a `[seed]` table (WSL only). |
 | `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
+| `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
 | `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
+
+### Rate-limit usage
+
+`stile usage [--json] [--config-dir DIR]...` prints one line per Claude account in `[agents] config_dirs`: per limit kind
+(`session`, `weekly_all`, `weekly_scoped`) percent used, severity, reset time, and how old the reading is. It reads only the
+tails (1 MiB) of the 4 newest transcripts per account, within a 5 s budget, and never calls the API or runs `claude`.
+Sources, newest timestamp winning: `rate_limits.limits[]` (written by Claude's `/usage` command) and
+`apiError: "usage_limit_reached"` records with `apiErrorParams.rate_limit_info`. A reading older than 1 h is `stale`; one
+whose reset time has passed is `reset_passed`. `hit` is set only while the newest limit hit's reset is still ahead
+(`last_hit` is always the newest). A transcript tail with no reading gives "no rate-limit data": run `/usage` in that
+account to refresh it. JSON keys per account: `account`, `config_dir`, `found`, `limits[]` (`kind`, `percent`, `severity`,
+`resets_at`, `observed_at`, `stale`, `reset_passed`), `hit`, `last_hit`, `newest_observed_at`, `stale`, `files_read`,
+`truncated`; times are epoch seconds. Part of the usage-limit work in issue #64.
 
 ### Surveying agents
 
