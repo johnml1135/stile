@@ -649,7 +649,41 @@ class SccacheServerChecks(unittest.TestCase):
 
     def test_healthy(self):
         for p in ("windows", "wsl"):
-            self.assertEqual("ok", self.status(ok("Compile requests 3\n"), p).status)
+            loc = 'Local disk: "C:\\\\c"' if p == "windows" else 'Local disk: "/home/you/c"'
+            self.assertEqual("ok", self.status(ok(f"Compile requests 3\nCache location                  {loc}\n"), p).status)
+
+    def test_an_unreadable_cache_location_fails_loudly_with_the_raw_line(self):
+        for text, raw in (("Compile requests 3\n", "no `Cache location` line"),
+                          ("Cache location                  Redis: \"redis://x\"\n", 'Redis: "redis://x"'),
+                          ("Emplacement du cache  Disque local: /x\n", "no `Cache location` line")):
+            r = self.status(ok(text))
+            self.assertEqual("fail", r.status, text)
+            self.assertIn(raw, r.summary)
+            self.assertIn("Cache location", r.fix)
+
+    def test_a_plain_shell_is_probed_without_the_injected_env(self):
+        seen = []
+        def run(argv, timeout_s=60.0, env=None):
+            seen.append(env)
+            if argv[1] == "--version":
+                return ok("sccache 0.20.1\n")
+            loc = "/home/johnm/.cache/sccache" if env is None else "H:\\\\c"  # a plain shell reaches the WSL server
+            return ok(f'Cache location                  Local disk: "{loc}"\n')
+        h = Host(W_ENV, run={})
+        ctx = dataclasses.replace(h.ctx(), run=run)
+        r = doctor.run_checks(M, "windows", ctx, {"D-W12"})[0]
+        self.assertEqual("fail", r.status)
+        self.assertIn("plain shell", r.summary)
+        self.assertIn(None, seen)
+
+    def test_dw13_user_environment(self):
+        for have, status in (({"SCCACHE_SERVER_PORT": "4326"}, "ok"), ({}, "fail"), ({"SCCACHE_SERVER_PORT": "4226"}, "fail")):
+            ps = {f"GetEnvironmentVariable('{k}','User')": v for k, v in have.items()}
+            r = result(Host(W_ENV, ps=ps), "windows", "D-W13")
+            self.assertEqual(status, r.status, have)
+            if status == "fail":
+                self.assertIn("expected 4326", r.summary)
+                self.assertIn("stile install", r.fix)
 
     def test_broken_server_fails_with_a_fix(self):
         for p in ("windows", "wsl"):
@@ -681,13 +715,13 @@ class SccacheServerChecks(unittest.TestCase):
         self.assertIn("build.sccache_port", r.fix)
         self.assertEqual("fail", status('Local disk: "H:\\\\x"', "wsl").status)
         self.assertEqual("ok", status("Local disk: /home/johnm/.cache/sccache", "wsl").status)  # no expected dir set: path style only
-        self.assertEqual("ok", status('Redis: "redis://x"', "windows").status)  # not a local cache: nothing to compare
 
     def test_clients_are_pointed_at_this_placements_port(self):
         seen = []
         def run(argv, timeout_s=60.0, env=None):
             seen.append(env)
-            return ok("sccache 0.20.1\n") if argv[1] == "--version" else ok("Compile requests 1\n")
+            loc = 'Local disk: "C:\\\\c"' if p == "windows" else 'Local disk: "/home/you/c"'
+            return ok("sccache 0.20.1\n") if argv[1] == "--version" else ok(f"Cache location  {loc}\n")
         for p, port in (("windows", "4326"), ("wsl", "4226")):
             seen.clear()
             doctor_hosts.sccache_probe(M, p, run, {"HOME": "/home/you"})

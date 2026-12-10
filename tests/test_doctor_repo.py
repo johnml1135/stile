@@ -301,9 +301,12 @@ class RepoChecks(unittest.TestCase):
         self.assertIn("rust/tools/_common.ps1:12", r.summary)
         self.assertIn("sets 4331, expected 4326", r.summary)
         self.assertIn("SCCACHE_SERVER_PORT=4326", r.fix)
-        r = self.dr9("wsl", "b.sh:3:export SCCACHE_SERVER_PORT=4226\n")  # the right value, but unconditional
+        self.assertEqual("ok", self.dr9("wsl", "b.sh:3:export SCCACHE_SERVER_PORT=4226\n").status)  # hardcoded but equal
+        r = self.dr9("wsl", "b.sh:3:export SCCACHE_SERVER_PORT=$(pick_port)\n")  # dynamic and unconditional
         self.assertEqual("warn", r.status)
         self.assertIn("unconditionally", r.summary)
+        r = self.dr9("windows", 'x.ps1-4-if (-not $env:SCCACHE_SERVER_PORT) {\nx.ps1:5:  $env:SCCACHE_SERVER_PORT = "4331" }\n')
+        self.assertIn("sets 4331, expected 4326", r.summary)  # wrong even under a guard
 
     def test_dr9_guarded_defaults_and_comments_are_fine(self):
         for out in ('b.sh:3:export SCCACHE_SERVER_PORT="${SCCACHE_SERVER_PORT:-4226}"\n',

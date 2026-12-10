@@ -440,7 +440,7 @@ def _is_windows_path(d: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:[\\/]", d)) or d.startswith("\\\\")
 
 
-def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | None]:
+def sccache_probe(m: Machine, p: Placement, run, env, inject: bool = True) -> tuple[str, str, str | None]:
     """(state, detail, exe): state is 'absent' (not installed), 'ok', 'broken', 'wrong-dir' (the server on this
     placement's port caches somewhere else than expected) or 'wrong-placement' (that server's cache is a path of the
     other placement: another placement's server owns this port). A server that answers `--show-stats` with the
@@ -449,7 +449,7 @@ def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | N
     for exe in _sccache_exes(p, env):
         if run([exe, "--version"], 30.0).code != 0:
             continue
-        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S, env=sccache_client_env(m, p))
+        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S, env=sccache_client_env(m, p) if inject else None)
         text = (r.err + r.out).strip()
         if r.code == -1 and "timed out" in r.err:
             return "broken", f"`sccache --show-stats` timed out after {SCCACHE_TIMEOUT_S:g}s", exe
@@ -458,6 +458,10 @@ def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | N
         if r.code != 0:
             return "broken", f"`sccache --show-stats` exits {r.code}: " + (text.splitlines() or [""])[0][:160], exe
         loc = cache_location(r.out)
+        if loc is None:
+            line = _CACHE_LOC.search(r.out)
+            raw = line.group(0)[:160] if line else "no `Cache location` line in the --show-stats output"
+            return "unreadable", f"cannot tell where the sccache server caches: {raw}", exe
         if loc is not None:
             if _is_windows_path(loc) != (p == "windows"):
                 other = "wsl" if p == "windows" else "windows"
@@ -479,15 +483,40 @@ def _sccache_check(id: str, m, p, ctx):
                     "stop the other placement's server on it when no build runs there, then stile heal; stile heal never stops it")
     if state in ("broken", "wrong-dir"):
         return _res(id, p, "fail", detail, fix)
+    if state == "unreadable":
+        return _res(id, p, "fail", detail, "run `sccache --show-stats` and check its `Cache location` line is `Local disk: <dir>`; "
+                    "stile reads that line to prove the server is this placement's")
     if state == "absent":
         if sccache_configured(m, p, ctx.env):
             return _res(id, p, "fail", "RUSTC_WRAPPER is sccache but sccache is not installed", "stile install --user")
         return _res(id, p, "ok", "sccache is not in use here")
+    if p == "windows":  # what a plain shell gets: no injected port, the persistent environment only
+        pstate, pdetail, _ = sccache_probe(m, p, ctx.run, ctx.env, inject=False)
+        if pstate not in ("ok", "absent"):
+            return _res(id, p, "fail", f"a plain shell (without the injected SCCACHE_SERVER_PORT) gets: {pdetail}",
+                        "stile install --user (sets the user environment variables), then open a new shell")
     return _res(id, p, "ok", "the sccache server answers --show-stats")
 
 
 def check_dw12(m, p, ctx):
     return _sccache_check("D-W12", m, p, ctx)
+
+
+def check_dw13(m, p, ctx):
+    """The persistent user environment carries SCCACHE_SERVER_PORT (and SCCACHE_DIR when expected): a plain Windows shell
+    has no stile build-env, and without them it dials the default port 4226, which the WSL server owns."""
+    want = sccache_client_env(m, p)
+    bad = []
+    for name, value in want.items():
+        try:
+            got = _ps(ctx, f"[Environment]::GetEnvironmentVariable('{name}','User')").strip()
+        except PermissionError as e:
+            return _res("D-W13", p, "unknown", f"the user environment could not be read ({e})")
+        if got != value:
+            bad.append(f"{name} is {got or 'unset'}, expected {value}")
+    if bad:
+        return _res("D-W13", p, "fail", "; ".join(bad), "stile install --user (sets them in the user environment), then open a new shell")
+    return _res("D-W13", p, "ok", "the user environment sets " + ", ".join(want))
 
 
 # ---- WSL -----------------------------------------------------------------------------------------------------
@@ -1031,7 +1060,7 @@ CHECKS = [
     ("D-W1", "windows", check_dw1), ("D-W2", "windows", check_dw2), ("D-W3", "windows", check_dw3),
     ("D-W4", "windows", check_dw4), ("D-W5", "windows", check_dw5), ("D-W6", "windows", check_dw6),
     ("D-W7", "windows", check_dw7), ("D-W9", "windows", check_dw9),
-    ("D-W10", "windows", check_dw10), ("D-W11", "windows", check_dw11), ("D-W12", "windows", check_dw12),
+    ("D-W10", "windows", check_dw10), ("D-W11", "windows", check_dw11), ("D-W12", "windows", check_dw12), ("D-W13", "windows", check_dw13),
     ("D-U1", "windows", check_du1),
     ("D-L1", "wsl", check_dl1), ("D-L2", "wsl", check_dl2), ("D-L3", "wsl", check_dl3), ("D-L4", "wsl", check_dl4),
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
