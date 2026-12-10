@@ -20,17 +20,19 @@ REPORT = [
     "bin/.cache/dotnet-cli-home/.nuget/packages/microsoft.entityframeworkcore.sqlite/10.0.0/lib/Microsoft.EntityFrameworkCore.Sqlite.dll",
     "bin/.cache/dotnet-cli-home/.nuget/packages/microsoft.entityframeworkcore.sqlite/10.0.0/microsoft.entityframeworkcore.sqlite.nuspec",
     f"{CONTENT}/NewLangProj.fwdata", f"{BUILD}/Templates/NewLangProj.fwdata",
-    f"{CONTENT}/Foo.Sqlite.xml", f"{BUILD}/Foo.Sqlite.xml", f"{BUILD}/Foo.Sqlite.pdb",
+    f"{CONTENT}/../../../../some.templates.nuspec", f"{CONTENT}/Foo.Sqlite.xml", f"{BUILD}/Foo.Sqlite.xml", f"{BUILD}/Foo.Sqlite.pdb",
 ]
 TEMPLATE = b"<template/>"
 
 
 class SuffixTest(NoLossCase):
     def test_substring_names_are_not_data_but_sidecars_are(self):
-        for n in ("Microsoft.Data.Sqlite.dll", "Foo.Sqlite.xml", "x.sqlite.nupkg", "a.fwdata.json", "db", "mydb", "x.dbx"):
+        for n in ("Microsoft.Data.Sqlite.dll", "Foo.Sqlite.xml", "x.sqlite.nupkg", "a.fwdata.json", "db", "mydb", "x.sqlite.cs",
+                  "Foo.Sqlite.pdb", "m.nuspec", "microsoft.data.sqlite.core.10.0.11.nupkg.sha512"):
             self.assertFalse(ws._is_data(n), n)
         for n in ("x.sqlite-wal", "X.FWDATA.bak", "p.db-journal", "a.SQLITE3", "p.motif.db-shm", "b.fwbackup.zip",
-                  "c.sqlite.orig", "d.db.old", "e.fwdata.tmp", "f.mdb", "other-wal"):
+                  "c.sqlite.orig", "d.db.old", "e.fwdata.tmp", "f.mdb", "other-wal", "x.fwbackup.1", "proj.fwdata.2026-12-09",
+                  "x.sqlite.1", "x.db.backup", "x.motif.db.1", "x.fwdata~", "x.sqlite.gz", "x.db-20261209", "x.mdb.1", "x.fwbackup.tgz"):
             self.assertTrue(ws._is_data(n), n)
         self.assertTrue(ws._is_data("corpus.zzz", ("*.zzz",)))
 
@@ -83,6 +85,7 @@ class NugetContentTest(NoLossCase):
             f = Path(cache, "some.templates/1.0.0/contentFiles/Templates/NewLangProj.fwdata")
             f.parent.mkdir(parents=True)
             f.write_bytes(TEMPLATE)
+            Path(cache, "some.templates/1.0.0/.nupkg.metadata").write_text("{}")
             self.put(r, f"{BUILD}/Templates/NewLangProj.fwdata", TEMPLATE)
             with mock.patch.dict(os.environ, {"NUGET_PACKAGES": cache}):
                 self.assertNotIn("project-data", self.blockers(r))
@@ -94,4 +97,21 @@ class NugetContentTest(NoLossCase):
         r = self.built()
         self.put(r, f"{CONTENT}/NewLangProj.fwdata", TEMPLATE)
         self.put(r, "work/NewLangProj.fwdata", TEMPLATE)
+        self.assertIn("project-data", self.blockers(r))
+
+    def test_a_live_database_elsewhere_under_nuget_still_blocks(self):
+        for rel in ("bin/.cache/h/.nuget/packages/live.db", "bin/.cache/h/.nuget/packages/pkg/1.0/live.fwdata",
+                    "bin/.cache/h/.nuget/other/live.sqlite"):
+            r = self.built(tag=f"# {rel}\n")
+            self.put(r, rel)
+            self.assertIn("project-data", self.blockers(r), rel)
+
+    def test_a_symlink_is_never_a_package_copy(self):
+        r = self.built()
+        self.put(r, f"{CONTENT}/NewLangProj.fwdata", TEMPLATE)
+        self.put(r, f"{CONTENT}/../../../../some.templates.nuspec")
+        self.put(r, "real/NewLangProj.fwdata", TEMPLATE)
+        link = Path(r.path, BUILD, "Templates", "NewLangProj.fwdata")
+        link.parent.mkdir(parents=True)
+        link.symlink_to(Path(r.path, "real/NewLangProj.fwdata"))
         self.assertIn("project-data", self.blockers(r))
