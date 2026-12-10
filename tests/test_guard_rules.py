@@ -709,7 +709,7 @@ class WorktreeDeleteTest(unittest.TestCase):
                     f"rm -rf {self.WTS}/feat.stile-removing-1", f"rm -rf {self.WTS}/other",
                     "rm -rf /home/you/work/other", "rm -f file.txt",
                     "rm -rf /home/you", "rm -rf /home", "rm", "rm -rf", "rm -rf --", f"rm -n {self.WT}/x",
-                    f"echo rm -rf {self.WT}", f"ls {self.WT}", f"cat {self.WT}", f"mv {self.WT} /tmp/x",
+                    f"echo rm -rf {self.WT}", f"ls {self.WT}", f"cat {self.WT}",
                     f"rm -rf \"$(echo {self.WT})\"", f"grep -r 'rm -rf {self.WT}' .",
                     "rm -rf example-app.worktrees/feat/bin", "rm -rf example-app.worktrees/feat/../../x"):
             self.allowed(cmd)
@@ -803,3 +803,102 @@ class WorktreeDeleteTest(unittest.TestCase):
         raw["guardrails"]["rules"] = [{"id": "G-X", "match": {"target_is_worktree": True}, "use": "u", "why": "w"}]
         with self.assertRaises(Exception):
             validate(raw, source="machine.toml", digest="0" * 64)
+
+
+class WorktreeDeleteBypassTest(unittest.TestCase):
+    """The cheap bypasses of #52: find, xargs, $PWD, mv, and the glob cap."""
+    ROOT, WTS, WT = WorktreeDeleteTest.ROOT, WorktreeDeleteTest.WTS, WorktreeDeleteTest.WT
+    facts, blocked, allowed = WorktreeDeleteTest.facts, WorktreeDeleteTest.blocked, WorktreeDeleteTest.allowed
+
+    def test_find_that_deletes_a_root_is_blocked(self):
+        for cmd in (f"find {self.WT} -delete", f"find {self.WT}/ -depth -delete", f"find {self.WT} -name x -delete",
+                    f"find -L {self.WT} -exec rm -rf {{}} +", f"find {self.WT} -exec rm -rf {{}} \;",
+                    f"find {self.WT} -execdir rmdir {{}} \;", f"find /tmp/x {self.WT} -delete",
+                    f"find {self.WT} ! -name x -delete", f"find . -delete"):
+            self.blocked(cmd, cwd=self.WT if cmd.endswith(". -delete") else self.ROOT)
+        for cmd in (f"find {self.WT} -name x", f"find {self.WT} -exec ls {{}} \;", f"find {self.WT}/bin -delete",
+                    f"find {self.WT}/obj -exec rm -rf {{}} +", "find /tmp/x -delete", f"find {self.WT}",
+                    f"find {self.WT} -name x | wc -l", "find -delete"):
+            self.allowed(cmd)
+
+    def test_xargs_rm_of_a_visible_root_is_blocked(self):
+        self.blocked(f"echo {self.WT} | xargs rm -rf")
+        self.blocked(f"printf '%s\\n' {self.WT} | xargs rm -rf")
+        self.blocked(f"echo -n {self.WT} | xargs -r rm -rf")
+        self.blocked(f"xargs rm -rf {self.WT} < /dev/null")
+        self.allowed(f"echo {self.WT}/bin | xargs rm -rf")
+        self.allowed("echo /tmp/x | xargs rm -rf")
+        self.allowed(f"find {self.WT} -name x | xargs rm -rf")  # input not visible: allowed
+        self.allowed("cat list | xargs rm -rf")
+        self.allowed(f"echo {self.WT} | xargs ls")
+
+    def test_pwd_forms_resolve_against_the_cwd(self):
+        for cmd in ("rm -rf $PWD", "rm -rf ${PWD}", 'rm -rf "$PWD"', "rm -rf $(pwd)", 'rm -rf "$(pwd)"', "rm -rf `pwd`",
+                    "rm -rf $PWD/", "rm -rf ."):
+            self.blocked(cmd, cwd=self.WT)
+        self.blocked(f"cd {self.WT} && rm -rf $PWD")
+        self.blocked("rm -rf $PWD/../feat", cwd=self.WT)
+        self.allowed("rm -rf $PWD", cwd="/tmp/x")
+        self.allowed("rm -rf $PWD/bin", cwd=self.WT)
+        self.allowed("rm -rf $(pwd)/bin", cwd=self.WT)
+        self.allowed("rm -rf $(date)", cwd=self.WT)
+        self.allowed("rm -rf $OTHER", cwd=self.WT)
+        kw = dict(p="windows", powershell=True, cwd=WTW, facts=RegisteredFacts("windows", [WTW]))
+        self.assertEqual(fired("Remove-Item -Recurse -Force $PWD", **kw), "G-RM-WORKTREE")
+        self.assertIsNone(fired("Remove-Item -Recurse -Force $PWD\\bin", **kw))
+
+    def test_mv_of_a_root_is_blocked_even_to_a_leftover_name(self):
+        for cmd in (f"mv {self.WT} {self.WT}.stile-removing-1", f"mv {self.WT}/ /tmp/x", f"mv -f {self.WT} /tmp/x",
+                    f"mv -- {self.WT} /tmp/x", f"mv /tmp/a {self.WT} /tmp/dest", f"mv -t /tmp/x {self.WT}",
+                    f"mv -t /tmp/x /tmp/a {self.WT}", "mv . /tmp/x", f"mv {self.WTS} /tmp/x", f"mv {self.ROOT}/example-app /tmp/x",
+                    f"cd {self.WTS} && mv feat gone"):
+            self.blocked(cmd, **({"cwd": self.WT} if cmd == "mv . /tmp/x" else {}))
+        for cmd in (f"mv {self.WT}/a.txt {self.WT}/b.txt", f"mv {self.WT}/bin /tmp/x", f"mv /tmp/a {self.WT}",
+                    "mv /tmp/a /tmp/b", f"mv {self.WT}/x {self.WT}", "mv a", "mv"):
+            self.allowed(cmd)
+        kw = dict(p="windows", powershell=True, cwd="D:\\repos", facts=RegisteredFacts("windows", [WTW]))
+        self.assertEqual(fired(f"Move-Item {WTW} D:\\x", **kw), "G-RM-WORKTREE")
+        self.assertEqual(fired(f"Move-Item -Path {WTW} -Destination D:\\x", **kw), "G-RM-WORKTREE")
+        self.assertIsNone(fired(f"Move-Item {WTW}\\a.txt D:\\x", **kw))
+
+    @unittest.skipIf(os.name == "nt", "reads this machine's WSL-spelled paths")
+    def test_mv_never_gets_the_leftover_exemption_but_rm_does(self):
+        real = GitFacts(M, "wsl")
+        with tempfile.TemporaryDirectory() as d:
+            left = os.path.join(d, "wt.stile-removing-7")
+            os.makedirs(left)
+            with open(os.path.join(left, ".git"), "w") as f:
+                f.write(f"gitdir: {self.ROOT}/example-app/.git/worktrees/wt\n")
+            self.allowed(f"rm -rf {left}", facts=real)
+            self.blocked(f"mv {left} {d}/other", facts=real)
+
+    @unittest.skipIf(os.name == "nt", "reads this machine's WSL-spelled paths")
+    def test_a_glob_over_the_cap_is_not_walked_past_it_and_is_allowed(self):
+        real = GitFacts(M, "wsl")
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(rules._GLOB_CAP + 1):
+                os.mkdir(os.path.join(d, f"e{i}"))
+            wt = os.path.join(d, "e0")
+            with open(os.path.join(wt, ".git"), "w") as f:
+                f.write(f"gitdir: {self.ROOT}/example-app/.git/worktrees/e0\n")
+            self.assertEqual(real._glob(f"{d}/e*"), [])  # 201 entries: over the cap, unresolvable
+            self.allowed(f"rm -rf {d}/e*", facts=real)
+            os.rmdir(os.path.join(d, f"e{rules._GLOB_CAP}"))
+            self.assertEqual(len(real._glob(f"{d}/e*")), rules._GLOB_CAP)  # at the cap: still resolved
+            self.blocked(f"rm -rf {d}/e*", facts=real)
+
+    def test_the_glob_expansion_stops_at_the_cap(self):
+        seen = []
+
+        def many(pattern):
+            for i in range(10_000):
+                seen.append(i)
+                yield f"/x/{i}"
+        real = GitFacts(M, "wsl")
+        real.m = M
+        orig, rules.glob.iglob = rules.glob.iglob, many
+        try:
+            self.assertEqual(real._glob("/x/*"), [] if os.name != "nt" else [])
+        finally:
+            rules.glob.iglob = orig
+        self.assertLessEqual(len(seen), rules._GLOB_CAP + 1)

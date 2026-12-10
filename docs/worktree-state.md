@@ -73,7 +73,7 @@ or `--all` cannot list a repo clone's worktrees.
   those are the caller's rules, applied to these facts.
 - Act through `stile worktree remove <path>`, never `git worktree remove` or deleting the folder. It surveys again,
   locks, and refuses if anything changed since you asked. The guard enforces it: G-WT-REMOVE blocks `git worktree
-  remove` and G-RM-WORKTREE blocks `rm`, `rmdir` and `Remove-Item` of a worktree root, a clone, a worktrees folder or
+  remove` and G-RM-WORKTREE blocks `rm`, `rmdir`, `Remove-Item`, `find ... -delete` or `-exec rm`, `xargs rm` after an `echo` of a root, and `mv` of a worktree root, a clone, a worktrees folder or
   the repos root, each naming `stile worktree remove <path>`. Paths inside a worktree, and paths the guard cannot
   resolve, are allowed. stile deletes in process (`worktree_state._delete_tree`) and runs the real git by path, so the
   guard never sees its own removal.
