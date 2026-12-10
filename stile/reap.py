@@ -313,17 +313,20 @@ def log_path(p: Placement) -> str:
     return os.path.join(paths_for(p, os.environ).state, "reap", "reap.jsonl")
 
 
-def log_results(p: Placement, results: list[dict], signal_name: str, dry: bool, c: Caller) -> None:
+def log_records(p: Placement, results: list[dict], signal_name: str, dry: bool, extra: dict) -> None:
     try:
         path = log_path(p)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "ab") as f:
             for r in results:
-                rec = {"at": time.time(), "caller_pid": c.pid, "caller_cwd": c.cwd, "tree": c.tree,
-                       "signal": signal_name, "dry_run": dry, **r}
+                rec = {"at": time.time(), **extra, "signal": signal_name, "dry_run": dry, **r}
                 f.write((json.dumps(rec) + "\n").encode("utf-8"))
     except OSError:
         pass  # a log failure must not stop a kill that was already allowed
+
+
+def log_results(p: Placement, results: list[dict], signal_name: str, dry: bool, c: Caller) -> None:
+    log_records(p, results, signal_name, dry, {"caller_pid": c.pid, "caller_cwd": c.cwd, "tree": c.tree})
 
 
 GRACE_S = 20.0  # how long a signalled process gets to exit before SIGKILL; --grace 0 never escalates
@@ -419,6 +422,55 @@ def reap(pids: list[int], c: Caller, signal_name: str, dry: bool, *, reader=read
             results.append({**rec, "status": "gone", "via": via, "message": "exited before the signal"})
         except PermissionError as e:
             results.append({**rec, "status": "refused", "failed": [f"the OS refused the signal: {e}"]})
+    return results
+
+
+def judge_dead_owner(pr: Proc, uid: int) -> list[str]:
+    """Why a process whose owning session is gone must still not be signalled; empty when the hard rules allow it. The
+    ownership proof is the dead CLAUDE_PID the caller established; every other refusal of `judge` applies unchanged."""
+    if pr.pid <= 1 or pr.pid == os.getpid() or pr.pid == os.getppid():
+        return ["never: init, stile itself or its parent shell"]
+    if pr.uid != uid:
+        return [f"never: owned by another user ({pr.user})"]
+    if not pr.argv:
+        return ["never: a kernel thread or a process with no command line"]
+    if name := protected_name(pr):
+        return [f"never: {name} is a system service, earlyoom, herdr or an agent's own CLI"]
+    return []
+
+
+def reap_dead_owner(procs: list[Proc], dry: bool, *, signal_name: str = "TERM", reader=read_proc, killer=os.kill,
+                    grace: float = GRACE_S, settle: float = SETTLE_S) -> list[dict]:
+    """Signal a process tree (root first) whose owning session is dead. All or nothing: if any member is refused by the
+    hard rules, nothing in the tree is signalled. Each signal re-reads the start time, so a reused pid is never hit."""
+    uid = os.getuid()
+    results: list[dict] = []
+    refused = [(pr, judge_dead_owner(pr, uid)) for pr in procs]
+    if any(why for _, why in refused):
+        for pr, why in refused:
+            results.append({"pid": pr.pid, "owner": owner_info(pr), "status": "refused",
+                            "failed": why or ["another process of the same tree is refused, so none is signalled"]})
+        return results
+    for pr in procs:
+        rec = {"pid": pr.pid, "owner": owner_info(pr), "via": "dead-owner"}
+        if dry:
+            results.append({**rec, "status": "would-reap"})
+            continue
+        try:
+            left, sent = _terminate(pr.pid, pr, signal_name, reader, killer, grace, settle)
+        except ProcessLookupError:
+            results.append({**rec, "status": "gone", "message": "exited before the signal"})
+            continue
+        except PermissionError as e:
+            results.append({**rec, "status": "refused", "failed": [f"the OS refused the signal: {e}"]})
+            continue
+        if left == REUSED:
+            results.append({**rec, "status": "gone", "sent": sent, "message": "the pid changed hands; not signalled again"})
+        elif left is None:
+            results.append({**rec, "status": "reaped", "signal": signal_name, "sent": sent})
+        else:
+            results.append({**rec, "status": "survived", "signal": signal_name, "state": left, "sent": sent,
+                            "message": f"still running in state {left}"})
     return results
 
 
