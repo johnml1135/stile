@@ -31,7 +31,7 @@ class RemovalLogTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch("stile.cli.detect", return_value="windows"), mock.patch("stile.cli.load", return_value=self.m), \
-                mock.patch.dict(os.environ, env or {}):
+                mock.patch.dict(os.environ, {**{k: "" for k in removal_log.ENV_MARKERS}, **(env or {})}):
             code = cli.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
