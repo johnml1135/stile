@@ -20,7 +20,7 @@ import threading
 import time
 import shutil
 from dataclasses import asdict, dataclass, replace
-from typing import Protocol
+from typing import Callable, Protocol
 
 from . import gitx, placement, removal_log, rescue_files, spawn, worktrees
 from .errors import GitError, Refused
@@ -78,7 +78,8 @@ TOO_BIG = "!"  # patch-id cache entry: this commit's diff could not be read with
 PATCH_ID_CHUNK = 4
 PATCH_ID_TIMEOUT_S = 25  # one git log of a chunk (or of a single commit: past this its diff is TOO_BIG)  # commits diffed per git log
 STATE_BUDGET_S = 75.0  # wall time a survey spends measuring landings; past it, uncached rows answer unknown
-STATE_THREADS = 16  # worktrees read at once by a survey of many
+STATE_THREADS = 16  # most worktrees read at once by a survey of many
+STATE_THREADS_MIN = 8  # fewest, however loaded the machine is
 GH_PR_LIMIT = 1000  # merged pull requests listed per repo in one gh call
 
 
@@ -228,6 +229,16 @@ class ProcSnapshot:
         return bool(self._gits)
 
 
+def pool_size() -> int:
+    """Worktrees read at once: the cores the machine's load leaves free, at least STATE_THREADS_MIN and at most
+    STATE_THREADS, so a survey on a busy machine (load above the core count) takes the minimum rather than adding to it."""
+    try:
+        free = (os.cpu_count() or 4) - os.getloadavg()[0]
+    except (OSError, AttributeError):
+        free = STATE_THREADS
+    return int(min(STATE_THREADS, max(STATE_THREADS_MIN, free)))
+
+
 class _Procs(Protocol):
     def holders(self, path: str) -> tuple[Holder, ...]: ...
 
@@ -358,11 +369,29 @@ def _keep_marker(path: str, markers: tuple[str, ...], depth: int = 6) -> str | N
     return f"a {KEEP_FILE} marker in its build dir {hit}" if hit else None
 
 
+# The survey's hard stop (monotonic seconds), set by a Survey given a budget. Past it no new git call starts (the fact is
+# unknown), and a call that starts shortly before it is cut off at deadline + GRACE_S, so the overshoot is the grace plus
+# the status/submodule/ignored reads already running (each bounded by its own git timeout, _GIT_TIMEOUT_S).
+_HARD_DEADLINE: float | None = None
+GRACE_S = 10.0
+
+
+def _git_timeout(limit: float = _GIT_TIMEOUT_S) -> float | None:
+    """The timeout for a git call about to start, or None when the survey's time is up (do not start it)."""
+    if _HARD_DEADLINE is None:
+        return limit
+    left = _HARD_DEADLINE + GRACE_S - time.monotonic()
+    return None if left <= 0 else min(limit, max(2.0, left))
+
+
 def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False):
-    """A git result, or None when git could not run or timed out. With raw, `.raw` holds stdout's bytes (names git
-    printed that are not UTF-8 survive there)."""
+    """A git result, or None when git could not run, timed out, or the survey's time was up. With raw, `.raw` holds
+    stdout's bytes (names git printed that are not UTF-8 survive there)."""
+    t = _git_timeout()
+    if t is None:
+        return None
     try:
-        r = gitx.run_git(m, p, cwd, *args, timeout_s=_GIT_TIMEOUT_S, check=False, raw=raw)
+        r = gitx.run_git(m, p, cwd, *args, timeout_s=t, check=False, raw=raw)
     except (GitError, subprocess.TimeoutExpired):
         return None
     return None if r.timed_out or r.code != 0 else r
@@ -385,14 +414,17 @@ def _patch_ids(m: Machine, p: Placement, clone: str, rng: str, cache: "PatchIdCa
         if gave_up is not None and gave_up():
             return None  # out of time: what is diffed so far stays cached for the next run
         chunk = todo.pop()
+        t = _git_timeout(PATCH_ID_TIMEOUT_S)
+        if t is None:
+            return None
         try:
             log = gitx.run_git(m, p, clone, "log", "--no-walk=unsorted", "--stdin", "-p", "--no-color", "--no-ext-diff",
-                               "--format=commit %H", timeout_s=PATCH_ID_TIMEOUT_S, check=False, raw=True,
+                               "--format=commit %H", timeout_s=t, check=False, raw=True,
                                stdin=("\n".join(chunk) + "\n").encode())
             ids = None
             if not log.timed_out and log.code == 0:
-                ids = gitx.run_git(m, p, clone, "patch-id", "--verbatim", timeout_s=PATCH_ID_TIMEOUT_S, check=False,
-                                   stdin=log.raw)
+                ids = gitx.run_git(m, p, clone, "patch-id", "--verbatim", timeout_s=_git_timeout(PATCH_ID_TIMEOUT_S) or 2.0,
+                                   check=False, stdin=log.raw)
         except (GitError, subprocess.TimeoutExpired):
             return None
         if ids is not None and not ids.timed_out and ids.code == 0:
@@ -962,11 +994,15 @@ class Survey:
         self.want_landing, self.base, self.deep = landing, base, deep
         self.want_merged = merged  # fill `merged` (and a stale worktree's landing) even when landing is not asked
         self.cache = LandedCache(cache_path)
-        self.patch_ids = PatchIdCache(os.path.join(os.path.dirname(cache_path), "patchids.json") if cache_path else None)
+        self.patch_ids = PatchIdCache(os.path.join(os.path.dirname(cache_path), "patchids.json") if cache_path else None,
+                                      self._git_version)
+        self._gitver: str | None = None
         self._diff_began: dict[str, float] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._gh: dict = {}  # per clone: gh's merged pull requests, asked once per run
         self._deadline = None if budget_s is None else time.monotonic() + budget_s
+        global _HARD_DEADLINE
+        _HARD_DEADLINE = self._deadline
         self._index: dict[str, tuple] | None = None
         self._listed = True
         self.now = now
@@ -1039,8 +1075,19 @@ class Survey:
         if self.procs is not None:
             self.procs.holders(os.sep)
 
+    def _git_version(self) -> str:
+        """`git --version` of the first clone, asked once (only a too-big marker needs it)."""
+        if self._gitver is None:
+            fs = self.repos()
+            r = _git(self.m, self.p, fs[0].clone(self.m, self.p), "version") if fs else None
+            self._gitver = r.out.strip() if r else ""
+        return self._gitver
+
+    def over_budget(self) -> bool:
+        return self._over_budget()
+
     def _clone_lock(self, clone: str) -> threading.Lock:
-        with _GH_LOCK:
+        with _LOCKS_LOCK:
             return self._locks.setdefault(clone, threading.Lock())
 
     def _over_budget(self) -> bool:
@@ -1061,7 +1108,10 @@ class Survey:
         if head == base:
             return "at-base", 0
         try:
-            anc = gitx.run_git(m, p, clone, "merge-base", "--is-ancestor", head, base, timeout_s=_GIT_TIMEOUT_S,
+            t = _git_timeout()
+            if t is None:
+                return None
+            anc = gitx.run_git(m, p, clone, "merge-base", "--is-ancestor", head, base, timeout_s=t,
                                check=False)
         except (GitError, subprocess.TimeoutExpired):
             return None
@@ -1075,7 +1125,10 @@ class Survey:
             return None
         if not merges:  # a merge commit can hold content no other commit shows (and git cherry skips it)
             try:
-                mt = gitx.run_git(m, p, clone, "merge-tree", "--write-tree", base, head, timeout_s=_GIT_TIMEOUT_S,
+                t = _git_timeout()
+                if t is None:
+                    return None
+                mt = gitx.run_git(m, p, clone, "merge-tree", "--write-tree", base, head, timeout_s=t,
                                   check=False)
             except (GitError, subprocess.TimeoutExpired):
                 return None
@@ -1230,22 +1283,92 @@ class Survey:
         return out
 
 
-class LandedCache:
+CACHE_VERSION = 1  # the on-disk format and the way ids are made: a file with another (or no) version is dropped
+SAVE_EVERY_S = 5.0  # a long run saves its cache this often, so a killed run loses seconds, not the run
+TOO_BIG_DAYS = 7.0  # a "too big" marker is a timing under load, so it is asked again after this long
+
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows: the atomic replace still keeps the file whole; only the merge can lose a racing writer
+    _fcntl = None
+
+
+_CACHES: list = []
+
+
+def save_caches() -> None:
+    """Save every open disk cache now (a process about to exit without running atexit hooks)."""
+    for c in list(_CACHES):
+        c.save()
+
+
+class _JsonCache:
+    """A bounded {key: value} dict kept between runs: `{"version": N, "entries": {...}}`. Saved every SAVE_EVERY_S while
+    it fills and at exit; each save merges with what another run wrote meanwhile (under an flock), then replaces the file
+    atomically, so concurrent runs keep each other's entries. Unreadable, unwritable or wrong version: simply no cache."""
+
+    def __init__(self, path: str | None, valid, limit: int):
+        self.path, self.valid, self.limit = path, valid, limit
+        self.data: dict = {}
+        self.dirty = False
+        self._lock = threading.RLock()
+        self._saved = time.monotonic()
+        if path:
+            self.data = self._read()
+            atexit.register(self.save)
+            _CACHES.append(self)
+
+    def _read(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not (isinstance(loaded, dict) and loaded.get("version") == CACHE_VERSION
+                and isinstance(loaded.get("entries"), dict)):
+            return {}
+        return {k: v for k, v in loaded["entries"].items() if self.valid(v)}
+
+    def _set(self, key: str, value) -> None:
+        with self._lock:
+            self.data[key] = value
+            self.dirty = bool(self.path)
+            if self.dirty and time.monotonic() - self._saved > SAVE_EVERY_S:
+                self.save()
+
+    def save(self) -> None:
+        with self._lock:
+            if not (self.path and self.dirty):
+                return
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                with open(self.path + ".lock", "a+") as lock:
+                    if _fcntl is not None:
+                        _fcntl.flock(lock, _fcntl.LOCK_EX)
+                    merged = self._read()
+                    merged.update(self.data)
+                    for old in list(merged)[:max(0, len(merged) - self.limit)]:
+                        del merged[old]
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump({"version": CACHE_VERSION, "entries": merged}, f)
+                    os.replace(tmp, self.path)
+                self.data, self.dirty, self._saved = merged, False, time.monotonic()
+            except OSError:
+                self._saved = time.monotonic()
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+
+class LandedCache(_JsonCache):
     """Landings that are final, kept between runs: a commit that is in the base stays there, so (repo, head, base commit)
-    never needs asking twice. Only landed answers are kept (not-landed depends on remotes). Bounded; a file that cannot
-    be read or written is simply no cache."""
+    never needs asking twice. Only landed answers are kept (not-landed depends on remotes)."""
 
     def __init__(self, path: str | None):
-        self.path, self.data, self.dirty = path, {}, False
-        if path:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    loaded = json.load(f)
-                self.data = {k: v for k, v in loaded.items() if isinstance(v, list) and len(v) == 2} \
-                    if isinstance(loaded, dict) else {}
-            except (OSError, ValueError):
-                self.data = {}
-            atexit.register(self.save)
+        super().__init__(path, lambda v: isinstance(v, list) and len(v) == 2, CACHE_LIMIT)
 
     @staticmethod
     def _key(k: tuple) -> str:
@@ -1257,70 +1380,37 @@ class LandedCache:
 
     def put(self, k: tuple, v: tuple) -> None:
         if self.path and v[0] in ("merged", "squash-merged", "patch-merged") and self._key(k) not in self.data:
-            self.data[self._key(k)] = [v[0], v[1]]
-            self.dirty = True
-
-    def save(self) -> None:
-        if not (self.path and self.dirty):
-            return
-        for old in list(self.data)[:max(0, len(self.data) - CACHE_LIMIT)]:
-            del self.data[old]
-        tmp = f"{self.path}.{os.getpid()}.tmp"
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f)
-            os.replace(tmp, self.path)
-            self.dirty = False
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            self._set(self._key(k), [v[0], v[1]])
 
 
-class PatchIdCache:
+class PatchIdCache(_JsonCache):
     """commit sha -> verbatim patch id ("" for a commit with no diff), kept between runs next to landed.json. Immutable
-    facts (a commit's diff never changes), so no invalidation; bounded, and unreadable or unwritable is simply no cache."""
+    facts (a commit's diff never changes). The exception is the too-big marker `!<epoch>|<git version>`: a timing, so it
+    lapses after TOO_BIG_DAYS or when git's version changes (`git_version` is asked only then)."""
 
-    def __init__(self, path: str | None):
-        self.path, self.data, self.dirty = path, {}, False
-        if path:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    loaded = json.load(f)
-                self.data = {k: v for k, v in loaded.items() if isinstance(v, str)} if isinstance(loaded, dict) else {}
-            except (OSError, ValueError):
-                self.data = {}
-            atexit.register(self.save)
+    def __init__(self, path: str | None, git_version=lambda: ""):
+        super().__init__(path, lambda v: isinstance(v, str), PATCH_ID_LIMIT)
+        self.git_version = git_version
 
     def get(self, commit: str) -> str | None:
-        return self.data.get(commit)
+        v = self.data.get(commit)
+        if v is not None and v.startswith(TOO_BIG):
+            stamp, _, ver = v[len(TOO_BIG):].partition("|")
+            try:
+                fresh = time.time() - float(stamp) < TOO_BIG_DAYS * 86400 and ver == self.git_version()
+            except ValueError:
+                fresh = False
+            return TOO_BIG if fresh else None
+        return v
 
     def put(self, commit: str, pid: str) -> None:
-        self.data[commit] = pid
-        self.dirty = bool(self.path)
-
-    def save(self) -> None:
-        if not (self.path and self.dirty):
-            return
-        for old in list(self.data)[:max(0, len(self.data) - PATCH_ID_LIMIT)]:
-            del self.data[old]
-        tmp = f"{self.path}.{os.getpid()}.tmp"
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f)
-            os.replace(tmp, self.path)
-            self.dirty = False
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        if pid == TOO_BIG:
+            pid = f"{TOO_BIG}{time.time():.0f}|{self.git_version()}"
+        self._set(commit, pid)
 
 
-_GH_LOCK = threading.Lock()
+_GH_LOCK = threading.Lock()  # guards only the per-clone gh locks
+_LOCKS_LOCK = threading.Lock()  # guards only the lock dicts
 
 
 def _gh_run(clone: str, *args: str):
@@ -1347,11 +1437,17 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict
     if cache is None:
         rows = _gh_run(clone, "--head", branch, "--state", "merged", "--json", "headRefOid,baseRefName,isCrossRepository")
         return bool(rows) and any(_is_pr_of(x, head, base_branch) for x in rows)
-    with _GH_LOCK:  # surveys run states in threads: one gh call per repo, the rest wait for its answer
-        if clone not in cache:
+    with _GH_LOCK:
+        lock = cache.setdefault(("lock", clone), threading.Lock())
+    with lock:  # the repo's other threads wait for this one answer; other repos' calls run meanwhile
+        with _GH_LOCK:
+            known = clone in cache
+        if not known:
             rows = _gh_run(clone, "--state", "merged", "--limit", str(GH_PR_LIMIT), "--json",
                            "headRefName,headRefOid,baseRefName,isCrossRepository")
-            cache[clone] = None if rows is None else (rows, len(rows) >= GH_PR_LIMIT)
+            with _GH_LOCK:
+                cache[clone] = None if rows is None else (rows, len(rows) >= GH_PR_LIMIT)
+    with _GH_LOCK:
         got = cache[clone]
     if got is None:
         return False

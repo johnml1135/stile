@@ -246,6 +246,47 @@ class LandingTest(unittest.TestCase):
         self.assertEqual(again, first)
         self.assertNotIn("log", [c.args[3] for c in g.call_args_list])  # only rev-list ran: no diff was recomputed
 
+    def test_cache_files_are_versioned_and_a_wrong_or_missing_version_is_dropped(self):
+        for cls, name, val in ((ws.PatchIdCache, "p.json", "abc"), (ws.LandedCache, "l.json", ["merged", 0])):
+            path = os.path.join(self.tmp.name, name)
+            for body in ({"k": val}, {"version": ws.CACHE_VERSION + 1, "entries": {"k": val}}):
+                Path(path).write_text(json.dumps(body))
+                self.assertEqual(cls(path).data, {})
+            Path(path).write_text(json.dumps({"version": ws.CACHE_VERSION, "entries": {"k": val}}))
+            self.assertEqual(cls(path).data, {"k": val})
+
+    def test_too_big_marker_lapses_after_a_week_or_a_new_git(self):
+        cache = ws.PatchIdCache(None, lambda: "git 2.50")
+        cache.put("c1", ws.TOO_BIG)
+        self.assertEqual(cache.get("c1"), ws.TOO_BIG)
+        cache.git_version = lambda: "git 2.51"
+        self.assertIsNone(cache.get("c1"))
+        cache.git_version = lambda: "git 2.50"
+        with mock.patch.object(ws.time, "time", return_value=ws.time.time() + 8 * 86400):
+            self.assertIsNone(cache.get("c1"))
+
+    def test_saves_merge_with_what_another_run_wrote(self):
+        path = os.path.join(self.tmp.name, "patchids.json")
+        a, b = ws.PatchIdCache(path), ws.PatchIdCache(path)
+        a.put("c1", "p1")
+        a.save()
+        b.put("c2", "p2")
+        b.save()
+        self.assertEqual(ws.PatchIdCache(path).data, {"c1": "p1", "c2": "p2"})
+        with mock.patch.object(ws.time, "monotonic", return_value=ws.time.monotonic() + ws.SAVE_EVERY_S + 1):
+            a.put("c3", "p3")  # a long run saves on its own, before exit
+        self.assertIn("c3", ws.PatchIdCache(path).data)
+
+    def test_past_the_hard_deadline_no_git_call_starts(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt")
+        ws.Survey(self.m, "windows", budget_s=-ws.GRACE_S - 1)
+        try:
+            self.assertIsNone(ws._git(self.m, "windows", r.path, "status"))
+            self.assertIsNone(ws._git_timeout())
+        finally:
+            ws.Survey(self.m, "windows")  # clears the deadline
+
     def test_past_the_time_budget_an_unmeasured_row_is_unknown(self):
         r = self.new("a")
         self.commit(r.path, "w.txt")

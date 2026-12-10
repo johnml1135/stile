@@ -129,7 +129,7 @@ class MergedStaleTest(unittest.TestCase):
         with mock.patch.object(ws.Survey, "_measure", side_effect=AssertionError("asked git again")):
             sv2 = ws.Survey(self.m, "windows", merged=True, cache_path=cache)
             self.assertEqual(sv2.state(r.path).merged, "squash")
-        self.assertEqual(len(json.loads(Path(cache).read_text())), 1)
+        self.assertEqual(len(json.loads(Path(cache).read_text())["entries"]), 1)
         self.commit(self.win, "later.txt")  # the base moved: a new key, asked again
         self.assertEqual(ws.Survey(self.m, "windows", merged=True, cache_path=cache).state(r.path).merged, "squash")
 
