@@ -1,4 +1,5 @@
 """Issue #44: a rescue is complete or the removal refuses; a file no rescue can hold is never deleted."""
+import glob
 import os
 import unittest
 from pathlib import Path
@@ -51,7 +52,7 @@ class RescueCompleteTest(NoLossCase):
         code, out = self.cli("worktree", "state", r.path, "--json")
         import json
         st = json.loads(out)
-        blk = [b for b in st["worktrees"][0]["verdict"]["blockers"] if b["code"] == "rescue-incomplete"]
+        blk = [b for b in st["worktrees"][0]["verdict"]["blockers"] if b["code"] == "project-data"]
         self.assertEqual(len(blk), 1)
         self.assertFalse(blk[0]["overridable"])
         self.assertIn("proj.motif.db", blk[0]["detail"])
@@ -466,9 +467,9 @@ class RoundTwoTest(NoLossCase):
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
         code, out = self.remove(r.path, "--force", "--rescue")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(out["files_rescued"]["count"], 1800)
-        self.assertTrue(out["files_rescued"]["verified"])
+        self.assertRefused(code, out)
+        self.assertIn("1800 project data", out["error"]["message"])
+        self.assertEqual(len(glob.glob(f"{r.path}/target/*/*.db")), 1800)
 
     def test_the_secrets_walk_has_no_cap(self):  # P1-3
         r = self.new()
@@ -581,8 +582,8 @@ class RoundTwoTest(NoLossCase):
             code, out = self.remove(r.path)
             self.assertRefused(code, out)
             code, out = self.remove(r.path, "--force", "--rescue")
-            self.assertEqual(code, 0, out)
-            self.assertEqual(out["files_rescued"]["count"], 1)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.exists(os.path.join(r.path, "data/sub/x.motif.db")))
 
     def test_total_rescue_size_is_bounded(self):  # P2-4
         r = self.new()
@@ -597,6 +598,94 @@ class RoundTwoTest(NoLossCase):
             code, out = self.remove(r.path, "--force", "--rescue")
             self.assertEqual(code, 0, out)
             self.assertEqual(out["files_rescued"]["count"], 5)
+
+    def project_files(self, r, kind):
+        name = {"tracked": "tracked.motif.db", "untracked": "untracked.motif.db", "ignored": "ignored.motif.db"}[kind]
+        if kind == "tracked":
+            self.commit(r.path, name, "db")
+        else:
+            if kind == "ignored":
+                self.commit(r.path, ".gitignore", "*.motif.db\n")
+            Path(r.path, name).write_bytes(b"db")
+        return os.path.join(r.path, name)
+
+    def test_project_data_blocks_every_way_tracked_untracked_ignored(self):
+        for kind in ("tracked", "untracked", "ignored"):
+            r = self.new(kind)
+            f = self.project_files(r, kind)
+            for flags in ((), ("--force",), ("--rescue",), ("--force", "--rescue")):
+                code, out = self.remove(r.path, *flags)
+                self.assertRefused(code, out)
+                self.assertIn("project data", out["error"]["message"], (kind, flags))
+                self.assertIn(os.path.basename(f), out["error"]["message"])
+                self.assertTrue(os.path.exists(f), (kind, flags))
+
+    def test_sidecars_and_other_data_names_block(self):
+        r = self.new()
+        names = ["p.motif.db-wal", "p.motif.db-shm", "p.motif.db-journal", "a.fwdata", "b.fwbackup", "c.sqlite3", "d.db"]
+        for n in names:
+            Path(r.path, "x").mkdir(exist_ok=True)
+            Path(r.path, "x", n).write_bytes(b"1")
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        for n in names:
+            self.assertIn(n, out["error"]["message"])
+
+    def test_a_manifest_data_pattern_blocks(self):
+        r = self.new()
+        Path(r.path, "corpus.zzz").write_bytes(b"1")
+        with mock.patch.object(ws, "build_rules", return_value=(frozenset(), ("*.zzz",))):
+            code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "corpus.zzz")))
+
+    def test_delete_data_names_one_file_and_others_still_block(self):
+        r = self.new()
+        Path(r.path, "keep.motif.db").write_bytes(b"1")
+        Path(r.path, "go.motif.db").write_bytes(b"2")
+        code, out = self.remove(r.path, "--force", "--rescue", "--delete-data", "go.motif.db")
+        self.assertRefused(code, out)
+        self.assertIn("keep.motif.db", out["error"]["message"])
+        self.assertNotIn("go.motif.db", out["error"]["message"])
+        self.assertTrue(os.path.exists(os.path.join(r.path, "go.motif.db")))
+        code, out = self.remove(r.path, "--force", "--rescue", "--delete-data", "go.motif.db",
+                                "--delete-data", "keep.motif.db")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_delete_data_with_other_work_saves_the_work_but_never_the_data(self):
+        r = self.new()
+        Path(r.path, "go.motif.db").write_bytes(b"2")
+        Path(r.path, "notes.txt").write_text("n\n")
+        code, out = self.remove(r.path, "--force", "--rescue", "--delete-data", "go.motif.db")
+        self.assertEqual(code, 0, out)
+        names = git("ls-tree", "-r", "--name-only", out["files_rescued"]["ref"], cwd=self.win)
+        self.assertIn("notes.txt", names)
+        self.assertNotIn("motif.db", names)
+
+    def test_a_directory_holding_a_fwdata_blocks(self):
+        r = self.new()
+        os.makedirs(r.path + "/MyProject")
+        Path(r.path, "MyProject/MyProject.fwdata").write_bytes(b"<xml/>")
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        self.assertIn("MyProject/MyProject.fwdata", out["error"]["message"])
+
+    def test_a_twin_removal_cannot_delete_project_data(self):
+        from stile import twin
+        r = self.new()
+        Path(r.path, "p.motif.db").write_bytes(b"1")
+        with self.assertRaises(Exception):
+            ws.remove(self.m, "windows", r.path, allow=twin.REMOVE_ALLOW, rescue_work=True)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "p.motif.db")))
+
+    def test_project_data_in_a_package_tree_is_not_entered(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "node_modules/\n")
+        os.makedirs(r.path + "/node_modules/x")
+        Path(r.path, "node_modules/x/t.db").write_bytes(b"1")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
 
 
 if __name__ == "__main__":

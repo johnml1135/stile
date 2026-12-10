@@ -43,7 +43,7 @@ DISPOSABLE_DIRS = frozenset({"bin", "obj", "target", "node_modules", "__pycache_
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
-DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata", "*.mdb")
+DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata", "*.fwbackup", "*.mdb")
 # A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
 # `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
 PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
@@ -260,11 +260,13 @@ class WorktreeState:
     stale: str | None = None  # why it is stale: idle longer than the machine's [lanes] stale_days; None = not stale
     hidden_changes: int = 0  # tracked files git hides from status (assume-unchanged, skip-worktree) whose bytes differ from the index
     unsaveable: tuple[rescue_files.Unsaveable, ...] | None = ()  # work files no rescue commit can hold; None = could not tell
+    project_data: tuple[tuple[str, int], ...] | None = ()  # (path, size) of every data file in the tree; None = could not tell
 
     def to_json(self) -> dict:
         d = asdict(self)
         d["holders"] = [asdict(h) for h in self.holders]
         d.pop("hidden_changes")
+        d.pop("project_data")
         d.pop("unsaveable")  # a removal fact, shown through the verdict's rescue-incomplete blocker
         return d
 
@@ -519,6 +521,28 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
                 except OSError:
                     out.append(f"{r}/{e.name}")
     return out
+
+
+def project_data(path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]] | None:
+    """Every file under the worktree whose name is a data pattern (tracked, untracked or ignored; package trees are not
+    entered), as (relative path, size). None when a directory could not be read."""
+    out: list[tuple[str, int]] = []
+    failed: list[OSError] = []
+    for root, dirs, files in os.walk(path, onerror=failed.append):
+        if root == path and ".git" in dirs:
+            dirs.remove(".git")
+        dirs[:] = [d for d in dirs if d not in PACKAGE_TREES]
+        for f in files:
+            if _is_data(f, data):
+                full = os.path.join(root, f)
+                try:
+                    size = os.lstat(full).st_size
+                except OSError:
+                    size = -1
+                out.append((os.path.relpath(full, path).replace(os.sep, "/"), size))
+    if failed:
+        return None
+    return sorted(out)
 
 
 def _norm_url(u: str) -> str:
@@ -957,9 +981,9 @@ class Survey:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
         elif not exists:
             dirty, subs, icount = 0, (), 0
-        unsave, hid = (), 0
+        unsave, hid, pdata = (), 0, ()
         if rescue_check and exists and not is_main:
-            unsave, embedded, hid = self.at_risk(f.name, path, got)
+            unsave, embedded, hid, pdata = self.at_risk(f.name, path, got)
             nested = tuple(dict.fromkeys(nested + embedded))
         stale = None
         days = m.lanes.stale_after(f.name)
@@ -986,7 +1010,7 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale, hid, unsave)
+            merged, stale, hid, unsave, pdata)
 
     def _ignored_of(self, repo: str | None, path: str):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
@@ -998,12 +1022,15 @@ class Survey:
         """(unsaveable work files or None, embedded repos that are work) for a removal's tree."""
         if got is None:
             got = self._ignored_of(repo, path)
+        data = build_rules(self.m, repo)[1]
+        pdata = project_data(path, data)
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
         if files is None:
-            return None, (), 0
+            return None, (), 0, pdata
         names, embedded, bad, hidden = files
+        names = [n for n in names if not _is_data(n.rsplit("/", 1)[-1], data)]  # project data is blocked, never rescued
         nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
-        return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden)
+        return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden), pdata
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -1099,7 +1126,8 @@ def state_json(state: WorktreeState, v: Verdict) -> dict:
 
 
 def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False,
-            allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> Verdict:
+            allow: frozenset[str] = frozenset(), rescue_work: bool = False,
+            delete_data: frozenset[str] = frozenset()) -> Verdict:
     """May the worktree go? Every blocker that applies is listed, in the order the old remover checked them. With action
     "remove-branch" the question is whether the worktree and its branch may both go: the same blockers plus
     branch_blockers, none of which force overrides (it speaks for the work in the tree, not for commits found nowhere
@@ -1165,6 +1193,17 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             elif s.stash:
                 add("submodule-stash", f"submodule {s.path} of {path} has {s.stash} stash entr"
                     f"{'y' if s.stash == 1 else 'ies'}; apply or drop it", False)
+    if state.project_data is None:
+        add("rescue-incomplete", f"{path}: a directory could not be read, so its project data cannot be listed; fix its "
+            "permissions or move it out", False)
+    else:
+        held = [(f, n) for f, n in state.project_data if f not in delete_data]
+        if held:
+            shown = "; ".join(f"{rescue_files._show(f)} ({n / 1048576:.1f} MB)" if n >= 0 else rescue_files._show(f)
+                              for f, n in held[:20]) + (f"; and {len(held) - 20} more" if len(held) > 20 else "")
+            add("project-data", f"{path} holds {len(held)} project data file(s) that stile never removes, rescued or not: "
+                f"{shown}. Move or back up the project first. To let one go, name it: --delete-data <path> (once per file); "
+                "--force and --rescue do not override this", False)
     if state.unsaveable is None:
         add("rescue-incomplete", f"{path}: could not list the files that would be destroyed (git status or the ignored "
             "list failed), so it cannot be shown that a rescue holds them; fix the git error, or move the work out and "
@@ -1360,7 +1399,8 @@ LOCK_REASON = "stile: removing this worktree"
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
-           deep: bool = False, allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> Removed:
+           deep: bool = False, allow: frozenset[str] = frozenset(), rescue_work: bool = False,
+           delete_data: frozenset[str] = frozenset()) -> Removed:
     """Remove the worktree at `path` if its verdict allows (`allow`: blocker codes the caller accepts, see `verdict`).
     Facts are read again after any wait for holders; then the
     worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
@@ -1379,7 +1419,8 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
     kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True)  # one cache: gh is asked once
-    vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work)
+    delete_data = frozenset(x.replace(os.sep, "/") for x in delete_data)
+    vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work, delete_data=delete_data)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
     v = verdict(state, **vkw)
     if not v.may_remove:
@@ -1457,6 +1498,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
             files, _embedded, bad, _hidden = found
             files = rescue_files.savable(path, files)
+            files = [f for f in files if not _is_data(f.rsplit("/", 1)[-1], rules[1])]  # project data is never stored
             if bad:
                 raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
             if files:
@@ -1479,7 +1521,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 put_back()
                 raise Refused(f"{path}: it changed after it was checked (an edit or new file landed while it was "
                               "being removed); nothing was removed")
-            saved = set(saved_files)
+            saved = set(saved_files) | delete_data
             for rel, big in (builds or {}).items():
                 if big is not None and (late := [x for x in _secrets_in(os.path.join(moved, rel), rel, rules[1], big)
                                                if x not in saved]):

@@ -32,8 +32,11 @@ build dir (one holding `CMakeCache.txt`) or a self-ignoring tool directory (its 
 tool marker such as `CACHEDIR.TAG`). Everything else that is ignored (`out/`, `dist/`, `.cache/`, a `scratch/`) is work. A
 parent that is not wholly ignored never makes its children disposable.
 
+Project data (the patterns below) also blocks every removal as `project-data`, whatever the flags: `--force` and `--rescue`
+do not override it and a rescue never stores it. Name each file with `--delete-data <path>` (repeatable) to let it go.
+
 Data files are never build output, whatever directory they sit in: `*.db`, `*.sqlite`, `*.sqlite3`, `*-wal`, `*-shm`,
-`*.motif.db*`, `*.fwdata`, `*.mdb`, `*-journal`, `*.db-*`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
+`*.motif.db*`, `*.fwdata`, `*.mdb`, `*-journal`, `*.db-*`, `*.fwbackup`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
 either (`.env*`, `*.pem`, `*.key`, ssh key names, `credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token
 or password). Package trees (`node_modules`, `.venv`) are not scanned.
 
