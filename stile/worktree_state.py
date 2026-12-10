@@ -21,7 +21,7 @@ import shutil
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
-from . import gitx, placement, spawn, worktrees
+from . import gitx, placement, rescue_files, spawn, worktrees
 from .errors import GitError, Refused
 from .machine import Machine, Placement
 
@@ -253,10 +253,12 @@ class WorktreeState:
     worktree_refs: tuple[tuple[str, str], ...] | None = None  # (ref, sha) in refs/bisect, refs/worktree, refs/rewritten; None = unknown
     merged: str | None = None  # HEAD in the default branch: ancestor | patch-id | squash | no | unknown; None = not asked
     stale: str | None = None  # why it is stale: idle longer than the machine's [lanes] stale_days; None = not stale
+    unsaveable: tuple[rescue_files.Unsaveable, ...] | None = ()  # work files no rescue commit can hold; None = could not tell
 
     def to_json(self) -> dict:
         d = asdict(self)
         d["holders"] = [asdict(h) for h in self.holders]
+        d.pop("unsaveable")  # a removal fact, shown through the verdict's rescue-incomplete blocker
         return d
 
 
@@ -826,7 +828,8 @@ class Survey:
             return None
         return ("pushed-unmerged" if pushed.out.strip() else "unpushed"), unique
 
-    def state(self, path: str, *, work: bool = True, holders_waited_s: float = 0.0) -> WorktreeState:
+    def state(self, path: str, *, work: bool = True, holders_waited_s: float = 0.0,
+              rescue_check: bool = False) -> WorktreeState:
         m, p = self.m, self.p
         if not placement.own_fs(path, p):
             return WorktreeState(path, p, own_placement=False)
@@ -860,6 +863,7 @@ class Survey:
         common = self.common(f) if not is_main else None
         admin = os.path.join(path, ".git") if is_main else _admin_dir(path, f.clone(m, p), common)
         wrefs = _worktree_refs(admin)
+        got = None
         if work and exists:
             subs = _submodules(m, p, path)
             dirty = work_dirty(m, p, path)
@@ -868,6 +872,7 @@ class Survey:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
         elif not exists:
             dirty, subs, icount = 0, (), 0
+        unsave = self.unsaveable(path, got) if rescue_check and exists and not is_main else ()
         stale = None
         days = m.lanes.stale_after(f.name)
         if days and not is_main and last is not None:
@@ -893,7 +898,14 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale)
+            merged, stale, unsave)
+
+    def unsaveable(self, path: str, got) -> tuple[rescue_files.Unsaveable, ...] | None:
+        """Work files that no rescue can hold, read whether or not the removal is forced (None = could not tell)."""
+        if got is None:
+            got = _ignored(self.m, self.p, path)
+        files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
+        return None if files is None else tuple(rescue_files.unsaveable(path, files))
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -976,11 +988,12 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str) -> bool:
 
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
-           deep: bool = False, landed: dict | None = None, merged: bool = False) -> WorktreeState:
+           deep: bool = False, landed: dict | None = None, merged: bool = False,
+           rescue_check: bool = False) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
     return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged).state(
-        path, work=work, holders_waited_s=holders_waited_s)
+        path, work=work, holders_waited_s=holders_waited_s, rescue_check=rescue_check)
 
 
 def state_json(state: WorktreeState, v: Verdict) -> dict:
@@ -1052,6 +1065,11 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             elif s.stash:
                 add("submodule-stash", f"submodule {s.path} of {path} has {s.stash} stash entr"
                     f"{'y' if s.stash == 1 else 'ies'}; apply or drop it, or use --force to remove it anyway")
+    if state.unsaveable is None:
+        add("rescue-incomplete", f"{path}: could not list the files that would be destroyed, so it cannot be shown that "
+            "a rescue holds them; --force does not override this", False)
+    elif state.unsaveable:
+        add("rescue-incomplete", rescue_files.refusal_text(path, list(state.unsaveable)), False)
     if state.dirty is None:
         add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --force to remove it anyway")
     elif state.dirty:
@@ -1137,11 +1155,14 @@ class Removed:
     branch: str | None
     head: str | None
     rescued: str | None = None
+    files_rescued: tuple[str, int] | None = None  # (ref, file count) of a rescue commit proved to hold every work file
     branch_unpushed: int | None = None  # commits on the surviving branch that no remote has
     branch_result: dict | None = None  # with delete_branch: branch_deleted/branch_note, or branch_kept/branch_reason
 
     def to_json(self) -> dict:
         out = {"removed": self.path, "branch": self.branch, "head": self.head}
+        if self.files_rescued:
+            out["files_rescued"] = {"ref": self.files_rescued[0], "count": self.files_rescued[1], "verified": True}
         if self.branch_result is not None:
             out.update(self.branch_result)
             return out
@@ -1240,7 +1261,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-    kw = dict(landing=delete_branch, base=base, deep=deep, landed={})  # one cache: gh is asked once
+    kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True)  # one cache: gh is asked once
     vkw = dict(force=force, rescue=rescue, allow=allow)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
     v = verdict(state, **vkw)
@@ -1252,6 +1273,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     except GitError as e:
         raise Refused(f"{path}: could not lock it for removal (is it already locked?): {e}") from e
     rescued = None
+    files_rescued = None
     locked = True
     moved: str | None = None
     deleting = False
@@ -1302,6 +1324,15 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 if r.code != 0 and (_git(m, p, clone, "rev-parse", "--verify", "--quiet", copy) or r).out.strip() != sha:
                     raise Refused(f"{path}: could not save {name} at {copy}; nothing was removed")
             rescued = rescued or base_ref
+        if rescue and os.path.isdir(path):
+            got = _ignored(m, p, path)
+            files = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
+            if files is None:
+                raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
+            if files:
+                ref_base = _rescue_ref(m, p, clone, again)
+                files_rescued = rescue_files.save(m, p, path, again.head, files, ref_base)
+                rescued = rescued or files_rescued[0]
         if os.path.isdir(path):
             # Move the tree aside (one atomic rename: after it no write can reach it by its old path), then check
             # that nothing changed since `before`, and only then delete it. A change is moved back and refused.
@@ -1360,12 +1391,12 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
     if delete_branch:
-        return Removed(path, state.repo, state.branch, state.head, rescued,
+        return Removed(path, state.repo, state.branch, state.head, rescued, files_rescued,
                        branch_result=_delete_branch(m, p, clone, again))
     unpushed = None
     if state.branch:
         unpushed = _count(_git(m, p, clone, "rev-list", "--count", f"refs/heads/{state.branch}", "--not", "--remotes"))
-    return Removed(path, state.repo, state.branch, state.head, rescued, unpushed or None)
+    return Removed(path, state.repo, state.branch, state.head, rescued, files_rescued, unpushed or None)
 
 
 def _delete_branch(m: Machine, p: Placement, clone: str, state: WorktreeState) -> dict:

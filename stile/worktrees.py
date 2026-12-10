@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from . import cli, clones, gitx, placement, spawn
@@ -453,7 +453,8 @@ def _remove_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--force", action="store_true")
     sub.add_argument("--rescue", action="store_true",
                      help="a detached worktree holding commits on no branch, tag or remote: save them under "
-                          "refs/stile/rescue/<name>-<sha12> before removing it")
+                          "refs/stile/rescue/<name>-<sha12> before removing it; the work files too, in a commit "
+                          "checked to hold every one (a file too big or unreadable to save refuses the removal)")
     sub.add_argument("--delete-branch", action="store_true", dest="delete_branch",
                      help="after removing, delete the branch only if it has landed in the base (merged, squash-merged, "
                           "rebased and merged, or with --deep a merged pull request); same verdict as "
@@ -481,6 +482,9 @@ def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> d
         out["text"] = f"removed: {out['removed']}\n{note}\n"
     elif out.get("branch_note") and not args.json:
         out["text"] = f"removed: {out['removed']}\n{out['branch_note']}\n"
+    if (fr := out.get("files_rescued")) and not args.json:
+        out["text"] = out.get("text", f"removed: {out['removed']}\n") + (
+            f"saved {fr['count']} file(s) at {fr['ref']}; the commit's tree was checked to hold every one\n")
     return out
 
 
@@ -509,8 +513,14 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         if args.repo and args.repo not in {f.name for f in m.repos}:
             raise Usage(f"unknown repo {args.repo!r}")
         paths = [path for _, path in sv.all_paths(args.repo)]
-    rows = [worktree_state.state_json(st, worktree_state.verdict(st, args.action))
-            for st in (sv.state(path) for path in paths)]
+    rows = []
+    for path in paths:
+        st = sv.state(path)
+        v = worktree_state.verdict(st, args.action)
+        if all(b.overridable for b in v.blockers):  # the one more read only a removable (or forceable) worktree needs: could a rescue hold its work files?
+            st = replace(st, unsaveable=sv.unsaveable(path, None) if st.exists and not st.main_checkout else ())
+            v = worktree_state.verdict(st, args.action)
+        rows.append(worktree_state.state_json(st, v))
     payload: dict = {"schema": 1, "worktrees": rows}
     if not args.json:
         payload["text"] = "".join(
