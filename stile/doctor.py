@@ -568,6 +568,72 @@ def check_dr8(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     return out
 
 
+_SCCACHE_PATHSPECS = ("*.ps1", "*.psm1", "*.sh", "Makefile", "*/Makefile", "*.toml", ".cargo/config*", "*/.cargo/config*")
+_SCCACHE_ASSIGN = re.compile(r"\b(SCCACHE_SERVER_PORT|SCCACHE_DIR)\b[\"']?\s*(\?=|:=|=)(?!=)\s*(.*)$")
+_SCCACHE_GUARD = re.compile(r"(?i)\bif\b|\s-not\b|\s-z\s|\|\||\?\?")
+_SCCACHE_LITERAL = re.compile(r"""^["']?([^"'$%`\s{}]+)["']?\s*;?\s*(#.*)?$""")
+
+
+def sccache_script_findings(lines: list[str], want: dict[str, str]) -> list[str]:
+    """Findings in `git grep -n -B1` output: an assignment of SCCACHE_SERVER_PORT or SCCACHE_DIR whose literal value
+    differs from this placement's (`want`), or that is unconditional (neither guarded by an if nor defaulting to the
+    environment), since it overrides what `stile build-env` exports. Each is 'file:line: text -> why'."""
+    from .doctor_hosts import _norm_dir
+    out, prev = [], ""
+    for raw in lines:
+        m = re.match(r"^(.*?)([:-])(\d+)([:-])(.*)$", raw)
+        if raw == "--" or not m or m.group(2) != m.group(4):
+            prev = ""
+            continue
+        path, sep, no, text = m.group(1), m.group(2), m.group(3), m.group(5)
+        if sep == "-":  # the context line before a match
+            prev = text
+            continue
+        before, prev = prev, ""
+        if text.lstrip().startswith(("#", "//", "REM ", "::")):
+            continue
+        a = _SCCACHE_ASSIGN.search(text)
+        if not a or a.group(1) not in want:
+            continue
+        name, op, rhs = a.groups()
+        guarded = op == "?=" or ("${" + name) in text or bool(_SCCACHE_GUARD.search(text) or _SCCACHE_GUARD.search(before))
+        guarded = guarded or name in rhs
+        lit = _SCCACHE_LITERAL.match(rhs.strip())
+        value = lit.group(1) if lit else None
+        expected = want[name]
+        differs = value is not None and (_norm_dir(value) != _norm_dir(expected) if name == "SCCACHE_DIR" else value != expected)
+        where = f"{path}:{no}: {text.strip()[:80]}"
+        if differs:
+            out.append(f"{where} -> sets {value}, expected {expected}")
+        elif not guarded:
+            out.append(f"{where} -> sets it unconditionally; default to the environment (expected {expected})")
+    return out
+
+
+def check_dr9(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """Tracked build scripts must not pin SCCACHE_SERVER_PORT / SCCACHE_DIR to another value than build.sccache_port and
+    the expected dir: a wrapper that sets them itself silently brings back the port collision between placements."""
+    from .doctor_hosts import sccache_client_env
+    want = sccache_client_env(m, p)
+    out = []
+    for repo in _repos_here(m, p):
+        clone = repo.clone(m, p)
+        if not ctx.exists(clone):
+            continue
+        r = _git(ctx, m, p, clone, "grep", "-n", "-B1", "-E", r"SCCACHE_(SERVER_PORT|DIR)\b", "--", *_SCCACHE_PATHSPECS)
+        if r.code not in (0, 1):
+            out.append(_res("D-R9", p, "warn", f"{repo.name}: git grep for SCCACHE settings failed (exit {r.code})", repo=repo.name))
+            continue
+        found = sccache_script_findings(r.out.splitlines(), want)
+        if found:
+            out.append(_res("D-R9", p, "warn", f"{repo.name}: build script(s) set sccache variables themselves: " + "; ".join(found),
+                            "remove the assignment or default it to the environment (stile build-env exports "
+                            + ", ".join(f"{k}={v}" for k, v in want.items()) + ")", repo=repo.name, findings=found))
+        else:
+            out.append(_res("D-R9", p, "ok", f"{repo.name}: no build script overrides the sccache port or dir", repo=repo.name))
+    return out
+
+
 def check_dx9(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     """sccache is installed on WSL and runs (a Rust-build cache): builds that set RUSTC_WRAPPER use it."""
     from .install import SCCACHE_VERSION
@@ -914,7 +980,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
-    ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8),
+    ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8), ("D-R9", "repo", check_dr9),
     ("D-A1", "wsl", check_da1), ("D-A2", "wsl", check_da2), ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
 ]
 
