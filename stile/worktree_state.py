@@ -557,20 +557,32 @@ def _same_as_head(m: Machine, p: Placement, repo: str, rel: str, full: str, size
     lit = f":(literal){rel}"
     try:
         # git's own verdict, but never for a file hidden from it (assume-unchanged, skip-worktree): git then skips the bytes
-        tag = gitx.run_git(m, p, repo, "ls-files", "-v", "--", lit, check=False, env={"GIT_OPTIONAL_LOCKS": "0"},
+        tag = gitx.run_git(m, p, repo, *gitx.SAFETY, "ls-files", "-v", "--", lit, check=False, env={"GIT_OPTIONAL_LOCKS": "0"},
                            timeout_s=_GIT_TIMEOUT_S)
         if not tag.timed_out and tag.code == 0 and tag.out.startswith("H "):
-            d = gitx.run_git(m, p, repo, "diff", "--quiet", "HEAD", "--", lit, check=False,
+            d = gitx.run_git(m, p, repo, *gitx.SAFETY, "diff", "--quiet", "HEAD", "--", lit, check=False,
                              env={"GIT_OPTIONAL_LOCKS": "0"}, timeout_s=_GIT_TIMEOUT_S)
             if not d.timed_out and d.code == 0:
                 return True
     except GitError:
         pass
     try:  # what checkout writes for this path, streamed and compared with the file on disk
-        proc = subprocess.Popen([gitx.real_git(m, p), "-C", repo, "cat-file", "--filters", f"HEAD:{rel}"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **spawn.kw())
+        proc = subprocess.Popen([gitx.real_git(m, p), "-C", repo, *gitx.SAFETY, "cat-file", "--filters", f"HEAD:{rel}"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                **({"start_new_session": True} if os.name != "nt" else {}), **spawn.kw())
     except OSError:
         return False
+
+    def kill() -> None:  # the filter's own children hold the pipe: take the whole group down on POSIX
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+    timer = threading.Timer(_GIT_TIMEOUT_S, kill)  # a hung filter keeps the block
+    timer.start()
     try:
         h = hashlib.new(algo)
         h.update(b"blob %d\0" % size)
@@ -584,8 +596,9 @@ def _same_as_head(m: Machine, p: Placement, repo: str, rel: str, full: str, size
     except OSError:
         return False
     finally:
+        timer.cancel()
         if proc.poll() is None:
-            proc.kill()
+            kill()
             proc.wait()
 
 

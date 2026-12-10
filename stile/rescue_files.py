@@ -125,13 +125,13 @@ def files_at_risk(m: Machine, p: Placement, path: str, ignored_work: tuple[str, 
 def _hidden_changes(m: Machine, p: Placement, path: str) -> list[str] | None:
     """Tracked files marked assume-unchanged (lowercase tag in `ls-files -v`) or skip-worktree (`S`), which `git status`
     never reports, whose raw bytes differ from the index blob. A file git hides and that is absent is not a change."""
-    r = _git(m, p, path, "ls-files", "-v", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
+    r = _git(m, p, path, *gitx.SAFETY, "ls-files", "-v", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
     if r is None:
         return None
     hidden = [rec[2:] for rec in os.fsdecode(r.raw).split("\0") if rec and (rec[0].islower() or rec[0] in "S")]
     if not hidden:
         return []
-    r = _git(m, p, path, "ls-files", "-s", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
+    r = _git(m, p, path, *gitx.SAFETY, "ls-files", "-s", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
     if r is None:
         return None
     index = {}
@@ -284,7 +284,7 @@ def index_differs(m: Machine, p: Placement, path: str, head: str | None) -> bool
     if not head:
         return False
     try:
-        r = gitx.run_git(m, p, path, "diff", "--cached", "--quiet", head, timeout_s=_GIT_TIMEOUT_S, check=False,
+        r = gitx.run_git(m, p, path, *gitx.SAFETY, "diff", "--cached", "--quiet", head, timeout_s=_GIT_TIMEOUT_S, check=False,
                          env={"GIT_OPTIONAL_LOCKS": "0"})
     except GitError as e:
         raise Refused(f"{path}: could not read its index ({e}); nothing was removed") from e
@@ -317,7 +317,15 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
                 raise Refused(f"{path}: rescue failed (git: {(r.err or r.out).strip()[:200]}); nothing was removed")
             return r
         idx_tree = idx_commit = None
-        if index_differs(m, p, path, head):
+        unmerged = _git(m, p, path, *gitx.SAFETY, "ls-files", "-u", "-z", raw=True)
+        if unmerged is None:
+            raise Refused(f"{path}: could not read its index; nothing was removed")
+        extra = []  # the other side of an unfinished merge, cherry-pick or revert stays reachable
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            got = _git(m, p, path, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+            if got is not None and got.out.strip():
+                extra.append(got.out.strip())
+        if not unmerged.raw and index_differs(m, p, path, head):
             # like git stash: the staged state is committed first, so every staged blob is reachable from the rescue ref
             own = {"GIT_OPTIONAL_LOCKS": "0", **{k: v for k, v in env.items() if k.startswith("GIT_") and "INDEX" not in k}}
             r = gitx.run_git(m, p, path, "write-tree", check=False, env=own)
@@ -339,7 +347,8 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
             need("update-index", "--add", "-z", "--index-info", stdin=info)
         tree = need("write-tree").out.strip()
         msg = f"stile rescue of {os.path.basename(path.rstrip('/' + os.sep))}: {len(files)} file(s)"
-        commit = need(*FSYNC, "commit-tree", tree, *(("-p", idx_commit or head) if (idx_commit or head) else ()), "-m", msg).out.strip()
+        commit = need(*FSYNC, "commit-tree", tree, *(("-p", idx_commit or head) if (idx_commit or head) else ()),
+                         *(a for x in dict.fromkeys(extra) if x != (idx_commit or head) for a in ("-p", x)), "-m", msg).out.strip()
         if idx_commit:  # the index must still be what was committed
             again = gitx.run_git(m, p, path, "write-tree", check=False, env={"GIT_OPTIONAL_LOCKS": "0"})
             if again.code != 0 or again.out.strip() != idx_tree:

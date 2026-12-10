@@ -33,7 +33,9 @@ class GitResult:
 # The one status every safety decision reads. User config can hide files from a plain `git status`
 # (status.showUntrackedFiles=no, a submodule's ignore setting), so each hiding knob is overridden here and the same
 # arguments are used by every caller. Ignored files are listed separately (`ls-files --others --ignored`).
-STATUS_ALL = ("-c", "status.showUntrackedFiles=all", "-c", "status.submoduleSummary=false", "status",
+# Every safety read also ignores a daemon's or a cache's view of the tree.
+SAFETY = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false")
+STATUS_ALL = (*SAFETY, "-c", "status.showUntrackedFiles=all", "-c", "status.submoduleSummary=false", "status",
               "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 
 
