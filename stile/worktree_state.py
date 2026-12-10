@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import bisect
 import fnmatch
+import hashlib
 import os
 import json
 import re
@@ -43,7 +44,7 @@ DISPOSABLE_DIRS = frozenset({"bin", "obj", "target", "node_modules", "__pycache_
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
-DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata", "*.fwbackup", "*.mdb")
+DATA_PATTERNS = ("*.db", "*.sqlite*", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata*", "*.fwbackup*", "*.mdb")
 # A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
 # `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
 PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
@@ -495,7 +496,8 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     return False
 
 
-def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = False) -> list[str]:
+def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = False,
+                repos: list[str] | None = None) -> list[str]:
     """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered). With
     `big` (a directory the manifest declared as output) a regular file over the rescue limit counts too."""
     out: list[str] = []
@@ -507,6 +509,9 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
             entries = list(os.scandir(d))
         except OSError:
             out.append(r + "/")  # cannot look inside: not provably disposable
+            continue
+        if repos is not None and any(e.name == ".git" for e in entries):
+            repos.append(r)  # a nested repo: judged by the caller, never walked here
             continue
         for e in entries:
             if e.is_dir(follow_symlinks=False):
@@ -523,10 +528,29 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
     return out
 
 
-def project_data(path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]] | None:
-    """Every file under the worktree whose name is a data pattern (tracked, untracked or ignored; package trees are not
-    entered), as (relative path, size). None when a directory could not be read."""
-    out: list[tuple[str, int]] = []
+def _same_as_head(full: str, size: int, entry: tuple[str, str], algo: str) -> bool:
+    """Do the file's bytes equal the HEAD blob `entry` = (size, id)? Streamed, so a big store is not held in memory."""
+    if size != int(entry[0]):
+        return False
+    h = hashlib.new(algo)
+    h.update(b"blob %d\0" % size)
+    try:
+        if os.path.islink(full):
+            h.update(os.fsencode(os.readlink(full)))
+        else:
+            with open(full, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+    except OSError:
+        return False
+    return h.hexdigest() == entry[1]
+
+
+def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]] | None:
+    """Every file under the worktree whose name is a data pattern (untracked, ignored, or tracked and different from HEAD;
+    a tracked file whose bytes equal its HEAD blob is in the commit and is not listed; package trees are not entered), as
+    (relative path, size). None when a directory or HEAD could not be read."""
+    found: list[tuple[str, str, int]] = []
     failed: list[OSError] = []
     for root, dirs, files in os.walk(path, onerror=failed.append):
         if root == path and ".git" in dirs:
@@ -539,10 +563,25 @@ def project_data(path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]]
                     size = os.lstat(full).st_size
                 except OSError:
                     size = -1
-                out.append((os.path.relpath(full, path).replace(os.sep, "/"), size))
+                found.append((os.path.relpath(full, path).replace(os.sep, "/"), full, size))
     if failed:
         return None
-    return sorted(out)
+    if not found:
+        return []
+    r = _git(m, p, path, "ls-tree", "-r", "-l", "-z", "HEAD", raw=True)
+    if r is None:
+        return None
+    head: dict[str, tuple[str, str]] = {}
+    for rec in os.fsdecode(r.raw).split("\0"):
+        if rec:
+            meta, _, name = rec.partition("\t")
+            parts = meta.split()
+            if len(parts) == 4:
+                head[name] = (parts[3], parts[2])
+    fmt = _git(m, p, path, "rev-parse", "--show-object-format")
+    algo = "sha256" if fmt is not None and fmt.out.strip() == "sha256" else "sha1"
+    return sorted((rel, size) for rel, full, size in found
+                  if rel not in head or not _same_as_head(full, size, head[rel], algo))
 
 
 def _norm_url(u: str) -> str:
@@ -664,7 +703,11 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         if name in PACKAGE_TREES:  # fetched packages: their file names say nothing about the person's secrets
             return
         if covered or _build_dir_here(path, x, outputs, pcache):
-            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS))
+            repos: list[str] = []
+            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS, repos=repos))
+            for rel in repos:  # a clone inside a build dir is judged like one anywhere else
+                for kind in _nested_repo(m, p, os.path.join(path, rel)):
+                    nested.append((rel, kind))
             return
         if _has_unreadable_dir(full):  # git lists nothing below a directory it cannot read: the whole directory is work
             work.append(x)
@@ -1023,7 +1066,7 @@ class Survey:
         if got is None:
             got = self._ignored_of(repo, path)
         data = build_rules(self.m, repo)[1]
-        pdata = project_data(path, data)
+        pdata = project_data(self.m, self.p, path, data)
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
         if files is None:
             return None, (), 0, pdata

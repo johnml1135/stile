@@ -603,6 +603,7 @@ class RoundTwoTest(NoLossCase):
         name = {"tracked": "tracked.motif.db", "untracked": "untracked.motif.db", "ignored": "ignored.motif.db"}[kind]
         if kind == "tracked":
             self.commit(r.path, name, "db")
+            Path(r.path, name).write_text("modified db")  # a tracked file that equals HEAD does not block
         else:
             if kind == "ignored":
                 self.commit(r.path, ".gitignore", "*.motif.db\n")
@@ -686,6 +687,61 @@ class RoundTwoTest(NoLossCase):
         Path(r.path, "node_modules/x/t.db").write_bytes(b"1")
         code, out = self.remove(r.path)
         self.assertEqual(code, 0, out)
+
+    def committed_fixtures(self, n=71):
+        for i in range(n):
+            Path(self.win, f"tests/fx{i}").mkdir(parents=True, exist_ok=True)
+            Path(self.win, f"tests/fx{i}/project.fwdata").write_text("<xml/>")
+        git("add", "-A", cwd=self.win)
+        self.raw_commit(self.win, "fixtures")
+
+    def test_tracked_unchanged_data_files_do_not_block(self):  # P1-4
+        from stile import twin
+        self.committed_fixtures()
+        r = self.new()
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        r = self.new("t")
+        ws.remove(self.m, "windows", r.path, allow=twin.REMOVE_ALLOW, rescue_work=True)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_a_modified_or_hidden_modified_tracked_data_file_still_blocks(self):  # P1-4
+        self.committed_fixtures(3)
+        r = self.new()
+        f = os.path.join(r.path, "tests/fx1/project.fwdata")
+        Path(f).write_text("<changed/>")
+        for flags in ((), ("--force", "--rescue")):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertIn("fx1/project.fwdata", out["error"]["message"])
+            self.assertNotIn("fx0", out["error"]["message"])
+        git("update-index", "--assume-unchanged", "tests/fx1/project.fwdata", cwd=r.path)
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        self.assertEqual(Path(f).read_text(), "<changed/>")
+
+    def test_sidecars_backups_and_zips_of_data_are_data(self):
+        r = self.new()
+        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.1", "p.sqlite3-wal", "P.FWDATA"):
+            Path(r.path, n).write_bytes(b"1")
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.1", "p.sqlite3-wal", "P.FWDATA"):
+            self.assertIn(n, out["error"]["message"])
+
+    def test_a_nested_repo_with_local_commits_inside_a_build_dir_blocks(self):  # P2-5
+        r = self.new()
+        self.commit(r.path, ".gitignore", "obj/\n")
+        c = r.path + "/obj/clone"
+        os.makedirs(c)
+        git("init", "-q", cwd=c)
+        Path(c, "f.txt").write_text("unpushed")
+        git("add", ".", cwd=c)
+        git("-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "local only", cwd=c)
+        for flags in ((), ("--force", "--rescue")):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.exists(c + "/f.txt"), flags)
 
 
 if __name__ == "__main__":
