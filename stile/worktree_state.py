@@ -20,6 +20,8 @@ import threading
 import time
 import shutil
 import stat
+import zipfile
+import zlib
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Protocol
 
@@ -49,12 +51,12 @@ DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
 # A name is data when it holds a base at a dot boundary, followed by any tail or none (`x.fwbackup.1`, `p.fwdata.2026-12-09`,
-# `x.sqlite-wal`, `x.fwdata~`), unless its final extension is one of code, binary or package types (`Microsoft.Data.Sqlite.dll`).
+# `x.sqlite-wal`, `x.fwdata~`), unless its final extension is a code, binary or package type (`Microsoft.Data.Sqlite.dll`). Exports
+# and dumps (`.json`, `.xml`, `.txt`, `.cache`) are data; `_NugetTwins.exempt` excuses the few that are package content.
 # Bare `-wal`/`-shm`/`-journal` names are SQLite sidecars of a database with any name and stay data.
 DATA_BASES = (".sqlite", ".sqlite3", ".db", ".fwdata", ".fwbackup", ".motif.db", ".mdb")
 NOT_DATA_EXTENSIONS = frozenset((
-    "dll exe pdb so dylib a lib o obj xml json nupkg nuspec targets props cs fs vb rs py ts js md txt html resx config deps "
-    "runtimeconfig cache sha512 metadata").split())
+    "dll exe pdb so dylib a lib o obj nupkg nuspec sha512 metadata targets props cs fs vb rs py ts js deps runtimeconfig resx").split())
 # A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
 # `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
 PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
@@ -536,28 +538,17 @@ def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
 
 
 def _is_nuget_cache(parent: str, name: str) -> bool:
-    """`<...>/.nuget/packages`: restored NuGet packages, never user data (not entered)."""
+    """`<...>/.nuget/packages`."""
     return name == "packages" and os.path.basename(parent.rstrip("/\\")) == ".nuget"
 
 
-def _is_package_version_dir(path: str, strict: bool = True) -> bool:
-    """`.nuget/packages/<pkg>/<ver>` holding `.nupkg.metadata` or `<pkg>.nuspec`: restored package content, not user data."""
-    parts = path.replace("\\", "/").rstrip("/").split("/")
-    if len(parts) < 4 or (strict and (parts[-3] != "packages" or parts[-4] != ".nuget")):
-        return False
-    try:
-        names = {n.lower() for n in os.listdir(path)}
-    except OSError:
-        return False
-    return ".nupkg.metadata" in names or f"{parts[-2]}.nuspec".lower() in names
-
-
 def _skip_tree(parent: str, name: str) -> bool:
-    return name in PACKAGE_TREES or (name != "" and _is_package_version_dir(os.path.join(parent, name)))
+    return name in PACKAGE_TREES
 
 
-_INDEX_CAP = 500_000  # files listed per cache; past it the list is incomplete and a file not found is simply not a twin
+_INDEX_CAP = 500_000  # entries listed per cache; past it the list is incomplete and a file not found is simply not package content
 _USER_INDEX: list = []  # one slot: [root, index] for the user's cache, built once per process
+_Entry = tuple  # (nupkg path, entry name, size, crc32)
 
 
 def _version_dirs(root: str) -> list[str]:
@@ -571,48 +562,82 @@ def _version_dirs(root: str) -> list[str]:
     return out
 
 
-def _index_cache(root: str, index: dict[str, list[tuple[str, int]]]) -> None:
-    """List the files of every package version dir (`<root>/<pkg>/<ver>`) in a cache; a file elsewhere is not package content."""
+def _nupkg_entries(ver: str) -> list[_Entry]:
+    """The zip directory of every `.nupkg` directly in a package version dir (the package itself is the authority)."""
+    out: list[_Entry] = []
+    try:
+        names = [n for n in os.listdir(ver) if n.lower().endswith(".nupkg")]
+    except OSError:
+        return out
+    for n in names:
+        path = os.path.join(ver, n)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            with zipfile.ZipFile(path) as z:
+                out += [(path, i.filename, i.file_size, i.CRC) for i in z.infolist() if not i.is_dir()]
+        except (OSError, zipfile.BadZipFile):
+            continue
+    return out
+
+
+def _index_cache(root: str, index: dict[str, list[_Entry]]) -> None:
     n = 0
     for ver in _version_dirs(root):
-        if not _is_package_version_dir(ver, strict=False):
-            continue
-        for d, _, files in os.walk(ver):
-            for f in files:
-                full = os.path.join(d, f)
-                try:
-                    st = os.lstat(full)
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    index.setdefault(f.lower(), []).append((full, st.st_size))
-                    n += 1
-            if n >= _INDEX_CAP:
-                return
+        for e in _nupkg_entries(ver):
+            index.setdefault(e[1].rsplit("/", 1)[-1].lower(), []).append(e)
+            n += 1
+        if n >= _INDEX_CAP:
+            return
 
 
-def _user_index() -> dict[str, list[tuple[str, int]]]:
+def _user_index() -> dict[str, list[_Entry]]:
     root = os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
     if not _USER_INDEX or _USER_INDEX[0] != root:
-        index: dict[str, list[tuple[str, int]]] = {}
+        index: dict[str, list[_Entry]] = {}
         if os.path.isdir(root):
             _index_cache(root, index)
         _USER_INDEX[:] = [root, index]
     return _USER_INDEX[1]
 
 
+def _entry_matches(full: str, size: int, entry: _Entry) -> bool:
+    """Do the file's bytes equal the nupkg entry's: size, then the zip CRC32, then SHA-256 of the decompressed bytes."""
+    nupkg, name, esize, crc = entry
+    if esize != size:
+        return False
+    try:
+        c = 0
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                c = zlib.crc32(chunk, c)
+        if c & 0xFFFFFFFF != crc:
+            return False
+        h = hashlib.sha256()
+        with zipfile.ZipFile(nupkg) as z, z.open(name) as src:
+            for chunk in iter(lambda: src.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == _sha(full)
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+        return False
+
+
 class _NugetTwins:
-    """Is a data-named file in a build dir a byte-identical copy of a file in a NuGet package cache (one in the worktree,
-    `**/.nuget/packages`, or the user's: $NUGET_PACKAGES, else ~/.nuget/packages)? The user's cache is listed once per
-    process, the worktree's when first asked, both by name only; a file is read only when a listed file has its name and
-    size. A symlink is never a copy."""
+    """Which data-named files are package content rather than a person's data. A file is excused only when
+    - it is a doc-comment `Foo.xml` with a regular `Foo.dll` beside it, or
+    - it sits in a cache version dir `.nuget/packages/<pkg>/<ver>/` whose `.nupkg` holds an entry at the same relative path
+      with the same bytes, or
+    - it is in a build directory and is byte-identical to an entry of a `.nupkg` in a NuGet cache (the worktree's own
+      `**/.nuget/packages`, or the user's: $NUGET_PACKAGES, else ~/.nuget/packages).
+    A dir's shape (a `.nuspec` beside) proves nothing; the package does. Zip directories are read lazily, the user's cache
+    once per process. A symlink is never package content."""
 
     def __init__(self, root: str):
         self.root = root
-        self._local: dict[str, list[tuple[str, int]]] | None = None
+        self._local: dict[str, list[_Entry]] | None = None
 
-    def _build_local(self) -> dict[str, list[tuple[str, int]]]:
-        index: dict[str, list[tuple[str, int]]] = {}
+    def _build_local(self) -> dict[str, list[_Entry]]:
+        index: dict[str, list[_Entry]] = {}
         for d, dirs, _ in os.walk(self.root):
             if ".git" in dirs:
                 dirs.remove(".git")
@@ -622,35 +647,45 @@ class _NugetTwins:
                 dirs.remove("packages")
         return index
 
-    def same(self, full: str, name: str, size: int) -> bool:
+    def exempt(self, full: str, name: str, in_build: bool) -> bool:
         try:
             st = os.lstat(full)
         except OSError:
             return False
-        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        low = name.lower()
+        d = os.path.dirname(full)
+        if low.endswith(".xml"):
+            dll = os.path.join(d, name[:-4] + ".dll")
+            try:
+                if stat.S_ISREG(os.lstat(dll).st_mode):
+                    return True
+            except OSError:
+                pass
+        parts = full.replace("\\", "/").split("/")
+        for i in range(len(parts) - 1, 3, -1):  # .nuget/packages/<pkg>/<ver>/<rel...>: parts[i-4:i] = .nuget packages pkg ver
+            if parts[i - 4] == ".nuget" and parts[i - 3] == "packages":
+                ver = "/".join(parts[:i])
+                rel = "/".join(parts[i:]).lower()
+                if any(e[1].lower() == rel and _entry_matches(full, st.st_size, e) for e in _nupkg_entries(ver)):
+                    return True
+                break
+        if not in_build:
             return False
         if self._local is None:
             self._local = self._build_local()
-        low = name.lower()
-        cands = [c for idx in (self._local, _user_index()) for c, sz in idx.get(low, ()) if sz == size]
-        if not cands:
-            return False
-        try:
-            want = _sha(full)
-            return any(_sha(c) == want for c in cands)
-        except OSError:
-            return False
+        cands = [e for idx in (self._local, _user_index()) for e in idx.get(low, ()) if e[2] == st.st_size]
+        return any(_entry_matches(full, st.st_size, e) for e in cands)
 
 
 def _in_build_path(rel: str, outputs: frozenset[str]) -> bool:
     return any(c in DISPOSABLE_DIRS or c in outputs for c in rel.rstrip("/").split("/")[:-1])
 
 
-def _file_twin(twins: _NugetTwins, full: str, name: str) -> bool:
-    try:
-        return twins.same(full, name, os.lstat(full).st_size)
-    except OSError:
-        return False
+def _data_here(twins: _NugetTwins, full: str, name: str, data: tuple[str, ...], in_build: bool) -> bool:
+    """Is this file project data: a data name that is not package content?"""
+    return _is_data(name, data) and not twins.exempt(full, name, in_build)
 
 
 def _sha(path: str) -> str:
@@ -713,16 +748,6 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     return False
 
 
-def _is_nuget_twin(twins: _NugetTwins | None, e: os.DirEntry) -> bool:
-    if twins is None:
-        return False
-    try:
-        size = e.stat(follow_symlinks=False).st_size
-    except OSError:
-        return False
-    return twins.same(e.path, e.name, size)
-
-
 def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = False,
                 repos: list[str] | None = None, twins: _NugetTwins | None = None) -> list[str]:
     """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered). With
@@ -744,7 +769,7 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
             if e.is_dir(follow_symlinks=False):
                 if not _skip_tree(d, e.name):
                     stack.append((e.path, f"{r}/{e.name}"))
-            elif _is_secret(e.path, e.name) or (_is_data(e.name, data) and not _is_nuget_twin(twins, e)):
+            elif _is_secret(e.path, e.name) or (twins is not None and _data_here(twins, e.path, e.name, data, True)) or (twins is None and _is_data(e.name, data)):
                 out.append(f"{r}/{e.name}")
             elif big:
                 try:
@@ -857,7 +882,7 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
     twins = _NugetTwins(path)
     builds = DISPOSABLE_DIRS | outputs
     found = [t for t in found
-             if not (_in_build_path(t[0], builds) and twins.same(t[1], t[0].rsplit("/", 1)[-1], t[2]))]
+             if not twins.exempt(t[1], t[0].rsplit("/", 1)[-1], _in_build_path(t[0], builds))]
     if not found:
         return []
     r = _git(m, p, path, "ls-tree", "-r", "-l", "-z", "HEAD", raw=True)
@@ -1001,10 +1026,9 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         name = x.rstrip("/").rsplit("/", 1)[-1]
         covered = covered or _covered_by_ancestor(path, x, cache) or in_build_dir(x)
         if not x.endswith("/"):
-            if _is_secret(full, name) or _is_data(name, data) or not (covered or _disposable_file(name)):
-                if not (covered and not _is_secret(full, name) and _is_data(name, data) and _in_build_path(x, outputs)
-                        and _file_twin(twins, full, name)):
-                    work.append(x)
+            if _is_secret(full, name) or _data_here(twins, full, name, data, covered and _in_build_path(x, outputs)) \
+                    or not (covered or _disposable_file(name)):
+                work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
             for kind in _nested_repo(m, p, full):
@@ -1451,7 +1475,9 @@ class Survey:
         if files is None:
             return None, (), 0, pdata
         names, embedded, bad, hidden = files
-        names = [n for n in names if not _is_data(n.rsplit("/", 1)[-1], data)]  # project data is blocked, never rescued
+        twins = _NugetTwins(path)
+        names = [n for n in names if not _data_here(twins, os.path.join(path, n), n.rsplit("/", 1)[-1], data,
+                                                    _in_build_path(n, build_rules(self.m, repo)[0]))]  # project data is blocked, never rescued
         nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
         return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden), pdata
 
@@ -2047,7 +2073,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
             files, _embedded, bad, _hidden = found
             files = rescue_files.savable(path, files)
-            files = [f for f in files if not _is_data(f.rsplit("/", 1)[-1], rules[1])]  # project data is never stored
+            twins = _NugetTwins(path)
+            files = [f for f in files if not _data_here(twins, os.path.join(path, f), f.rsplit("/", 1)[-1], rules[1],
+                                                        _in_build_path(f, rules[0]))]  # project data is never stored
             if bad:
                 raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
             if files or rescue_files.index_differs(m, p, path, again.head):
