@@ -661,20 +661,24 @@ class SccacheServerChecks(unittest.TestCase):
             self.assertIn(raw, r.summary)
             self.assertIn("Cache location", r.fix)
 
-    def test_a_plain_shell_is_probed_without_the_injected_env(self):
-        seen = []
-        def run(argv, timeout_s=60.0, env=None):
-            seen.append(env)
-            if argv[1] == "--version":
-                return ok("sccache 0.20.1\n")
-            loc = "/home/johnm/.cache/sccache" if env is None else "H:\\\\c"  # a plain shell reaches the WSL server
-            return ok(f'Cache location                  Local disk: "{loc}"\n')
-        h = Host(W_ENV, run={})
-        ctx = dataclasses.replace(h.ctx(), run=run)
-        r = doctor.run_checks(M, "windows", ctx, {"D-W12"})[0]
-        self.assertEqual("fail", r.status)
-        self.assertIn("plain shell", r.summary)
-        self.assertIn(None, seen)
+    def test_a_plain_shell_is_probed_with_the_persistent_user_environment(self):
+        for have, status in (({"SCCACHE_SERVER_PORT','User')": "4326"}, "ok"), ({}, "fail"), ({"SCCACHE_SERVER_PORT','Machine')": "4326"}, "ok")):
+            seen = []
+            def run(argv, timeout_s=60.0, env=None):
+                seen.append(env)
+                if argv[1] == "--version":
+                    return ok("sccache 0.20.1\n")
+                loc = "H:\\\\c" if (env or {}).get("SCCACHE_SERVER_PORT") == "4326" else "/home/johnm/.cache/sccache"
+                return ok(f'Cache location                  Local disk: "{loc}"\n')
+            ps = {f"GetEnvironmentVariable('{k}": v for k, v in have.items()}
+            h = Host(W_ENV, ps=ps)
+            ctx = dataclasses.replace(h.ctx(), run=run)
+            r = doctor.run_checks(M, "windows", ctx, {"D-W12"})[0]
+            self.assertEqual(status, r.status, (have, r.summary))
+            if status == "fail":
+                self.assertIn("plain shell", r.summary)
+                self.assertIn("SCCACHE_SERVER_PORT=4226", r.summary)
+            self.assertEqual("4326" if status == "ok" else "4226", seen[-1]["SCCACHE_SERVER_PORT"])
 
     def test_dw13_user_environment(self):
         for have, status in (({"SCCACHE_SERVER_PORT": "4326"}, "ok"), ({}, "fail"), ({"SCCACHE_SERVER_PORT": "4226"}, "fail")):
