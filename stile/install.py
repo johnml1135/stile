@@ -834,16 +834,12 @@ def _sc(u: Unit) -> list[str]:
 
 
 def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str]) -> bool:
-    """Make a systemd unit live: `daemon-reload` when its file changed; for an enabled unit `enable --now` when the file
+    """Make a systemd unit live; the caller has already written every unit file and run `daemon-reload` once (a timer
+    must not be enabled before the service it triggers is loaded). For an enabled unit `enable --now` when the file
     changed or it is not enabled and active (so a run after a failed enable tries again), and a restart of a timer
     that was running when its file changed (so a new schedule takes effect). Returns True when it did anything."""
     sc = _sc(u)
     if not u.enabled:
-        if changed and dry:
-            lines.append(f"run {' '.join(sc)} daemon-reload")
-        elif changed:
-            _command(run, [*sc, "daemon-reload"])
-            lines.append(f"{' '.join(sc)} daemon-reload")
         return changed
     down = any(_command(run, [*sc, q, u.name], check=False).returncode != 0 for q in ("is-enabled", "is-active"))
     if not (changed or down):
@@ -851,12 +847,11 @@ def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str])
     restart = (changed and u.name.endswith(".timer")
                and _command(run, [*sc, "is-active", u.name], check=False).returncode == 0)
     if dry:
-        lines.append(f"run {' '.join(sc)} daemon-reload; {' '.join(sc)} enable --now {u.name}"
+        lines.append(f"run {' '.join(sc)} enable --now {u.name}"
                      + (f"; {' '.join(sc)} restart {u.name}" if restart else ""))
         return True
-    _command(run, [*sc, "daemon-reload"])
     _command(run, [*sc, "enable", "--now", u.name])
-    lines.append(f"{' '.join(sc)} daemon-reload; {' '.join(sc)} enable --now {u.name}")
+    lines.append(f"{' '.join(sc)} enable --now {u.name}")
     if restart:
         _command(run, [*sc, "restart", u.name])
         lines.append(f"{' '.join(sc)} restart {u.name} (its file changed)")
@@ -955,16 +950,26 @@ def step_units(scope: str) -> Callable[..., Step]:
         mpath = units.manifest_path(scope, paths, p)
         held = _read_manifest(mpath)
         owned: dict[str, dict] = {}
-        for u in wanted:
+        written: list[tuple[Unit, list[Out], bool]] = []
+        reload: dict[tuple, list[str]] = {}
+        for u in wanted:  # pass 1: every file first, so no unit is enabled before the unit it refers to exists
             outs = unit_outs(u, paths)
             changed, got = put(outs, dry)
             lines += got
+            written.append((u, outs, changed))
+            if changed and not u.is_task:
+                reload[tuple(_sc(u))] = _sc(u)
+            owned[u.name] = {"owner": u.owner, "placement": u.placement, "files": [o.path for o in outs]}
+        for sc in reload.values():  # one daemon-reload per systemd manager, after the last file is written
+            lines.append(f"{' '.join(sc)} daemon-reload" if not dry else f"run {' '.join(sc)} daemon-reload")
+            if not dry:
+                _command(run, [*sc, "daemon-reload"])
+        for u, outs, changed in written:  # pass 2: enable, start, register
             if u.is_task:
                 needed = register_task(run, u, outs[0].path, changed, dry, lines)
             else:
                 needed = converge_unit(run, u, changed, dry, lines)
             any_changed = any_changed or changed or needed
-            owned[u.name] = {"owner": u.owner, "placement": u.placement, "files": [o.path for o in outs]}
         for name in sorted(set(held) - set(owned)):
             if problems:  # the list is incomplete: keep what the manifest holds
                 owned[name] = held[name]
