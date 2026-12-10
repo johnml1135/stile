@@ -705,6 +705,16 @@ def claim_release_lease(p: Placement, repo: str, holder: int, reason: str, now: 
     return False
 
 
+def read_release_lease(p: Placement, repo: str, *, state_dir: str | None = None, kind: str = "release-blocker") -> dict | None:
+    """The record in `repo`'s release-blocker lease file (pid, reason, start), or None when absent or unreadable."""
+    try:
+        with open(os.path.join(state_dir or _admit_dir(p), f"{kind}.{repo}.lease"), encoding="utf-8") as f:
+            cur = json.load(f)
+        return cur if isinstance(cur, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def release_seed_lease(p: Placement, repo: str, holder: int, *, state_dir: str | None = None) -> bool:
     """Drop `repo`'s seed-priority slot when `holder` owns it."""
     path = os.path.join(state_dir or _admit_dir(p), f"{SEED_LEASE_KIND}.{repo}.lease")
@@ -999,6 +1009,8 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     reading = with_leases(reading, leases, now, exclude_pid=holder)
     v = decide(reading, facts.admit, facts.disks, args.jobs)
     used = False
+    refused: str | None = None  # why a requested release blocker was not used: "relaxed-check" or "lease-held"
+    detail, rb_repo = "", ""
     if not v.start and blocker is not None:
         relaxed = decide(reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False)  # exempt from the grant interval
         rb_holder = os.getppid()
@@ -1007,11 +1019,22 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
             v, used = relaxed, True
             log_release_admission(p, {"time": now, "pid": rb_holder, "repo": repo, "cwd": cwd, "reason": blocker.strip(),
                                       "load1": reading.load1, "jobs": args.jobs})
+        elif not relaxed.start:
+            refused, detail = "relaxed-check", relaxed.reason
+        else:
+            cur = read_release_lease(p, repo, state_dir=d) or {}
+            refused = "lease-held"
+            detail = f"pid {cur.get('pid', 'unknown')} holds {repo}'s release-blocker lease ({cur.get('reason', 'no reason recorded')})"
+        rb_repo = repo
     payload: dict = {"start": v.start, "reason": v.reason, "reading": v.reading.to_json(),
                      "_exit": 0 if v.start else 10}
     if blocker is not None:
         payload["release_blocker"] = used
         payload["release_blocker_reason"] = blocker.strip()
+    if refused:
+        payload["release_blocker_refused"] = refused
+        payload["release_blocker_reason_detail"] = detail
+        payload["release_blocker_repo"] = rb_repo
     if used:
         payload["reason"] = f"release-blocker: load ceiling doubled ({blocker.strip()})"
         v = AdmitVerdict(True, payload["reason"], v.reading)
@@ -1019,6 +1042,8 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
         payload["lease"] = grant_lease(p, holder, args.jobs, now, cwd).to_json()
     if not args.json:
         payload["text"] = f"{'start' if v.start else 'waiting'}: {v.reason}\n"
+        if refused:
+            payload["text"] += f"release-blocker not granted: {refused}: {detail} (repo {rb_repo})\n"
     return payload
 
 
