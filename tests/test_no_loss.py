@@ -364,7 +364,7 @@ class UncommittedTest(NoLossCase):
         Path(r.path, "notes/.tox").mkdir(parents=True)
         Path(r.path, "notes/.tox/x").write_text("mine\n")
         self.assertIn("ignored-files", self.blocker_codes(r))
-        Path(r.path, "notes/pyproject.toml").write_text("[x]\n")
+        self.commit(r.path, "notes/pyproject.toml", "[x]\n")
         self.assertEqual(self.blocker_codes(r), [])
 
     def test_force_with_rescue_saves_ignored_files_first(self):
