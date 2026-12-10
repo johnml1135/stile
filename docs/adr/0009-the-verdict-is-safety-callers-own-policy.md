@@ -31,12 +31,15 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - Never overridable, with or without any flag: `rescue-incomplete` (a work file over the size limit, unreadable, an
   unreadable directory, or a git listing that failed), `nested-repo-work`, `nested-repo-unknown` and the `submodule-*`
   blockers (a nested repo's work is not saved by a rescue), `busy`, `keep`, `locked`, refs and branch blockers.
-- Build output is a short built-in list plus the repo's `[build] outputs`; data files (`*.db`, `*.sqlite*`, `*-wal`, `*-shm`,
-  `*.motif.db*`, `*.fwdata*`, `*.fwbackup*`, `*.mdb`, `*-journal`, `[build] data`) are never build output wherever they sit, except under
-  fetched package trees (`node_modules`, `.venv`), which are not entered.
+- Build output is a short built-in list plus the repo's `[build] outputs`; data files (names ending in `.sqlite`, `.sqlite3`, `.db`, `.fwdata`, `.fwbackup`, `.motif.db`, `.mdb`, or one of the first six followed by
+  `-wal`, `-shm`, `-journal`, `.bak`, `.zip`, `.orig`, `.old` or `.tmp`; any name ending `-wal`, `-shm` or `-journal`; `[build] data` as written, case-insensitive)
+  are never build output wherever they sit, except under fetched package trees (`node_modules`, `.venv`, NuGet's `.nuget/packages`), which are not entered.
+  Names match by suffix, never by substring, so `Microsoft.Data.Sqlite.dll` is not data. Package content is not user data: a data-named
+  file in a build directory that is byte-identical to a file in a NuGet package cache (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`,
+  else `~/.nuget/packages`; size first, then SHA-256) is disposable too, while a modified copy still blocks. Changed from the substring patterns:
+  `*.db-*` and `*.fwbackup*` (such as `x.fwbackup.1`) no longer match; the `-journal` suffix is kept.
 - Project data blocks every removal (`project-data`, never overridable, not by `--force`, not by `--rescue`, not for a
-  twin). Any file matching a data pattern (`*.motif.db*` with its `-wal`/`-shm`/`-journal`, `*.fwdata*`, `*.fwbackup*`,
-  `*.sqlite*`, `*.db`, `*.mdb`, `[build] data`), untracked, ignored, or tracked and different from HEAD, anywhere in the tree
+  twin). Any file matching a data pattern (the suffix rule above), untracked, ignored, or tracked and different from HEAD, anywhere in the tree
   except `node_modules` and `.venv` (not entered), blocks the removal, and so does the directory holding it. The refusal names every file and its size and says to
   move or back up the project first. The one way past is `--delete-data <path>` for each file; that file then goes unsaved.
   A tracked file equal to its HEAD blob, or to what checkout would write for it (`cat-file --filters`: eol, attributes, smudge), is in the commit and does not block; a file hidden by assume-unchanged or skip-worktree is judged by its bytes only. A rescue also commits a differing index first (as `git stash` does) and makes that the rescue commit's first parent, so staged-then-reverted content stays reachable. A nested repo inside a build directory is judged like one anywhere else. A rescue never stores project data, so the git objects stay small and the project stays where its lane expects it.
