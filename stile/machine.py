@@ -175,7 +175,8 @@ class Match(_Json):
     """One rule's match. Every field that is set must hold (AND), with two exceptions: `argv` and `argv_any` are
     alternatives (any one prefix), and the filesystem predicates `repo_on_other_fs` and `dest_on_other_fs` are
     alternatives of each other. `dest_on_other_fs` is the first non-option argument after the `git worktree`
-    subcommand (add, move, remove, repair, lock, unlock). `flags_none` negates: none of its options may be present."""
+    subcommand (add, move, remove, repair, lock, unlock). `flags_none` negates: none of its options may be present.
+    `target_is_worktree` holds when a path the command deletes (`rm`, `Remove-Item`) is exactly such a root; it needs argv or argv_any."""
     argv: tuple[str, ...] | None = None
     flags_any: tuple[str, ...] = ()
     cwd_under: str | None = None
@@ -183,6 +184,7 @@ class Match(_Json):
     dest_on_other_fs: bool = False
     repo_on_other_fs: bool = False
     branch_is_other: bool = False
+    target_is_worktree: bool = False  # a path argument is a worktree root, a repo clone, a worktrees folder or the repos root
     regex: str | None = None
     reads: tuple[str, ...] = ()
     argv_any: tuple[tuple[str, ...], ...] = ()  # several argv prefixes, any of which matches
@@ -336,7 +338,7 @@ _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
            "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
-               "repo_on_other_fs", "branch_is_other", "regex", "reads", "flags_none"}
+               "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
 _GIT_STATE_PREDICATES = ("git_head_is_main", "branch_is_other")
 
@@ -807,7 +809,9 @@ class _Validator:
             kw["flags_none"] = self.strlist(t["flags_none"], f"{k}.flags_none", nonempty=True)
         if "reads" in t:
             kw["reads"] = self.strlist(t["reads"], f"{k}.reads", nonempty=True)
-        for flag in ("git_head_is_main", "dest_on_other_fs", "repo_on_other_fs", "branch_is_other"):
+        if t.get("target_is_worktree") and "argv" not in t and "argv_any" not in t:
+            self.fail(f"{k}.target_is_worktree", "needs argv or argv_any")
+        for flag in ("git_head_is_main", "dest_on_other_fs", "repo_on_other_fs", "branch_is_other", "target_is_worktree"):
             if flag in t:
                 kw[flag] = self.bool_(t[flag], f"{k}.{flag}")
         if "cwd_under" in t:
@@ -836,6 +840,6 @@ def _derive_enforcers(m: Match) -> tuple[str, ...]:
         allowed.discard("shim")
     if m.flags_none or any(getattr(m, f) for f in _FS_PREDICATES + _GIT_STATE_PREDICATES):
         allowed &= {"shim", "claude"}  # codex prefix rules cannot negate
-    if m.cwd_under or m.regex or m.reads:
+    if m.cwd_under or m.regex or m.reads or m.target_is_worktree:
         allowed &= {"claude"}
     return tuple(e for e in ENFORCERS if e in allowed)

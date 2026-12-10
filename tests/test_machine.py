@@ -67,7 +67,7 @@ class DirectRouteTest(unittest.TestCase):
 class LoadTest(unittest.TestCase):
     def test_example_machine_example_loads(self):
         m = load(str(ROOT / "tests" / "data" / "machine.toml"))
-        self.assertEqual(len(m.guardrails.rules), 13)
+        self.assertEqual(len(m.guardrails.rules), 15)
         self.assertEqual([r.id for r in m.guardrails.rules][:3], ["G-PRUNE", "G-WT-ADD", "G-WT-OTHER"])
         self.assertEqual(m.machine, "EXAMPLE-PC")
         self.assertEqual(len(m.repos), 11)

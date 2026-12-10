@@ -155,6 +155,20 @@ use = "stile worktree remove <path>, run on the placement that owns it"
 why = "Only the owning placement operates on its worktrees."
 
 [[guardrails.rules]]
+id = "G-WT-REMOVE"
+match = { argv = ["git", "worktree", "remove"] }
+enforcers = ["shim", "claude", "codex"]
+use = "stile worktree remove <path>; it checks for unsaved work and project data first, can --rescue, and logs the removal"
+why = "A hand `git worktree remove` skips every stile safety check and leaves no record of who removed it."
+
+[[guardrails.rules]]
+id = "G-RM-WORKTREE"
+match = { argv_any = [["rm"], ["rmdir"], ["unlink"], ["Remove-Item"], ["ri"], ["rd"], ["del"], ["erase"]], target_is_worktree = true }
+enforcers = ["claude"]
+use = "stile worktree remove <path> (a build dir inside the worktree may be deleted by hand)"
+why = "Deleting a worktree, a clone, a worktrees folder or the repos root by hand skips every stile safety check and leaves no record of who removed it."
+
+[[guardrails.rules]]
 id = "G-MAIN-COMMIT"
 match = { argv_any = [["git", "commit"], ["git", "merge"], ["git", "cherry-pick"], ["git", "revert"], ["git", "am"], ["git", "rebase"], ["git", "pull"]], flags_none = ["--abort", "--quit", "--ff-only"], git_head_is_main = true }
 enforcers = ["shim", "claude"]

@@ -1,4 +1,5 @@
 """Guard rules: command parsing, matching per enforcer and the verdicts (spec 4.6.1, 4.6.2)."""
+import fnmatch
 import os
 import tempfile
 import tomllib
@@ -101,13 +102,13 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(fired("git worktree lock --reason x /mnt/d/wt"), "G-WT-OTHER")
         self.assertEqual(fired(enforcer="shim", argv=["git", "worktree", "remove", "--force", "/mnt/d/wt"]),
                          "G-WT-OTHER")
-        self.assertIsNone(fired("git worktree remove ../wt"))
+        self.assertEqual(fired("git worktree remove ../wt"), "G-WT-REMOVE")  # same placement: the hand-removal rule
         self.assertIsNone(fired("git worktree lock --reason /mnt/d/x /home/you/wt"))
-        self.assertIsNone(fired(enforcer="shim", argv=["git", "worktree", "remove", "/home/you/wt"]))
+        self.assertEqual(fired(enforcer="shim", argv=["git", "worktree", "remove", "/home/you/wt"]), "G-WT-REMOVE")
         self.assertEqual(fired("git worktree remove //wsl.localhost/Ubuntu/home/you/wt", p="windows"),
                          "G-WT-OTHER")
-        self.assertIsNone(fired("git worktree remove /h/repos/proj.worktrees/x", p="windows"))
-        self.assertIsNone(fired(enforcer="codex", argv=["git", "worktree", "remove", "/mnt/d/wt"]))
+        self.assertEqual(fired("git worktree remove /h/repos/proj.worktrees/x", p="windows"), "G-WT-REMOVE")
+        self.assertEqual(fired(enforcer="codex", argv=["git", "worktree", "remove", "/mnt/d/wt"]), "G-WT-REMOVE")
 
     def test_g_main_commit_positive_and_negative_per_enforcer(self):
         main = FakeFacts("wsl", main=[HOME_L, "/home/you/work/other"])
@@ -329,7 +330,7 @@ class ParseTest(unittest.TestCase):
             "G-MAIN-COMMIT": ("shim", "claude"), "G-OTHER-BRANCH": ("shim", "claude"), "G-FS-CWD": ("claude",),
             "G-FS-BUILD": ("claude",), "G-FS-UNC": ("claude",), "G-PKILL": ("claude", "codex"),
             "G-WSL-STOP": ("claude", "codex"), "G-DROP-CACHES": ("claude",), "G-SECRET": ("claude",),
-            "G-ALLOW": ("claude",),
+            "G-ALLOW": ("claude",), "G-WT-REMOVE": ("shim", "claude", "codex"), "G-RM-WORKTREE": ("claude",),
         }
         self.assertEqual({r.id: derive_enforcers(r.match) for r in RULES}, expected)
         for r in RULES:
@@ -623,3 +624,182 @@ class GitFactsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WTW = "D:\\repos\\example-app.worktrees\\feat"
+
+
+class RegisteredFacts(GitFacts):
+    """GitFacts whose registered worktrees are a fixed set of paths, so no disk is read."""
+
+    def __init__(self, p, registered):
+        super().__init__(M, p)
+        self.registered = {self._norm(x) for x in registered}
+
+    def _registered_worktree(self, path):
+        return self._norm(path) in self.registered
+
+    def _glob(self, pattern):
+        mod = self._mod()
+        segs = self._norm(pattern).split(mod.sep)
+        return [x for x in self.registered if len(x.split(mod.sep)) == len(segs)
+                and all(fnmatch.fnmatchcase(a, b) for a, b in zip(x.split(mod.sep), segs))]
+
+
+class WorktreeDeleteTest(unittest.TestCase):
+    """G-WT-REMOVE and G-RM-WORKTREE (#52): no hand removal of a worktree, however it is spelled."""
+
+    ROOT = "/home/you/work"
+    WTS = ROOT + "/example-app.worktrees"
+    WT = WTS + "/feat"
+
+    def facts(self, p="wsl"):
+        return RegisteredFacts(p, [self.WT] if p == "wsl" else [WTW])
+
+    def blocked(self, cmd, rule="G-RM-WORKTREE", **kw):
+        kw.setdefault("facts", self.facts(kw.get("p", "wsl")))
+        kw.setdefault("cwd", self.ROOT)
+        self.assertEqual(fired(cmd, **kw), rule, cmd)
+
+    def allowed(self, cmd, **kw):
+        kw.setdefault("facts", self.facts(kw.get("p", "wsl")))
+        kw.setdefault("cwd", self.ROOT)
+        self.assertIsNone(fired(cmd, **kw), cmd)
+
+    def test_git_worktree_remove_blocked_on_any_placement(self):
+        for cmd in ("git worktree remove ../wt", "git worktree remove --force /home/you/wt",
+                    "git -C /home/you/work/example-app worktree remove -f ../x", "git worktree remove -- x"):
+            self.assertEqual(fired(cmd), "G-WT-REMOVE", cmd)
+        self.assertEqual(fired(r"git worktree remove D:\repos\example-app.worktrees\x", p="windows", powershell=True),
+                         "G-WT-REMOVE")
+        self.assertEqual(fired(enforcer="shim", argv=["git", "worktree", "remove", "/home/you/wt"]), "G-WT-REMOVE")
+        self.assertEqual(fired(enforcer="codex", argv=["git", "worktree", "remove", "--force", "x"]), "G-WT-REMOVE")
+        self.assertEqual(fired("bash -c 'git worktree remove x'"), "G-WT-REMOVE")
+        # the cross-placement rule still names itself first
+        self.assertEqual(fired("git worktree remove /mnt/d/repos/wt"), "G-WT-OTHER")
+        for cmd in ("git worktree list", "git worktree add ../x", "git worktree lock x", "git status"):
+            self.assertIsNone(fired(cmd), cmd)
+        self.assertIn("stile worktree remove <path>", verdict("git worktree remove x", mode="block").message)
+
+    def test_rm_of_a_worktree_root_is_blocked_in_every_spelling(self):
+        for cmd in (f"rm -rf {self.WT}", f"rm -rf {self.WT}/", f"rm -rf {self.WT}/.", f"rm -r -f {self.WT}//",
+                    "rm -rf example-app.worktrees/feat", "rm -rf ./example-app.worktrees/feat",
+                    "rm -rf example-app.worktrees/feat/", "rm -rf example-app.worktrees/other/../feat",
+                    f"rm -rf '{self.WT}'", f'rm -rf "{self.WT}"', f"rm -rf -- {self.WT}", f"rm -- -f {self.WT}",
+                    f"rm -rf /tmp/x {self.WT}", f"rm -rf {self.WT} /tmp/x", f"rm -rf /tmp/x; rm -rf {self.WT}",
+                    f"rm -rf /tmp/x && rm -rf {self.WT}", f"sudo rm -rf {self.WT}", f"bash -c 'rm -rf {self.WT}'",
+                    f"rmdir {self.WT}", f"unlink {self.WT}", f"cd {self.WTS} && rm -rf feat",
+                    f"cd {self.WTS}/feat && rm -rf .", f"cd {self.WTS}/feat && rm -rf ../feat",
+                    "rm -rf example-app.worktrees/f*", "rm -rf example-app.worktrees/*", f"rm -rf {self.WTS}/*",
+                    "rm -rf example-app.worktrees/?eat", "rm -rf example-app.worktrees/[f]eat"):
+            self.blocked(cmd)
+
+    def test_rm_of_clone_worktrees_folder_and_repos_root_is_blocked(self):
+        for cmd in (f"rm -rf {self.ROOT}/example-app", f"rm -rf {self.WTS}", f"rm -rf {self.WTS}/", f"rm -rf {self.ROOT}",
+                    f"rm -rf {self.ROOT}/", "rm -rf .", "rm -rf ../work", f"rm -rf {self.ROOT}/example-app/.",
+                    f"rm -rf {self.ROOT}/assistant.worktrees", f"rm -rf {self.ROOT}/conformance.worktrees"):
+            self.blocked(cmd)
+
+    def test_rm_inside_a_worktree_or_elsewhere_is_allowed(self):
+        for cmd in (f"rm -rf {self.WT}/bin", f"rm -rf {self.WT}/obj/Debug", f"rm -rf {self.WT}/.git/index.lock",
+                    f"rm {self.WT}/a.txt", f"rm -rf {self.WT}/bin/", f"rm -rf {self.WT}/x/..//bin",
+                    f"cd {self.WT} && rm -rf bin obj", f"cd {self.WT} && rm -rf ./build", f"cd {self.WT} && rm -rf *",
+                    f"cd {self.WT} && rm -rf node_modules", "rm -rf /tmp/scratch", "rm -rf /tmp/scratch/",
+                    "rm -rf ~/scratch", "rm -rf $X", f"rm -rf $HOME/work/example-app.worktrees/feat", f"rm -rf {self.WT}-old", f"rm -rf {self.WTS}/feat-old",
+                    f"rm -rf {self.WTS}/feat.stile-removing-1", f"rm -rf {self.WTS}/other",
+                    "rm -rf /home/you/work/other", "rm -f file.txt",
+                    "rm -rf /home/you", "rm -rf /home", "rm", "rm -rf", "rm -rf --", f"rm -n {self.WT}/x",
+                    f"echo rm -rf {self.WT}", f"ls {self.WT}", f"cat {self.WT}", f"mv {self.WT} /tmp/x",
+                    f"rm -rf \"$(echo {self.WT})\"", f"grep -r 'rm -rf {self.WT}' .",
+                    "rm -rf example-app.worktrees/feat/bin", "rm -rf example-app.worktrees/feat/../../x"):
+            self.allowed(cmd)
+
+    def test_multiple_targets_one_a_worktree_blocks(self):
+        self.blocked(f"rm -rf {self.WT}/bin {self.WT} {self.WT}/obj")
+        self.blocked(f"rm -rf a b {self.WT}")
+        self.blocked(f"rm -rf -- {self.WT}/bin {self.WT}")
+        self.allowed(f"rm -rf {self.WT}/bin {self.WT}/obj /tmp/x")
+
+    def test_rm_globs_resolve_per_segment(self):
+        self.blocked("rm -rf example-app.worktrees/f*")
+        self.blocked("rm -rf example-app.worktrees/?eat")
+        self.blocked("rm -rf example-app.worktrees/[f]eat")
+        self.blocked("rm -rf example-app.worktrees/*")
+        self.blocked(f"rm -rf {self.ROOT}/*")
+        self.blocked(f"rm -rf {self.ROOT}/*.worktrees")
+        self.blocked(f"rm -rf '{self.WTS}/*'")
+        self.allowed(f"rm -rf {self.WT}/*")
+        self.allowed(f"rm -rf {self.WT}/bin/*")
+        self.allowed(f"rm -rf {self.WT}/*.o")
+        self.allowed("rm -rf /tmp/*")
+        self.allowed("rm -rf example-app.worktrees/feat/*/x")
+        self.allowed(f"rm -rf {self.ROOT}/*/bin")  # a literal last segment that is no worktree
+
+    @unittest.skipIf(os.name == "nt", "reads this machine's WSL-spelled paths")
+    def test_registered_worktree_outside_the_worktrees_folder_is_found_by_its_git_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            clone = os.path.join(self.ROOT, "example-app")
+            wt = os.path.join(d, "somewhere", "wt")
+            os.makedirs(wt)
+            with open(os.path.join(wt, ".git"), "w") as f:
+                f.write(f"gitdir: {clone}/.git/worktrees/wt\n")
+            os.makedirs(os.path.join(d, "plain"))
+            with open(os.path.join(d, "plain", ".git"), "w") as f:
+                f.write("gitdir: /elsewhere/.git/worktrees/plain\n")
+            os.makedirs(os.path.join(d, "dir", ".git"))
+            real = GitFacts(M, "wsl")
+            self.blocked(f"rm -rf {wt}", facts=real)
+            self.blocked(f"rm -rf {wt}/", facts=real)
+            self.blocked(f"rm -rf {d}/somewhere/*", facts=real)
+            self.allowed(f"rm -rf {wt}/bin", facts=real)
+            self.allowed(f"rm -rf {d}/plain", facts=real)  # another repo's worktree: not a machine-file repo
+            self.allowed(f"rm -rf {d}/dir", facts=real)
+            self.allowed(f"rm -rf {d}/missing", facts=real)
+            left = os.path.join(d, "somewhere", "wt.stile-removing-42")  # a part-way removal's remainder
+            os.makedirs(left)
+            with open(os.path.join(left, ".git"), "w") as f:
+                f.write(f"gitdir: {clone}/.git/worktrees/wt\n")
+            self.allowed(f"rm -rf {left}", facts=real)
+
+    def test_powershell_remove_item(self):
+        W = WTW
+        kw = dict(p="windows", powershell=True, cwd="D:\\repos", facts=RegisteredFacts("windows", [WTW]))
+        for cmd in (f"Remove-Item -Recurse -Force {W}", f"Remove-Item -Recurse -Force '{W}'", f'Remove-Item -Recurse "{W}\\"',
+                    f"Remove-Item -Path {W} -Recurse", f"Remove-Item -LiteralPath {W} -Recurse -Force",
+                    f"Remove-Item -Path:{W} -Recurse", f"ri -r -fo {W}", f"rm -Recurse -Force {W}", f"rd /s /q {W}",
+                    f"rmdir /s /q {W}", f"del {W}", f"Remove-Item -Recurse {W}\\.", f"Remove-Item -Recurse .\\example-app.worktrees\\feat",
+                    f"Remove-Item -Recurse -Force example-app.worktrees\\other\\..\\feat", f"Remove-Item -Recurse d:/repos/example-app.worktrees/feat",
+                    f"Remove-Item -Recurse -Force D:\\repos\\example-app.worktrees", "Remove-Item -Recurse -Force D:\\repos",
+                    "Remove-Item -Recurse -Force D:\\repos\\example-app", f"Remove-Item -Recurse -Force C:\\x,{W}",
+                    f"Remove-Item -Recurse -Force -Exclude a {W}", "Remove-Item -Recurse -Force D:\\repos\\example-app.worktrees\\f*",
+                    f"Get-ChildItem x; Remove-Item -Recurse -Force {W}"):
+            self.assertEqual(fired(cmd, **kw), "G-RM-WORKTREE", cmd)
+        for cmd in (f"Remove-Item -Recurse -Force {W}\\bin", f"Remove-Item -Recurse -Force '{W}\\obj\\'",
+                    f"Remove-Item -Path {W}\\bin -Recurse", "Remove-Item -Recurse -Force C:\\scratch",
+                    "Remove-Item -Recurse -Force $env:TEMP\\x", f"Get-ChildItem {W}", f"Remove-Item -Recurse -Include {W} C:\\x",
+                    f"cd {W}; Remove-Item -Recurse -Force bin", f"Remove-Item {W}\\a.txt", "Remove-Item -Recurse -Force D:\\other"):
+            self.assertIsNone(fired(cmd, **kw), cmd)
+
+    def test_windows_case_and_separators_do_not_hide_a_root(self):
+        kw = dict(p="windows", cwd="D:\\repos", facts=RegisteredFacts("windows", [WTW]))
+        self.assertEqual(fired("rm -rf D:/repos/EXAMPLE-APP.worktrees/Feat/", **kw), "G-RM-WORKTREE")
+        self.assertEqual(fired("rm -rf /d/repos/example-app.worktrees/feat", **kw), "G-RM-WORKTREE")
+        self.assertIsNone(fired("rm -rf /tmp/x", **kw))  # an MSYS path we cannot place: allowed
+
+    def test_enforcers_and_unparseable_text(self):
+        # the rule is for the Claude hook only: the shim sees git, codex has no way to say it
+        self.assertIsNone(fired(enforcer="shim", argv=["rm", "-rf", self.WT], facts=self.facts()))
+        self.assertIsNone(fired(enforcer="codex", argv=["rm", "-rf", self.WT], facts=self.facts()))
+        self.assertEqual([r.enforcers for r in RULES if r.id == "G-RM-WORKTREE"], [("claude",)])
+        self.allowed(f"rm -rf '{self.WT}")  # unparseable quote: the command-level rules do not guess
+        self.allowed(f"rm -rf {self.WT}", facts=GitFacts(None, "wsl"))  # no machine: nothing is known
+        self.assertIn("stile worktree remove", verdict(f"rm -rf {self.WT}", mode="block", cwd=self.ROOT,
+                                                       facts=self.facts()).message)
+        self.assertEqual(verdict(f"rm -rf {self.WT}", mode="block", cwd=self.ROOT, facts=self.facts()).action,
+                         "block")
+
+    def test_a_match_with_target_is_worktree_needs_an_argv(self):
+        raw = tomllib.loads(open(os.path.join(HERE, "data", "machine.toml"), "rb").read().decode())
+        raw["guardrails"]["rules"] = [{"id": "G-X", "match": {"target_is_worktree": True}, "use": "u", "why": "w"}]
+        with self.assertRaises(Exception):
+            validate(raw, source="machine.toml", digest="0" * 64)

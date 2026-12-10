@@ -20,6 +20,7 @@ after the fingerprint. A process that already had a file open in the tree can st
 until the delete; that is outside what a path check can see (busy holders are refused earlier, by cwd and mapped files).
 
 If the delete fails part way, the remainder stays at the renamed path, which the error names; the worktree stays locked.
+The renamed path is not a registered worktree, so G-RM-WORKTREE lets you delete it by hand.
 
 ## Ignored files
 
