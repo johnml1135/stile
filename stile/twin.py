@@ -15,7 +15,7 @@ from .machine import Machine, Placement
 _HEX = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _OTHER_TIMEOUT_S = 300
 # A twin is a build mirror of one pinned commit. Its own policy: `twin remove` accepts ignored files that are not on the
-# disposable-name list (build output); rolling back a twin this run just made also accepts what its hook left. Nothing else is
+# build-output list; rolling back a twin this run just made also accepts what its hook left. Nothing else is
 # overridden: edits in a twin, unpushed submodule commits, nested repos, busy, keep and refs still block.
 REMOVE_ALLOW = frozenset({"ignored-files"})
 ROLLBACK_ALLOW = REMOVE_ALLOW | {"dirty", "unknown-dirty"}
@@ -117,7 +117,7 @@ def new_twin(m: Machine, p: Placement, repo: str, ref: str, *, run_other: Callab
             undo.append(lambda: _call_other(m, p, run_other,
                                             ["twin", "remove", facts.name, sha[:12], "--local", "--json"]))
         if fresh:
-            undo.append(lambda: worktrees.remove_worktree(m, p, own.path, force=False, allow=ROLLBACK_ALLOW))
+            undo.append(lambda: worktrees.remove_worktree(m, p, own.path, force=False, rescue_work=True, allow=ROLLBACK_ALLOW))
         if not had_ref:
             undo.append(lambda: gitx.run_git(m, p, clone, "update-ref", "-d", name, check=False))
         for step in undo:
@@ -147,7 +147,7 @@ def _remove_local(m: Machine, p: Placement, repo, sha: str) -> list[str]:
     path = _twin_path(m, p, repo, sha)
     removed: list[str] = []
     if any(worktrees._norm(r.path) == worktrees._norm(path) for r in worktrees.registrations(m, p, repo, clone)):
-        worktrees.remove_worktree(m, p, path, force=False, allow=REMOVE_ALLOW)
+        worktrees.remove_worktree(m, p, path, force=False, rescue_work=True, allow=REMOVE_ALLOW)
         removed.append(path)
     name = twin_ref(sha)
     if worktrees._rev(m, p, clone, name) is not None:

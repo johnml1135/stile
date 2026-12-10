@@ -33,12 +33,13 @@ class _ManifestValidator(_Validator):
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
         modes = self.modes(t.get("build", {}))
+        outputs, data = self.build_rules(t.get("build", {}))
         seed = self.seed(t["seed"], modes, repo) if "seed" in t else None
         tools = self.tools(t.get("tools", []))
-        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools)
+        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools, build_outputs=outputs, build_data=data)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
-        build = self.table(v, "build", {"modes"})
+        build = self.table(v, "build", {"modes", "outputs", "data"})
         raw = build.get("modes", {})
         if not isinstance(raw, dict):
             self.fail("build.modes", "must be a table of mode name = [argv]")
@@ -48,6 +49,19 @@ class _ManifestValidator(_Validator):
                 self.fail(f"build.modes.{name}", "a mode name is letters, digits, '.', '_' or '-'")
             out[name] = self.strlist(argv, f"build.modes.{name}", nonempty=True)
         return out
+
+    def build_rules(self, v) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """[build] outputs: plain directory names a removal may delete; [build] data: file name patterns that are never
+        build output."""
+        outputs = self.strlist(v["outputs"], "build.outputs") if "outputs" in v else ()
+        data = self.strlist(v["data"], "build.data") if "data" in v else ()
+        for i, o in enumerate(outputs):
+            if not o or "/" in o or "\\" in o or any(c in o for c in "*?[") or o in (".", "..", ".git"):
+                self.fail(f"build.outputs[{i}]", "must be a plain directory name (no path, no wildcard)")
+        for i, d in enumerate(data):
+            if not d or "/" in d or "\\" in d:
+                self.fail(f"build.data[{i}]", "must be a file name pattern with no path")
+        return tuple(outputs), tuple(data)
 
     def seed(self, v, modes: Mapping[str, tuple[str, ...]], repo: RepoFacts) -> FollowMain:
         key = "seed"

@@ -184,7 +184,9 @@ class WorktreesTest(unittest.TestCase):
             worktrees.remove_worktree(self.m, "windows", os.path.join(self.tmp.name, "wsl", "r.worktrees", "z"),
                                       force=False)
         self.assertIn("wsl", str(cm.exception))
-        out = worktrees.remove_worktree(self.m, "windows", r.path, force=True)
+        with self.assertRaises(Refused):  # --force alone never deletes unsaved work
+            worktrees.remove_worktree(self.m, "windows", r.path, force=True)
+        out = worktrees.remove_worktree(self.m, "windows", r.path, force=True, rescue=True)
         self.assertEqual(out["removed"], r.path)
         self.assertFalse(os.path.exists(r.path))
 

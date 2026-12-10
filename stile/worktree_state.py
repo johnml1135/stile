@@ -38,11 +38,12 @@ PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one i
 # name or suffix. A parent that is not wholly ignored never makes its children disposable (`packages/web/.env.local` is
 # work even though `packages` is a build name). Every other ignored path (a local .env, a database, notes) is work: it
 # blocks removal until it is moved or the person forces. SECRET_PATTERNS are never disposable wherever they sit.
-DISPOSABLE_DIRS = (BUILD_NAMES - {"packages"}) | {
-    ".tox", ".nox", ".ruff_cache", ".gradle", ".cache", ".next", ".nuxt", "coverage", ".nyc_output", ".hypothesis",
-    "CMakeFiles", "out", ".turbo", ".parcel-cache", ".svelte-kit", ".angular", ".vite", ".dart_tool", ".zig-cache",
-    "zig-out", "htmlcov", ".ipynb_checkpoints", ".sccache", ".vs", "_build", ".tsc"}
-DISPOSABLE_DIR_PREFIXES = ("cmake-build-",)
+DISPOSABLE_DIRS = frozenset({"bin", "obj", "target", "node_modules", "__pycache__", ".pytest_cache", ".hypothesis",
+                             ".mypy_cache", ".gradle"})  # a repo adds its own under [build] outputs in its manifest
+DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
+# A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
+# [build] data in its manifest).
+DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*.motif.db*", "*.fwdata", "*.mdb")
 DISPOSABLE_FILES = {"CMakeCache.txt", ".coverage", ".DS_Store", "Thumbs.db", ".eslintcache"}
 DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".o", ".obj", ".class", ".tsbuildinfo", ".egg-info")
 SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*.secret")
@@ -337,10 +338,11 @@ def _keep_marker(path: str, markers: tuple[str, ...], depth: int = 6) -> str | N
     return f"a {KEEP_FILE} marker in its build dir {hit}" if hit else None
 
 
-def _git(m: Machine, p: Placement, cwd: str, *args: str):
-    """A git result, or None when git could not run or timed out."""
+def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False):
+    """A git result, or None when git could not run or timed out. With raw, `.raw` holds stdout's bytes (names git
+    printed that are not UTF-8 survive there)."""
     try:
-        r = gitx.run_git(m, p, cwd, *args, timeout_s=_GIT_TIMEOUT_S, check=False)
+        r = gitx.run_git(m, p, cwd, *args, timeout_s=_GIT_TIMEOUT_S, check=False, raw=raw)
     except (GitError, subprocess.TimeoutExpired):
         return None
     return None if r.timed_out or r.code != 0 else r
@@ -407,8 +409,22 @@ def _is_secret(full: str, name: str) -> bool:
     return False
 
 
-def _disposable_dir(name: str) -> bool:
-    return name in DISPOSABLE_DIRS or name.startswith(DISPOSABLE_DIR_PREFIXES) or name.endswith(".egg-info")
+def _disposable_dir(name: str, outputs: frozenset[str] = frozenset()) -> bool:
+    return name in DISPOSABLE_DIRS or name in outputs
+
+
+def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
+    low = name.lower()
+    return any(fnmatch.fnmatchcase(low, pat.lower()) for pat in DATA_PATTERNS + extra)
+
+
+def build_rules(m: Machine, repo: str | None) -> tuple[frozenset[str], tuple[str, ...]]:
+    """(extra build-output directory names, extra data patterns) the repo's manifest declares under [build]."""
+    try:
+        mf = m.repo(repo).manifest if repo else None
+    except Exception:  # an unknown repo name: the defaults alone apply
+        mf = None
+    return (frozenset(mf.build_outputs), tuple(mf.build_data)) if mf else (frozenset(), ())
 
 
 def _disposable_file(name: str) -> bool:
@@ -454,8 +470,8 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     return False
 
 
-def _secrets_in(root: str, rel: str) -> list[str]:
-    """Secret-looking files inside a directory that is otherwise disposable (package trees are not entered)."""
+def _secrets_in(root: str, rel: str, data: tuple[str, ...] = ()) -> list[str]:
+    """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered)."""
     out: list[str] = []
     stack = [(root, rel.rstrip("/"))]
     while stack and len(out) < 1000:
@@ -469,7 +485,7 @@ def _secrets_in(root: str, rel: str) -> list[str]:
             if e.is_dir(follow_symlinks=False):
                 if e.name not in PACKAGE_TREES:
                     stack.append((e.path, f"{r}/{e.name}"))
-            elif _is_secret(e.path, e.name):
+            elif _is_secret(e.path, e.name) or _is_data(e.name, data):
                 out.append(f"{r}/{e.name}")
     return out
 
@@ -552,9 +568,19 @@ _NONE = _NoResult()
 _LS_IGNORED = ("ls-files", "--others", "--ignored", "--exclude-standard")
 
 
-def _ignored(m: Machine, p: Placement, path: str):
-    """(work paths, nested repos that are work) among the worktree's ignored content, or None when git could not say."""
-    r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z")
+def _has_unreadable_dir(full: str) -> bool:
+    bad: list[OSError] = []
+    for _ in os.walk(full, onerror=bad.append):
+        if bad:
+            return True
+    return bool(bad)
+
+
+def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]] = (frozenset(), ())):
+    """(work paths, nested repos that are work) among the worktree's ignored content, or None when git could not say.
+    `rules` is build_rules for the worktree's repo."""
+    outputs, data = rules
+    r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z", raw=True)
     if r is None:
         return None
     work: list[str] = []
@@ -567,7 +593,7 @@ def _ignored(m: Machine, p: Placement, path: str):
         name = x.rstrip("/").rsplit("/", 1)[-1]
         covered = covered or _covered_by_ancestor(path, x, cache)
         if not x.endswith("/"):
-            if _is_secret(full, name) or not (covered or _disposable_file(name)):
+            if _is_secret(full, name) or _is_data(name, data) or not (covered or _disposable_file(name)):
                 work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
@@ -576,18 +602,21 @@ def _ignored(m: Machine, p: Placement, path: str):
             return
         if name in PACKAGE_TREES:  # fetched packages: their file names say nothing about the person's secrets
             return
-        if covered or _disposable_dir(name):
-            work.extend(_secrets_in(full, x))
+        if covered or _disposable_dir(name, outputs):
+            work.extend(_secrets_in(full, x, data))
             return
-        inner = _git(m, p, path, *_LS_IGNORED, "-z", "--", x) if depth < 4 else None
+        if _has_unreadable_dir(full):  # git lists nothing below a directory it cannot read: the whole directory is work
+            work.append(x)
+            return
+        inner = _git(m, p, path, *_LS_IGNORED, "-z", "--", x, raw=True) if depth < 4 else None
         if inner is None:
             work.append(x)
             return
-        for f in inner.out.split("\0"):
+        for f in os.fsdecode(inner.raw).split("\0"):
             if f:
                 below = f[len(x):] if f.startswith(x) else f
-                classify(f, any(_disposable_dir(c) for c in below.split("/")[:-1] if c), depth + 1)
-    for x in r.out.split("\0"):
+                classify(f, any(_disposable_dir(c, outputs) for c in below.split("/")[:-1] if c), depth + 1)
+    for x in os.fsdecode(r.raw).split("\0"):
         if x:
             classify(x, False)
     return tuple(work), tuple(nested)
@@ -712,6 +741,7 @@ class Survey:
         self._tips: dict[str, frozenset[str] | None] = {}
         self._common: dict[str, str | None] = {}
         self._landed: dict[tuple, tuple[str, int | None] | None] = landed if landed is not None else {}
+        self._got: dict[str, tuple | None] = {}
 
     def repos(self) -> list:
         return [f for f in self.m.repos if self.p in f.placements and os.path.isdir(f.clone(self.m, self.p))]
@@ -864,15 +894,19 @@ class Survey:
         admin = os.path.join(path, ".git") if is_main else _admin_dir(path, f.clone(m, p), common)
         wrefs = _worktree_refs(admin)
         got = None
+        work = work or rescue_check  # a removal reads the work however it is forced: no force deletes unsaved work
         if work and exists:
             subs = _submodules(m, p, path)
             dirty = work_dirty(m, p, path)
-            got = _ignored(m, p, path)
+            got = self._ignored_of(f.name, path)
             if got is not None:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
         elif not exists:
             dirty, subs, icount = 0, (), 0
-        unsave = self.unsaveable(path, got) if rescue_check and exists and not is_main else ()
+        unsave = ()
+        if rescue_check and exists and not is_main:
+            unsave, embedded = self.at_risk(f.name, path, got)
+            nested = tuple(dict.fromkeys(nested + embedded))
         stale = None
         days = m.lanes.stale_after(f.name)
         if days and not is_main and last is not None:
@@ -900,12 +934,22 @@ class Survey:
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
             merged, stale, unsave)
 
-    def unsaveable(self, path: str, got) -> tuple[rescue_files.Unsaveable, ...] | None:
-        """Work files that no rescue can hold, read whether or not the removal is forced (None = could not tell)."""
+    def _ignored_of(self, repo: str | None, path: str):
+        """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
+        if path not in self._got:
+            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo))
+        return self._got[path]
+
+    def at_risk(self, repo: str | None, path: str, got=None):
+        """(unsaveable work files or None, embedded repos that are work) for a removal's tree."""
         if got is None:
-            got = _ignored(self.m, self.p, path)
+            got = self._ignored_of(repo, path)
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
-        return None if files is None else tuple(rescue_files.unsaveable(path, files))
+        if files is None:
+            return None, ()
+        names, embedded, bad = files
+        nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
+        return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -1001,12 +1045,14 @@ def state_json(state: WorktreeState, v: Verdict) -> dict:
 
 
 def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False, rescue: bool = False,
-            allow: frozenset[str] = frozenset()) -> Verdict:
+            allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> Verdict:
     """May the worktree go? Every blocker that applies is listed, in the order the old remover checked them. With action
     "remove-branch" the question is whether the worktree and its branch may both go: the same blockers plus
     branch_blockers, none of which force overrides (it speaks for the work in the tree, not for commits found nowhere
     else). `allow` names blocker codes a caller with its own policy accepts (a twin's build output): it overrides only
-    blockers that `--force` could override too, never busy, keep, locked, refs or any branch blocker."""
+    blockers that `--force` could override too, never busy, keep, locked, refs or any branch blocker. Uncommitted and
+    ignored work (dirty, ignored-files) is overridable only when the removal saves it first: `rescue`, or `rescue_work`
+    (the files alone, for a caller such as the twin remover that wants no commit rescue)."""
     if action not in ("remove", "remove-branch"):
         raise ValueError(f"unknown action {action!r}")
     path = state.path
@@ -1021,6 +1067,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         return Verdict(False, (Blocker("unregistered", f"{path} is not registered in any {state.placement} clone",
                                        False),))
     out: list[Blocker] = []
+    saves = rescue or rescue_work
 
     def add(code: str, detail: str, overridable: bool = True) -> None:
         out.append(Blocker(code, detail, overridable))
@@ -1042,55 +1089,58 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         else:
             pids = ", ".join(h.pid for h in state.holders[:5])
             add("busy", f"{path} is busy: process {pids} has its cwd inside it{waited}", False)
+    # A nested repo or submodule is never saved by --rescue and --force never deletes its work: these are not overridable.
     if state.submodules is None:
-        add("unknown-submodules", f"{path}: could not list its submodules; use --force to remove it anyway")
+        add("unknown-submodules", f"{path}: could not list its submodules", False)
     else:
         for s in state.submodules:
             if s.dirty is None:
-                add("unknown-submodules",
-                    f"submodule {s.path} of {path}: could not tell whether it is dirty; use --force to remove it anyway")
+                add("unknown-submodules", f"submodule {s.path} of {path}: could not tell whether it is dirty", False)
             elif s.dirty:
-                add("submodule-dirty",
-                    f"submodule {s.path} of {path} has {s.dirty} uncommitted change(s); use --force to remove it anyway")
+                add("submodule-dirty", f"submodule {s.path} of {path} has {s.dirty} uncommitted change(s); --rescue does "
+                    "not save a nested repo, so commit and push them", False)
             elif s.unpushed is None:
                 add("unknown-submodules", f"submodule {s.path} of {path}: could not tell whether it has unpushed "
-                    "commits; use --force to remove it anyway")
+                    "commits", False)
             elif s.unpushed:
                 add("submodule-unpushed", f"submodule {s.path} of {path} has {s.unpushed} unpushed commit(s) (on no "
-                    "remote); push them or use --force to remove it anyway")
+                    "remote); push them", False)
             elif s.stash is None:
                 add("unknown-submodules",
-                    f"submodule {s.path} of {path}: could not tell whether it has stashed changes; use --force to "
-                    "remove it anyway")
+                    f"submodule {s.path} of {path}: could not tell whether it has stashed changes", False)
             elif s.stash:
                 add("submodule-stash", f"submodule {s.path} of {path} has {s.stash} stash entr"
-                    f"{'y' if s.stash == 1 else 'ies'}; apply or drop it, or use --force to remove it anyway")
+                    f"{'y' if s.stash == 1 else 'ies'}; apply or drop it", False)
     if state.unsaveable is None:
-        add("rescue-incomplete", f"{path}: could not list the files that would be destroyed, so it cannot be shown that "
-            "a rescue holds them; --force does not override this", False)
+        add("rescue-incomplete", f"{path}: could not list the files that would be destroyed (git status or the ignored "
+            "list failed), so it cannot be shown that a rescue holds them; fix the git error, or move the work out and "
+            "delete the folder by hand; --force does not override this", False)
     elif state.unsaveable:
         add("rescue-incomplete", rescue_files.refusal_text(path, list(state.unsaveable)), False)
     if state.dirty is None:
-        add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --force to remove it anyway")
+        add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --rescue --force to save what is there and "
+            "remove it", saves)
     elif state.dirty:
-        add("dirty", f"{path} has {state.dirty} uncommitted change(s); use --force to remove it anyway")
+        add("dirty", f"{path} has {state.dirty} uncommitted change(s); --rescue --force saves them first (--force alone "
+            "never deletes them)", saves)
     if state.ignored_count is None:
-        add("unknown-ignored", f"{path}: could not list its ignored files; use --force to remove it anyway")
+        add("unknown-ignored", f"{path}: could not list its ignored files; use --rescue --force to save what is there and "
+            "remove it", saves)
     elif state.ignored_count:
         n = state.ignored_count
-        shown = ", ".join(state.ignored[:5]) + (f" and {n - 5} more" if n > 5 else "")
+        shown = ", ".join(rescue_files._show(x) for x in state.ignored[:5]) + (f" and {n - 5} more" if n > 5 else "")
         add("ignored-files", f"{path} has {n} ignored path(s) that are not build output ({shown}); "
-            "git would delete them, move them out first or use --force to remove it anyway")
+            "git would delete them: move them out, or --rescue --force saves them first (--force alone never deletes them)",
+            saves)
     for rel, kind in state.nested_repos:
         if kind == "unknown":
-            add("nested-repo-unknown", f"nested git repo {rel} in {path}: could not tell its state; use --force to "
-                "remove it anyway")
+            add("nested-repo-unknown", f"nested git repo {rel} in {path}: could not tell its state", False)
         else:
-            what = {"dirty": "uncommitted changes", "stash": "a stash",
+            what = {"dirty": "uncommitted or untracked changes", "stash": "a stash",
                     "unpushed": f"commits on no remote (git -C {rel} fetch, or push them, may clear it)",
                     "ignored": "ignored files that are work"}[kind]
-            add(f"nested-repo-{kind}", f"nested git repo {rel} in {path} has {what}; save it, or use --force to "
-                "remove it anyway")
+            add("nested-repo-work", f"nested git repo {rel} in {path} has {what}; --rescue does not save a nested repo "
+                "and --force never deletes its work: commit and push it, or move it out", False)
     if state.worktree_refs is None:
         add("unknown-refs", f"{path}: could not read its per-worktree refs (bisect, worktree, rewritten; a reftable "
             "repo is not read, and a missing folder whose admin dir cannot be found is left alone: report it, do not prune)", False)
@@ -1215,7 +1265,12 @@ def _delete_tree(path: str) -> None:
                 os.chmod(q, 0o700)
             except OSError:
                 pass
-        fn(p_)
+        if fn in (os.unlink, os.remove, os.rmdir):
+            fn(p_)
+        elif os.path.isdir(p_) and not os.path.islink(p_):  # 3.12+ also reports os.open, os.scandir, os.lstat
+            shutil.rmtree(p_, onerror=lambda f, q, ei: (_ for _ in ()).throw(ei[1]))
+        else:
+            raise exc
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=retry)
     else:
@@ -1243,7 +1298,7 @@ LOCK_REASON = "stile: removing this worktree"
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
-           deep: bool = False, allow: frozenset[str] = frozenset()) -> Removed:
+           deep: bool = False, allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> Removed:
     """Remove the worktree at `path` if its verdict allows (`allow`: blocker codes the caller accepts, see `verdict`).
     Facts are read again after any wait for holders; then the
     worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
@@ -1262,7 +1317,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
     kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True)  # one cache: gh is asked once
-    vkw = dict(force=force, rescue=rescue, allow=allow)
+    vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
     v = verdict(state, **vkw)
     if not v.may_remove:
@@ -1293,6 +1348,12 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         admin = _admin_dir(path, clone, _common_dir(m, p, clone))
         skip = frozenset() if force else _ignored_dirs(m, p, path)
         before = _fingerprint(path, skip) if os.path.isdir(path) else {}  # under the lock, before the re-survey
+        if unreadable := sorted(k[:-2] for k in before if k.endswith("/?")):
+            # a directory that cannot be listed cannot be shown to hold nothing of value, nor be deleted cleanly
+            shown = ", ".join(rescue_files._show(x) for x in unreadable[:5])
+            raise RemovalRefused(Verdict(False, (Blocker("rescue-incomplete", f"{path} holds a directory that cannot be "
+                f"read ({shown}), so its contents cannot be saved or checked; fix its permissions or move it out; "
+                "--force does not override this", False),)))
         again = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
         if again.locked == LOCK_REASON:
             again = replace(again, locked=None)  # our own lock
@@ -1324,11 +1385,14 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 if r.code != 0 and (_git(m, p, clone, "rev-parse", "--verify", "--quiet", copy) or r).out.strip() != sha:
                     raise Refused(f"{path}: could not save {name} at {copy}; nothing was removed")
             rescued = rescued or base_ref
-        if rescue and os.path.isdir(path):
-            got = _ignored(m, p, path)
-            files = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
-            if files is None:
+        if (rescue or rescue_work) and os.path.isdir(path):
+            got = _ignored(m, p, path, build_rules(m, again.repo))
+            found = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
+            if found is None:
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
+            files, _embedded, bad = found
+            if bad:
+                raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
             if files:
                 ref_base = _rescue_ref(m, p, clone, again)
                 files_rescued = rescue_files.save(m, p, path, again.head, files, ref_base)

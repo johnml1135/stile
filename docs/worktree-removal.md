@@ -24,35 +24,35 @@ If the delete fails part way, the remainder stays at the renamed path, which the
 ## Ignored files
 
 Git deletes ignored files without asking, so stile does the asking. `git ls-files --others --ignored --directory`
-reports each wholly ignored directory once. A wholly ignored directory whose own name is in `DISPOSABLE_DIRS` (build
-dirs such as `bin`, `obj`, `build`, `dist`, `target`, `out`, `node_modules`, `.venv`, `__pycache__`, and caches such as
-`.cache`, `.tox`, `.hypothesis`, `CMakeFiles`, `cmake-build-*`, `.tsc`, `coverage`) is reproducible and goes, as does a
-file whose name is in `DISPOSABLE_FILES` or ends in `DISPOSABLE_SUFFIXES` (`.pyc`, `.o`, `.class`, `.tsbuildinfo`, ...),
-and anything beside a `CMakeCache.txt`. A parent that is not wholly ignored never makes its children disposable:
-`packages/web/.env.local` is work although `packages` is a build name.
+reports each wholly ignored directory once. A wholly ignored directory is build output only when its own name is one of `bin`, `obj`, `target`, `node_modules`,
+`__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.gradle`, or a name the repo lists under `[build] outputs`
+in `.stile/manifest.toml` (plain directory names). A file whose name is in `DISPOSABLE_FILES` or ends in
+`DISPOSABLE_SUFFIXES` (`.pyc`, `.o`, `.class`, `.tsbuildinfo`, ...) is build output too, as is anything inside a CMake
+build dir (one holding `CMakeCache.txt`) or a self-ignoring tool directory (its own `.gitignore` is exactly `*` plus a
+tool marker such as `CACHEDIR.TAG`). Everything else that is ignored (`out/`, `dist/`, `.cache/`, a `scratch/`) is work. A
+parent that is not wholly ignored never makes its children disposable.
 
-A directory is also disposable when it is a CMake build dir (it, or an ancestor inside the worktree, holds
-`CMakeCache.txt`, which covers `_deps`) or a self-ignoring tool directory: its own `.gitignore` is exactly `*` and it also carries a tool marker (a
-`CACHEDIR.TAG` with the standard signature, `pyvenv.cfg` as in uv's `.venv`, or a name on the disposable list such as
-`.pytest_cache`). A bare `*` alone is not enough, so a `scratch/` or `local-data/` directory you ignored yourself keeps
-blocking removal until its files are moved or you force.
-
-Secrets are never disposable, wherever they sit, except inside the package trees `node_modules` and `.venv`, which are
-not scanned: `.env*`, `*.pem`, `*.key`, ssh key names (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, with `.pub`),
-`credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token or password.
+Data files are never build output, whatever directory they sit in: `*.db`, `*.sqlite`, `*.sqlite3`, `*-wal`, `*-shm`,
+`*.motif.db*`, `*.fwdata`, `*.mdb`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
+either (`.env*`, `*.pem`, `*.key`, ssh key names, `credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token
+or password). Package trees (`node_modules`, `.venv`) are not scanned.
 
 An ignored nested git repo (for example a pinned clone of a fixture repo) is judged like a worktree, by its own state. It
 is reproducible only if it is clean, has no stash, holds no ignored file that is work (the same scan runs inside it,
 including its `info/exclude`), and every commit on HEAD, a branch or a tag is on a remote-tracking ref of its own or in
 the machine's own clone of the same origin URL (found through the machine file's repo list under the repos root; read
 only, nothing is fetched). A pin fetched by sha leaves its remote-tracking refs stale, so that clone is what proves it is
-pushed. Otherwise it blocks as `nested-repo-dirty`, `nested-repo-stash`, `nested-repo-unpushed` or `nested-repo-ignored`;
-with no such clone the unpushed check fails closed.
+pushed. Otherwise it blocks as `nested-repo-work` (the detail says dirty, stash, unpushed or ignored work) or
+`nested-repo-unknown`; with no such clone the unpushed check fails closed. An untracked directory that holds a repo is judged
+the same way, and a submodule's `submodule-*` blockers likewise. None of these is overridable by `--force`, and `--rescue`
+does not try to save a nested repo: commit and push it, or move it out. `verified` is never reported while one exists.
 
-Any other ignored path blocks with `ignored-files`, listing up to five. `--force` overrides `ignored-files`,
-`nested-repo-*` and `unknown-ignored`; `--rescue` alone does not. With `--rescue --force`, stile first saves every work
-file (modified, untracked, ignored non-build) in a commit on `refs/stile/rescue/<name>-<sha12>-files-<tree12>`, then lists
-that commit's tree and checks it holds each one; only then is the tree deleted. A work file that no rescue commit can
+Any other ignored path blocks with `ignored-files`, listing up to five. `--force` never deletes unsaved work: the
+blockers `dirty`, `ignored-files`, `unknown-dirty` and `unknown-ignored` give way only to `--rescue --force` (or to a
+caller's own `rescue_work`, as the twin remover does). `--rescue --force` first saves every work file
+(modified, untracked, ignored non-build) in a commit on `refs/stile/rescue/<name>-<sha12>-files-<tree12>`, with git's
+`core.fsync=all` so the objects and the ref are on disk, then lists that commit's tree and checks it holds each one; only then
+is the tree deleted. `--force` overrides only blockers that are not about content (see ADR 0009). A work file that no rescue commit can
 hold (over 90 MB, or `STILE_RESCUE_MAX_BYTES`; unreadable) blocks as `rescue-incomplete`, with or without `--rescue`,
 and neither `--force` nor `allow` overrides it: stile never deletes what it cannot save. The blocker names each file
 and size; move it out or back it up. Build output is never checked. `state --json` carries the exact

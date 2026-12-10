@@ -290,16 +290,21 @@ class UncommittedTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(r.path, "s.txt")))
 
-    def test_force_deletes_uncommitted_work_by_design(self):
-        # --force speaks for the tree: uncommitted and untracked files go, committed work never does.
+    def test_force_with_rescue_saves_then_deletes_uncommitted_work(self):
+        # --rescue --force speaks for the tree once its loose files are saved in a verified commit; --force alone
+        # refuses (#44); committed work never goes.
         r = self.new()
         self.commit(r.path, "w.txt", "w\n")
         Path(r.path, "scratch.txt").write_text("gone\n")
         tip = self.sha("a")
         code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "scratch.txt")))
+        code, out = self.remove(r.path, "--force", "--rescue")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
         self.assertCommitsKept(tip)
+        self.assertIn("scratch.txt", self.tree(out["files_rescued"]["ref"]))
 
     def ignored_worktree(self, rel, text="secret-config\n", ignore="*.env\nout-cache/\n"):
         r = self.new()
@@ -336,11 +341,15 @@ class UncommittedTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
 
-    def test_force_overrides_ignored_files_by_design(self):
+    def test_force_with_rescue_saves_ignored_files_first(self):
         r = self.ignored_worktree("local.env")
         code, out = self.remove(r.path, "--force")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "local.env")))
+        code, out = self.remove(r.path, "--force", "--rescue")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
+        self.assertIn("local.env", self.tree(out["files_rescued"]["ref"]))
 
     def nested_clone(self, r, name="conformance"):
         """An ignored nested git clone with a pushed commit, like a pinned fixture repo that tooling fetches."""
@@ -368,7 +377,7 @@ class UncommittedTest(NoLossCase):
         self.assertIn("uncommitted", out["error"]["message"])
         self.assertTrue(os.path.exists(os.path.join(n, "wip.txt")))
         code, out = self.cli("worktree", "state", r.path, "--json")
-        self.assertIn("nested-repo-dirty", [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
+        self.assertIn("nested-repo-work", [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
 
     def test_unpushed_nested_repo_blocks(self):
         r = self.new()
@@ -378,7 +387,7 @@ class UncommittedTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(n, "local.txt")))
         code, out = self.cli("worktree", "state", r.path, "--json")
-        self.assertIn("nested-repo-unpushed",
+        self.assertIn("nested-repo-work",
                       [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]])
 
     def blocker_codes(self, r):
@@ -391,7 +400,7 @@ class UncommittedTest(NoLossCase):
         Path(n, "f.txt").write_text("changed\n")
         git("stash", "push", "-q", cwd=n)
         self.assertEqual(git("status", "--porcelain", cwd=n), "")
-        self.assertIn("nested-repo-stash", self.blocker_codes(r))
+        self.assertIn("nested-repo-work", self.blocker_codes(r))
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
         self.assertTrue(os.path.isdir(n))
@@ -403,7 +412,7 @@ class UncommittedTest(NoLossCase):
         git("tag", "keep-me", cwd=n)
         git("checkout", "-q", "--detach", "HEAD~1", cwd=n)
         git("branch", "-D", "main", cwd=n)
-        self.assertIn("nested-repo-unpushed", self.blocker_codes(r))
+        self.assertIn("nested-repo-work", self.blocker_codes(r))
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
 
@@ -414,7 +423,7 @@ class UncommittedTest(NoLossCase):
         Path(n, "local.env").write_text("secret\n")
         Path(n, "notes.db").write_text("notes\n")
         self.assertEqual(git("status", "--porcelain", cwd=n), "")
-        self.assertIn("nested-repo-ignored", self.blocker_codes(r))
+        self.assertIn("nested-repo-work", self.blocker_codes(r))
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(n, "notes.db")))
@@ -428,7 +437,7 @@ class UncommittedTest(NoLossCase):
         n = os.path.join(r.path, "conformance")
         git("clone", "-q", url, n, cwd=r.path)
         self.commit(n, "pin.txt", "pin\n")
-        self.assertIn("nested-repo-unpushed", [k for k in self.blocker_codes(r)])  # no clone holds it yet
+        self.assertIn("nested-repo-work", [k for k in self.blocker_codes(r)])  # no clone holds it yet
         pin = self.sha("HEAD", n)
         git("fetch", "-q", n, f"{pin}:refs/remotes/origin/pin", cwd=self.win)  # the machine's clone has it, read-only here
         self.assertEqual(self.blocker_codes(r), [])
@@ -542,7 +551,7 @@ class UncommittedTest(NoLossCase):
             return real(*a, **kw)
         before = signal.getsignal(signal.SIGTERM)
         with mock.patch.object(ws, "_fingerprint", fp_then_signal), self.assertRaises(KeyboardInterrupt):
-            ws.remove(self.m, "windows", r.path, force=True)
+            ws.remove(self.m, "windows", r.path, force=True, rescue=True)
         self.assertEqual(signal.getsignal(signal.SIGTERM), before)
         self.assertEqual(self.read(os.path.join(r.path, "keep.txt")), "k\n")
         self.assertEqual([x for x in os.listdir(os.path.dirname(r.path)) if "stile-removing" in x], [])
@@ -855,12 +864,13 @@ class SubmoduleTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/n.txt")))
 
-    def test_force_overrides_a_dirty_submodule_by_design(self):
+    def test_force_never_deletes_a_dirty_submodule(self):
         r = self.make_sub()
         Path(r.path, "libs/sub/s.txt").write_text("edited\n")
-        code, out = self.remove(r.path, "--force")
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.exists(r.path))
+        for flags in (("--force",), ("--force", "--rescue")):
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/s.txt")))
 
 
 class GoneFolderPointerTest(NoLossCase):
