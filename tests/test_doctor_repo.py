@@ -578,7 +578,7 @@ class ConfigAgainstRealGit(unittest.TestCase):
             with open(os.path.join(repo, ".git", "config"), "a") as f:
                 f.write("[Core]\n\tFooBar = 1\n[remote \"WSL\"]\n\turl = u1\n\tfetch = a\n\tfetch = b\n"
                         "[credential \"https://github.com\"]\n\thelper = gh\n[valueless]\n\tflag\n"
-                        "[includeIf \"gitdir:" + repo.replace("\\", "/") + "/.git\"]\n\tpath = " + inc.replace("\\", "/") + "\n")
+                        "[include]\n\tpath = " + inc.replace("\\", "/") + "\n[includeIf \"gitdir/i:" + os.path.realpath(repo).replace("\\", "/") + "/.git\"]\n\tpath = " + inc.replace("\\", "/") + "\n")
             keys = ["core.foobar", "CORE.FooBar", "remote.WSL.url", "remote.wsl.url", "remote.WSL.fetch",
                     "credential.https://github.com.helper", "valueless.flag", "pull.ff", "pull.rebase", "no.such"]
             run = lambda argv, t=60.0: (lambda r: doctor.Proc(r.returncode, r.stdout, r.stderr))(
@@ -586,7 +586,7 @@ class ConfigAgainstRealGit(unittest.TestCase):
             ctx = Fake().ctx(run=run)
             m = machine()
             m = dataclasses.replace(m, placements={**m.placements, "wsl": dataclasses.replace(m.placements["wsl"], git=git)})
-            self.assertEqual(doctor._config(ctx, m, "wsl", repo, "pull.ff"), ["false"])  # the include applied
+            self.assertEqual(doctor._config(ctx, m, "wsl", repo, "pull.ff"), ["false"])  # the plain include applied
             self.assertEqual(doctor._config(ctx, m, "wsl", repo, "remote.WSL.fetch", all_=True), ["a", "b"])
             for key in keys:
                 for all_ in (False, True):
