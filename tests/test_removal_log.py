@@ -121,11 +121,27 @@ class RemovalLogTest(unittest.TestCase):
         self.assertEqual(r("tool --api-key k1 go"), "tool --api-key=*** go")
         self.assertEqual(r("TOKEN=abc cmd"), "TOKEN=*** cmd")
         self.assertEqual(r("db_password=p cmd"), "db_password=*** cmd")
-        self.assertEqual(r('curl -H "Authorization: Bearer abc.def" u'), 'curl -H "Authorization: Bearer ***" u')
+        self.assertEqual(r('curl -H "Authorization: Bearer abc.def" u'), 'curl -H "Authorization: ***" u')
         self.assertEqual(r("fatal: https://me:pw@host.example/r.git"), "fatal: https://***@host.example/r.git")
         self.assertEqual(r("stile worktree remove /p --force"), "stile worktree remove /p --force")
         for secret in ("hunter2", "abc123", "k1", "abc", "pw"):
             self.assertNotIn(secret, r(f"--password {secret} --token={secret} KEY={secret} https://u:{secret}@h"))
+
+    def test_redact_quoted_values_colon_forms_and_short_flags(self):
+        r = removal_log._redact
+        self.assertEqual(r("tool --password 'a b' go"), "tool --password=*** go")
+        self.assertEqual(r('tool --token "x y" go'), "tool --token=*** go")
+        self.assertEqual(r('TOKEN="a b" cmd'), "TOKEN=*** cmd")
+        self.assertEqual(r('curl -H "Authorization: Basic dXNlcjpwdw==" u'), 'curl -H "Authorization: ***" u')
+        self.assertEqual(r('curl -H "X-Auth: sekrit" u'), 'curl -H "X-Auth: ***" u')
+        self.assertEqual(r("TOKEN: abc"), "TOKEN: ***")
+        self.assertEqual(r("token: x"), "token: ***")
+        self.assertEqual(r("db -p hunter2 go"), "db -p *** go")
+        self.assertEqual(r("db -phunter2 go"), "db -p *** go")
+        self.assertEqual(r("db --pass hunter2 go"), "db --pass=*** go")
+        self.assertEqual(r("see https://host/x and C:\\dir"), "see https://host/x and C:\\dir")
+        for secret in ("a b", "x y", "dXNlcjpwdw", "sekrit", "hunter2"):
+            self.assertNotIn(secret, r(f"--password '{secret}' -p{secret.split()[0]} X-Auth: {secret}"))
 
     def test_the_writer_redacts_every_field_and_the_file_is_private(self):
         rec = removal_log.Record("windows", "worktree", {"path": "/p", "error": "https://u:s3cret@h/x"})

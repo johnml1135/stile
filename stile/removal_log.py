@@ -23,12 +23,15 @@ ARGS_MAX = 200
 ENV_MARKERS = ("CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID", "HERDR_LANE_NAME", "INVOCATION_ID")
 
 
-_SECRET_KEY = r"[\w.-]*(?:token|secret|passw(?:or)?d|passwd|pwd|key|auth|bearer|credential)[\w.-]*"
+_SECRET_KEY = r"[\w.-]*(?:token|secret|pass(?:w(?:or)?d)?|pwd|key|auth|bearer|credential)[\w.-]*"
+_VAL = r"(?:'[^']*'|\"[^\"]*\"|[^\s\"']+)"  # a quoted value (spaces kept) or a bare word
 _REDACTIONS = (
     (re.compile(r"([a-z][a-z0-9+.-]*://)[^/\s@]*@", re.I), r"\1***@"),  # scheme://user:pass@host
-    (re.compile(r"(\bBearer\s+)[^\s\"']+", re.I), r"\1***"),
-    (re.compile(r"(--?" + _SECRET_KEY + r")(?:=|\s+)(?!-)[^\s\"']+", re.I), r"\1=***"),  # --password x, --token=x
-    (re.compile(r"(\b" + _SECRET_KEY + r")=[^\s\"']+", re.I), r"\1=***"),  # TOKEN=abc
+    (re.compile(r"(\bBearer\s+)" + _VAL, re.I), r"\1***"),
+    (re.compile(r"(\b" + _SECRET_KEY + r"\s*:\s*)(?!//)[^\"'\r\n]+", re.I), r"\1***"),  # Authorization: Basic x, token: x
+    (re.compile(r"(--?" + _SECRET_KEY + r")(?:=|\s+)(?!-)" + _VAL, re.I), r"\1=***"),  # --password x, --token=x
+    (re.compile(r"(?<![\w-])(-p)(?:\s+(?!-)|(?=[^\s=-]))" + _VAL), r"\1 ***"),  # -p x, -px
+    (re.compile(r"(\b" + _SECRET_KEY + r")=" + _VAL, re.I), r"\1=***"),  # TOKEN=abc
 )
 
 
