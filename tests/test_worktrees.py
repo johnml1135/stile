@@ -194,7 +194,7 @@ class WorktreesTest(unittest.TestCase):
     def test_remove_resolves_relative_and_tilde_paths_on_wsl(self):
         """A relative or ~ path is the caller's wsl path, not the windows placement's (it used to be refused as such)."""
         seen = []
-        args = mock.Mock(force=False, delete_branch=False, json=True)
+        args = mock.Mock(force=False, delete_branch=False, json=True, delete_data=[])
         with mock.patch("stile.worktrees.remove_worktree", lambda m, p, path, **kw: seen.append(path) or {"removed": path}):
             args.path = "r.worktrees/x"
             worktrees.cmd_worktree_remove(self.m, "wsl", args)
@@ -218,7 +218,7 @@ class WorktreesTest(unittest.TestCase):
     def test_remove_a_plain_git_worktree_by_relative_path_and_keeps_safety_checks(self):
         path = self._plain_wsl_worktree("rel")
         Path(path, "u.txt").write_text("u")
-        args = mock.Mock(force=False, delete_branch=False, json=True)
+        args = mock.Mock(force=False, delete_branch=False, json=True, delete_data=[])
         old = os.getcwd()
         self.addCleanup(os.chdir, old)
         os.chdir(os.path.dirname(path))

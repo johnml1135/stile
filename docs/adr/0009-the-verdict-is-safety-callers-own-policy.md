@@ -34,6 +34,12 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - Build output is a short built-in list plus the repo's `[build] outputs`; data files (`*.db`, `*.sqlite*`, `*-wal`, `*-shm`,
   `*.motif.db*`, `*.fwdata`, `*.mdb`, `*-journal`, `[build] data`) are never build output wherever they sit, except under
   fetched package trees (`node_modules`, `.venv`), which are not entered.
+- Project data is never removed by stile (`project-data`, never overridable, not by `--force`, not by `--rescue`, not for a
+  twin). Any file matching a data pattern (`*.motif.db*` with its `-wal`/`-shm`/`-journal`, `*.fwdata`, `*.fwbackup`,
+  `*.sqlite*`, `*.db`, `*.mdb`, `[build] data`), tracked, untracked or ignored, anywhere in the tree except fetched package
+  trees, blocks the removal, and so does the directory holding it. The refusal names every file and its size and says to
+  move or back up the project first. The one way past is `--delete-data <path>` for each file; that file then goes unsaved.
+  A rescue never stores project data, so the git objects stay small and the project stays where its lane expects it.
 - A build directory name counts only at the worktree root or in a directory that holds a project file (`*.csproj`, `*.sln`,
   `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `CMakeLists.txt`, `build.gradle*`, `go.mod`), so
   `local/bin/helper.sh` is work.

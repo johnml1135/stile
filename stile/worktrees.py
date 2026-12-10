@@ -381,12 +381,14 @@ BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; 
 def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, rescue: bool = False,
                     proc_root: str = "/proc", busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
                     clock=time.monotonic, base: str | None = None, deep: bool = False,
-                    allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> dict:
+                    allow: frozenset[str] = frozenset(), rescue_work: bool = False,
+                    delete_data: frozenset[str] = frozenset()) -> dict:
     """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch when the
     "remove-branch" verdict says it has landed in `base` (default: the repo's default branch)."""
     from . import worktree_state
     return worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
-                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep, allow=allow, rescue_work=rescue_work).to_json()
+                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep, allow=allow, rescue_work=rescue_work,
+                                 delete_data=delete_data).to_json()
 
 
 # ---- CLI ----
@@ -459,6 +461,10 @@ def _remove_args(sub: argparse.ArgumentParser) -> None:
                      help="after removing, delete the branch only if it has landed in the base (merged, squash-merged, "
                           "rebased and merged, or with --deep a merged pull request); same verdict as "
                           "`worktree state --action remove-branch`")
+    sub.add_argument("--delete-data", action="append", default=[], metavar="PATH", dest="delete_data",
+                     help="let this one project-data file (*.motif.db, *.fwdata, *.sqlite, ...) go with the worktree, unsaved; "
+                          "repeat it for each file. Without it a data file blocks the removal, with or without --force or "
+                          "--rescue; PATH is relative to the worktree")
     sub.add_argument("--base", help="the ref the branch must have landed in (default: the repo's default branch)")
     sub.add_argument("--deep", action="store_true", help="also ask gh whether a pull request for the branch was merged")
 
@@ -473,7 +479,8 @@ def resolve_user_path(p: Placement, path: str) -> str:
 
 def cmd_worktree_remove(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     out = remove_worktree(m, p, resolve_user_path(p, args.path), force=bool(args.force), delete_branch=bool(args.delete_branch),
-                          rescue=bool(args.rescue), base=args.base, deep=bool(args.deep))
+                          rescue=bool(args.rescue), base=args.base, deep=bool(args.deep),
+                          delete_data=frozenset(args.delete_data))
     if args.delete_branch and not args.json:
         if "branch_deleted" in out:
             note = f"deleted branch {out['branch_deleted']} ({out.get('branch_note', 'fully merged into main')})"
@@ -519,8 +526,8 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         v = worktree_state.verdict(st, args.action)
         if worktree_state.verdict(st, args.action, force=True, rescue=True).may_remove and st.exists and not st.main_checkout:
             # the one more read a removable (or rescue-forceable) worktree needs: could a rescue hold its work files?
-            unsave, embedded, hid = sv.at_risk(st.repo, path)
-            st = replace(st, unsaveable=unsave, hidden_changes=hid,
+            unsave, embedded, hid, pdata = sv.at_risk(st.repo, path)
+            st = replace(st, unsaveable=unsave, hidden_changes=hid, project_data=pdata,
                          nested_repos=tuple(dict.fromkeys(st.nested_repos + embedded)))
             v = worktree_state.verdict(st, args.action)
         rows.append(worktree_state.state_json(st, v))
