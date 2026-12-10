@@ -553,3 +553,43 @@ class SharedGitReads(unittest.TestCase):
         self.assertEqual(doctor._config(ctx, m, "windows", CLONE_W, "remote.wsl.fetch"), ["b"])
         self.assertEqual(doctor._config(ctx, m, "windows", CLONE_W, "remote.wsl.fetch", all_=True), ["a", "b"])
         self.assertIsNone(doctor._config(ctx, m, "windows", CLONE_W, "pull.ff"))
+
+
+class ConfigAgainstRealGit(unittest.TestCase):
+    """`_config` answers exactly what `git config --get[-all]` answers, on a real repo."""
+
+    def test_matches_git(self):
+        import os
+        import shutil
+        import tempfile
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("no git")
+        with tempfile.TemporaryDirectory() as d:
+            repo, inc = os.path.join(d, "r"), os.path.join(d, "inc.cfg")
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.path.join(d, "none"), "GIT_CONFIG_SYSTEM": os.devnull,
+                   "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def g(*a, cwd=None):
+                return subprocess.run([git, *a], cwd=cwd, env=env, capture_output=True, text=True)
+            g("init", "-q", repo)
+            with open(inc, "w") as f:
+                f.write("[pull]\n\tff = false\n")
+            with open(os.path.join(repo, ".git", "config"), "a") as f:
+                f.write("[Core]\n\tFooBar = 1\n[remote \"WSL\"]\n\turl = u1\n\tfetch = a\n\tfetch = b\n"
+                        "[credential \"https://github.com\"]\n\thelper = gh\n[valueless]\n\tflag\n"
+                        "[includeIf \"gitdir:" + repo.replace("\\", "/") + "/.git\"]\n\tpath = " + inc.replace("\\", "/") + "\n")
+            keys = ["core.foobar", "CORE.FooBar", "remote.WSL.url", "remote.wsl.url", "remote.WSL.fetch",
+                    "credential.https://github.com.helper", "valueless.flag", "pull.ff", "pull.rebase", "no.such"]
+            run = lambda argv, t=60.0: (lambda r: doctor.Proc(r.returncode, r.stdout, r.stderr))(
+                subprocess.run(argv, env=env, capture_output=True, text=True))
+            ctx = Fake().ctx(run=run)
+            m = machine()
+            m = dataclasses.replace(m, placements={**m.placements, "wsl": dataclasses.replace(m.placements["wsl"], git=git)})
+            self.assertEqual(doctor._config(ctx, m, "wsl", repo, "pull.ff"), ["false"])  # the include applied
+            self.assertEqual(doctor._config(ctx, m, "wsl", repo, "remote.WSL.fetch", all_=True), ["a", "b"])
+            for key in keys:
+                for all_ in (False, True):
+                    want = g("config", "--get-all" if all_ else "--get", key, cwd=repo)
+                    expect = [ln.strip() for ln in want.stdout.splitlines() if ln.strip()] if want.returncode == 0 else None
+                    self.assertEqual(doctor._config(ctx, m, "wsl", repo, key, all_=all_), expect, (key, all_))
