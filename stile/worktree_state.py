@@ -39,8 +39,11 @@ PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one i
 # name or suffix. A parent that is not wholly ignored never makes its children disposable (`packages/web/.env.local` is
 # work even though `packages` is a build name). Every other ignored path (a local .env, a database, notes) is work: it
 # blocks removal until it is moved or the person forces. SECRET_PATTERNS are never disposable wherever they sit.
-DISPOSABLE_DIRS = frozenset({"bin", "obj", "target", "node_modules", "__pycache__", ".pytest_cache", ".hypothesis",
-                             ".mypy_cache", ".gradle"})  # a repo adds its own under [build] outputs in its manifest
+# Tool caches count at any depth; the rest only beside a project file (see PROJECT_FILES), and the web caches only beside package.json.
+ANYWHERE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".hypothesis", ".mypy_cache", ".ruff_cache", ".turbo"})
+BESIDE_PROJECT_DIRS = frozenset({"bin", "obj", "target", "node_modules", ".gradle", ".tox", ".nox", ".cache"})
+BESIDE_PACKAGE_JSON_DIRS = frozenset({".parcel-cache", ".next"})
+DISPOSABLE_DIRS = ANYWHERE_DIRS | BESIDE_PROJECT_DIRS | BESIDE_PACKAGE_JSON_DIRS  # a repo adds its own under [build] outputs in its manifest
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
@@ -422,21 +425,25 @@ def _disposable_dir(name: str, outputs: frozenset[str] = frozenset()) -> bool:
     return name in DISPOSABLE_DIRS or name in outputs
 
 
-def _holds_project(path: str, rel: str, cache: dict) -> bool:
-    """Does the directory `rel` ("" = the root) hold a project file?"""
-    if rel not in cache:
+def _holds_project(path: str, rel: str, cache: dict, files: tuple[str, ...] = PROJECT_FILES) -> bool:
+    """Does the directory `rel` ("" = the root) hold a project file (one matching `files`)?"""
+    if (rel, files) not in cache:
         try:
             names = [e.name for e in os.scandir(os.path.join(path, rel) if rel else path)]
         except OSError:
             names = []
-        cache[rel] = any(fnmatch.fnmatchcase(n, pat) for n in names for pat in PROJECT_FILES)
-    return cache[rel]
+        cache[(rel, files)] = any(fnmatch.fnmatchcase(n, pat) for n in names for pat in files)
+    return cache[(rel, files)]
 
 
 def _build_dir_here(path: str, rel: str, outputs: frozenset[str], cache: dict) -> bool:
     """Is the directory `rel` (relative, "/" separated) a build directory by its name and where it sits?"""
     parent, _, name = rel.rstrip("/").rpartition("/")
-    return _disposable_dir(name, outputs) and (not parent or _holds_project(path, parent, cache))
+    if name in ANYWHERE_DIRS or not parent:
+        return _disposable_dir(name, outputs)
+    if name in BESIDE_PACKAGE_JSON_DIRS:
+        return _holds_project(path, parent, cache, ("package.json",))
+    return _disposable_dir(name, outputs) and _holds_project(path, parent, cache)
 
 
 def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
