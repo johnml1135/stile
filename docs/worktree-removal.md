@@ -99,3 +99,13 @@ doctor` (D-R6) warns about both. `heal` never deletes the leftover. To recover:
 
 The fingerprint skips only wholly ignored directories (and package trees), so a tracked file in a `bin/` or `packages/`
 directory is checked like any other.
+
+## Removal log
+
+Every deletion is appended to `<state>/worktree/removals.jsonl` (size-capped rotation, `stile/jsonlog.py`): an `intent`
+record before the delete starts and a `result` record after it, linked by `id`. Kinds: `worktree`, `branch` (with
+`--delete-branch`) and `twin-ref`. A record has the time, placement, path, repo, branch, head, the verdict, the flags,
+the rescue ref, `bytes_freed` and the caller (pid, ppid, a four-level parent chain, cwd, and `CLAUDE_CODE_SESSION_ID`,
+`HERDR_PANE_ID`, `HERDR_LANE_NAME`, `INVOCATION_ID` when set). A refused removal writes nothing. The log never fails a
+removal; an intent that cannot be written is reported on stderr. `stile worktree removals [--since 24h] [--path SUBSTR]
+[--json]` lists it. It cannot see `git worktree remove` or `rm -rf`, which bypass stile.
