@@ -45,10 +45,12 @@ LIVE_STATUS_SHELL = "shell"
 WAIT_WORDS = frozenset({"sleep", "echo", "printf", "true", "false", ":", "test", "[", "[[", "date", "pgrep", "wait"})
 KEYWORDS = frozenset({"until", "while", "do", "done", "then", "else", "fi", "if", "!", "elif"})
 _HARNESS = re.compile(r"&& eval '(.*)' < /dev/null && pwd -P", re.S)
-_REDIRECTS = re.compile(r"\d*>&\d+|&?\d*>+\s*/dev/null|<\s*/dev/null")
+_REDIRECTS = re.compile(r"\d*>&\d+|&?\d*>+\s*/dev/null(?![\w./-])|<\s*/dev/null(?![\w./-])")
 _SEPARATORS = re.compile(r"&&|\|\||[;|&\n(){}]")
 _SUBST = re.compile(r"\$\(([^()]*)\)")
-SUBST_OK = frozenset({"pgrep", "pidof", "head", "cut", "tr", "echo", "date", "wc"})
+# the only substitutions a pure wait may hold: a pid looked up for `tail --pid=` or `kill -0`
+_SUBST_BODY = re.compile(r"^\s*(pgrep\s+-\w+\s+(\"[^\"]*\"|'[^']*'|[\w./-]+)(\s*\|\s*head\s+-n?\s*1)?|cat\s+[\w./-]+)\s*$")
+_SUBST_USE = re.compile(r"(--pid[= ]|kill -0 )[\"']?$")
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*$")
 
 
@@ -192,9 +194,10 @@ def pure_wait_script(script: str | None) -> bool:
     not pure."""
     if not script or "`" in script:
         return False
-    while "$(" in script:  # a substitution may only look up pids and trim the answer
+    while "$(" in script:  # only `$(pgrep -o ...)` or `$(cat pidfile)`, and only as the pid of tail --pid or kill -0
         inner = _SUBST.search(script)
-        if inner is None or any(w.split()[0] not in SUBST_OK for w in re.split(r"\|", inner.group(1)) if w.split()):
+        if inner is None or not _SUBST_BODY.match(inner.group(1)) or re.search(r"[;&<>$`\n]", inner.group(1)) \
+                or not _SUBST_USE.search(script[:inner.start()]):
             return False
         script = script[:inner.start()] + "0" + script[inner.end():]
     s = _REDIRECTS.sub(" ", script).replace("'\"'\"'", "'")
@@ -578,8 +581,9 @@ def _tree_summary(pids: list[int], procs: dict[int, Proc], now: float) -> dict:
             "rss_mb": round(sum(x.rss_kb for x in members) / 1024, 1)}
 
 
-def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc, records: dict[int, Record]) -> bool | None:
-    """True when the process's CLAUDE_PID owner is gone; None when it names none (not ours to judge)."""
+def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc) -> bool | None:
+    """True when the process's CLAUDE_PID owner is gone; None when it names none (not ours to judge). A record never makes
+    a live process dead: only a missing pid, or one that started after this process (pid reuse), does."""
     raw = env.get("CLAUDE_PID")
     if not raw or not raw.isdigit():
         return None
@@ -588,9 +592,6 @@ def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc, records: dict[int, 
         return True
     if owner.start_ticks > pr.start_ticks and owner.start > pr.start + 1:
         return True  # pid reuse: the named pid started after this process
-    rec = records.get(int(raw))
-    if rec is not None and rec.proc_start is not None and rec.proc_start != owner.start_ticks:
-        return True
     return False
 
 
@@ -622,7 +623,11 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     for rec in records:
         rec.alive = judge_record(rec, procs)
     live = {r.session_id: r for r in records if r.alive and r.session_id}
-    by_pid = {r.pid: r for r in records if r.pid is not None}
+    unknown = {r.session_id for r in records if r.alive is None and r.session_id} - set(live)
+    sessions_of_pid: dict[int, set[str]] = {}
+    for r in records:  # keyed by pid, kept per record: every root's record for that pid names its session
+        if r.pid is not None and r.session_id:
+            sessions_of_pid.setdefault(r.pid, set()).add(r.session_id)
 
     pane_of_session: dict[str, str] = {}
     for pr in procs.values():
@@ -695,7 +700,9 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         parent_live = sf.session_id in live
         idle_s = now - sf.mtime
         kind, _ = last_state(tail)
-        lost = not parent_live  # a live parent may be holding it on purpose: never lost, at most idle-subagent
+        parent_unknown = sf.session_id in unknown
+        # a live or unknown parent may be holding it on purpose, and a recent write means it is not abandoned yet
+        lost = not parent_live and not parent_unknown and idle_s >= cfg.idle_subagent_hours * 3600
         cwd, branch = _entry_cwd(tail)
         pane = pane_of_session.get(sf.session_id)
         row = {"kind": "subagent", "id": sf.agent_id, "session": sf.session_id, "account": _label(sf.root),
@@ -705,7 +712,8 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
                "last_entry": kind}
         if not lost:
             if idle_s >= cfg.idle_subagent_hours * 3600:
-                add("idle-subagent", detail="parent session is live; reported for information, never as lost work", **row)
+                add("idle-subagent", detail="parent session is " + ("unknown" if parent_unknown else "live")
+                    + "; reported for information, never as lost work", **row)
             else:
                 add("working", detail="subagent running", **row)
             continue
@@ -720,7 +728,7 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     # orphan trees
     orphan: dict[int, bool] = {}
     for pr in procs.values():
-        dead = _owner_dead(pr.env, procs, pr, by_pid)
+        dead = _owner_dead(pr.env, procs, pr)
         if dead and not is_tool_server(pr):
             orphan[pr.pid] = True
     for pid in sorted(orphan, key=lambda x: procs[x].start):
@@ -734,7 +742,9 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         pane = pane_of(pr.env) or pane_of_session.get(pr.env.get("CLAUDE_CODE_SESSION_ID", ""))
         info = trees.lookup(pr.cwd)
         protected = [procs[x].comm for x in pids if reap.protected_name(_reap_proc(procs[x]))]
-        reapable = pure and not protected and age >= cfg.reap_after_minutes * 60
+        owner_sessions = {pr.env.get("CLAUDE_CODE_SESSION_ID", "")} | sessions_of_pid.get(int(pr.env["CLAUDE_PID"]), set())
+        session_live = bool(owner_sessions & (set(live) | unknown))  # a resumed session has a new pid: its old work is not orphaned
+        reapable = pure and not protected and not session_live and age >= cfg.reap_after_minutes * 60
         what = " ".join(pr.argv)
         if pr.comm in ("bash", "sh", "dash") and (s := user_script(pr.argv)):
             what = s
@@ -742,9 +752,11 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
             session=pr.env.get("CLAUDE_CODE_SESSION_ID"), age_s=round(age), cwd=pr.cwd or None,
             branch=info and info["branch"], landed=info and info["landed"], pane=pane,
             cpu_pct=summary["cpu_pct"], rss_mb=summary["rss_mb"], children=summary, command=_clip(what, 160),
-            pure_wait_loop=pure, burning=summary["cpu_pct"] >= BURN_CPU_PCT, reapable=reapable,
+            pure_wait_loop=pure, burning=summary["cpu_pct"] >= BURN_CPU_PCT and not session_live, reapable=reapable,
+            session_live=session_live,
             pids=pids, starts=[procs[x].start for x in pids],
-            detail=("a pure wait loop whose owner is gone" if pure else "owner session is gone; reported, never killed"))
+            detail=("its session is live under a new pid (resumed); never reaped" if session_live else
+                    "a pure wait loop whose owner is gone" if pure else "owner session is gone; reported, never killed"))
         pin("process", str(pid), pr.cwd, pane, {"pid": pid})
 
     for row in items:
@@ -833,7 +845,8 @@ def state_dir(p: Placement) -> str:
 
 
 def notable(result: dict) -> list[dict]:
-    return [r for r in result["items"] if r["class"] in ("lost-subagent", "orphan-process")]
+    return [r for r in result["items"] if r["class"] == "lost-subagent"
+            or r["class"] == "orphan-process" and not r.get("session_live")]
 
 
 def one_line(r: dict) -> str:

@@ -804,8 +804,8 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
         if lost:
             acts.append(_act("*", "agents-lost", "skipped",
                              f"{lost} subagent(s) never handed back; see `stile agents`"))
-    except StileError as e:
-        acts.append(_act("*", "agents", "failed", str(e)))
+    except Exception as e:  # noqa: BLE001 - the survey parses foreign files; it must never stop the rest of heal
+        acts.append(_act("*", "agents", "failed", f"{type(e).__name__}: {e}"))
     return acts
 
 
