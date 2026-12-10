@@ -14,8 +14,9 @@ Read-only by default. It joins three sources, each read as plain files:
 Every field the files may lack is treated as unknown, never as a verdict. Classes: working, quiet, idle-session, idle-subagent (live parent, information only),
 lost-subagent, orphan-process, stale-record, pinned-worktree. The only action is `--reap-orphans`, which signals a pure
 wait loop (sleep, until/while with sleep, tail --pid, timeout around those) whose owner is dead and that is older than
-`reap_after_minutes`, through reap's protected-process rules. Claude's own files are never touched and no claude process
-is ever signalled.
+`reap_after_minutes`, through reap's protected-process rules. No claude process is ever signalled. Claude's own files are
+read only, with one exception: `stile heal` deletes the stale-record files (`<root>/sessions/<pid>.json`, nothing else)
+that `stale_record_deletable` passes, and each row says whether heal would.
 """
 from __future__ import annotations
 
@@ -576,6 +577,27 @@ def _tree_summary(pids: list[int], procs: dict[int, Proc], now: float) -> dict:
             "rss_mb": round(sum(x.rss_kb for x in members) / 1024, 1)}
 
 
+def stale_record_deletable(rec: Record, now: float, days: float, live_sessions: set[str],
+                           transcript_mtime: float | None) -> tuple[bool, str | None]:
+    """(True, None) when `stile heal` may delete this dead-pid record file; else (False, why it is kept). Only a file
+    `<root>/sessions/<pid>.json` qualifies. It is kept while its session has a live process, while its transcript
+    or the record itself was written within `days`, and when its mtime cannot be read."""
+    if os.path.basename(os.path.dirname(rec.path)) != "sessions" or not rec.path.endswith(".json"):
+        return False, "not a session record file"
+    if rec.session_id and rec.session_id in live_sessions:
+        return False, "its session has a live process"
+    cutoff = now - days * 86400
+    try:
+        mtime = os.stat(rec.path).st_mtime
+    except OSError:
+        return False, "record unreadable"
+    if mtime > cutoff:
+        return False, f"record written within {days:g} days"
+    if transcript_mtime is not None and transcript_mtime > cutoff:
+        return False, f"transcript written within {days:g} days"
+    return True, None
+
+
 def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc) -> bool | None:
     """True when the process's CLAUDE_PID owner is gone; None when it names none (not ours to judge). A record never makes
     a live process dead: only a missing pid, or one that started after this process (pid reuse), does."""
@@ -649,11 +671,14 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         return info
 
     # sessions
+    live_sids = {pr.env.get("CLAUDE_CODE_SESSION_ID") for pr in procs.values()} - {None, ""}
     for rec in records:
         label = _label(rec.root)
         if rec.alive is False:
+            delete, why = stale_record_deletable(rec, now, cfg.stale_record_days, live_sids | set(live) | unknown,
+                                                 transcripts.get(rec.session_id or ""))
             add("stale-record", kind="record", id=str(rec.pid), account=label, session=rec.session_id, name=rec.name,
-                cwd=rec.cwd, path=rec.path, last_activity=rec.updated,
+                cwd=rec.cwd, path=rec.path, last_activity=rec.updated, heal_deletes=delete, heal_keeps=None if delete else why,
                 detail="the session file names a pid that is gone or now another process")
             continue
         if rec.alive is None:
@@ -762,7 +787,42 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     items.sort(key=lambda r: (order[r["class"]], -(r.get("idle_s") or r.get("age_s") or 0)))
     counts = {c: sum(1 for r in items if r["class"] == c) for c in CLASSES}
     return {"counts": counts, "items": items, "finished_subagents": finished,
-            "config_dirs": roots, "now": now}
+            "config_dirs": roots, "now": now, "stale_record_days": cfg.stale_record_days}
+
+
+def delete_stale_records(result: dict, p: Placement) -> list[dict]:
+    """Delete the stale-record files `survey` marked `heal_deletes`, the one place stile removes a Claude file. Each is
+    re-checked first (a regular file `<config dir>/sessions/*.json`, still older than the cutoff) and logged in the
+    removal log with caller heal. Returns [{"path", "session", "status": deleted|kept|failed, "detail"}]."""
+    from . import removal_log
+    roots = {os.path.realpath(r) for r in result.get("config_dirs", [])}
+    cutoff = result["now"] - result.get("stale_record_days", 7.0) * 86400
+    out = []
+    for r in result["items"]:
+        if r["class"] != "stale-record" or not r.get("heal_deletes"):
+            continue
+        path = r["path"]
+        row = {"path": path, "session": r.get("session")}
+        try:
+            real = os.path.realpath(path)
+            ok = (os.path.dirname(real) in {os.path.join(x, "sessions") for x in roots} and real.endswith(".json")
+                  and os.path.isfile(path) and not os.path.islink(path) and os.stat(path).st_mtime <= cutoff)
+        except OSError:
+            ok = False
+        if not ok:
+            out.append({**row, "status": "kept", "detail": "no longer qualifies"})
+            continue
+        rec = removal_log.Record(p, "claude-session-record", dict(path=path, session=r.get("session"), pid=r.get("pid") or r.get("id"),
+                                                                  account=r.get("account"), by="heal")).begin()
+        try:
+            os.remove(path)
+        except OSError as e:
+            rec.finish("failed", error=str(e))
+            out.append({**row, "status": "failed", "detail": str(e)})
+            continue
+        rec.finish("deleted")
+        out.append({**row, "status": "deleted", "detail": ""})
+    return out
 
 
 def _reap_proc(pr: Proc) -> reap.Proc:
@@ -793,6 +853,7 @@ def _where(r: dict) -> str:
 
 def render(result: dict) -> str:
     c = result["counts"]
+    stale_days = result.get("stale_record_days", 7.0)
     head = ", ".join(f"{c[k]} {k}" for k in CLASSES if c[k])
     lines = [f"stile agents: {head or 'nothing found'} ({result['finished_subagents']} finished subagents not listed)"]
     for cls in CLASSES:
@@ -805,6 +866,8 @@ def render(result: dict) -> str:
             for r in rows:
                 by[r["account"]] = by.get(r["account"], 0) + 1
             lines.append("  " + ", ".join(f"{a}: {n}" for a, n in sorted(by.items())) + "  (pids in --json)")
+            lines.append(f"  `stile heal` would delete {sum(1 for r in rows if r.get('heal_deletes'))} of them "
+                         f"(older than {stale_days:g} days, session not live, transcript quiet)")
             continue
         for r in rows:
             if cls == "lost-subagent":

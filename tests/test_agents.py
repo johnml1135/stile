@@ -372,6 +372,96 @@ class CommandTest(unittest.TestCase):
         self.assertGreater(me.rss_kb, 0)
 
 
+@posix_only
+class StaleRecordHealTest(unittest.TestCase):
+    DAY = 86400
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, "claude")
+        self.t = FixtureTree(self.root)
+        self.m = machine_from_raw(min_raw())
+        state = os.path.join(self.tmp.name, "state")
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "HOME": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def age(self, path, days):
+        t = NOW - days * self.DAY
+        os.utime(path, (t, t))
+
+    def rec(self, pid, session, days, transcript_days=None):
+        self.t.record(pid, session, start="1")
+        self.age(os.path.join(self.root, "sessions", f"{pid}.json"), days)
+        if transcript_days is not None:
+            self.t.transcript(session, NOW - transcript_days * self.DAY)
+
+    def survey(self, procs=None):
+        return agents.survey(self.m, "wsl", config_dirs=[self.root], now=NOW, procs=procs or {}, trees=NoTrees(), home=HOME)
+
+    def stale(self, res):
+        return {r["session"]: r for r in res["items"] if r["class"] == "stale-record"}
+
+    def test_age_boundary(self):
+        self.rec(1, "old", 7.01, 7.01)
+        self.rec(2, "edge", 6.99, 7.01)
+        self.rec(3, "new", 1, 8)
+        rows = self.stale(self.survey())
+        self.assertEqual({k: v["heal_deletes"] for k, v in rows.items()}, {"old": True, "edge": False, "new": False})
+
+    def test_live_session_and_recent_transcript_are_kept(self):
+        self.rec(1, "livesid", 30, 30)       # dead pid, but another process carries the session id
+        self.rec(2, "active", 30, 1)         # transcript written yesterday
+        self.rec(3, "gone", 30)              # no transcript at all
+        rows = self.stale(self.survey({50: proc(50, env={"CLAUDE_CODE_SESSION_ID": "livesid"})}))
+        self.assertEqual({k: v["heal_deletes"] for k, v in rows.items()}, {"livesid": False, "active": False, "gone": True})
+        self.assertIn("live process", rows["livesid"]["heal_keeps"])
+        self.assertIn("transcript", rows["active"]["heal_keeps"])
+
+    def test_only_record_files_are_removed_and_the_log_is_written(self):
+        self.rec(1, "old", 30, 30)
+        keep = [Path(self.root, "projects", "-work-lane", "old.jsonl"), Path(self.root, "settings.json"),
+                Path(self.root, "projects", "-work-lane", "old", "subagents", "agent-x.jsonl"),
+                Path(self.root, "projects", "-work-lane", "memory", "m.md")]
+        for f in keep:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x")
+            self.age(f, 30)
+        res = self.survey()
+        acts = heal.heal_agents(self.m, "wsl", True, survey=lambda m, p: res, reaper=lambda *a: [])
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("agents-stale-records", "would")])
+        self.assertTrue(os.path.exists(os.path.join(self.root, "sessions", "1.json")))  # dry run deletes nothing
+        acts = heal.heal_agents(self.m, "wsl", False, survey=lambda m, p: res, reaper=lambda *a: [])
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("agents-stale-records", "fixed")])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "sessions", "1.json")))
+        self.assertTrue(all(f.exists() for f in keep))
+        from stile import removal_log
+        rows = [json.loads(x) for x in Path(removal_log.log_path("wsl")).read_text().splitlines()]
+        self.assertEqual([(r["phase"], r["kind"], r.get("outcome")) for r in rows],
+                         [("intent", "claude-session-record", None), ("result", "claude-session-record", "deleted")])
+        self.assertEqual((rows[0]["by"], rows[0]["session"]), ("heal", "old"))
+
+    def test_a_record_that_changed_since_the_survey_is_kept(self):
+        self.rec(1, "old", 30, 30)
+        res = self.survey()
+        self.age(os.path.join(self.root, "sessions", "1.json"), 0)
+        out = agents.delete_stale_records(res, "wsl")
+        self.assertEqual([o["status"] for o in out], ["kept"])
+
+    def test_render_says_how_many_heal_would_delete(self):
+        self.rec(1, "old", 30, 30)
+        self.rec(2, "new", 1)
+        self.assertIn("would delete 1 of them", agents.render(self.survey()))
+
+    def test_days_is_configurable(self):
+        raw = min_raw()
+        raw["agents"] = {"stale_record_days": 2}
+        self.m = machine_from_raw(raw)
+        self.rec(1, "mid", 3, 3)
+        self.assertTrue(self.stale(self.survey())["mid"]["heal_deletes"])
+
+
 class HealDoctorTest(unittest.TestCase):
     def setUp(self):
         self.m = machine_from_raw(min_raw())
