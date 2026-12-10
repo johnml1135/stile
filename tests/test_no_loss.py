@@ -351,6 +351,16 @@ class UncommittedTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
 
+    def test_hypothesis_layout_with_its_own_gitignore_and_nested_dir_does_not_block(self):
+        r = self.new()
+        d = Path(r.path, "herdr/.hypothesis")
+        (d / "constants").mkdir(parents=True)
+        (d / ".gitignore").write_text("# Hypothesis wrote this file.\n#\n# Delete it to check the cache in.\n\n*\n")
+        (d / "constants/3cf2f524bc0c58e3").write_text("c\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        (d / "constants/x.db").write_text("d\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_data_file_in_a_tool_cache_still_blocks(self):
         r = self.new()
         self.commit(r.path, ".gitignore", ".hypothesis/\n")
