@@ -26,8 +26,8 @@ The renamed path is not a registered worktree, so G-RM-WORKTREE lets you delete 
 
 Git deletes ignored files without asking, so stile does the asking. `git ls-files --others --ignored --directory`
 reports each wholly ignored directory once. A wholly ignored directory is build output only when its own name is one of `bin`, `obj`, `target`, `node_modules`,
-`__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.gradle`, or a name the repo lists under `[build] outputs`
-in `.stile/manifest.toml` (plain directory names), and only at the worktree root or in a directory holding a project file (`*.csproj`, `Cargo.toml`, `package.json`, ...): `local/bin` is work. A file whose name is in `DISPOSABLE_FILES` or ends in
+`.gradle`, `.tox`, `.nox`, `.cache`, `.parcel-cache`, `.next`, `__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.ruff_cache`, `.turbo`, or a name the repo lists under `[build] outputs`
+in `.stile/manifest.toml` (plain directory names). The tool caches `__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.ruff_cache` and `.turbo` count at any depth. The others count only at the worktree root or in a directory holding a project file (`*.csproj`, `Cargo.toml`, `package.json`, ...), and `.parcel-cache` and `.next` only beside `package.json`: `local/bin` and `notes/.tox` are work. Data patterns still win inside a cache (`.hypothesis/x.db` blocks). A file whose name is in `DISPOSABLE_FILES` or ends in
 `DISPOSABLE_SUFFIXES` (`.pyc`, `.o`, `.class`, `.tsbuildinfo`, ...) is build output too, as is anything inside a CMake
 build dir (one holding `CMakeCache.txt`) or a self-ignoring tool directory (its own `.gitignore` is exactly `*` plus a
 tool marker such as `CACHEDIR.TAG`). Everything else that is ignored (`out/`, `dist/`, `.cache/`, a `scratch/`) is work. A

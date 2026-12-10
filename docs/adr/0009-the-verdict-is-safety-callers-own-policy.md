@@ -40,9 +40,10 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
   except `node_modules` and `.venv` (not entered), blocks the removal, and so does the directory holding it. The refusal names every file and its size and says to
   move or back up the project first. The one way past is `--delete-data <path>` for each file; that file then goes unsaved.
   A tracked file equal to its HEAD blob, or to what checkout would write for it (`cat-file --filters`: eol, attributes, smudge), is in the commit and does not block; a file hidden by assume-unchanged or skip-worktree is judged by its bytes only. A rescue also commits a differing index first (as `git stash` does) and makes that the rescue commit's first parent, so staged-then-reverted content stays reachable. A nested repo inside a build directory is judged like one anywhere else. A rescue never stores project data, so the git objects stay small and the project stays where its lane expects it.
-- A build directory name counts only at the worktree root or in a directory that holds a project file (`*.csproj`, `*.sln`,
-  `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `CMakeLists.txt`, `build.gradle*`, `go.mod`), so
-  `local/bin/helper.sh` is work.
+- Ordinary test and lint caches (`__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.ruff_cache`, `.turbo`) count as build output at any depth.
+  Every other build directory name (`bin`, `obj`, `target`, `node_modules`, `.gradle`, `.tox`, `.nox`, `.cache`) counts only at the worktree root or in a directory that holds a project file (`*.csproj`, `*.sln`,
+  `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `CMakeLists.txt`, `build.gradle*`, `go.mod`), and `.parcel-cache` and `.next` only beside `package.json`, so
+  `local/bin/helper.sh` and `notes/.tox` are work. Data patterns still win inside a cache.
 - Trust decision (A, not B): the `[build] outputs` of a repo's reviewed manifest on origin/main are trusted to name build
   output, so whoever can land on origin/main can name directories stile may delete without a copy. The checks that still
   bind inside them: data patterns win, and a single file over the rescue limit inside a declared (non-default) output blocks.

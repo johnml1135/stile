@@ -341,6 +341,32 @@ class UncommittedTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
 
+    def test_tool_caches_anywhere_do_not_block(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".hypothesis/\n__pycache__/\n")
+        for rel in ("herdr/.hypothesis/v/x", "tools/a/__pycache__/m.txt"):
+            Path(r.path, rel).parent.mkdir(parents=True, exist_ok=True)
+            Path(r.path, rel).write_text("cache\n")
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_data_file_in_a_tool_cache_still_blocks(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".hypothesis/\n")
+        Path(r.path, "herdr/.hypothesis").mkdir(parents=True)
+        Path(r.path, "herdr/.hypothesis/x.db").write_text("data\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
+    def test_tox_not_beside_a_project_file_is_work(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".tox/\n")
+        Path(r.path, "notes/.tox").mkdir(parents=True)
+        Path(r.path, "notes/.tox/x").write_text("mine\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+        Path(r.path, "notes/pyproject.toml").write_text("[x]\n")
+        self.assertEqual(self.blocker_codes(r), [])
+
     def test_force_with_rescue_saves_ignored_files_first(self):
         r = self.ignored_worktree("local.env")
         code, out = self.remove(r.path, "--force")
