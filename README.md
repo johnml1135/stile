@@ -125,6 +125,47 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo whose manifest has a `[seed]` table (WSL only). |
 | `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
+| `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
+
+### Surveying agents
+
+`stile agents [--json] [--config-dir DIR]... [--reap-orphans [--dry-run]] [--notify]` lists what Claude Code sessions
+leave behind. It reads the session records `<root>/sessions/<pid>.json`, the transcripts
+`<root>/projects/*/<sessionId>.jsonl` with `<sessionId>/subagents/agent-*.jsonl` and `.meta.json`, and `/proc`.
+A session record is live when its pid exists with the recorded `procStart`. Anything a file lacks counts as unknown.
+
+| Class | Meaning |
+|---|---|
+| `working` / `quiet` | A write within `working_minutes` or a running tool / live and between that and `idle_hours`. |
+| `idle-session` | Live, no write for `idle_hours` (default 6). |
+| `lost-subagent` | No `SubagentHandback`, not marked `finished`, and its parent session is dead or it has been quiet for `lost_idle_hours`. Shows description, first prompt line and last message. |
+| `orphan-process` | `CLAUDE_PID` in its environment names a dead pid, or one that started after the process (pid reuse). The parent pid is never used: the harness re-parents live work. Build servers meant to outlive a session (sccache, MSBuild node reuse) are skipped. |
+| `stale-record` | A session file naming a dead pid. Never deleted: they are Claude's files. |
+| `pinned-worktree` | A session, subagent or orphan whose cwd is a linked worktree that has landed or may be removed (cheap `worktree state`). |
+
+Each row carries age, last activity, cwd, branch and landed state, CPU, RSS, the child-tree summary, its domain and the
+responsible target. `--reap-orphans` signals only pure wait-loop trees (sleep, `until`/`while` with sleep, `tail --pid`,
+`timeout` around those) with a dead owner older than `reap_after_minutes` (default 10), through `reap`'s protected-process
+rules and into `reap.jsonl`. Builds, tests and batches are reported, never killed; a `claude` process is never signalled.
+`stile heal` runs the same reap and reports lost subagents; `stile doctor` D-A1 warns on lost subagents or CPU-burning orphans.
+
+Responsibility follows the domain, never the pane or session that started the work. The optional `[agents]` table:
+
+```toml
+[agents]
+config_dirs = ["~/.claude"]          # Claude config roots
+pane_env = ["HERDR_PANE_ID"]         # informational only: where the work started
+notify = ["send-tool", "{target}", "{text}"]   # --notify runs this once per item per 24 h
+default_target = "lead-a"            # for items no owner entry claims; with none they show as "no owner"
+owners = [                           # a path prefix (longest wins) or a repo name
+  { repo = "example-app", target = "lead-b" },
+  { path = "/home/you/work/lane-x", target = "lead-c" },
+]
+# idle_hours = 6, working_minutes = 30, lost_idle_hours = 1, window_hours = 72, reap_after_minutes = 10
+```
+
+`--notify` appends a digest to `<state>/agents/digest.md` (unowned items included) and sends one line per lost subagent
+or orphan to its responsible target.
 
 ### Creating worktrees
 
