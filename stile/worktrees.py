@@ -11,6 +11,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from typing import Literal
@@ -507,10 +508,28 @@ def _state_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--deep", action="store_true", help="also ask gh whether a pull request for the branch was merged")
 
 
+def _die_cleanly_on_signal() -> None:
+    """A SIGTERM or SIGINT mid-survey must never leave a caller an empty stdout that reads as a bad document: say why on
+    stderr and exit non-zero (143 / 130) at once, with stdout untouched. (A SIGKILL cannot be caught; its stdout is empty too, and
+    the non-zero exit says so.) The caches are saved by their atexit hooks and by their periodic saves."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def stop(signum, frame):
+        print(f"stile: worktree state interrupted by signal {signum}; no answer", file=sys.stderr)
+        from . import worktree_state
+        worktree_state.save_caches()
+        os._exit(128 + signum)  # not sys.exit: the pool would wait for every git call in flight
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+
+
 def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     from . import worktree_state
     if sum(map(bool, (args.paths, args.repo, args.all))) != 1:
         raise Usage("give paths, or --repo R, or --all (one of them)")
+    _die_cleanly_on_signal()
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
     sv = worktree_state.Survey(m, p, procs, landing=args.base is not None or args.action == "remove-branch",
                                base=args.base, deep=bool(args.deep), merged=True, budget_s=worktree_state.STATE_BUDGET_S,
@@ -522,7 +541,9 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
             raise Usage(f"unknown repo {args.repo!r}")
         paths = [path for _, path in sv.all_paths(args.repo)]
     def one(path: str):
-        st = sv.state(path)
+        # A row not started when the budget is spent is read without the slow status/submodule scans: its dirty facts stay
+        # unknown and its landing unknown, so the verdict blocks it (fail closed) rather than the survey hanging.
+        st = sv.state(path, work=not sv.over_budget())
         v = worktree_state.verdict(st, args.action)
         if worktree_state.verdict(st, args.action, force=True, rescue=True).may_remove and st.exists and not st.main_checkout:
             # the one more read a removable (or rescue-forceable) worktree needs: could a rescue hold its work files?
@@ -535,7 +556,7 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
 
     if len(paths) > 1:  # read what every state shares once, then the worktrees side by side (git does the waiting)
         sv.warm()
-        with ThreadPoolExecutor(worktree_state.STATE_THREADS) as pool:
+        with ThreadPoolExecutor(worktree_state.pool_size()) as pool:
             rows = list(pool.map(one, paths))
     else:
         rows = [one(path) for path in paths]
