@@ -28,6 +28,7 @@ ALLOWED = {
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
     ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),
     ("stile/agents.py", "delete_stale_records", "os.remove"): (1, "removes one Claude session record file <config dir>/sessions/<pid>.json that stile agents classified stale-record (re-checked, logged with caller heal): a pid record, no worktree or branch"),
+    ("stile/agents.py", "_write_json_atomic", "os.unlink"): (1, "removes the notify ledger writer's own failed temp file next to notified.json: a stile state file, no worktree or branch"),
     ("stile/adopt.py", "_orphan", "os.remove"): (1, "removes the .git pointer of adopt's own empty --no-checkout temp worktree"),
     ("stile/adopt.py", "_orphan", "rmtree"): (1, "removes adopt's own staging folder under .git/stile-tmp"),
     ("stile/adopt.py", "_retire", "update-ref delete"): (1, "update-ref -d of the old clone's branch after the same commit is saved at refs/stile-adopted/heads/<branch>; the worktree is moved to another clone, not deleted"),
