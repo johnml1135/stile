@@ -36,12 +36,11 @@ parent that is not wholly ignored never makes its children disposable.
 Project data (the patterns below) blocks every removal as `project-data`, whatever the flags, unless it is a tracked file whose bytes equal its HEAD blob (the commit holds it) or sits under `node_modules`/`.venv`: `--force` and `--rescue`
 do not override it and a rescue never stores it. Name each file with `--delete-data <path>` (repeatable) to let it go.
 
-Data files are never build output, whatever directory they sit in except under `node_modules`, `.venv` and NuGet's `.nuget/packages` (package trees, which stile does not enter).
-A name is data when it ends with `.sqlite`, `.sqlite3`, `.db`, `.fwdata`, `.fwbackup`, `.motif.db` or `.mdb`, or with one of the first six followed by `-wal`, `-shm`, `-journal`, `.bak`, `.zip`,
-`.orig`, `.old` or `.tmp` (case-insensitive), or ends with `-wal`, `-shm` or `-journal`; plus any patterns under `[build] data` in the manifest, as written. The match is by suffix, so
-`Microsoft.Data.Sqlite.dll` and `Foo.Sqlite.xml` are not data while `x.sqlite-wal` and `X.FWDATA.bak` are. A data-named file inside a build directory (`bin`, `obj`, ...) that is
-byte-identical to a file in a NuGet package cache (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`, else `~/.nuget/packages`; compared by size, then SHA-256) is a restored package
-file and is disposable; a modified copy still blocks. Secrets are never build output
+Data files are never build output, whatever directory they sit in except under `node_modules`, `.venv` and NuGet package version dirs (`.nuget/packages/<pkg>/<ver>` holding `.nupkg.metadata` or `<pkg>.nuspec`), which stile does not enter.
+A name is data when it contains `.sqlite`, `.sqlite3`, `.db`, `.fwdata`, `.fwbackup`, `.motif.db` or `.mdb` followed by any tail or none (`x.fwbackup.1`, `p.fwdata.2026-12-09`, `x.sqlite-wal`, `x.fwdata~`, `x.sqlite.gz`), or ends with `-wal`, `-shm`
+or `-journal`, or matches a `[build] data` pattern as written (case-insensitive), unless its final extension is code, binary or package type (`dll exe pdb so dylib a lib o obj xml json nupkg nuspec targets props cs fs vb rs py ts js md txt html resx
+config deps runtimeconfig cache sha512 metadata`). So `Microsoft.Data.Sqlite.dll` and `Foo.Sqlite.xml` are not data. A data-named regular file (never a symlink) inside a build directory (`bin`, `obj`, ...) that is byte-identical
+to a file in a NuGet package version dir (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`, else `~/.nuget/packages`; size, then SHA-256) is a restored package file and is disposable; a modified copy still blocks. Secrets are never build output
 either (`.env*`, `*.pem`, `*.key`, ssh key names, `credentials*`, `*.secret`, `gradle.properties`, `*.netrc`, and `.npmrc` or `.pypirc` that mention a token
 or password). Package trees (`node_modules`, `.venv`, `.nuget/packages`) are not scanned.
 
