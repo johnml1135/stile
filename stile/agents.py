@@ -42,7 +42,8 @@ HEAD_BYTES = 256 << 10
 LAST_CHARS = 200
 PROMPT_CHARS = 120
 LIVE_STATUS_SHELL = "shell"
-WAIT_WORDS = frozenset({"sleep", "echo", "printf", "true", "false", ":", "test", "[", "[[", "date", "pgrep", "wait"})
+# the strict allowlist of command words a pure wait may use (tail, timeout and kill have their own rules below)
+WAIT_WORDS = frozenset({"sleep", "true", "false", "test", "[", "pgrep", "pidof", "wait"})
 KEYWORDS = frozenset({"until", "while", "do", "done", "then", "else", "fi", "if", "!", "elif"})
 _HARNESS = re.compile(r"&& eval '(.*)' < /dev/null && pwd -P", re.S)
 _REDIRECTS = re.compile(r"\d*>&\d+|&?\d*>+\s*/dev/null(?![\w./-])|<\s*/dev/null(?![\w./-])")
@@ -162,10 +163,6 @@ def _words_ok(words: list[str], seen: dict) -> bool:
                 words.pop(0)
             if words and re.fullmatch(r"\d+[smhd]?", words[0]):
                 words.pop(0)
-        elif w in ("bash", "sh", "dash"):
-            words.pop(0)
-            while words and words[0].startswith("-"):
-                words.pop(0)
         elif _ASSIGN.match(w):
             words.pop(0)
         else:
@@ -181,8 +178,6 @@ def _words_ok(words: list[str], seen: dict) -> bool:
             seen["wait"] = True
             return True
         return False
-    if w == "grep":
-        return "-q" in rest or any(re.fullmatch(r"-[a-zA-Z]*q[a-zA-Z]*", a) for a in rest)
     if w == "kill":
         return "-0" in rest
     return w in WAIT_WORDS

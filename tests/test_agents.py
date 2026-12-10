@@ -60,7 +60,7 @@ class AgentsConfigTest(unittest.TestCase):
 
 class WaitLoopTest(unittest.TestCase):
     def test_pure_wait_scripts(self):
-        for s in ("sleep 100; echo waited", "until [ -f /tmp/x.done ]; do sleep 5; done",
+        for s in ("until [ -f /tmp/x.done ]; do sleep 5; done",
                   "timeout 3000 bash -c 'until grep -q ^done= /tmp/o 2>/dev/null; do sleep 10; done'",
                   "tail --pid=123 -f /dev/null", "timeout 175 tail --pid=$(pgrep -of run.py | head -1) -f /dev/null",
                   "while kill -0 99 2>/dev/null; do sleep 2; done", "tail --pid=$(cat /tmp/x.pid) -f /dev/null",
@@ -68,7 +68,8 @@ class WaitLoopTest(unittest.TestCase):
             self.assertTrue(agents.pure_wait_script(s), s)
 
     def test_anything_else_is_not_pure(self):
-        for s in ("sleep 3; echo $(echo a; rm -rf x)", "sleep 3; echo $(pgrep x && make)", "sleep 3; echo $(pgrep x)",
+        for s in ("sleep 100; echo waited", "sleep 1; echo make | sh", "pgrep -f x -a | sh", "sleep 1 | bash", 'eval "$X"', "sleep 1; exec make",
+                  "sleep 1 | xargs make", "source x.sh; sleep 1", "sleep 3; echo $(echo a; rm -rf x)", "sleep 3; echo $(pgrep x && make)", "sleep 3; echo $(pgrep x)",
                   "echo hi >/dev/null_log", "echo hi >/dev/nullx", "sleep 1; echo hi 2>/dev/null_log",
                   "tail --pid=$(pgrep -of x; make) -f /dev/null", "sleep 5; dotnet test", "until [ -f x ]; do sleep 5; done; cat out", "dotnet build",
                   "sleep 5 > out.txt", "sleep $(cat /etc/passwd)", "tail -f log", "echo hi", "", None,
