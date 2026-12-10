@@ -168,7 +168,7 @@ class WorktreesTest(unittest.TestCase):
         real = gitx.run_git
 
         def fake(m, p, repo, *args, **kw):
-            if args and args[0] == "status":
+            if "status" in args:
                 raise GitError(gitx.GitResult(("git",), -1, "", "", True))
             return real(m, p, repo, *args, **kw)
         with mock.patch("stile.gitx.run_git", fake):

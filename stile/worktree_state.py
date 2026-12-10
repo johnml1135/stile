@@ -43,7 +43,11 @@ DISPOSABLE_DIRS = frozenset({"bin", "obj", "target", "node_modules", "__pycache_
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
-DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*.motif.db*", "*.fwdata", "*.mdb")
+DATA_PATTERNS = ("*.db", "*.sqlite", "*.sqlite3", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata", "*.mdb")
+# A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
+# `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
+PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
+                 "CMakeLists.txt", "build.gradle*", "go.mod")
 DISPOSABLE_FILES = {"CMakeCache.txt", ".coverage", ".DS_Store", "Thumbs.db", ".eslintcache"}
 DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".o", ".obj", ".class", ".tsbuildinfo", ".egg-info")
 SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*.secret")
@@ -415,6 +419,23 @@ def _disposable_dir(name: str, outputs: frozenset[str] = frozenset()) -> bool:
     return name in DISPOSABLE_DIRS or name in outputs
 
 
+def _holds_project(path: str, rel: str, cache: dict) -> bool:
+    """Does the directory `rel` ("" = the root) hold a project file?"""
+    if rel not in cache:
+        try:
+            names = [e.name for e in os.scandir(os.path.join(path, rel) if rel else path)]
+        except OSError:
+            names = []
+        cache[rel] = any(fnmatch.fnmatchcase(n, pat) for n in names for pat in PROJECT_FILES)
+    return cache[rel]
+
+
+def _build_dir_here(path: str, rel: str, outputs: frozenset[str], cache: dict) -> bool:
+    """Is the directory `rel` (relative, "/" separated) a build directory by its name and where it sits?"""
+    parent, _, name = rel.rstrip("/").rpartition("/")
+    return _disposable_dir(name, outputs) and (not parent or _holds_project(path, parent, cache))
+
+
 def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
     low = name.lower()
     return any(fnmatch.fnmatchcase(low, pat.lower()) for pat in DATA_PATTERNS + extra)
@@ -472,11 +493,13 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     return False
 
 
-def _secrets_in(root: str, rel: str, data: tuple[str, ...] = ()) -> list[str]:
-    """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered)."""
+def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = False) -> list[str]:
+    """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered). With
+    `big` (a directory the manifest declared as output) a regular file over the rescue limit counts too."""
     out: list[str] = []
     stack = [(root, rel.rstrip("/"))]
-    while stack and len(out) < 1000:
+    limit = rescue_files.max_bytes()
+    while stack:  # never stopped early: a list that decides what is deleted is never cut short
         d, r = stack.pop()
         try:
             entries = list(os.scandir(d))
@@ -489,6 +512,12 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = ()) -> list[str]:
                     stack.append((e.path, f"{r}/{e.name}"))
             elif _is_secret(e.path, e.name) or _is_data(e.name, data):
                 out.append(f"{r}/{e.name}")
+            elif big:
+                try:
+                    if e.stat(follow_symlinks=False).st_size > limit and e.is_file(follow_symlinks=False):
+                        out.append(f"{r}/{e.name}")
+                except OSError:
+                    out.append(f"{r}/{e.name}")
     return out
 
 
@@ -589,6 +618,12 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
     nested: list[tuple[str, str]] = []
 
     cache: dict = {}
+    pcache: dict = {}
+
+    def below_build(x: str, below: str) -> bool:
+        """Is a component under `x` a build directory (by name and place)?"""
+        comps = [c for c in below.split("/")[:-1] if c]
+        return any(_build_dir_here(path, "/".join([x.rstrip("/"), *comps[:i + 1]]), outputs, pcache) for i in range(len(comps)))
 
     def classify(x: str, covered: bool, depth: int = 0) -> None:
         full = os.path.join(path, x.rstrip("/"))
@@ -604,8 +639,8 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
             return
         if name in PACKAGE_TREES:  # fetched packages: their file names say nothing about the person's secrets
             return
-        if covered or _disposable_dir(name, outputs):
-            work.extend(_secrets_in(full, x, data))
+        if covered or _build_dir_here(path, x, outputs, pcache):
+            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS))
             return
         if _has_unreadable_dir(full):  # git lists nothing below a directory it cannot read: the whole directory is work
             work.append(x)
@@ -617,17 +652,34 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         for f in os.fsdecode(inner.raw).split("\0"):
             if f:
                 below = f[len(x):] if f.startswith(x) else f
-                classify(f, any(_disposable_dir(c, outputs) for c in below.split("/")[:-1] if c), depth + 1)
+                classify(f, below_build(x, below), depth + 1)
     for x in os.fsdecode(r.raw).split("\0"):
         if x:
             classify(x, False)
     return tuple(work), tuple(nested)
 
 
-def _ignored_dirs(m: Machine, p: Placement, path: str) -> frozenset[str]:
-    """Wholly ignored directories (relative, "/" separated), which the removal's fingerprint does not walk."""
-    r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z")
-    return frozenset() if r is None else frozenset(x.rstrip("/") for x in r.out.split("\0") if x.endswith("/"))
+def _build_dirs(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]]
+                ) -> dict[str, bool | None] | None:
+    """The wholly ignored build directories (relative, "/" separated) the removal's fingerprint does not walk, each with
+    how to look inside it after the tree is moved aside: None = not at all (a package tree), False = for data and secrets,
+    True = also for any file over the rescue limit (a directory the manifest declared). Every other directory, work or
+    not, is fingerprinted. None when git could not say."""
+    outputs, _data = rules
+    r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z", raw=True)
+    if r is None:
+        return None
+    out: dict[str, bool | None] = {}
+    pcache: dict = {}
+    cache: dict = {}
+    for x in os.fsdecode(r.raw).split("\0"):
+        if not x.endswith("/"):
+            continue
+        rel = x.rstrip("/")
+        name = rel.rsplit("/", 1)[-1]
+        if _build_dir_here(path, rel, outputs, pcache) or _covered_by_ancestor(path, x, cache):
+            out[rel] = None if name in PACKAGE_TREES else (name in outputs and name not in DISPOSABLE_DIRS)
+    return out
 
 
 def _common_dir(m: Machine, p: Placement, clone: str) -> str | None:
@@ -1264,6 +1316,10 @@ def _fingerprint(path: str, skip: frozenset[str] = frozenset()) -> Fingerprint:
     return out
 
 
+def _show_names(names: list[str]) -> str:
+    return ", ".join(rescue_files._show(x) for x in names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
 def _delete_tree(path: str) -> None:
     def retry(fn, p_, exc):  # a read-only file or parent dir (Windows, git objects) must not stop the delete
         for q in (p_, os.path.dirname(p_)):
@@ -1353,7 +1409,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             moved = None
     try:
         admin = _admin_dir(path, clone, _common_dir(m, p, clone))
-        skip = frozenset() if force else _ignored_dirs(m, p, path)
+        rules = build_rules(m, state.repo)
+        builds = _build_dirs(m, p, path, rules) if os.path.isdir(path) else {}
+        skip = frozenset(builds or ())  # build directories are not walked; they are looked at again after the rename
         before = _fingerprint(path, skip) if os.path.isdir(path) else {}  # under the lock, before the re-survey
         if unreadable := sorted(k[:-2] for k in before if k.endswith("/?")):
             # a directory that cannot be listed cannot be shown to hold nothing of value, nor be deleted cleanly
@@ -1421,6 +1479,13 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 put_back()
                 raise Refused(f"{path}: it changed after it was checked (an edit or new file landed while it was "
                               "being removed); nothing was removed")
+            saved = set(saved_files)
+            for rel, big in (builds or {}).items():
+                if big is not None and (late := [x for x in _secrets_in(os.path.join(moved, rel), rel, rules[1], big)
+                                               if x not in saved]):
+                    put_back()
+                    raise Refused(f"{path}: {_show_names(late)} appeared in a build directory after it was checked; "
+                                  "nothing was removed")
             if saved_commit:  # the last look before the delete: every byte is still what the rescue commit holds
                 try:
                     rescue_files.verify(m, p, moved, saved_commit, saved_files, repo=clone)

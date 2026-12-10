@@ -7,6 +7,7 @@ scope; refusing is the rule.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
@@ -18,6 +19,8 @@ from .machine import Machine, Placement
 
 DEFAULT_MAX_BYTES = 90 * 1024 * 1024  # a rescue commit has to stay pushable
 LIMIT_ENV = "STILE_RESCUE_MAX_BYTES"
+DEFAULT_MAX_TOTAL = 2 * 1024 * 1024 * 1024  # all the files of one rescue together: loose objects must not fill the disk
+TOTAL_ENV = "STILE_RESCUE_MAX_TOTAL_BYTES"
 _GIT_TIMEOUT_S = 600
 # The objects and the ref are flushed to disk before anything is deleted (a crash must not leave torn rescue files).
 FSYNC = ("-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync")
@@ -28,6 +31,13 @@ def max_bytes() -> int:
         return int(os.environ[LIMIT_ENV])
     except (KeyError, ValueError):
         return DEFAULT_MAX_BYTES
+
+
+def max_total() -> int:
+    try:
+        return int(os.environ[TOTAL_ENV])
+    except (KeyError, ValueError):
+        return DEFAULT_MAX_TOTAL
 
 
 def _show(name: str) -> str:
@@ -71,7 +81,7 @@ def files_at_risk(m: Machine, p: Placement, path: str, ignored_work: tuple[str, 
     out: set[str] = set()
     embedded: list[str] = []
     bad: list[Unsaveable] = []
-    st = _names(_git(m, p, path, "status", "--porcelain=v1", "-z", "--untracked-files=all", env={"GIT_OPTIONAL_LOCKS": "0"},
+    st = _names(_git(m, p, path, *gitx.STATUS_ALL, env={"GIT_OPTIONAL_LOCKS": "0"},
                      raw=True))
     if st is None:  # the same read the dirty count makes: it leaves the index and its idle clock alone
         return None
@@ -145,6 +155,7 @@ def unsaveable(path: str, files: list[str], limit: int | None = None) -> list[Un
     """The files among `files` that a rescue commit cannot hold."""
     limit = max_bytes() if limit is None else limit
     bad = []
+    total = 0
     for rel in files:
         full = os.path.join(path, rel)
         try:
@@ -165,6 +176,10 @@ def unsaveable(path: str, files: list[str], limit: int | None = None) -> list[Un
             bad.append(Unsaveable(rel, st.st_size, f"over the {limit / 1048576:.0f} MB rescue limit"))
         elif not os.access(full, os.R_OK):
             bad.append(Unsaveable(rel, st.st_size, "unreadable"))
+        else:
+            total += st.st_size
+    if total > max_total():
+        bad.append(Unsaveable("(all the files together)", total, f"over the {max_total() / 1048576:.0f} MB total rescue limit"))
     return bad
 
 
@@ -178,46 +193,60 @@ def _mode(st_mode: int) -> str:
     return "120000" if stat.S_ISLNK(st_mode) else "100755" if st_mode & 0o111 and os.name != "nt" else "100644"
 
 
+def _algo(m: Machine, p: Placement, repo: str) -> str:
+    """The repo's object hash ("sha1" or "sha256"). A wrong guess only makes the ids differ from git's, which refuses."""
+    r = _git(m, p, repo, "rev-parse", "--show-object-format")
+    return "sha256" if r is not None and r.out.strip() == "sha256" else "sha1"
+
+
+def blob_id(data: bytes, algo: str = "sha1") -> str:
+    """The id git gives a blob of exactly these bytes: the hash of "blob <len>" NUL and the bytes. Computed here, never by
+    asking git to read a path, so no name parsing (a trailing CR, a newline, a leading dash) can change which bytes count."""
+    h = hashlib.new(algo)
+    h.update(b"blob %d\0" % len(data))
+    h.update(data)
+    return h.hexdigest()
+
+
+def _read(dirpath: str, name: str) -> tuple[str, bytes]:
+    """(mode, raw bytes) of a file, or of a symlink's target text with mode 120000. Raises Refused when it cannot be read."""
+    full = os.path.join(dirpath, name)
+    try:
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            return "120000", os.fsencode(os.readlink(full))
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{dirpath}: {_show(name)} is not a regular file; nothing was removed")
+        with open(full, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise Refused(f"{dirpath}: {_show(name)} cannot be read ({e.strerror}); nothing was removed") from e
+    return _mode(st.st_mode), data
+
+
 def hash_files(m: Machine, p: Placement, dirpath: str, files: list[str], *, write: bool = False,
                env=None, repo: str | None = None) -> dict[str, tuple[str, str]]:
-    """{name: (mode, blob sha)} of each file's raw bytes (`--no-filters`: no eol conversion, no clean filter), a symlink as
-    its target text with mode 120000. With write the blobs are stored. A file that cannot be read, or a git failure, raises
-    Refused: the caller has deleted nothing yet."""
+    """{name: (mode, blob id)} of each file's raw bytes (no eol conversion, no clean filter), a symlink as its target text
+    with mode 120000. The id is computed here from the bytes. With write each blob is also stored by `git hash-object -w
+    --no-filters --stdin` fed those same bytes, and git's answer must equal the computed id. A file that cannot be read,
+    or a git failure or disagreement, raises Refused: the caller has deleted nothing yet."""
+    algo = _algo(m, p, repo or dirpath)
     out: dict[str, tuple[str, str]] = {}
-    batch: list[str] = []
-    fs = FSYNC if write else ()
-    wflag = ("-w",) if write else ()
-
-    def hashit(*args, stdin=None):
-        try:
-            r = gitx.run_git(m, p, repo or dirpath, *fs, "hash-object", *wflag, "--no-filters", *args, timeout_s=_GIT_TIMEOUT_S,
-                             check=False, env=env, stdin=stdin)
-        except GitError as e:
-            raise Refused(f"{dirpath}: hashing failed ({e}); nothing was removed") from e
-        if r.timed_out or r.code != 0:
-            raise Refused(f"{dirpath}: hashing failed ({(r.err or r.out).strip()[:200]}); nothing was removed")
-        return r.out
     for name in files:
-        full = os.path.join(dirpath, name)
-        try:
-            st = os.lstat(full)
-        except OSError as e:
-            raise Refused(f"{dirpath}: {_show(name)} cannot be read ({e.strerror}); nothing was removed") from e
-        if stat.S_ISLNK(st.st_mode):
-            out[name] = ("120000", hashit("--stdin", stdin=os.fsencode(os.readlink(full))).strip())
-        elif not stat.S_ISREG(st.st_mode):
-            raise Refused(f"{dirpath}: {_show(name)} is not a regular file; nothing was removed")
-        elif "\n" in name:
-            out[name] = (_mode(st.st_mode), hashit("--", full).strip())
-        else:
-            batch.append(name)
-            out[name] = (_mode(st.st_mode), "")
-    if batch:
-        shas = hashit("--stdin-paths", stdin=b"".join(os.fsencode(os.path.join(dirpath, n)) + b"\n" for n in batch)).split()
-        if len(shas) != len(batch):
-            raise Refused(f"{dirpath}: hashing returned {len(shas)} ids for {len(batch)} files; nothing was removed")
-        for n, sha in zip(batch, shas):
-            out[n] = (out[n][0], sha)
+        mode, data = _read(dirpath, name)
+        sha = blob_id(data, algo)
+        if write:
+            try:
+                r = gitx.run_git(m, p, repo or dirpath, *FSYNC, "hash-object", "-w", "--no-filters", "--stdin",
+                                 timeout_s=_GIT_TIMEOUT_S, check=False, env=env, stdin=data)
+            except GitError as e:
+                raise Refused(f"{dirpath}: hashing failed ({e}); nothing was removed") from e
+            if r.timed_out:
+                raise Refused(f"{dirpath}: saving {_show(name)} timed out; nothing was removed")
+            if r.code != 0 or r.out.strip() != sha:
+                raise Refused(f"{dirpath}: git stored {_show(name)} as {r.out.strip()[:12] or '?'}, not the {sha[:12]} its "
+                              f"bytes hash to ({(r.err or '').strip()[:100]}); nothing was removed")
+        out[name] = (mode, sha)
     return out
 
 
@@ -275,6 +304,8 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
             return r
         if head:
             need("read-tree", head)
+        if over := unsaveable(path, files):  # a file may have grown since it was listed
+            raise Refused(refusal_text(path, over) + "; nothing was removed")
         hashed = hash_files(m, p, path, files, write=True, env=env)
         info = b"".join(f"{mode} {sha}\t".encode() + os.fsencode(name) + b"\0" for name, (mode, sha) in hashed.items())
         if info:

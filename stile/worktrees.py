@@ -342,7 +342,7 @@ def new_worktree(m: Machine, p: Placement, repo: str | RepoFacts, branch: str | 
 
 def _count_dirty(m: Machine, p: Placement, path: str) -> int | None:
     try:
-        r = gitx.run_git(m, p, path, "status", "--porcelain=v1", "-z", timeout_s=_DIRTY_TIMEOUT_S, check=False,
+        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=_DIRTY_TIMEOUT_S, check=False,
                            env={"GIT_OPTIONAL_LOCKS": "0"})  # a read must not refresh the index (that resets the idle clock)
     except (GitError, subprocess.TimeoutExpired):
         return None

@@ -30,6 +30,13 @@ class GitResult:
                 "timed_out": self.timed_out}
 
 
+# The one status every safety decision reads. User config can hide files from a plain `git status`
+# (status.showUntrackedFiles=no, a submodule's ignore setting), so each hiding knob is overridden here and the same
+# arguments are used by every caller. Ignored files are listed separately (`ls-files --others --ignored`).
+STATUS_ALL = ("-c", "status.showUntrackedFiles=all", "-c", "status.submoduleSummary=false", "status",
+              "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+
+
 def real_git(m: Machine, p: Placement) -> str:
     """The git named in machine.toml, never a PATH lookup. Only tests set STILE_TEST_GIT."""
     return os.environ.get("STILE_TEST_GIT") or m.placements[p].git

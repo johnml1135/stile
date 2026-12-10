@@ -388,5 +388,216 @@ class RescueCompleteTest(NoLossCase):
                 self.assertEqual(code, 0, out)
 
 
+@unittest.skipIf(os.name == "nt", "these names and races are POSIX")
+class RoundTwoTest(NoLossCase):
+    """Review round 2 of PR #46: every probe is a test."""
+    blob = RescueCompleteTest.blob
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {rescue_files.LIMIT_ENV: "1000"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_status_config_cannot_hide_untracked_files(self):  # P1-1
+        r = self.new()
+        git("config", "status.showUntrackedFiles", "no", cwd=self.win)
+        Path(r.path, "notes.txt").write_text("only copy\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertEqual(Path(r.path, "notes.txt").read_text(), "only copy\n")
+        code, out = self.cli("worktree", "state", r.path, "--json")
+        self.assertIn('"dirty": 1', out.replace('": ', '": '))
+
+    def test_names_with_cr_newline_dash_and_non_utf8_are_saved_exactly(self):  # P1-2
+        r = self.new()
+        names = {b"out.txt": b"AAA", b"out.txt\r": b"BBB only copy", b"a\nb.txt": b"nl", b"-dash": b"dash",
+                 b"caf\xe9.txt": b"latin", b"cr\r\n.txt": b"crlf-name", b'"q".txt': b"quote"}
+        for n, data in names.items():
+            with open(os.path.join(os.fsencode(r.path), n), "wb") as f:
+                f.write(data)
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["files_rescued"]["count"], len(names))
+        import subprocess
+        from tests import fixtures
+        ents = subprocess.run([fixtures.GIT, "ls-tree", "-r", "-z", out["files_rescued"]["ref"]], cwd=self.win,
+                              capture_output=True, check=True).stdout.split(b"\0")
+        got = {}
+        for rec in ents:
+            if rec:
+                meta, _, name = rec.partition(b"\t")
+                blob = subprocess.run([fixtures.GIT, "cat-file", "blob", meta.split()[2].decode()], cwd=self.win,
+                                      capture_output=True, check=True).stdout
+                got[name] = blob
+        self.assertEqual({k: v for k, v in got.items() if k in names}, names)
+
+    def test_a_cr_name_with_no_neighbour_is_saved_not_refused(self):  # P1-2
+        r = self.new()
+        Path(os.fsdecode(os.path.join(os.fsencode(r.path), b"only.txt\r"))).write_bytes(b"BBB only copy")
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["files_rescued"]["count"], 1)
+
+    def test_blob_ids_are_computed_here_and_match_git(self):  # P1-2
+        import subprocess
+        from tests import fixtures
+        for data in (b"", b"a\r\nb\n", os.urandom(300)):
+            want = subprocess.run([fixtures.GIT, "hash-object", "--stdin"], input=data, capture_output=True,
+                                  check=True).stdout.decode().strip()
+            self.assertEqual(rescue_files.blob_id(data, "sha1"), want)
+        self.assertEqual(len(rescue_files.blob_id(b"x", "sha256")), 64)
+
+    def test_a_disagreeing_git_refuses(self):  # P1-2: git's answer must equal the id computed from the bytes
+        r = self.new()
+        Path(r.path, "w.txt").write_text("work")
+        with mock.patch.object(rescue_files, "blob_id", return_value="0" * 40):
+            code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "w.txt")))
+
+    def test_1800_data_files_in_a_build_dir_are_all_saved_or_refused(self):  # P1-3
+        r = self.new()
+        self.commit(r.path, ".gitignore", "target/\n")
+        for d in "abc":
+            os.makedirs(f"{r.path}/target/{d}")
+            for i in range(600):
+                Path(f"{r.path}/target/{d}/s{i}.db").write_bytes(b"d")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["files_rescued"]["count"], 1800)
+        self.assertTrue(out["files_rescued"]["verified"])
+
+    def test_the_secrets_walk_has_no_cap(self):  # P1-3
+        r = self.new()
+        os.makedirs(f"{r.path}/t")
+        for i in range(1100):
+            Path(f"{r.path}/t/s{i}.db").write_bytes(b"d")
+        self.assertEqual(len(ws._secrets_in(r.path, "t/")), 1100)
+
+    def late_write(self, r, rel, **kw):
+        real = os.rename
+
+        def rn(a, b, *k, **kk):
+            if a == r.path:
+                Path(r.path, rel).parent.mkdir(parents=True, exist_ok=True)
+                Path(r.path, rel).write_bytes(b"late write")
+            return real(a, b, *k, **kk)
+        with mock.patch.object(ws.os, "rename", side_effect=rn):
+            return self.remove(r.path, *kw.get("flags", ()))
+
+    def test_a_data_file_written_into_a_build_dir_at_the_last_moment_refuses(self):  # P2-1
+        r = self.new()
+        self.commit(r.path, ".gitignore", "target/\n")
+        os.makedirs(r.path + "/target")
+        Path(r.path, "target/a.o").write_bytes(b"o")
+        code, out = self.late_write(r, "target/late.sqlite")
+        self.assertRefused(code, out)
+        self.assertEqual(Path(r.path, "target/late.sqlite").read_bytes(), b"late write")
+
+    def test_a_work_file_written_into_a_skipped_looking_dir_at_the_last_moment_refuses(self):  # P2-1
+        r = self.new()
+        self.commit(r.path, ".gitignore", "notes/\n")
+        for flags in ((), ("--force", "--rescue")):
+            os.makedirs(r.path + "/notes", exist_ok=True)
+            code, out = self.late_write(r, "notes/late.txt", flags=flags)
+            self.assertRefused(code, out)
+            self.assertEqual(Path(r.path, "notes/late.txt").read_bytes(), b"late write")
+            os.unlink(r.path + "/notes/late.txt")
+
+    def test_twin_removal_notices_a_late_write(self):  # P2-1
+        from stile import twin
+        r = self.new()
+        self.commit(r.path, ".gitignore", "notes/\n")
+        os.makedirs(r.path + "/notes")
+        Path(r.path, "notes/a.txt").write_text("w")
+        real = os.rename
+
+        def rn(a, b, *k, **kk):
+            if a == r.path:
+                Path(r.path, "notes/late.txt").write_bytes(b"late")
+            return real(a, b, *k, **kk)
+        with mock.patch.object(ws.os, "rename", side_effect=rn):
+            with self.assertRaises(Exception):
+                ws.remove(self.m, "windows", r.path, allow=twin.REMOVE_ALLOW, rescue_work=True)
+        self.assertEqual(Path(r.path, "notes/late.txt").read_bytes(), b"late")
+
+    def test_a_bin_inside_a_work_dir_is_work(self):  # P2-2
+        r = self.new()
+        self.commit(r.path, ".gitignore", "local/\n")
+        os.makedirs(r.path + "/local/bin")
+        Path(r.path, "local/notes.md").write_text("n")
+        Path(r.path, "local/bin/helper.sh").write_text("echo mine\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertEqual(code, 0, out)
+        tree = git("ls-tree", "-r", "--name-only", out["files_rescued"]["ref"], cwd=self.win)
+        self.assertIn("local/bin/helper.sh", tree)
+        self.assertIn("local/notes.md", tree)
+
+    def test_a_bin_beside_a_project_file_is_still_build_output(self):  # P2-2
+        r = self.new()
+        self.commit(r.path, ".gitignore", "bin/\nobj/\n")
+        self.commit(r.path, "src/App/App.csproj", "<Project/>\n")
+        os.makedirs(r.path + "/src/App/bin")
+        Path(r.path, "src/App/bin/App.dll").write_bytes(b"x" * BIG)
+        Path(r.path, "bin").mkdir()
+        Path(r.path, "bin/tool.dll").write_bytes(b"x" * BIG)
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_a_journal_file_is_data(self):  # P2-2
+        r = self.new()
+        self.commit(r.path, ".gitignore", "bin/\n")
+        Path(r.path, "bin").mkdir()
+        Path(r.path, "bin/x.db-journal").write_bytes(b"j")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        self.assertTrue(os.path.exists(os.path.join(r.path, "bin/x.db-journal")))
+
+    def test_a_declared_output_still_blocks_on_a_file_over_the_limit(self):  # P2-3
+        r = self.new()
+        self.commit(r.path, ".gitignore", "data/\n")
+        Path(r.path, "data").mkdir()
+        Path(r.path, "data/corpus.tsv").write_bytes(b"x" * BIG)
+        with mock.patch.object(ws, "build_rules", return_value=(frozenset({"data"}), ())):
+            code, out = self.remove(r.path)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.exists(os.path.join(r.path, "data/corpus.tsv")))
+            os.unlink(os.path.join(r.path, "data/corpus.tsv"))
+            Path(r.path, "data/small.tsv").write_bytes(b"x")
+            code, out = self.remove(r.path)
+            self.assertEqual(code, 0, out)
+
+    def test_a_declared_output_keeps_its_data_files_blocked(self):  # P2-3
+        r = self.new()
+        self.commit(r.path, ".gitignore", "data/\n")
+        os.makedirs(r.path + "/data/sub")
+        Path(r.path, "data/sub/x.motif.db").write_bytes(b"x" * 10)
+        with mock.patch.object(ws, "build_rules", return_value=(frozenset({"data"}), ())):
+            code, out = self.remove(r.path)
+            self.assertRefused(code, out)
+            code, out = self.remove(r.path, "--force", "--rescue")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["files_rescued"]["count"], 1)
+
+    def test_total_rescue_size_is_bounded(self):  # P2-4
+        r = self.new()
+        for i in range(5):
+            Path(r.path, f"f{i}.txt").write_bytes(b"x" * 400)
+        with mock.patch.dict(os.environ, {rescue_files.TOTAL_ENV: "1500"}):
+            code, out = self.remove(r.path, "--force", "--rescue")
+            self.assertRefused(code, out)
+            self.assertIn("total", out["error"]["message"])
+            self.assertTrue(os.path.exists(os.path.join(r.path, "f0.txt")))
+        with mock.patch.dict(os.environ, {rescue_files.TOTAL_ENV: "2500"}):
+            code, out = self.remove(r.path, "--force", "--rescue")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["files_rescued"]["count"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()
