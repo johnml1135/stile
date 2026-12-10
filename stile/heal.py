@@ -813,6 +813,12 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
                     if st == "failed":
                         detail += ": " + "; ".join(x["detail"] for x in res if x["status"] == "failed")[:200]
                     acts.append(_act("*", "agents-stale-records", "fixed" if st == "deleted" else "failed", detail))
+        if not dry and m.agents.notify:
+            n = agents.notify(result, m.agents, p, time.time())
+            if n["sent"]:
+                acts.append(_act("*", "agents-notify", "fixed", f"sent {len(n['sent'])} item(s) to the responsible pane(s)"))
+            for t, f in n["failed"].items():
+                acts.append(_act("*", "agents-notify", "failed", f"send to {t} failed: {f['error']} (stile doctor D-A2)"))
         lost = result["counts"].get("lost-subagent", 0)
         if lost:
             acts.append(_act("*", "agents-lost", "skipped",

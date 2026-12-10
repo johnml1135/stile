@@ -170,7 +170,7 @@ Responsibility follows the domain, never the pane or session that started the wo
 [agents]
 config_dirs = ["~/.claude"]          # Claude config roots
 pane_env = ["HERDR_PANE_ID"]         # informational only: where the work started
-notify = ["send-tool", "{target}", "{text}"]   # --notify runs this once per item per 24 h
+notify = ["send-tool", "{target}", "{text}"]   # argv, no shell; run once per responsible target per run; {target} or {pane}, {text}
 default_target = "lead-a"            # for items no owner entry claims; with none they show as "no owner"
 owners = [                           # a path prefix (longest wins) or a repo name
   { repo = "example-app", target = "lead-b" },
@@ -179,8 +179,12 @@ owners = [                           # a path prefix (longest wins) or a repo na
 # idle_hours = 6, working_minutes = 30, idle_subagent_hours = 1, window_hours = 72, reap_after_minutes = 10, stale_record_days = 7
 ```
 
-`--notify` appends a digest to `<state>/agents/digest.md` (unowned items included) and sends one line per lost subagent
-or orphan to its responsible target.
+`--notify` (and `stile heal`, when `notify` is set) appends new items to `<state>/agents/digest.md` (unowned items
+included) and runs `notify` once per responsible target with one short message: its new lost subagents and orphans (kind,
+age, id, repo or path) and the suggested action. Each item is sent once, whatever its age (ids are remembered in
+`<state>/agents/notified.json` for 30 days); `idle-subagent` and unmapped items are never sent. The command is yours (stile
+has no dependency on any terminal multiplexer); a failure never stops stile: it is printed, written to
+`<state>/agents/notify-failed.json`, reported by `stile doctor` D-A2, and the items are sent again next run.
 
 ### Creating worktrees
 
