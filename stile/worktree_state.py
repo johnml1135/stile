@@ -819,6 +819,7 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
 
     cache: dict = {}
     pcache: dict = {}
+    tcache: dict = {}
 
     def below_build(x: str, below: str) -> bool:
         """Is a component under `x` a build directory (by name and place)?"""
@@ -829,7 +830,15 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         """Does `x` sit below a directory that is a build directory by name and place? Git lists the pieces of a cache
         whose own .gitignore is not a bare `*` (Hypothesis writes a comment header) one by one, not as the directory."""
         parts = x.rstrip("/").split("/")[:-1]
-        return any(_build_dir_here(path, "/".join(parts[:i]), outputs, pcache) for i in range(1, len(parts) + 1))
+        return any(_build_dir_here(path, "/".join(parts[:i]), outputs, pcache) and not holds_tracked("/".join(parts[:i]))
+                   for i in range(1, len(parts) + 1))
+
+    def holds_tracked(rel: str) -> bool:
+        """A directory with a tracked file is the person's own, whatever its name: what is ignored inside it stays work."""
+        if rel not in tcache:
+            r = _git(m, p, path, "ls-files", "-z", "--", rel + "/", raw=True)
+            tcache[rel] = r is None or bool(r.raw)
+        return tcache[rel]
 
     def classify(x: str, covered: bool, depth: int = 0) -> None:
         full = os.path.join(path, x.rstrip("/"))

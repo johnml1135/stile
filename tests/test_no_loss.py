@@ -361,6 +361,13 @@ class UncommittedTest(NoLossCase):
         (d / "constants/x.db").write_text("d\n")
         self.assertIn("ignored-files", self.blocker_codes(r))
 
+    def test_cache_dir_holding_a_tracked_file_keeps_its_ignored_files_as_work(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.log\n")
+        self.commit(r.path, "x/__pycache__/keep.txt", "tracked\n")
+        Path(r.path, "x/__pycache__/my.log").write_text("mine\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_data_file_in_a_tool_cache_still_blocks(self):
         r = self.new()
         self.commit(r.path, ".gitignore", ".hypothesis/\n")
