@@ -1160,6 +1160,7 @@ _PS_VALUE_OPTS_RM = {"-include", "-exclude", "-filter", "-credential", "-stream"
                      "-errorvariable", "-wa", "-warningaction", "-wv", "-warningvariable", "-iv",
                      "-informationvariable", "-ia", "-informationaction", "-ov", "-outvariable", "-ob",
                      "-outbuffer", "-pv", "-pipelinevariable"}
+_PS_NAMES = {"remove-item", "ri", "del", "erase", "rd"}  # the names whose arguments are PowerShell's: comma lists, -Path
 _CMD_SWITCH = re.compile(r"^/[A-Za-z]$")
 
 
@@ -1167,7 +1168,7 @@ def _delete_targets(argv: Sequence[str], p: Placement) -> list[str]:
     """The path arguments of an rm-like command: positionals (all of them after `--`), PowerShell's -Path and
     -LiteralPath values (comma lists split), never option words or the values of the options that take one."""
     out: list[str] = []
-    ps = norm0(argv[0]) not in ("rm", "unlink")
+    ps = norm0(argv[0]) in _PS_NAMES or p == "windows"
     positional, i = False, 1
     while i < len(argv):
         t = argv[i]
