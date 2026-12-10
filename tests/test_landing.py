@@ -287,6 +287,85 @@ class LandingTest(unittest.TestCase):
         finally:
             ws.Survey(self.m, "windows")  # clears the deadline
 
+    def test_no_base_resolves_each_repos_default_branch_even_when_it_is_master(self):
+        r = self.new("a")
+        git("branch", "-m", "main", "master", cwd=self.win)
+        git("push", "-q", "origin", "master", cwd=self.win)
+        git("symbolic-ref", "HEAD", "refs/heads/master", cwd=os.path.join(self.tmp.name, "origin.git"))
+        git("push", "-q", "origin", "--delete", "main", cwd=self.win)
+        git("fetch", "-q", "--prune", "origin", cwd=self.win)
+        sv = ws.Survey(self.m, "windows", landing=True)
+        f = self.m.repos[0]
+        self.assertEqual(sv.default_branch(f), "master")
+        st = sv.state(r.path)
+        self.assertEqual((st.landing, st.landing_base), ("at-base", "refs/heads/master"))
+
+    def test_a_repo_with_no_main_or_master_is_unknown_not_guessed(self):
+        r = self.new("a")
+        git("branch", "-m", "main", "trunk", cwd=self.win)
+        git("push", "-q", "origin", "trunk", cwd=self.win)
+        git("symbolic-ref", "HEAD", "refs/heads/trunk", cwd=os.path.join(self.tmp.name, "origin.git"))
+        git("push", "-q", "origin", "--delete", "main", cwd=self.win)
+        git("fetch", "-q", "--prune", "origin", cwd=self.win)
+        git("remote", "set-head", "origin", "-d", cwd=self.win)
+        sv = ws.Survey(self.m, "windows", landing=True)
+        self.assertIsNone(sv.default_branch(self.m.repos[0]))
+        self.assertIsNone(sv.state(r.path).landing)
+
+    def test_origin_head_wins_over_the_guesses(self):
+        git("branch", "trunk", cwd=self.win)
+        git("push", "-q", "origin", "trunk", cwd=self.win)
+        git("fetch", "-q", "origin", cwd=self.win)
+        git("remote", "set-head", "origin", "trunk", cwd=self.win)
+        self.assertEqual(ws.Survey(self.m, "windows").default_branch(self.m.repos[0]), "trunk")
+
+    @unittest.skipUnless(os.name == "posix", "needs POSIX signals")
+    def test_sigterm_mid_survey_exits_143_with_empty_stdout_one_stderr_line_and_an_intact_cache(self):
+        import signal as sig
+        import subprocess
+        import sys
+        import time
+        root = Path(__file__).resolve().parent.parent
+        env = {**os.environ, **{k: self.tmp.name for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                                                          "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME")}}
+        script = (
+            "import sys, time, pathlib\n"
+            "from unittest import mock\n"
+            "from stile import cli, worktree_state as ws, paths\n"
+            "from tests.fixtures import two_clones\n"
+            "d = pathlib.Path(sys.argv[1]); (d / 'fx').mkdir()\n"
+            "class Case:\n"
+            "    def addCleanup(self, f): pass\n"
+            "_, _, m = two_clones(d / 'fx', Case())\n"
+            "import os\n"
+            "state = paths.paths_for('windows', os.environ).state\n"
+            "c = ws.PatchIdCache(os.path.join(state, 'patchids.json')); c.put('c1', 'p1'); c.save()\n"
+            "def slow(self, path, **k):\n"
+            "    (d / 'ready').write_text('x'); time.sleep(60)\n"
+            "with mock.patch('stile.cli.detect', return_value='windows'), mock.patch('stile.cli.load', return_value=m), \\\n"
+            "        mock.patch.object(ws.Survey, 'state', slow):\n"
+            "    sys.exit(cli.main(['worktree', 'state', '--all', '--json']))\n")
+        work = Path(self.tmp.name, "sig")
+        work.mkdir()
+        proc = subprocess.Popen([sys.executable, "-c", script, str(work)], cwd=root, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 60
+            while not (work / "ready").exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue((work / "ready").exists(), (proc.poll(), proc.communicate() if proc.poll() is not None else ""))
+            proc.send_signal(sig.SIGTERM)
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(proc.returncode, 128 + sig.SIGTERM)
+        self.assertEqual(out, "")
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        from stile import paths as stile_paths
+        cache = json.loads(Path(stile_paths.paths_for("windows", env).state, "patchids.json").read_text())
+        self.assertEqual(cache, {"version": ws.CACHE_VERSION, "entries": {"c1": "p1"}})
+
     def test_past_the_time_budget_an_unmeasured_row_is_unknown(self):
         r = self.new("a")
         self.commit(r.path, "w.txt")

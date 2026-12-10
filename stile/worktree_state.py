@@ -998,6 +998,7 @@ class Survey:
                                       self._git_version)
         self._gitver: str | None = None
         self._diff_began: dict[str, float] = {}
+        self._default: dict[str, str | None] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._gh: dict = {}  # per clone: gh's merged pull requests, asked once per run
         self._deadline = None if budget_s is None else time.monotonic() + budget_s
@@ -1043,7 +1044,13 @@ class Survey:
         branch counts as landed if it landed in the local default branch or in origin/<default>; the first that says
         so is reported. Cached by repo, head, base commit and branch, so a repeat asks git nothing."""
         clone = f.clone(self.m, self.p)
-        refs = [base_ref] if base_ref else [f"refs/heads/{f.main}", f"refs/remotes/origin/{f.main}"]
+        if base_ref:
+            refs = [base_ref]
+        else:
+            branch_name = self.default_branch(f)
+            if branch_name is None:
+                return None  # no default branch could be found: unknown, never a ref that does not exist
+            refs = [f"refs/heads/{branch_name}", f"refs/remotes/origin/{branch_name}"]
         first = None
         unknown = False
         for ref in refs:
@@ -1074,6 +1081,27 @@ class Survey:
         self._path_index()
         if self.procs is not None:
             self.procs.holders(os.sep)
+
+    def default_branch(self, f) -> str | None:
+        """The repo's default branch, found in this order and only if it exists here (as a local or origin branch):
+        origin/HEAD, the branch the machine file names for the repo (when not the plain default `main`), then `main`,
+        then `master`. None when none exists. Read once per repo."""
+        if f.name not in self._default:
+            clone = f.clone(self.m, self.p)
+
+            def exists(b: str) -> bool:
+                return any(_git(self.m, self.p, clone, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+                           for ref in (f"refs/heads/{b}", f"refs/remotes/origin/{b}"))
+
+            found = None
+            sym = _git(self.m, self.p, clone, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+            head = sym.out.strip().removeprefix("refs/remotes/origin/") if sym else ""
+            for cand in (head, f.main if f.main != "main" else "", "main", "master"):
+                if cand and exists(cand):
+                    found = cand
+                    break
+            self._default[f.name] = found
+        return self._default[f.name]
 
     def _git_version(self) -> str:
         """`git --version` of the first clone, asked once (only a too-big marker needs it)."""
@@ -1213,7 +1241,7 @@ class Survey:
                 stale = f"idle {idle:.1f} days (limit {days:g})"
         landing = lbase = lunique = elsewhere = merged = None
         if self.want_landing or self.want_merged or stale:
-            lbase = self.base or f"refs/heads/{f.main}"
+            lbase = self.base or f"refs/heads/{self.default_branch(f) or f.main}"
             if row.head:
                 got = self.landing(f, row.head, row.branch, self.base)
                 if got is not None:
