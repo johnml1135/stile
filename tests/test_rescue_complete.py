@@ -691,7 +691,7 @@ class RoundTwoTest(NoLossCase):
     def committed_fixtures(self, n=71):
         for i in range(n):
             Path(self.win, f"tests/fx{i}").mkdir(parents=True, exist_ok=True)
-            Path(self.win, f"tests/fx{i}/project.fwdata").write_text("<xml/>")
+            Path(self.win, f"tests/fx{i}/project.fwdata").write_text("<xml/>\n")
         git("add", "-A", cwd=self.win)
         self.raw_commit(self.win, "fixtures")
 
@@ -742,6 +742,51 @@ class RoundTwoTest(NoLossCase):
             code, out = self.remove(r.path, *flags)
             self.assertRefused(code, out)
             self.assertTrue(os.path.exists(c + "/f.txt"), flags)
+
+    def test_autocrlf_checkout_of_tracked_data_is_unchanged(self):  # round 4, P1-4 on Windows
+        git("config", "core.autocrlf", "true", cwd=self.win)
+        self.committed_fixtures(3)
+        r = self.new()
+        f = os.path.join(r.path, "tests/fx1/project.fwdata")
+        Path(f).write_bytes(b"<xml/>\r\n")  # CRLF on disk, an LF blob in HEAD: what a Windows checkout writes
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_a_real_edit_under_autocrlf_still_blocks(self):
+        git("config", "core.autocrlf", "true", cwd=self.win)
+        self.committed_fixtures(3)
+        r = self.new()
+        f = os.path.join(r.path, "tests/fx1/project.fwdata")
+        Path(f).write_bytes(b"<edited/>\r\n")
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        self.assertIn("fx1/project.fwdata", out["error"]["message"])
+
+    @unittest.skipIf(os.name == "nt", "the filter uses sed")
+    def test_a_smudge_filtered_tracked_data_file_is_unchanged(self):
+        git("config", "filter.up.smudge", "sed 's/^/>/'", cwd=self.win)
+        git("config", "filter.up.clean", "sed 's/^>//'", cwd=self.win)
+        self.commit(self.win, ".gitattributes", "*.fwdata filter=up\n")
+        self.committed_fixtures(2)
+        r = self.new()
+        f = os.path.join(r.path, "tests/fx0/project.fwdata")
+        self.assertTrue(Path(f).read_bytes().startswith(b">"))
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_staged_then_reverted_content_stays_reachable(self):  # round 4, P2-6
+        r = self.new()
+        self.commit(r.path, "t.txt", "original\n")
+        Path(r.path, "t.txt").write_text("staged only\n")
+        git("add", "t.txt", cwd=r.path)
+        Path(r.path, "t.txt").write_text("original\n")
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+        code, out = self.remove(r.path, "--rescue", "--force")
+        self.assertEqual(code, 0, out)
+        ref = out["files_rescued"]["ref"]
+        self.assertEqual(self.blob(ref + "^1", "t.txt"), b"staged only\n")
+        self.assertEqual(self.blob(ref, "t.txt"), b"original\n")
 
 
 if __name__ == "__main__":
