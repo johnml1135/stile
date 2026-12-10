@@ -279,6 +279,20 @@ def verify(m: Machine, p: Placement, dirpath: str, commit: str, files: list[str]
                       f"({', '.join(_show(x) for x in bad[:5])}); nothing was removed")
 
 
+def index_differs(m: Machine, p: Placement, path: str, head: str | None) -> bool:
+    """Does the worktree's own index hold anything other than HEAD's tree? Raises Refused when git cannot say."""
+    if not head:
+        return False
+    try:
+        r = gitx.run_git(m, p, path, "diff", "--cached", "--quiet", head, timeout_s=_GIT_TIMEOUT_S, check=False,
+                         env={"GIT_OPTIONAL_LOCKS": "0"})
+    except GitError as e:
+        raise Refused(f"{path}: could not read its index ({e}); nothing was removed") from e
+    if r.timed_out or r.code not in (0, 1):
+        raise Refused(f"{path}: could not compare its index with HEAD; nothing was removed")
+    return r.code == 1
+
+
 def savable(path: str, files: list[str]) -> list[str]:
     """`files` without gitlink directories (a submodule is judged as a nested repo, never saved here)."""
     return [f for f in files if os.path.islink(os.path.join(path, f)) or not os.path.isdir(os.path.join(path, f))]
@@ -302,6 +316,19 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
             if r.timed_out or r.code != 0:
                 raise Refused(f"{path}: rescue failed (git: {(r.err or r.out).strip()[:200]}); nothing was removed")
             return r
+        idx_tree = idx_commit = None
+        if index_differs(m, p, path, head):
+            # like git stash: the staged state is committed first, so every staged blob is reachable from the rescue ref
+            own = {"GIT_OPTIONAL_LOCKS": "0", **{k: v for k, v in env.items() if k.startswith("GIT_") and "INDEX" not in k}}
+            r = gitx.run_git(m, p, path, "write-tree", check=False, env=own)
+            if r.code != 0:
+                raise Refused(f"{path}: could not save its index ({(r.err or r.out).strip()[:200]}); nothing was removed")
+            idx_tree = r.out.strip()
+            r = gitx.run_git(m, p, path, *FSYNC, "commit-tree", idx_tree, "-p", head, "-m", "stile rescue: the staged index",
+                             check=False, env=own)
+            if r.code != 0:
+                raise Refused(f"{path}: could not commit its index ({(r.err or r.out).strip()[:200]}); nothing was removed")
+            idx_commit = r.out.strip()
         if head:
             need("read-tree", head)
         if over := unsaveable(path, files):  # a file may have grown since it was listed
@@ -312,12 +339,16 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
             need("update-index", "--add", "-z", "--index-info", stdin=info)
         tree = need("write-tree").out.strip()
         msg = f"stile rescue of {os.path.basename(path.rstrip('/' + os.sep))}: {len(files)} file(s)"
-        commit = need(*FSYNC, "commit-tree", tree, *(("-p", head) if head else ()), "-m", msg).out.strip()
+        commit = need(*FSYNC, "commit-tree", tree, *(("-p", idx_commit or head) if (idx_commit or head) else ()), "-m", msg).out.strip()
+        if idx_commit:  # the index must still be what was committed
+            again = gitx.run_git(m, p, path, "write-tree", check=False, env={"GIT_OPTIONAL_LOCKS": "0"})
+            if again.code != 0 or again.out.strip() != idx_tree:
+                raise Refused(f"{path}: its index changed while the rescue was made; nothing was removed")
         bad = compare(m, p, path, commit, files)
         if bad:
             raise Refused(f"{path}: the rescue commit lacks or differs on {len(bad)} file(s) "
                           f"({', '.join(_show(x) for x in bad[:5])}); nothing was removed")
-        ref = f"{ref_base}-files-{tree[:12]}"
+        ref = f"{ref_base}-files-{tree[:12]}" + (f"-idx-{idx_tree[:12]}" if idx_tree else "")
         r = gitx.run_git(m, p, path, *FSYNC, "update-ref", ref, commit, "", check=False)
         if r.code != 0 and (_git(m, p, path, "rev-parse", "--verify", "--quiet", ref) or r).out.strip() != commit:
             # the same tree was saved before under this name: that commit holds the same files

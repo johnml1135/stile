@@ -528,22 +528,65 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
     return out
 
 
-def _same_as_head(full: str, size: int, entry: tuple[str, str], algo: str) -> bool:
-    """Do the file's bytes equal the HEAD blob `entry` = (size, id)? Streamed, so a big store is not held in memory."""
-    if size != int(entry[0]):
-        return False
+def _stream_id(chunks, size: int, algo: str) -> str:
     h = hashlib.new(algo)
     h.update(b"blob %d\0" % size)
-    try:
+    for c in chunks:
+        h.update(c)
+    return h.hexdigest()
+
+
+def _same_as_head(m: Machine, p: Placement, repo: str, rel: str, full: str, size: int, entry: tuple[str, str],
+                  algo: str) -> bool:
+    """Is the file the one HEAD holds? Yes when its raw bytes equal the HEAD blob `entry` = (size, id); or when git itself
+    says it is clean against HEAD (eol conversion, attributes and filters applied); or when it equals what checkout would
+    write (`cat-file --filters`, streamed). Any doubt is no."""
+    def raw():
         if os.path.islink(full):
-            h.update(os.fsencode(os.readlink(full)))
+            yield os.fsencode(os.readlink(full))
         else:
             with open(full, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
+                yield from iter(lambda: f.read(1 << 20), b"")
+    try:
+        if size == int(entry[0]) and _stream_id(raw(), size, algo) == entry[1]:
+            return True
     except OSError:
         return False
-    return h.hexdigest() == entry[1]
+    if os.path.islink(full):
+        return False
+    lit = f":(literal){rel}"
+    try:
+        # git's own verdict, but never for a file hidden from it (assume-unchanged, skip-worktree): git then skips the bytes
+        tag = gitx.run_git(m, p, repo, "ls-files", "-v", "--", lit, check=False, env={"GIT_OPTIONAL_LOCKS": "0"},
+                           timeout_s=_GIT_TIMEOUT_S)
+        if not tag.timed_out and tag.code == 0 and tag.out.startswith("H "):
+            d = gitx.run_git(m, p, repo, "diff", "--quiet", "HEAD", "--", lit, check=False,
+                             env={"GIT_OPTIONAL_LOCKS": "0"}, timeout_s=_GIT_TIMEOUT_S)
+            if not d.timed_out and d.code == 0:
+                return True
+    except GitError:
+        pass
+    try:  # what checkout writes for this path, streamed and compared with the file on disk
+        proc = subprocess.Popen([gitx.real_git(m, p), "-C", repo, "cat-file", "--filters", f"HEAD:{rel}"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **spawn.kw())
+    except OSError:
+        return False
+    try:
+        h = hashlib.new(algo)
+        h.update(b"blob %d\0" % size)
+        n = 0
+        for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+            n += len(chunk)
+            h.update(chunk)
+        if proc.wait() != 0 or n != size:
+            return False
+        return h.hexdigest() == _stream_id(raw(), size, algo)
+    except OSError:
+        return False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]] | None:
@@ -581,7 +624,7 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
     fmt = _git(m, p, path, "rev-parse", "--show-object-format")
     algo = "sha256" if fmt is not None and fmt.out.strip() == "sha256" else "sha1"
     return sorted((rel, size) for rel, full, size in found
-                  if rel not in head or not _same_as_head(full, size, head[rel], algo))
+                  if rel not in head or not _same_as_head(m, p, path, rel, full, size, head[rel], algo))
 
 
 def _norm_url(u: str) -> str:
@@ -1544,7 +1587,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             files = [f for f in files if not _is_data(f.rsplit("/", 1)[-1], rules[1])]  # project data is never stored
             if bad:
                 raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
-            if files:
+            if files or rescue_files.index_differs(m, p, path, again.head):
                 ref_base = _rescue_ref(m, p, clone, again)
                 ref_, count_, saved_commit = rescue_files.save(m, p, path, again.head, files, ref_base)
                 files_rescued = (ref_, count_)
