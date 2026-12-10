@@ -93,3 +93,10 @@ match = { argv = ["git", "worktree", "prune"] }
 enforcers = ["shim", "claude", "codex"]
 use = "stile worktree remove <path> for a finished worktree; never prune"
 why = "A hand prune drops registrations whose folders only look missing."
+
+# Optional: where `stile agents` looks and who answers for what it finds. Every key has a default.
+# [agents]
+# config_dirs = ["~/.claude"]
+# default_target = "lead-a"
+# notify = ["send-tool", "{target}", "{text}"]
+# owners = [{ repo = "example-app", target = "lead-b" }]
