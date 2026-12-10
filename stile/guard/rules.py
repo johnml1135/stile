@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import glob
+import itertools
 import ntpath
 import os
 import posixpath
@@ -72,6 +73,11 @@ class Cmd:
 class Scope:
     items: list  # Cmd | Scope
     isolated: bool  # a subshell: a cd inside does not leak out
+
+
+def _is_pwd(scope: Scope) -> bool:
+    """A substitution that is only `pwd`: the word stands for the working directory, as `$PWD` does."""
+    return len(scope.items) == 1 and isinstance(scope.items[0], Cmd) and list(scope.items[0].words) == ["pwd"]
 
 
 # ---------------------------------------------------------------- POSIX sh
@@ -264,8 +270,9 @@ class _Sh:
             c = self.s[self.i]
             if c == "`":
                 self.i += 1
-                subs.append(Scope(_Sh("".join(inner)).parse(), isolated=True))
-                return "`...`"
+                scope = Scope(_Sh("".join(inner)).parse(), isolated=True)
+                subs.append(scope)
+                return "$PWD" if _is_pwd(scope) else "`...`"
             if c == "\\" and self.peek(1) in ("`", "\\", "$"):
                 inner.append(self.peek(1))
                 self.i += 2
@@ -280,8 +287,9 @@ class _Sh:
             return "$" + self.balanced("(", ")", self.i + 1)
         if s.startswith("$(", self.i):
             self.i += 2
-            subs.append(Scope(self.parse(closer=True), isolated=True))
-            return "$(...)"
+            scope = Scope(self.parse(closer=True), isolated=True)
+            subs.append(scope)
+            return "$PWD" if _is_pwd(scope) else "$(...)"
         if s.startswith("${", self.i):
             return "$" + self.balanced("{", "}", self.i + 1)
         if s.startswith("$'", self.i):  # ANSI-C quoting
@@ -1005,13 +1013,13 @@ class GitFacts:
                     return True
         return False
 
-    def is_worktree_root(self, path: str | None) -> bool:
+    def is_worktree_root(self, path: str | None, leftover_ok: bool = True) -> bool:
         """True when `path` (absolute, in this placement's spelling) is exactly a protected root or a registered worktree."""
         if not path:
             return False
         try:
             n = self._norm(path)
-            if ".stile-removing-" in self._mod().basename(n):  # what a part-way `stile worktree remove` leaves to clear
+            if leftover_ok and ".stile-removing-" in self._mod().basename(n):  # what a part-way `stile worktree remove` leaves to clear
                 return False
             return n in self.protected_roots() or self._registered_worktree(path)
         except Exception:  # noqa: BLE001 - a fact we cannot read is False
@@ -1021,7 +1029,8 @@ class GitFacts:
         """The folders on this machine's disk that `pattern` names (none for the other placement's spelling)."""
         if self.m is None or (self.p == "windows") != (os.name == "nt"):
             return []
-        return glob.glob(pattern)[:200]
+        found = list(itertools.islice(glob.iglob(pattern), _GLOB_CAP + 1))  # stop at the cap, never walk past it
+        return found if len(found) <= _GLOB_CAP else []  # over the cap: unresolvable, so allowed
 
     def glob_hits_worktree_root(self, pattern: str | None) -> bool:
         """True when the glob `pattern` (absolute) names a protected root or a registered worktree. Each segment is matched
@@ -1052,6 +1061,7 @@ class Simple:
     argv: tuple[str, ...]  # the command that runs (wrappers stripped)
     cwd: str | None  # the working directory it runs in, None when unknown
     redirects: tuple[str, ...] = ()  # redirection targets
+    piped: tuple[str, ...] = ()  # for xargs: the words of an echo or printf run just before it, which it likely reads
 
 
 _CD = {"cd", "chdir", "set-location", "sl"}
@@ -1105,7 +1115,11 @@ def _walk(items: list, where: _Where, out: Simples, call: Call, depth: int) -> N
             if it.redirects:
                 out.append(Simple(tuple(it.words), (), where.cwd, tuple(it.redirects)))
             continue
-        out.append(Simple(tuple(it.words), tuple(argv), where.cwd, tuple(it.redirects)))
+        piped: tuple[str, ...] = ()
+        prev = out[-1] if out else None
+        if norm0(it.words[0]) == "xargs" and prev is not None and prev.argv and norm0(prev.argv[0]) in ("echo", "printf"):
+            piped = tuple(w for w in prev.argv[1:] if not w.startswith("-"))[1 if norm0(prev.argv[0]) == "printf" else 0:]
+        out.append(Simple(tuple(it.words), tuple(argv), where.cwd, tuple(it.redirects), piped))
         name = norm0(argv[0])
         if name in _CD or name in _PUSHD:
             args = [a for a in argv[1:] if not a.startswith("-")]
@@ -1154,6 +1168,7 @@ def _command_level(m: Match) -> bool:
                 or m.git_head_is_main or m.branch_is_other or m.target_is_worktree)
 
 
+_GLOB_CAP = 200
 _GLOB = re.compile(r"[*?\[]")
 _PS_PATH_OPTS = {"-path", "-literalpath", "-lp"}
 _PS_VALUE_OPTS_RM = {"-include", "-exclude", "-filter", "-credential", "-stream", "-ea", "-erroraction", "-ev",
@@ -1164,37 +1179,81 @@ _PS_NAMES = {"remove-item", "ri", "del", "erase", "rd"}  # the names whose argum
 _CMD_SWITCH = re.compile(r"^/[A-Za-z]$")
 
 
-def _delete_targets(argv: Sequence[str], p: Placement) -> list[str]:
-    """The path arguments of an rm-like command: positionals (all of them after `--`), PowerShell's -Path and
-    -LiteralPath values (comma lists split), never option words or the values of the options that take one."""
+_MOVERS = {"mv", "move", "move-item", "mi"}
+_REMOVERS = {"rm", "rmdir", "unlink", "remove-item", "ri", "rd", "del", "erase"}
+
+
+def _paths(argv: Sequence[str], p: Placement) -> tuple[list[str], int, bool]:
+    """The path arguments of an rm-like or mv-like command: positionals (all of them after `--`), PowerShell's -Path and
+    -LiteralPath values (comma lists split), never option words or the values of the options that take one. Also the
+    count of positionals and whether -Path or -t named paths."""
     out: list[str] = []
     ps = norm0(argv[0]) in _PS_NAMES or p == "windows"
-    positional, i = False, 1
+    positional, i, npos, named = False, 1, 0, False
     while i < len(argv):
         t = argv[i]
         key, colon, _ = t.lower().partition(":") if ps and t.startswith("-") else (t.lower(), "", "")
         if positional or not (t.startswith("-") or (p == "windows" and _CMD_SWITCH.match(t))):
             out.extend(x for x in (t.split(",") if ps else [t]) if x)
+            npos += 1
         elif t == "--":
             positional = True
         elif key in _PS_PATH_OPTS:
             raw = t.split(":", 1)[1] if colon else (argv[i + 1] if i + 1 < len(argv) else "")
             i += 0 if colon else 1
             out.extend(x for x in raw.split(",") if x)
+            named = True
+        elif t == "-t" or t.startswith("--target-directory"):  # mv -t DEST SRC...: every positional is a source
+            named = True
+            if t == "-t":
+                i += 1
         elif ps and key in _PS_VALUE_OPTS_RM and not colon:
             i += 1
         i += 1
-    return out
+    return out, npos, named
+
+
+def _find_targets(argv: Sequence[str]) -> list[str]:
+    """The start paths of a `find` that deletes (`-delete`, or `-exec`/`-execdir`/`-ok` of a remover); none otherwise."""
+    rest = list(argv[1:])
+    i = 0
+    while i < len(rest) and rest[i] in ("-H", "-L", "-P", "-O0", "-O1", "-O2", "-O3"):
+        i += 1
+    start = i
+    while i < len(rest) and not (rest[i].startswith("-") or rest[i] in ("(", "!", ",")) :
+        i += 1
+    paths, expr = rest[start:i], rest[i:]
+    deleting = "-delete" in expr or any(
+        e in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(expr) and norm0(expr[j + 1]) in _REMOVERS
+        for j, e in enumerate(expr))
+    return paths if deleting else []
+
+
+def _delete_targets(s: Simple, p: Placement) -> tuple[list[str], bool]:
+    """(paths a command deletes or moves away, whether it is a mover). find with -delete or -exec rm gives its start paths,
+    xargs of a remover also the words of the echo before it, mv every source (all but the last positional)."""
+    argv = s.argv
+    name = norm0(argv[0])
+    if name == "find":
+        return _find_targets(argv), False
+    paths, npos, named = _paths(argv, p)
+    if name in _MOVERS:
+        return (paths if named or npos < 2 else paths[:-1]), True
+    return paths + list(s.piped), False
 
 
 def _targets_worktree(s: Simple, call: Call, facts: GitFacts) -> bool:
-    """A path this rm-like command deletes is exactly a worktree root, a clone, a worktrees folder or the repos root.
-    A path inside one (a build dir) or one that cannot be resolved is not a hit."""
-    for t in _delete_targets(s.argv, call.placement):
+    """A path this command deletes or moves away is exactly a worktree root, a clone, a worktrees folder or the repos
+    root. A path inside one (a build dir) or one that cannot be resolved is not a hit. `$PWD` is the working directory."""
+    targets, mover = _delete_targets(s, call.placement)
+    for t in targets:
+        if s.cwd and "$PWD" in t.upper().replace("${PWD}", "$PWD"):
+            t = re.sub(r"\$\{?PWD\}?", lambda _: s.cwd, t, flags=re.IGNORECASE)
         path = resolve(s.cwd, t, call.placement, call.env)
         if path is None:
             continue
-        hit = facts.glob_hits_worktree_root(path) if _GLOB.search(t) else facts.is_worktree_root(path)
+        # only stile renames a tree to `.stile-removing-*`, in process: a command line may not use the leftover exemption
+        hit = facts.glob_hits_worktree_root(path) if _GLOB.search(t) else facts.is_worktree_root(path, leftover_ok=not mover)
         if hit:
             return True
     return False
