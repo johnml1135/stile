@@ -286,6 +286,35 @@ class RepoChecks(unittest.TestCase):
         self.assertEqual(one(self.run_id(m, "windows", none, "D-R8"), "D-R8").status, "ok")
         self.assertEqual(self.run_id(m, "wsl", both, "D-R8"), [])
 
+    # D-R9
+    def dr9(self, p, grep_out, code=0):
+        key = " ".join(["grep", "-n", "-B1", "-E", r"SCCACHE_(SERVER_PORT|DIR)\b", "--", *doctor._SCCACHE_PATHSPECS])
+        clone = CLONE_W if p == "windows" else CLONE_L
+        fake = Fake(answers={key: Proc(code, grep_out, "")}, dirs={clone: []})
+        return one(self.run_id(machine(), p, fake, "D-R9"), "D-R9")
+
+    def test_dr9_scripts_that_pin_the_sccache_port(self):
+        pinned = ('rust/tools/_common.ps1-11-$ErrorActionPreference = "Stop"\n'
+                  'rust/tools/_common.ps1:12:$env:SCCACHE_SERVER_PORT = "4331"\n')
+        r = self.dr9("windows", pinned)
+        self.assertEqual("warn", r.status)
+        self.assertIn("rust/tools/_common.ps1:12", r.summary)
+        self.assertIn("sets 4331, expected 4326", r.summary)
+        self.assertIn("SCCACHE_SERVER_PORT=4326", r.fix)
+        r = self.dr9("wsl", "b.sh:3:export SCCACHE_SERVER_PORT=4226\n")  # the right value, but unconditional
+        self.assertEqual("warn", r.status)
+        self.assertIn("unconditionally", r.summary)
+
+    def test_dr9_guarded_defaults_and_comments_are_fine(self):
+        for out in ('b.sh:3:export SCCACHE_SERVER_PORT="${SCCACHE_SERVER_PORT:-4226}"\n',
+                    "b.sh:3:: ${SCCACHE_SERVER_PORT:=4226}\n",
+                    'x.ps1-4-if (-not $env:SCCACHE_SERVER_PORT) {\nx.ps1:5:  $env:SCCACHE_SERVER_PORT = "4326"\n',
+                    "m.mk:2:SCCACHE_SERVER_PORT ?= 4226\n",
+                    "b.sh:1:# SCCACHE_SERVER_PORT=1\n"):
+            self.assertEqual("ok", self.dr9("wsl" if out.startswith(("b.sh", "m.mk")) else "windows", out).status, out)
+        self.assertEqual("ok", self.dr9("wsl", "", code=1).status)  # no match
+        self.assertEqual("warn", self.dr9("wsl", "", code=128).status)
+
 
 class MachineChecks(unittest.TestCase):
     def test_dx1_machine_name(self):
