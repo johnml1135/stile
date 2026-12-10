@@ -280,7 +280,7 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
 
 
 LOAD_LAG_S = 120.0  # a started build takes about this long to show in the 1-minute load; recorded in the decision log only, the gate does not use it
-RELEASE_LOAD_FACTOR = 2.0  # --release-blocker raises only the load ceiling, by this factor
+RELEASE_LOAD_FACTOR = 2.0  # --release-blocker doubles the load ceiling and skips the build-jobs cap (like a seed); memory and disk floors stay
 LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
 
 
@@ -305,7 +305,7 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
         return no(f"memory {r.mem_available_gb:.1f} GB free < {f.reserve_mem_gb:g} GB reserve + "
                   f"{jobs}x{f.per_job_mem_mb:g} MB")
     counted = r.build_jobs if r.committed_jobs is None else r.committed_jobs
-    if counted + jobs > f.max_jobs and not ignore_jobs_cap:  # only a follow-main seed (admit_seed_priority) skips the cap
+    if counted + jobs > f.max_jobs and not ignore_jobs_cap:  # a follow-main seed (admit_seed_priority) and a release blocker skip the cap
         held = ", ".join(f"{pid} {name}" if pid else name for pid, name in r.holders)
         what = f"{r.build_jobs} busy" if not r.leased_jobs else f"{r.build_jobs} busy, {r.leased_jobs} leased"
         return no(f"build jobs {counted + jobs}/{f.max_jobs} ({what} + {jobs} new"
@@ -773,7 +773,7 @@ def _args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--jobs", type=int, default=1, help="how many build jobs the caller wants to start")
     sub.add_argument("--release-blocker", dest="release_blocker", metavar="REASON", default=None,
                      help="work holding up a release: load ceiling 2x normal, one holder per "
-                          "repo (2 h lease or until the caller exits); memory, disk and jobs unchanged")
+                          "repo (2 h lease or until the caller exits); skips the jobs cap; memory and disk unchanged")
     sub.add_argument("--lease", action="store_true",
                      help="on start, reserve --jobs for the caller until the --hold-pid process exits or "
                           "`stile admit --release` runs; later admits count it. One lease per holder: asking again "
@@ -1012,7 +1012,8 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     refused: str | None = None  # why a requested release blocker was not used: "relaxed-check" or "lease-held"
     detail, rb_repo = "", ""
     if not v.start and blocker is not None:
-        relaxed = decide(reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False)  # exempt from the grant interval
+        relaxed = decide(reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False,
+                         ignore_jobs_cap=True)  # exempt from the grant interval and the jobs cap
         rb_holder = os.getppid()
         repo = repo_of(cwd)
         if relaxed.start and claim_release_lease(p, repo, rb_holder, blocker.strip(), now):
@@ -1035,8 +1036,11 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
         payload["release_blocker_refused"] = refused
         payload["release_blocker_reason_detail"] = detail
         payload["release_blocker_repo"] = rb_repo
+        if v.reason.startswith("build jobs"):  # the plain verdict cites the jobs cap, which a release blocker skips
+            payload["reason"] = detail
+            v = AdmitVerdict(False, detail, v.reading)
     if used:
-        payload["reason"] = f"release-blocker: load ceiling doubled ({blocker.strip()})"
+        payload["reason"] = f"release-blocker: load ceiling doubled, job cap skipped ({blocker.strip()})"
         v = AdmitVerdict(True, payload["reason"], v.reading)
     if v.start and holder is not None:
         payload["lease"] = grant_lease(p, holder, args.jobs, now, cwd).to_json()

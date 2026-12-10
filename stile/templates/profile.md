@@ -34,7 +34,7 @@ $build_lines
 @{end}
 ## Capacity
 - Before starting a heavy build or test run: `stile admit --jobs <n>` (exit 10 = wait). Limits here: $admit_line.
-- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, and memory and disk floors unchanged. If it is not granted, the answer says why (`release_blocker_refused`: `relaxed-check` or `lease-held`, with the detail).
+- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, no max-jobs cap, and memory and disk floors unchanged. If it is not granted, the answer says why (`release_blocker_refused`: `relaxed-check` or `lease-held`, with the detail).
 $disk_lines
 ## Queue work as GitHub Issues
 - File: `gh issue create -R <owner/repo> --title "<title>" --body-file <file>`; see the queue: `gh issue list -R <owner/repo>`. `<owner/repo>` is the repo's GitHub origin (`git -C <clone> remote get-url origin`; for example example-app is example-org/example-app).

@@ -44,7 +44,7 @@ stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to
 - File cache above 6 GB is returned to Windows every 60 s; you never need `drop_caches`.
 ## Capacity
 - Before starting a heavy build or test run: `stile admit --jobs <n>` (exit 10 = wait). Limits here: reserve 6 GB RAM, 500 MB per job, at most 30 build jobs, load ≤ 2.5 per core.
-- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, and memory and disk floors unchanged. If it is not granted, the answer says why (`release_blocker_refused`: `relaxed-check` or `lease-held`, with the detail).
+- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, no max-jobs cap, and memory and disk floors unchanged. If it is not granted, the answer says why (`release_blocker_refused`: `relaxed-check` or `lease-held`, with the detail).
 - /: block under 15 GB, warn under 40 GB (measured now: 131 GB free)
 - /home/you/work: block under 25 GB, warn under 75 GB (measured now: 431 GB free)
 ## Queue work as GitHub Issues
