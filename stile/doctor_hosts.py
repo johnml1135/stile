@@ -440,16 +440,16 @@ def _is_windows_path(d: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:[\\/]", d)) or d.startswith("\\\\")
 
 
-def sccache_probe(m: Machine, p: Placement, run, env, inject: bool = True) -> tuple[str, str, str | None]:
+def sccache_probe(m: Machine, p: Placement, run, env, client_env: dict | None = None) -> tuple[str, str, str | None]:
     """(state, detail, exe): state is 'absent' (not installed), 'ok', 'broken', 'wrong-dir' (the server on this
     placement's port caches somewhere else than expected) or 'wrong-placement' (that server's cache is a path of the
     other placement: another placement's server owns this port). A server that answers `--show-stats` with the
     communication error, fails it, or does not answer in time is broken."""
-    port = m.placements[p].build.sccache_port
+    port = (client_env or {}).get("SCCACHE_SERVER_PORT") or m.placements[p].build.sccache_port
     for exe in _sccache_exes(p, env):
         if run([exe, "--version"], 30.0).code != 0:
             continue
-        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S, env=sccache_client_env(m, p) if inject else None)
+        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S, env=client_env if client_env is not None else sccache_client_env(m, p))
         text = (r.err + r.out).strip()
         if r.code == -1 and "timed out" in r.err:
             return "broken", f"`sccache --show-stats` timed out after {SCCACHE_TIMEOUT_S:g}s", exe
@@ -474,6 +474,18 @@ def sccache_probe(m: Machine, p: Placement, run, env, inject: bool = True) -> tu
     return "absent", "sccache is not installed", None
 
 
+def _plain_shell_env(ctx) -> dict:
+    """SCCACHE_SERVER_PORT / SCCACHE_DIR as a fresh Windows shell gets them: User scope over Machine scope, else sccache's
+    default port 4226. Read from the registry-backed scopes, never from this process's environment."""
+    env = {"SCCACHE_SERVER_PORT": "4226"}
+    for name in ("SCCACHE_SERVER_PORT", "SCCACHE_DIR"):
+        for scope in ("User", "Machine"):
+            if (got := _ps(ctx, f"[Environment]::GetEnvironmentVariable('{name}','{scope}')").strip()):
+                env[name] = got
+                break
+    return env
+
+
 def _sccache_check(id: str, m, p, ctx):
     fix = "stile heal (runs sccache --stop-server, then --start-server)"
     state, detail, _ = sccache_probe(m, p, ctx.run, ctx.env)
@@ -490,10 +502,14 @@ def _sccache_check(id: str, m, p, ctx):
         if sccache_configured(m, p, ctx.env):
             return _res(id, p, "fail", "RUSTC_WRAPPER is sccache but sccache is not installed", "stile install --user")
         return _res(id, p, "ok", "sccache is not in use here")
-    if p == "windows":  # what a plain shell gets: no injected port, the persistent environment only
-        pstate, pdetail, _ = sccache_probe(m, p, ctx.run, ctx.env, inject=False)
+    if p == "windows":  # what a fresh shell gets: the persistent User+Machine environment, not this process's
+        try:
+            plain = _plain_shell_env(ctx)
+        except PermissionError as e:
+            return _res(id, p, "unknown", f"the persistent environment could not be read ({e})")
+        pstate, pdetail, _ = sccache_probe(m, p, ctx.run, ctx.env, client_env=plain)
         if pstate not in ("ok", "absent"):
-            return _res(id, p, "fail", f"a plain shell (without the injected SCCACHE_SERVER_PORT) gets: {pdetail}",
+            return _res(id, p, "fail", f"a plain shell (persistent environment: {', '.join(f'{k}={v}' for k, v in plain.items())}) gets: {pdetail}",
                         "stile install --user (sets the user environment variables), then open a new shell")
     return _res(id, p, "ok", "the sccache server answers --show-stats")
 
