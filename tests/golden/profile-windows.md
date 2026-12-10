@@ -38,7 +38,7 @@ stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to
 - WSL work belongs in WSL: ask for a WSL agent rather than opening `\\wsl.localhost` paths.
 ## Capacity
 - Before starting a heavy build or test run: `stile admit --jobs <n>` (exit 10 = wait). Limits here: reserve 6 GB RAM, 500 MB per job, at most 30 build jobs.
-- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, and memory and disk floors unchanged.
+- Work holding up a release: `stile admit --jobs <n> --release-blocker "<reason>"`. That allows 2× the load limit, with one elevated slot per repo, and memory and disk floors unchanged. If it is not granted, the answer says why (`release_blocker_refused`: `relaxed-check` or `lease-held`, with the detail).
 - D:\: block under 25 GB, warn under 150 GB (measured now: 412 GB free)
 - C:\: block under 15 GB, warn under 60 GB (measured now: 88 GB free)
 ## Queue work as GitHub Issues

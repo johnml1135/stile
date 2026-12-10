@@ -470,6 +470,49 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertEqual(code, 10)
         self.assertIn("memory", payload["reason"])
 
+    def test_relaxed_check_refusal_reports_its_own_reason(self):
+        code, payload = self.run_main("--release-blocker", "r", load1=41.0)
+        self.assertEqual(code, 10)
+        self.assertIn("> 2.5 x 8", payload["reason"])  # the decision's own reason is the plain verdict, unchanged
+        self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
+        self.assertIn("> 5 x 8 cores = 40", payload["release_blocker_reason_detail"])
+        self.assertEqual(payload["release_blocker_repo"], "example-app")
+
+    def test_relaxed_check_refusal_on_the_jobs_cap_reports_that_reason(self):
+        code, payload = self.run_main("--release-blocker", "r", load1=30.0, build_jobs=41)
+        self.assertEqual(code, 10)
+        self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
+        self.assertIn("build jobs", payload["release_blocker_reason_detail"])
+
+    def test_live_other_holder_reports_lease_held_with_its_pid(self):
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        with open(os.path.join(self.state.name, "release-blocker.example-app.lease"), "w", encoding="utf-8") as f:
+            json.dump({"pid": sleeper.pid, "reason": "first", "start": time.time()}, f)
+        code, payload = self.run_main("--release-blocker", "second", load1=30.0)
+        self.assertEqual(code, 10)
+        self.assertEqual(payload["release_blocker_refused"], "lease-held")
+        self.assertIn(str(sleeper.pid), payload["release_blocker_reason_detail"])
+        self.assertIn("first", payload["release_blocker_reason_detail"])
+        self.assertEqual(payload["release_blocker_repo"], "example-app")
+
+    def test_text_output_says_why_the_blocker_was_not_granted(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("stile.admit.gather", return_value=reading(load1=41.0)):
+            cli.main(["admit", "--release-blocker", "r"])
+        self.assertIn("release-blocker not granted: relaxed-check:", out.getvalue())
+
+    def test_plain_allowed_and_granted_paths_carry_no_refusal_fields(self):
+        for kw in ({"load1": 1.0}, {"load1": 30.0}):
+            code, payload = self.run_main("--release-blocker", "r", **kw)
+            self.assertEqual(code, 0)
+            self.assertNotIn("release_blocker_refused", payload)
+            self.assertNotIn("release_blocker_repo", payload)
+            for n in os.listdir(self.state.name):
+                if n.endswith(".lease"):
+                    os.remove(os.path.join(self.state.name, n))
+
     def test_jobs_cap_not_raised(self):
         code, payload = self.run_main("--release-blocker", "r", load1=30.0, build_jobs=30)
         self.assertEqual(code, 10)
