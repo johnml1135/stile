@@ -130,6 +130,7 @@ class NoTrees:
         return None
 
 
+@posix_only
 class SurveyTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
