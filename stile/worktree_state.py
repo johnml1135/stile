@@ -22,7 +22,7 @@ import shutil
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
-from . import gitx, placement, rescue_files, spawn, worktrees
+from . import gitx, placement, removal_log, rescue_files, spawn, worktrees
 from .errors import GitError, Refused
 from .machine import Machine, Placement
 
@@ -1535,6 +1535,8 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     locked = True
     moved: str | None = None
     deleting = False
+    rec: removal_log.Record | None = None
+    nbytes: int | None = None
     old_term = None
     if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
         def _term(signum, frame):
@@ -1606,6 +1608,11 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 files_rescued = (ref_, count_)
                 saved_files = files
                 rescued = rescued or ref_
+        rec = removal_log.Record(p, "worktree", dict(
+            path=path, repo=again.repo, branch=again.branch, head=again.head, verdict=v.to_json(), rescue=rescued,
+            files_rescued=None if files_rescued is None else {"ref": files_rescued[0], "count": files_rescued[1]},
+            flags=dict(force=force, rescue=rescue, rescue_work=rescue_work, delete_branch=delete_branch, deep=deep,
+                       base=base, allow=sorted(allow), delete_data=sorted(delete_data)))).begin()
         if os.path.isdir(path):
             # Move the tree aside (one atomic rename: after it no write can reach it by its old path), then check
             # that nothing changed since `before`, and only then delete it. A change is moved back and refused.
@@ -1634,6 +1641,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                     put_back()
                     raise
             deleting = True
+            nbytes = removal_log.tree_bytes(moved)
             _delete_tree(moved)
             moved = None
         if admin is not None:
@@ -1676,6 +1684,12 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
     finally:
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
+        if rec is not None:
+            err = sys.exc_info()[1]
+            if err is None:
+                rec.finish("removed", bytes_freed=nbytes)
+            else:
+                rec.finish("failed" if deleting else "not-removed", error=str(err)[:500], bytes_freed=None)
     if delete_branch:
         return Removed(path, state.repo, state.branch, state.head, rescued, files_rescued,
                        branch_result=_delete_branch(m, p, clone, again))
@@ -1697,9 +1711,17 @@ def _delete_branch(m: Machine, p: Placement, clone: str, state: WorktreeState) -
         return {"branch_kept": state.branch, "branch_reason": "the branch no longer exists"}
     if tip.out.strip() != state.head:
         return {"branch_kept": state.branch, "branch_reason": "the branch moved after it was checked"}
-    r = gitx.run_git(m, p, clone, "branch", "-D", state.branch, check=False)
+    rec = removal_log.Record(p, "branch", dict(path=state.path, repo=state.repo, branch=state.branch, head=state.head,
+                                               flags=dict(delete_branch=True))).begin()
+    try:
+        r = gitx.run_git(m, p, clone, "branch", "-D", state.branch, check=False)
+    except BaseException as e:
+        rec.finish("failed", error=str(e)[:500])
+        raise
     if r.code != 0:
+        rec.finish("not-removed", error=(r.err or r.out).strip()[:500])
         return {"branch_kept": state.branch, "branch_reason": f"git branch -D refused: {(r.err or r.out).strip()}"}
+    rec.finish("removed")
     out = {"branch_deleted": state.branch}
     if note := _landing_note(state):
         out["branch_note"] = note

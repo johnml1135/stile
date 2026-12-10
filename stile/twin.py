@@ -8,7 +8,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from . import cli, gitx, placement, spawn, worktrees
+from . import cli, gitx, placement, removal_log, spawn, worktrees
 from .errors import Refused, StileError, Unreachable
 from .machine import Machine, Placement
 
@@ -151,7 +151,13 @@ def _remove_local(m: Machine, p: Placement, repo, sha: str) -> list[str]:
         removed.append(path)
     name = twin_ref(sha)
     if worktrees._rev(m, p, clone, name) is not None:
-        gitx.run_git(m, p, clone, "update-ref", "-d", name)
+        rec = removal_log.Record(p, "twin-ref", dict(path=name, repo=repo.name, head=worktrees._rev(m, p, clone, name))).begin()
+        try:
+            gitx.run_git(m, p, clone, "update-ref", "-d", name)
+        except BaseException as e:
+            rec.finish("failed", error=str(e)[:500])
+            raise
+        rec.finish("removed")
         removed.append(f"{p}:{name}")
     return removed
 
