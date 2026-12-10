@@ -138,6 +138,8 @@ class Manifest(_Json):
     modes: Mapping[str, tuple[str, ...]] = MappingProxyType({})  # named build modes: mode -> argv
     seed: FollowMain | None = None  # set when the repo declares a [seed] producer
     tools: tuple[Tool, ...] = ()
+    build_outputs: tuple[str, ...] = ()  # [build] outputs: directory names that are build output (worktree removal may delete them)
+    build_data: tuple[str, ...] = ()  # [build] data: file name patterns that are never build output, wherever they sit
 
 
 @dataclass(frozen=True, slots=True)

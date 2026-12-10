@@ -23,6 +23,17 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - External sweepers pin to the golden `worktree state --json` documents in `tests/golden/state/` (schema 1,
   `docs/worktree-state.md`).
 
+## Content is never forced (#44)
+- Every blocker that `--force` overrode was about file content, so `--force` alone now overrides none. `dirty`,
+  `ignored-files`, `unknown-dirty` and `unknown-ignored` give way only to `--rescue --force`, which saves every work file
+  in a verified commit first (a caller with its own policy passes `rescue_work`, as the twin remover does). Busy, keep,
+  locked, refs and branch blockers were never overridable and still are not.
+- Never overridable, with or without any flag: `rescue-incomplete` (a work file over the size limit, unreadable, an
+  unreadable directory, or a git listing that failed), `nested-repo-work`, `nested-repo-unknown` and the `submodule-*`
+  blockers (a nested repo's work is not saved by a rescue), `busy`, `keep`, `locked`, refs and branch blockers.
+- Build output is a short built-in list plus the repo's `[build] outputs`; data files (`*.db`, `*.sqlite*`, `*-wal`, `*-shm`,
+  `*.motif.db*`, `*.fwdata`, `*.mdb`, `[build] data`) are never build output wherever they sit.
+
 ## Merged and stale (epic #21)
 - `merged` (`ancestor` | `patch-id` | `squash` | `no` | `unknown`) is a fact in every state, so a sweeper need not keep its
   own merge check. It is the landing the branch-delete verdict already used, in one word, with a cost bound (no patch-id

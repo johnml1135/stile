@@ -34,8 +34,8 @@
     "blockers": [
      {
       "code": "dirty",
-      "detail": "<TMP>/windows/r.worktrees/d has 1 uncommitted change(s); use --force to remove it anyway",
-      "overridable": true
+      "detail": "<TMP>/windows/r.worktrees/d has 1 uncommitted change(s); --rescue --force saves them first (--force alone never deletes them)",
+      "overridable": false
      }
     ],
     "may_remove": false

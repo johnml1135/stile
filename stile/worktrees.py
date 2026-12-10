@@ -381,12 +381,12 @@ BUSY_WAIT_S = 10.0  # a pane just closed leaves its shell exiting for a moment; 
 def remove_worktree(m: Machine, p: Placement, path: str, *, force: bool, delete_branch: bool = False, rescue: bool = False,
                     proc_root: str = "/proc", busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
                     clock=time.monotonic, base: str | None = None, deep: bool = False,
-                    allow: frozenset[str] = frozenset()) -> dict:
+                    allow: frozenset[str] = frozenset(), rescue_work: bool = False) -> dict:
     """Remove a worktree if worktree_state's verdict allows; with delete_branch also delete its branch when the
     "remove-branch" verdict says it has landed in `base` (default: the repo's default branch)."""
     from . import worktree_state
     return worktree_state.remove(m, p, path, force=force, rescue=rescue, proc_root=proc_root, busy_wait_s=busy_wait_s,
-                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep, allow=allow).to_json()
+                                 sleep=sleep, clock=clock, delete_branch=delete_branch, base=base, deep=deep, allow=allow, rescue_work=rescue_work).to_json()
 
 
 # ---- CLI ----
@@ -517,8 +517,11 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
     for path in paths:
         st = sv.state(path)
         v = worktree_state.verdict(st, args.action)
-        if all(b.overridable for b in v.blockers):  # the one more read only a removable (or forceable) worktree needs: could a rescue hold its work files?
-            st = replace(st, unsaveable=sv.unsaveable(path, None) if st.exists and not st.main_checkout else ())
+        if worktree_state.verdict(st, args.action, force=True, rescue=True).may_remove and st.exists and not st.main_checkout:
+            # the one more read a removable (or rescue-forceable) worktree needs: could a rescue hold its work files?
+            unsave, embedded = sv.at_risk(st.repo, path)
+            st = replace(st, unsaveable=unsave,
+                         nested_repos=tuple(dict.fromkeys(st.nested_repos + embedded)))
             v = worktree_state.verdict(st, args.action)
         rows.append(worktree_state.state_json(st, v))
     payload: dict = {"schema": 1, "worktrees": rows}

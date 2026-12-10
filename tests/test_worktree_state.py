@@ -54,13 +54,15 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertEqual(ws.remove(self.m, "windows", r.path).to_json()["removed"], r.path)
         self.assertFalse(os.path.exists(r.path))
 
-    def test_dirty_blocks_and_force_overrides(self):
+    def test_dirty_blocks_and_only_force_with_rescue_overrides(self):
         r = self.new("d")
         Path(r.path, "u.txt").write_text("u")
         self.assertEqual(self.codes(r.path), ["dirty"])
-        self.assertEqual(self.codes(r.path, force=True), [])
+        self.assertEqual(self.codes(r.path, force=True), ["dirty"])  # --force alone never deletes unsaved work
+        self.assertEqual(self.codes(r.path, force=True, rescue=True), [])
         self.assertEqual(self.remove_refused(r.path).verdict.blockers[0].code, "dirty")
-        ws.remove(self.m, "windows", r.path, force=True)
+        self.remove_refused(r.path, force=True)
+        ws.remove(self.m, "windows", r.path, force=True, rescue=True)
         self.assertFalse(os.path.exists(r.path))
 
     def test_unregistered_other_placement_and_main_checkout_never_go(self):
@@ -75,7 +77,8 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertIsNone(st.dirty)
         v = ws.verdict(st)
         self.assertEqual([b.code for b in v.blockers], ["unknown-dirty"])
-        self.assertTrue(ws.verdict(st, force=True).may_remove)
+        self.assertFalse(ws.verdict(st, force=True).may_remove)  # it cannot be shown nothing is lost
+        self.assertTrue(ws.verdict(st, force=True, rescue=True).may_remove)
 
     def test_unknown_registration_fails_closed_for_everyone(self):
         r = self.new("g")
@@ -107,24 +110,24 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertEqual(self.codes(r.path), ["submodule-stash"])
         e = self.remove_refused(r.path)
         self.assertIn("stash", str(e))
-        self.assertEqual(self.codes(r.path, force=True), [])
+        self.assertEqual(self.codes(r.path, force=True, rescue=True), ["submodule-stash"])  # a nested repo's work is never forced
 
     def test_a_configured_keep_marker_blocks_like_stiles_own_and_an_unconfigured_one_does_not(self):
         r = self.new("lane")
         Path(r.path, ".example-keep").write_text("")
         self.assertNotIn("keep", self.codes(r.path))  # the machine file does not name it: just an untracked file
         self.m = dataclasses.replace(self.m, lanes=LaneFacts(keep_markers=(".example-keep",)))
-        self.assertEqual(self.codes(r.path, force=True), ["keep"])
-        self.assertIn(".example-keep", str(self.remove_refused(r.path, force=True)))
+        self.assertEqual(self.codes(r.path, force=True, rescue=True), ["keep"])
+        self.assertIn(".example-keep", str(self.remove_refused(r.path, force=True, rescue=True)))
 
     def test_keep_markers_block_even_with_force(self):
         r = self.new("k")
         Path(r.path, ".stile-keep").write_text("")
-        self.assertEqual(self.codes(r.path, force=True), ["keep"])
+        self.assertEqual(self.codes(r.path, force=True, rescue=True), ["keep"])
         os.remove(os.path.join(r.path, ".stile-keep"))
         os.makedirs(os.path.join(r.path, "src", "obj"))
         Path(r.path, "src", "obj", ".keep").write_text("")
-        e = self.remove_refused(r.path, force=True)
+        e = self.remove_refused(r.path, force=True, rescue=True)
         self.assertEqual(e.verdict.blockers[0].code, "keep")
         self.assertIn(".keep", str(e))
 
@@ -317,7 +320,7 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertEqual([b.code for b in e.verdict.blockers], ["keep", "dirty"])
         self.assertIn("also: dirty", str(e))
         self.assertFalse(e.verdict.blockers[0].overridable)
-        self.assertTrue(e.verdict.blockers[1].overridable)
+        self.assertFalse(e.verdict.blockers[1].overridable)  # dirty goes only with --rescue --force
 
 
 if __name__ == "__main__":
