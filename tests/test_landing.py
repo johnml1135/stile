@@ -373,6 +373,22 @@ class LandingTest(unittest.TestCase):
         self.assertIsNone(st.landing)
         self.assertEqual(self.codes(ws.state_json(st, ws.verdict(st, "remove-branch"))), ["unknown-landing"])
 
+    def test_a_project_data_check_past_the_budget_is_unknown_never_may_remove(self):
+        r = self.new("a")
+        def row():
+            code, out = self.cli("worktree", "state", r.path, "--json")
+            self.assertIn("worktrees", json.loads(out), out)
+            return json.loads(out)["worktrees"][0]
+        self.assertTrue(row()["verdict"]["may_remove"])
+        with mock.patch.object(ws.Survey, "over_budget", return_value=False), \
+                mock.patch.object(ws.Survey, "_over_budget", return_value=True):
+            w = row()
+        self.assertFalse(w["verdict"]["may_remove"])
+        self.assertEqual(set(self.codes(w)), {"rescue-incomplete"})
+        # the walk itself stops when the budget runs out mid-way
+        Path(r.path, "x.db").write_bytes(b"1")
+        self.assertIsNone(ws.project_data(self.m, "windows", r.path, ("*.db",), lambda: True))
+
     def test_pushed_unmerged_and_unpushed(self):
         r = self.new("a")
         self.commit(r.path, "w.txt")
