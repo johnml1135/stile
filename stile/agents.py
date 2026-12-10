@@ -993,7 +993,7 @@ def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
     if state == "corrupt":
         failed["(ledger)"] = {"at": now, "error": "notified.json was unreadable; reseeded without sending", "items": 0}
     digested = [r for r in rows if "d:" + item_key(r) not in seen]
-    if digested and state != "corrupt":
+    if digested and not (state == "corrupt" and cfg.notify):  # a corrupt ledger only suppresses the digest when it also reseeds
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
         with open(os.path.join(folder, "digest.md"), "a", encoding="utf-8") as f:
             f.write(f"## {stamp}\n" + "".join(
