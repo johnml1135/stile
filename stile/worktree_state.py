@@ -825,10 +825,16 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         comps = [c for c in below.split("/")[:-1] if c]
         return any(_build_dir_here(path, "/".join([x.rstrip("/"), *comps[:i + 1]]), outputs, pcache) for i in range(len(comps)))
 
+    def in_build_dir(x: str) -> bool:
+        """Does `x` sit below a directory that is a build directory by name and place? Git lists the pieces of a cache
+        whose own .gitignore is not a bare `*` (Hypothesis writes a comment header) one by one, not as the directory."""
+        parts = x.rstrip("/").split("/")[:-1]
+        return any(_build_dir_here(path, "/".join(parts[:i]), outputs, pcache) for i in range(1, len(parts) + 1))
+
     def classify(x: str, covered: bool, depth: int = 0) -> None:
         full = os.path.join(path, x.rstrip("/"))
         name = x.rstrip("/").rsplit("/", 1)[-1]
-        covered = covered or _covered_by_ancestor(path, x, cache)
+        covered = covered or _covered_by_ancestor(path, x, cache) or in_build_dir(x)
         if not x.endswith("/"):
             if _is_secret(full, name) or _is_data(name, data) or not (covered or _disposable_file(name)):
                 work.append(x)
