@@ -1008,6 +1008,28 @@ template = "t.service"
         self.assertTrue(next(s for s in r["steps"] if s["id"] == "units")["changed"])
         self.assertFalse(next(s for s in self.user(paths)["steps"] if s["id"] == "units")["changed"])
 
+    def test_a_timer_declared_before_its_service_enables_both_after_one_daemon_reload(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths, with_service=False)
+        with open(os.path.join(paths.units_dir, "example.toml"), "a") as f:  # the service comes after the timer and is enabled too
+            f.write(f'[[unit]]\nname = "{self.SERVICE}"\nowner = "example-tool"\nplacement = "wsl-user"\ntemplate = "t.service"\n')
+        d = os.path.join(paths.home, ".config/systemd/user")
+        loaded, order = set(), []
+        inner = self.run_
+
+        def run(argv, **kw):
+            argv = list(argv)
+            if argv[:3] == ["systemctl", "--user", "daemon-reload"]:
+                loaded.update(os.listdir(d))
+                order.append("reload")
+            if argv[:3] == ["systemctl", "--user", "enable"] and argv[-1] in (self.TIMER, self.SERVICE):
+                self.assertIn(argv[-1], loaded, "enabled before it was loaded")  # systemd: 'unit to trigger not loaded'
+                self.assertIn(self.SERVICE, loaded)
+                order.append(argv[-1])
+            return inner(argv, **kw)
+        install.install(M, "wsl", "user", dry=False, paths=paths, run=run)
+        self.assertEqual(["reload", self.TIMER, self.SERVICE], order[:3])  # one reload, then both enables
+
     def test_a_changed_schedule_restarts_the_running_timer(self):
         paths = wsl_paths(self.tmp)
         self.drop(paths)
