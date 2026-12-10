@@ -571,7 +571,7 @@ def check_dr8(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
 _SCCACHE_PATHSPECS = ("*.ps1", "*.psm1", "*.sh", "Makefile", "*/Makefile", "*.toml", ".cargo/config*", "*/.cargo/config*")
 _SCCACHE_ASSIGN = re.compile(r"\b(SCCACHE_SERVER_PORT|SCCACHE_DIR)\b[\"']?\s*(\?=|:=|=)(?!=)\s*(.*)$")
 _SCCACHE_GUARD = re.compile(r"(?i)\bif\b|\s-not\b|\s-z\s|\|\||\?\?")
-_SCCACHE_LITERAL = re.compile(r"""^["']?([^"'$%`\s{}]+)["']?\s*;?\s*(#.*)?$""")
+_SCCACHE_LITERAL = re.compile(r"""^["']?([^"'$%`\s{}]+)["']?\s*[;}\s]*(#.*)?$""")
 
 
 def sccache_script_findings(lines: list[str], want: dict[str, str]) -> list[str]:
@@ -605,7 +605,7 @@ def sccache_script_findings(lines: list[str], want: dict[str, str]) -> list[str]
         where = f"{path}:{no}: {text.strip()[:80]}"
         if differs:
             out.append(f"{where} -> sets {value}, expected {expected}")
-        elif not guarded:
+        elif not guarded and value is None:  # a literal equal to the expected value is harmless
             out.append(f"{where} -> sets it unconditionally; default to the environment (expected {expected})")
     return out
 

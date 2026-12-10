@@ -53,6 +53,7 @@ class FakeRun:
         self.stdout = stdout
         self.enabled = set()
         self.fail = []  # argv prefixes that fail once
+        self.userenv = {}
 
     def __call__(self, argv, **kw):
         argv = list(argv)
@@ -72,6 +73,14 @@ class FakeRun:
             self.enabled.discard(argv[-1])
         if argv[:1] == ["systemctl"] and argv[1] in ("list-unit-files", "list-units"):
             return subprocess.CompletedProcess(argv, 0, "".join(f"{u} enabled\n" for u in sorted(self.enabled) if "@" in u), "")
+        if argv[:1] == ["powershell.exe"]:  # the user environment
+            cmd = argv[-1]
+            if cmd.startswith("[Environment]::GetEnvironmentVariable('"):
+                return subprocess.CompletedProcess(argv, 0, self.userenv.get(cmd.split("'")[1], "") + "\n", "")
+            if cmd.startswith("[Environment]::SetEnvironmentVariable('"):
+                _, name, _, value, *_ = cmd.split("'")
+                self.userenv[name] = value
+                return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:2] == ["schtasks", "/Query"]:
             rc = 0 if self.task else 1
         if argv[:2] == ["schtasks", "/Create"]:
@@ -81,7 +90,8 @@ class FakeRun:
     def mutating(self):
         return [c for c in self.calls if (c[0] == "systemctl" and c[1] not in ("is-enabled", "is-active", "list-units", "list-unit-files")
                                           and c[2:3] not in (["is-enabled"], ["is-active"], ["list-units"], ["list-unit-files"]))
-                or c[:2] == ["schtasks", "/Create"]]
+                or c[:2] == ["schtasks", "/Create"]
+                or (c[:1] == ["powershell.exe"] and "SetEnvironmentVariable" in c[-1])]
 
 
 def would_write(result, tmp):
@@ -177,6 +187,25 @@ class DryRunTest(TmpCase):
         detail = "\n".join(s["detail"] for s in r["steps"])
         self.assertIn("+OnUnitActiveSec=60s", detail)
         self.assertIn("+FLOOR_MB=6144", detail)
+
+
+class SccacheEnvStepTest(TmpCase):
+    """The Windows user environment gets this placement's sccache port, once."""
+
+    def test_sets_then_is_idempotent_and_dry_run_writes_nothing(self):
+        paths = win_paths(self.tmp)
+        dry = install.step_sccache_env(M, "windows", True, paths, self.run_)
+        self.assertTrue(dry["changed"])
+        self.assertIn("SCCACHE_SERVER_PORT=4326", dry["detail"])
+        self.assertEqual({}, self.run_.userenv)
+        first = install.step_sccache_env(M, "windows", False, paths, self.run_)
+        self.assertTrue(first["changed"])
+        self.assertEqual({"SCCACHE_SERVER_PORT": "4326"}, self.run_.userenv)
+        second = install.step_sccache_env(M, "windows", False, paths, self.run_)
+        self.assertFalse(second["changed"])
+        self.run_.userenv["SCCACHE_SERVER_PORT"] = "4226"  # drifted
+        self.assertTrue(install.step_sccache_env(M, "windows", False, paths, self.run_)["changed"])
+        self.assertEqual("4326", self.run_.userenv["SCCACHE_SERVER_PORT"])
 
 
 class IdempotenceTest(TmpCase):

@@ -756,6 +756,27 @@ def step_sccache(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = s
     return _step("sccache", True, [f"installed sccache {SCCACHE_VERSION} to {dest}"])
 
 
+def step_sccache_env(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Windows: set SCCACHE_SERVER_PORT (and SCCACHE_DIR when expected) in the persistent user environment, as `setx` does
+    (SetEnvironmentVariable writes HKCU\\Environment and broadcasts WM_SETTINGCHANGE). A plain Windows shell has no
+    `stile build-env`; without these it dials the default port, which the WSL server owns (mirrored networking)."""
+    from .doctor_hosts import sccache_client_env
+    lines, changed = [], False
+    for name, value in sccache_client_env(m, p).items():
+        got = _command(run, ["powershell.exe", "-NoProfile", "-Command",
+                             f"[Environment]::GetEnvironmentVariable('{name}','User')"]).stdout.strip()
+        if got == value:
+            continue
+        changed = True
+        if dry:
+            lines.append(f"set user environment {name}={value} (now {got or 'unset'})")
+            continue
+        _command(run, ["powershell.exe", "-NoProfile", "-Command",
+                       f"[Environment]::SetEnvironmentVariable('{name}','{value.replace(chr(39), chr(39) * 2)}','User')"])
+        lines.append(f"set user environment {name}={value} (was {got or 'unset'}); new shells see it")
+    return _step("sccache_env", changed, lines)
+
+
 # ---------------------------------------------------------------- the declared units (ADR 0008)
 
 def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
@@ -1031,7 +1052,7 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
 
 STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
     ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_skills, step_codex,
-                          step_wslconfig, step_units_user),
+                          step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
                       step_codex_roots, step_sccache, step_follow_main_stop, step_units_user, step_follow_main),

@@ -436,6 +436,7 @@ class SccacheHealTest(unittest.TestCase):
     """heal_sccache restarts the server only when --show-stats fails (example-direct sccache incident)."""
     M = machine_digested()
     BROKEN = Proc(1, "", "Failed to send data to or receive data from server\nCaused by: failed to fill whole buffer")
+    OK = Proc(0, 'Compile requests 1\nCache location                  Local disk: "C:\\\\cache"\n', "")
 
     def script(self, stats):
         calls, queue = [], list(stats)
@@ -454,12 +455,12 @@ class SccacheHealTest(unittest.TestCase):
         return heal.heal_sccache(self.M, "windows", dry, run=run, env={}), calls
 
     def test_healthy_server_is_never_restarted(self):
-        acts, calls = self.heal([Proc(0, "Compile requests 1\n", "")])
+        acts, calls = self.heal([self.OK])
         self.assertEqual([], acts)
         self.assertNotIn("--stop-server", calls)
 
     def test_broken_server_is_restarted_and_rechecked(self):
-        acts, calls = self.heal([self.BROKEN, Proc(0, "Compile requests 0\n", "")])
+        acts, calls = self.heal([self.BROKEN, self.OK])
         self.assertEqual(["fixed"], [a["status"] for a in acts])
         self.assertEqual(["--stop-server", "--start-server"], [c for c in calls if c.endswith("-server")])
 
@@ -469,12 +470,12 @@ class SccacheHealTest(unittest.TestCase):
 
     def test_timeout_is_confirmed_then_restarted(self):
         timeout = Proc(-1, "", "timed out")
-        acts, calls = self.heal([timeout, timeout, Proc(0, "ok\n", "")])
+        acts, calls = self.heal([timeout, timeout, self.OK])
         self.assertEqual(["fixed"], [a["status"] for a in acts])
         self.assertEqual(1, calls.count("--stop-server"))
 
     def test_one_slow_answer_is_not_restarted(self):
-        acts, calls = self.heal([Proc(-1, "", "timed out"), Proc(0, "ok\n", "")])
+        acts, calls = self.heal([Proc(-1, "", "timed out"), self.OK])
         self.assertEqual([], acts)
         self.assertNotIn("--stop-server", calls)
 
