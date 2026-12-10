@@ -943,58 +943,113 @@ def _argv(template: tuple[str, ...], target: str, text: str) -> list[str]:
     return [a.replace("{target}", target).replace("{pane}", target).replace("{text}", text) for a in template]
 
 
+SEEDED = "_seeded"  # ledger marker: the first run has recorded what already existed
+
+
+def _write_json_atomic(path: str, data) -> None:
+    """Write-temp in the same folder, then os.replace: a reader sees the old file or the new, never a torn one."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_ledger(path: str, now: float) -> tuple[dict, str]:
+    """(entries, state): state is "missing", "corrupt" or "ok". Expired entries are dropped; "_" markers are kept."""
+    if not os.path.exists(path):
+        return {}, "missing"
+    raw = _read_json(path)
+    if not isinstance(raw, dict):
+        return {}, "corrupt"
+    return {k: v for k, v in raw.items() if isinstance(v, (int, float))
+            and (k.startswith("_") or now - v < NOTIFY_KEEP_S)}, "ok"
+
+
 def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
            run: Callable[[list[str]], str | None] | None = None) -> dict:
     """Append the digest block for items not yet digested, then send each responsible target one message listing its
     items not yet sent (when a notify command is configured). An item is sent at most once, whatever the age; one with no
     responsible target is digest only. A send failure is recorded in <state>/agents/notify-failed.json (doctor D-A2) and
-    never raises; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success."""
+    never raises; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success.
+
+    The first run with a notify command (no ledger yet) only seeds: every current item is marked sent and nothing is
+    sent, so a new machine is not flooded with old items. A corrupt ledger is treated the same way and warned about in
+    notify-failed.json (D-A2); it is never read as empty. The ledger is written by temp file and os.replace, re-read
+    before each send and updated right after it, so two concurrent runs can at worst duplicate one message."""
     folder = state_dir(p)
     os.makedirs(folder, exist_ok=True)
     rows = notable(result)
     seen_path = os.path.join(folder, "notified.json")
-    raw = _read_json(seen_path)
-    seen = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
-            if isinstance(v, (int, float)) and now - v < NOTIFY_KEEP_S}
+    seen, state = _load_ledger(seen_path, now)
+    failed: dict[str, dict] = {}
+    seeded = 0
+    if state == "corrupt":
+        failed["(ledger)"] = {"at": now, "error": "notified.json was unreadable; reseeded without sending", "items": 0}
     digested = [r for r in rows if "d:" + item_key(r) not in seen]
-    if digested:
+    if digested and state != "corrupt":
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
         with open(os.path.join(folder, "digest.md"), "a", encoding="utf-8") as f:
             f.write(f"## {stamp}\n" + "".join(
                 f"- {one_line(r)} (domain {r.get('domain') or '?'}, responsible {r.get('responsible') or 'no owner'})\n"
                 for r in digested) + "\n")
-        for r in digested:
-            seen["d:" + item_key(r)] = now
+    for r in digested:
+        seen["d:" + item_key(r)] = now
     sent: list[str] = []
     skipped: list[str] = []
-    failed: dict[str, dict] = {}
-    if cfg.notify:
+
+    def save() -> None:
+        try:
+            _write_json_atomic(seen_path, seen)
+        except OSError:
+            pass
+
+    if cfg.notify and (state != "ok" or SEEDED not in seen):
+        for r in rows:
+            seen[item_key(r)] = now
+        seen[SEEDED] = now
+        seeded = len(rows)
+        skipped = [item_key(r) for r in rows]
+    elif cfg.notify:
         runner = run or _run_notify
         by_target: dict[str, list[dict]] = {}
         for r in rows:
-            key = item_key(r)
             if not r.get("responsible"):
-                skipped.append(key)  # no owner: it stays in the digest; the starter's pane is never the address
-            elif key in seen:
-                skipped.append(key)
+                skipped.append(item_key(r))  # no owner: it stays in the digest; the starter's pane is never the address
             else:
                 by_target.setdefault(r["responsible"], []).append(r)
+        save()
         for target, items in by_target.items():
-            err = runner(_argv(cfg.notify, target, message_for(items)))
+            fresh, fstate = _load_ledger(seen_path, now)  # another run may have sent some since we started
+            if fstate == "ok":
+                seen.update(fresh)
+            todo = [r for r in items if item_key(r) not in seen]
+            skipped += [item_key(r) for r in items if item_key(r) not in {item_key(t) for t in todo}]
+            if not todo:
+                continue
+            err = runner(_argv(cfg.notify, target, message_for(todo)))
             if err is None:
-                for r in items:
+                fresh, fstate = _load_ledger(seen_path, now)
+                if fstate == "ok":
+                    seen.update(fresh)
+                for r in todo:
                     seen[item_key(r)] = now
                     sent.append(item_key(r))
+                save()
             else:
-                failed[target] = {"at": now, "error": err, "items": len(items)}
+                failed[target] = {"at": now, "error": err, "items": len(todo)}
+    save()
     try:
-        with open(seen_path, "w", encoding="utf-8") as f:
-            json.dump(seen, f)
-        with open(os.path.join(folder, "notify-failed.json"), "w", encoding="utf-8") as f:
-            json.dump(failed, f)
+        _write_json_atomic(os.path.join(folder, "notify-failed.json"), failed)
     except OSError:
         pass
-    return {"digest_items": len(digested), "sent": sent, "skipped": skipped, "failed": failed}
+    return {"digest_items": len(digested), "sent": sent, "skipped": skipped, "failed": failed, "seeded": seeded}
 
 
 def notify_failures(p: Placement) -> dict:
@@ -1069,6 +1124,7 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         payload["notify"] = notify(result, m.agents, p, now)
         n = payload["notify"]
         notes.append(f"digest: {n['digest_items']} item(s) written, {len(n['sent'])} sent"
+                     + (f"; seeded {n['seeded']} item(s), only later items are sent" if n["seeded"] else "")
                      + "".join(f"; send to {t} failed: {f['error']}" for t, f in n["failed"].items()))
     payload["text"] = render(result) + "".join(f"{n}\n" for n in notes)
     return payload

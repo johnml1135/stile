@@ -275,6 +275,9 @@ class NotifyTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.cfg = machine_mod.AgentsFacts(notify=("send", "{target}", "{text}"))
+        self.ledger = os.path.join(self.tmp.name, "agents", "notified.json")
+        os.makedirs(os.path.dirname(self.ledger))
+        Path(self.ledger).write_text(json.dumps({agents.SEEDED: NOW - 1}))  # an already-seeded machine
 
     def lost(self, id, responsible, pane="w9:dead"):
         return {"class": "lost-subagent", "id": id, "session": "s", "description": "d", "idle_s": 7200, "last": "x",
@@ -329,6 +332,56 @@ class NotifyTest(unittest.TestCase):
         self.assertNotIn("id a", sent[1][2])
         digest = Path(self.tmp.name, "agents", "digest.md").read_text()
         self.assertEqual(digest.count("lost subagent a"), 1)  # the digest lists an item once too
+
+    def test_first_run_seeds_current_items_and_sends_only_later_ones(self):
+        os.unlink(self.ledger)
+        sent = []
+        res = {"items": [self.lost("old", "t")]}
+        out = agents.notify(res, self.cfg, "wsl", NOW, run=self.ok(sent))
+        self.assertEqual((sent, out["sent"], out["seeded"]), ([], [], 1))
+        res["items"].append(self.lost("new", "t"))
+        agents.notify(res, self.cfg, "wsl", NOW + 60, run=self.ok(sent))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("new", sent[0][2])
+        self.assertNotIn("id old", sent[0][2])
+
+    def test_a_corrupt_ledger_seeds_without_sending_and_warns(self):
+        Path(self.ledger).write_text('{"trunc')
+        sent = []
+        out = agents.notify({"items": [self.lost("a", "t")]}, self.cfg, "wsl", NOW, run=self.ok(sent))
+        self.assertEqual((sent, out["seeded"]), ([], 1))
+        self.assertIn("(ledger)", agents.notify_failures("wsl"))  # doctor D-A2 reads this
+        self.assertIn(agents.SEEDED, json.loads(Path(self.ledger).read_text()))
+        agents.notify({"items": [self.lost("a", "t")]}, self.cfg, "wsl", NOW + 60, run=self.ok(sent))
+        self.assertEqual((sent, agents.notify_failures("wsl")), ([], {}))
+
+    def test_the_ledger_is_written_atomically_and_each_pane_is_recorded_after_its_send(self):
+        seen_at_send = []
+        def run(argv):
+            seen_at_send.append((argv[1], sorted(k for k in json.loads(Path(self.ledger).read_text()) if "/" in k and not k.startswith("d:"))))
+            return None
+        res = {"items": [self.lost("a", "t1"), self.lost("b", "t2")]}
+        agents.notify(res, self.cfg, "wsl", NOW, run=run)
+        self.assertEqual(seen_at_send[0][1], [])  # nothing recorded before the first send
+        self.assertEqual(len(seen_at_send[1][1]), 1)  # the first pane's item was recorded before the second send
+        self.assertEqual([f for f in os.listdir(os.path.dirname(self.ledger)) if f.endswith(".tmp")], [])
+        with mock.patch("os.replace", side_effect=OSError("boom")):
+            agents.notify(res, self.cfg, "wsl", NOW + 1, run=lambda a: None)  # never raises, never leaves a temp
+        self.assertEqual([f for f in os.listdir(os.path.dirname(self.ledger)) if f.endswith(".tmp")], [])
+
+    def test_a_concurrent_run_that_sent_an_item_meanwhile_is_not_duplicated(self):
+        sent = []
+        def run(argv):
+            sent.append(argv)
+            return None
+        res = {"items": [self.lost("a", "t1"), self.lost("b", "t2")]}
+        def first(argv):  # while t1 is being sent, another run records t2's item
+            d = json.loads(Path(self.ledger).read_text())
+            d[agents.item_key(res["items"][1])] = NOW
+            Path(self.ledger).write_text(json.dumps(d))
+            return run(argv)
+        agents.notify(res, self.cfg, "wsl", NOW, run=first)
+        self.assertEqual([a[1] for a in sent], ["t1"])
 
     def test_a_failed_send_is_recorded_not_raised_and_retried(self):
         res = {"items": [self.lost("a", "t")]}
