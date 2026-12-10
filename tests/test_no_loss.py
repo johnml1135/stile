@@ -367,6 +367,49 @@ class UncommittedTest(NoLossCase):
         self.commit(r.path, "notes/pyproject.toml", "[x]\n")
         self.assertEqual(self.blocker_codes(r), [])
 
+    def test_hand_made_cache_dir_is_work(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".cache/\n")
+        self.commit(r.path, "pyproject.toml", "[x]\n")
+        Path(r.path, ".cache").mkdir()
+        Path(r.path, ".cache/notes.md").write_text("mine\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
+    def test_cache_dir_with_cachedir_tag_is_disposable_under_any_name(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "stuff/\n")
+        d = Path(r.path, "stuff")
+        d.mkdir()
+        (d / ".gitignore").write_text("*\n")
+        (d / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        (d / "x").write_text("c\n")
+        self.assertEqual(self.blocker_codes(r), [])
+
+    def test_root_next_needs_package_json_and_self_ignoring_cache_needs_a_tool_name(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".next/\nnotes/\n")
+        Path(r.path, ".next").mkdir()
+        Path(r.path, ".next/x").write_text("c\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+        self.commit(r.path, "package.json", "{}\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        Path(r.path, "notes/.cache").mkdir(parents=True)
+        Path(r.path, "notes/.cache/.gitignore").write_text("*\n")
+        Path(r.path, "notes/.cache/mine").write_text("c\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
+    def test_gradle_properties_and_netrc_in_a_cache_block(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ".gradle/\n")
+        self.commit(r.path, "build.gradle", "x\n")
+        Path(r.path, ".gradle").mkdir()
+        self.assertEqual(self.blocker_codes(r), [])
+        Path(r.path, ".gradle", "gradle.properties").write_text("pw=1\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+        Path(r.path, ".gradle", "gradle.properties").unlink()
+        Path(r.path, ".gradle", "my.netrc").write_text("pw\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_force_with_rescue_saves_ignored_files_first(self):
         r = self.ignored_worktree("local.env")
         code, out = self.remove(r.path, "--force")

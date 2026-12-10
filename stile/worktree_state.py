@@ -41,7 +41,7 @@ PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one i
 # blocks removal until it is moved or the person forces. SECRET_PATTERNS are never disposable wherever they sit.
 # Tool caches count at any depth; the rest only beside a project file (see PROJECT_FILES), and the web caches only beside package.json.
 ANYWHERE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".hypothesis", ".mypy_cache", ".ruff_cache", ".turbo"})
-BESIDE_PROJECT_DIRS = frozenset({"bin", "obj", "target", "node_modules", ".gradle", ".tox", ".nox", ".cache"})
+BESIDE_PROJECT_DIRS = frozenset({"bin", "obj", "target", "node_modules", ".gradle", ".tox", ".nox"})
 BESIDE_PACKAGE_JSON_DIRS = frozenset({".parcel-cache", ".next"})
 DISPOSABLE_DIRS = ANYWHERE_DIRS | BESIDE_PROJECT_DIRS | BESIDE_PACKAGE_JSON_DIRS  # a repo adds its own under [build] outputs in its manifest
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
@@ -54,7 +54,7 @@ PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "pac
                  "CMakeLists.txt", "build.gradle*", "go.mod")
 DISPOSABLE_FILES = {"CMakeCache.txt", ".coverage", ".DS_Store", "Thumbs.db", ".eslintcache"}
 DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".o", ".obj", ".class", ".tsbuildinfo", ".egg-info")
-SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*.secret")
+SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*.secret", "gradle.properties", "*.netrc")
 TOKEN_FILES = (".npmrc", ".pypirc")  # secret when they hold a token or password
 MAX_LISTED = 20  # paths per list in the state JSON; counts are exact
 # Ref namespaces git keeps per worktree: they live in the worktree's admin dir and go when it does.
@@ -439,10 +439,10 @@ def _holds_project(path: str, rel: str, cache: dict, files: tuple[str, ...] = PR
 def _build_dir_here(path: str, rel: str, outputs: frozenset[str], cache: dict) -> bool:
     """Is the directory `rel` (relative, "/" separated) a build directory by its name and where it sits?"""
     parent, _, name = rel.rstrip("/").rpartition("/")
+    if name in BESIDE_PACKAGE_JSON_DIRS:
+        return bool(_holds_project(path, parent, cache, ("package.json",)))
     if name in ANYWHERE_DIRS or not parent:
         return _disposable_dir(name, outputs)
-    if name in BESIDE_PACKAGE_JSON_DIRS:
-        return _holds_project(path, parent, cache, ("package.json",))
     return _disposable_dir(name, outputs) and _holds_project(path, parent, cache)
 
 
