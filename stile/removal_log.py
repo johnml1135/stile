@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -20,6 +21,32 @@ SCHEMA = 1
 CHAIN_LEVELS = 4
 ARGS_MAX = 200
 ENV_MARKERS = ("CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID", "HERDR_LANE_NAME", "INVOCATION_ID")
+
+
+_SECRET_KEY = r"[\w.-]*(?:token|secret|passw(?:or)?d|passwd|pwd|key|auth|bearer|credential)[\w.-]*"
+_REDACTIONS = (
+    (re.compile(r"([a-z][a-z0-9+.-]*://)[^/\s@]*@", re.I), r"\1***@"),  # scheme://user:pass@host
+    (re.compile(r"(\bBearer\s+)[^\s\"']+", re.I), r"\1***"),
+    (re.compile(r"(--?" + _SECRET_KEY + r")(?:=|\s+)(?!-)[^\s\"']+", re.I), r"\1=***"),  # --password x, --token=x
+    (re.compile(r"(\b" + _SECRET_KEY + r")=[^\s\"']+", re.I), r"\1=***"),  # TOKEN=abc
+)
+
+
+def _redact(text: str) -> str:
+    """`text` with secret-looking values masked: secret flags, secret-named key=value, Bearer tokens, URL credentials."""
+    for rx, repl in _REDACTIONS:
+        text = rx.sub(repl, text)
+    return text
+
+
+def _redacted(v):
+    if isinstance(v, str):
+        return _redact(v)
+    if isinstance(v, dict):
+        return {k: _redacted(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_redacted(x) for x in v]
+    return v
 
 
 def log_path(p: Placement, env=None) -> str | None:
@@ -43,11 +70,60 @@ def _proc(pid: int, root: str = "/proc") -> tuple[int, str, str] | None:
     return ppid, comm, args[:ARGS_MAX]
 
 
-def caller(env=None, root: str = "/proc") -> dict:
+def _windows_procs() -> dict[int, tuple[int, str]] | None:
+    """{pid: (ppid, exe name)} from a Toolhelp32 snapshot; None off Windows or when the snapshot fails. No arguments are
+    available this way, so Windows chain entries have an empty `args`."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class ENTRY(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if snap in (None, -1, ctypes.c_void_p(-1).value):
+            return None
+        try:
+            e = ENTRY()
+            e.dwSize = ctypes.sizeof(ENTRY)
+            out: dict[int, tuple[int, str]] = {}
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile)
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+            return out
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _chain_windows(procs: dict[int, tuple[int, str]], start: int) -> list[dict]:
+    chain: list[dict] = []
+    pid, seen = start, set()
+    while pid in procs and pid not in seen and len(chain) < CHAIN_LEVELS:
+        seen.add(pid)
+        ppid, exe = procs[pid]
+        chain.append({"pid": pid, "comm": exe, "args": ""})
+        pid = ppid
+    return chain
+
+
+def caller(env=None, root: str = "/proc", windows_procs=None) -> dict:
     """Who is asking: this process, its parent chain (comm and args, four levels), the cwd and the env markers."""
     env = os.environ if env is None else env
     chain: list[dict] = []
     pid = os.getppid()
+    if windows_procs is None and os.name == "nt":
+        windows_procs = _windows_procs()
+    if windows_procs is not None:
+        chain = _chain_windows(windows_procs, pid)
+        pid = 0
     while pid > 1 and len(chain) < CHAIN_LEVELS:
         got = _proc(pid, root)
         if got is None:
@@ -85,6 +161,17 @@ def tree_bytes(path: str) -> int:
     return total
 
 
+def _append_private(path: str, entry: dict) -> bool:
+    """jsonlog.append, then the live file is set to mode 0600 on POSIX (a fresh file after rotation included)."""
+    ok = jsonlog.append(path, entry)
+    if ok and os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return ok
+
+
 class Record:
     """One deletion's two lines. `begin` writes the intent, `finish` the result; neither raises."""
 
@@ -99,7 +186,7 @@ class Record:
             return False
         entry = {"schema": SCHEMA, "phase": phase, "id": self.id, "time": time.time(), "placement": self.p,
                  "kind": self.kind, **self.fields, **extra, "caller": self.caller}
-        return jsonlog.append(self.path, entry)
+        return _append_private(self.path, _redacted(entry))
 
     def begin(self) -> "Record":
         if not self._write("intent", {}):

@@ -1640,8 +1640,8 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 except Refused:
                     put_back()
                     raise
+            nbytes = removal_log.tree_bytes(moved)  # a scan an interrupt may stop: the tree is still whole and put back
             deleting = True
-            nbytes = removal_log.tree_bytes(moved)
             _delete_tree(moved)
             moved = None
         if admin is not None:
