@@ -15,9 +15,10 @@ import posixpath
 import re
 import shutil
 import subprocess
+import queue
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
@@ -101,7 +102,7 @@ _FACT_ARGS = {"config": ("config", "--list", "-z", "--includes"),
 # which shared git read each repo check needs, so run_checks can start them together before the checks need them
 _FACTS_NEEDED = {"D-R2": ("config",), "D-R4": ("config",), "D-R5": ("config", "refs"),
                  "D-R6": ("config", "worktrees"), "D-R7": ("worktrees",), "D-R8": ("refs",)}
-_GIT_POOL = 8
+_GIT_POOL = {"windows": 8, "wsl": 4}  # process start dominates on Windows; WSL honours the load
 
 
 def _fact(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, kind: str) -> Proc:
@@ -122,19 +123,32 @@ def _fact(ctx: DoctorCtx, m: Machine, p: Placement, clone: str, kind: str) -> Pr
     return fut.result()
 
 
-def _start_facts(ctx: DoctorCtx, m: Machine, p: Placement, ids: set[str]) -> ThreadPoolExecutor | None:
-    """Start the shared git reads of every clone that the selected repo checks need, on a small thread pool.
+def _start_facts(ctx: DoctorCtx, m: Machine, p: Placement, ids: set[str]) -> None:
+    """Start the shared git reads of every clone that the selected repo checks need, on a few daemon threads.
 
-    git on Windows is bound by process start, so the reads of different repos and kinds overlap."""
+    git on Windows is bound by process start, so the reads of different repos and kinds overlap. The threads are
+    daemons, so a hung git cannot hold the interpreter at exit; a check that needs a fact still waits for it."""
     wanted = sorted({(k, r.clone(m, p)) for i in ids for k in _FACTS_NEEDED.get(i, ()) for r in _repos_here(m, p)
                      if ctx.exists(r.clone(m, p))})
     if not wanted:
-        return None
-    pool = ThreadPoolExecutor(max_workers=min(_GIT_POOL, len(wanted)), thread_name_prefix="doctor-git")
-    for kind, clone in wanted:
-        pool.submit(_fact, ctx, m, p, clone, kind)
-    pool.shutdown(wait=False)
-    return pool
+        return
+    todo: queue.SimpleQueue = queue.SimpleQueue()
+    for item in wanted:
+        todo.put(item)
+
+    def work() -> None:
+        while True:
+            try:
+                kind, clone = todo.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                _fact(ctx, m, p, clone, kind)
+            except Exception:  # noqa: BLE001 - stored in the fact's Future for its readers
+                pass
+
+    for n in range(min(_GIT_POOL[p], len(wanted))):
+        threading.Thread(target=work, name=f"doctor-git-{n}", daemon=True).start()
 
 
 def _config_map(ctx: DoctorCtx, m: Machine, p: Placement, clone: str) -> tuple[Proc, list[tuple[str, str]]]:
