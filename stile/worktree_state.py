@@ -7,6 +7,7 @@ closed: it blocks removal (overridable with force when only the safety of the wo
 from __future__ import annotations
 
 import atexit
+import base64
 import bisect
 import fnmatch
 import hashlib
@@ -562,29 +563,71 @@ def _version_dirs(root: str) -> list[str]:
     return out
 
 
-def _nupkg_entries(ver: str) -> list[_Entry]:
-    """The zip directory of every `.nupkg` directly in a package version dir (the package itself is the authority)."""
+_NUPKG_MAX_BYTES = 1 << 30
+_NUPKG_MAX_ENTRIES = 200_000
+_ZIP_MEMO: dict[tuple[str, int, int, bool], list[_Entry]] = {}
+_ZIP_MEMO_CAP = 4096  # zip directories remembered per process; the memo is emptied when it fills
+
+
+def _user_root() -> str:
+    return os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
+
+
+def _sha512_matches(nupkg: str) -> bool:
+    """NuGet writes `<id>.<ver>.nupkg.sha512`, the base64 SHA-512 of the nupkg: the package is intact and is what was restored."""
+    try:
+        with open(nupkg + ".sha512", "rb") as f:
+            want = f.read(4096).strip()
+        h = hashlib.sha512()
+        with open(nupkg, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return base64.b64encode(h.digest()) == want
+    except Exception:
+        return False
+
+
+def _zip_entries(path: str, need_sha: bool) -> list[_Entry]:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _NUPKG_MAX_BYTES:
+            return []
+        key = (path, st.st_size, st.st_mtime_ns, need_sha)
+        if key in _ZIP_MEMO:
+            return _ZIP_MEMO[key]
+        out: list[_Entry] = []
+        if not need_sha or _sha512_matches(path):
+            with zipfile.ZipFile(path) as z:
+                infos = z.infolist()
+                if len(infos) <= _NUPKG_MAX_ENTRIES:
+                    out = [(path, i.filename, i.file_size, i.CRC) for i in infos if not i.is_dir()]
+        if len(_ZIP_MEMO) >= _ZIP_MEMO_CAP:
+            _ZIP_MEMO.clear()
+        _ZIP_MEMO[key] = out
+        return out
+    except Exception:  # a damaged package is simply not trusted
+        return []
+
+
+def _nupkg_entries(ver: str, need_sha: bool | None = None) -> list[_Entry]:
+    """The zip directory of every `.nupkg` directly in a package version dir (the package itself is the authority). A
+    package outside the user's own cache counts only when its `.nupkg.sha512` matches it."""
+    if need_sha is None:
+        need_sha = not os.path.normcase(os.path.abspath(ver)).startswith(os.path.normcase(os.path.abspath(_user_root())) + os.sep)
     out: list[_Entry] = []
     try:
         names = [n for n in os.listdir(ver) if n.lower().endswith(".nupkg")]
     except OSError:
         return out
     for n in names:
-        path = os.path.join(ver, n)
-        try:
-            if not stat.S_ISREG(os.lstat(path).st_mode):
-                continue
-            with zipfile.ZipFile(path) as z:
-                out += [(path, i.filename, i.file_size, i.CRC) for i in z.infolist() if not i.is_dir()]
-        except (OSError, zipfile.BadZipFile):
-            continue
+        out += _zip_entries(os.path.join(ver, n), need_sha)
     return out
 
 
-def _index_cache(root: str, index: dict[str, list[_Entry]]) -> None:
+def _index_cache(root: str, index: dict[str, list[_Entry]], need_sha: bool | None = None) -> None:
     n = 0
     for ver in _version_dirs(root):
-        for e in _nupkg_entries(ver):
+        for e in _nupkg_entries(ver, need_sha):
             index.setdefault(e[1].rsplit("/", 1)[-1].lower(), []).append(e)
             n += 1
         if n >= _INDEX_CAP:
@@ -592,11 +635,11 @@ def _index_cache(root: str, index: dict[str, list[_Entry]]) -> None:
 
 
 def _user_index() -> dict[str, list[_Entry]]:
-    root = os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
+    root = _user_root()
     if not _USER_INDEX or _USER_INDEX[0] != root:
         index: dict[str, list[_Entry]] = {}
         if os.path.isdir(root):
-            _index_cache(root, index)
+            _index_cache(root, index, False)
         _USER_INDEX[:] = [root, index]
     return _USER_INDEX[1]
 
@@ -618,7 +661,7 @@ def _entry_matches(full: str, size: int, entry: _Entry) -> bool:
             for chunk in iter(lambda: src.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest() == _sha(full)
-    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+    except Exception:  # a damaged package, an unreadable file: not a match
         return False
 
 
@@ -660,7 +703,9 @@ class _NugetTwins:
             dll = os.path.join(d, name[:-4] + ".dll")
             try:
                 if stat.S_ISREG(os.lstat(dll).st_mode):
-                    return True
+                    with open(dll, "rb") as f:
+                        if f.read(2) == b"MZ":
+                            return True
             except OSError:
                 pass
         parts = full.replace("\\", "/").split("/")
