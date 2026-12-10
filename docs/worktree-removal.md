@@ -26,14 +26,14 @@ If the delete fails part way, the remainder stays at the renamed path, which the
 Git deletes ignored files without asking, so stile does the asking. `git ls-files --others --ignored --directory`
 reports each wholly ignored directory once. A wholly ignored directory is build output only when its own name is one of `bin`, `obj`, `target`, `node_modules`,
 `__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.gradle`, or a name the repo lists under `[build] outputs`
-in `.stile/manifest.toml` (plain directory names). A file whose name is in `DISPOSABLE_FILES` or ends in
+in `.stile/manifest.toml` (plain directory names), and only at the worktree root or in a directory holding a project file (`*.csproj`, `Cargo.toml`, `package.json`, ...): `local/bin` is work. A file whose name is in `DISPOSABLE_FILES` or ends in
 `DISPOSABLE_SUFFIXES` (`.pyc`, `.o`, `.class`, `.tsbuildinfo`, ...) is build output too, as is anything inside a CMake
 build dir (one holding `CMakeCache.txt`) or a self-ignoring tool directory (its own `.gitignore` is exactly `*` plus a
 tool marker such as `CACHEDIR.TAG`). Everything else that is ignored (`out/`, `dist/`, `.cache/`, a `scratch/`) is work. A
 parent that is not wholly ignored never makes its children disposable.
 
 Data files are never build output, whatever directory they sit in: `*.db`, `*.sqlite`, `*.sqlite3`, `*-wal`, `*-shm`,
-`*.motif.db*`, `*.fwdata`, `*.mdb`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
+`*.motif.db*`, `*.fwdata`, `*.mdb`, `*-journal`, `*.db-*`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
 either (`.env*`, `*.pem`, `*.key`, ssh key names, `credentials*`, `*.secret`, and `.npmrc` or `.pypirc` that mention a token
 or password). Package trees (`node_modules`, `.venv`) are not scanned.
 
@@ -53,7 +53,7 @@ caller's own `rescue_work`, as the twin remover does). `--rescue --force` first 
 (modified, untracked, ignored non-build) in a commit on `refs/stile/rescue/<name>-<sha12>-files-<tree12>`, with git's
 `core.fsync=all` so the objects and the ref are on disk, then lists that commit's tree and checks it holds each one; only then
 is the tree deleted. `--force` overrides only blockers that are not about content (see ADR 0009). A work file that no rescue commit can
-hold (over 90 MB, or `STILE_RESCUE_MAX_BYTES`; unreadable) blocks as `rescue-incomplete`, with or without `--rescue`,
+hold (over 90 MB, or `STILE_RESCUE_MAX_BYTES`; all files together over 2 GB, or `STILE_RESCUE_MAX_TOTAL_BYTES`; unreadable) blocks as `rescue-incomplete`, with or without `--rescue`,
 and neither `--force` nor `allow` overrides it: stile never deletes what it cannot save. The blocker names each file
 and size; move it out or back it up. Build output is never checked. `state --json` carries the exact
 `ignored_count` and the first 20 paths (`ignored`), and `nested_repos`, never the full list.

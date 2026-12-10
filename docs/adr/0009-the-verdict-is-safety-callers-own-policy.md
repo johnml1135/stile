@@ -32,7 +32,20 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
   unreadable directory, or a git listing that failed), `nested-repo-work`, `nested-repo-unknown` and the `submodule-*`
   blockers (a nested repo's work is not saved by a rescue), `busy`, `keep`, `locked`, refs and branch blockers.
 - Build output is a short built-in list plus the repo's `[build] outputs`; data files (`*.db`, `*.sqlite*`, `*-wal`, `*-shm`,
-  `*.motif.db*`, `*.fwdata`, `*.mdb`, `[build] data`) are never build output wherever they sit.
+  `*.motif.db*`, `*.fwdata`, `*.mdb`, `*-journal`, `[build] data`) are never build output wherever they sit, except under
+  fetched package trees (`node_modules`, `.venv`), which are not entered.
+- A build directory name counts only at the worktree root or in a directory that holds a project file (`*.csproj`, `*.sln`,
+  `Cargo.toml`, `package.json`, `pyproject.toml`, `setup.py`, `CMakeLists.txt`, `build.gradle*`, `go.mod`), so
+  `local/bin/helper.sh` is work.
+- Trust decision (A, not B): the `[build] outputs` of a repo's reviewed manifest on origin/main are trusted to name build
+  output, so whoever can land on origin/main can name directories stile may delete without a copy. The checks that still
+  bind inside them: data patterns win, and a single file over the rescue limit inside a declared (non-default) output blocks.
+- The removal's fingerprint covers everything that will be deleted except the default and declared build directories, on
+  every path (plain, forced, twin); those directories are scanned again after the tree is moved aside, and a data or secret
+  file that is not in the rescue commit stops the removal. No list that decides what is deleted is ever cut short.
+- Every status stile reads for a safety decision comes from one argument set (`gitx.STATUS_ALL`), which overrides config
+  that hides files (`status.showUntrackedFiles`, submodule ignore settings). Blob ids are computed from the bytes, never
+  read back from a path git parsed. One rescue holds at most 2 GB (`STILE_RESCUE_MAX_TOTAL_BYTES`), else it refuses.
 
 ## Merged and stale (epic #21)
 - `merged` (`ancestor` | `patch-id` | `squash` | `no` | `unknown`) is a fact in every state, so a sweeper need not keep its
