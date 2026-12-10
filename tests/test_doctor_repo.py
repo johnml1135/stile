@@ -573,20 +573,27 @@ class ConfigAgainstRealGit(unittest.TestCase):
             def g(*a, cwd=None):
                 return subprocess.run([git, *a], cwd=cwd, env=env, capture_output=True, text=True)
             g("init", "-q", repo)
+            fwd = lambda path: path.replace("\\", "/")
+            inc2 = os.path.join(d, "inc2.cfg")
             with open(inc, "w") as f:
                 f.write("[pull]\n\tff = false\n")
+            with open(inc2, "w") as f:
+                f.write("[inc]\n\tcond = yes\n")
+            gitdir = g("rev-parse", "--absolute-git-dir", cwd=repo).stdout.strip()  # the path git itself resolves
             with open(os.path.join(repo, ".git", "config"), "a") as f:
                 f.write("[Core]\n\tFooBar = 1\n[remote \"WSL\"]\n\turl = u1\n\tfetch = a\n\tfetch = b\n"
                         "[credential \"https://github.com\"]\n\thelper = gh\n[valueless]\n\tflag\n"
-                        "[include]\n\tpath = " + inc.replace("\\", "/") + "\n[includeIf \"gitdir/i:" + os.path.realpath(repo).replace("\\", "/") + "/.git\"]\n\tpath = " + inc.replace("\\", "/") + "\n")
+                        "[include]\n\tpath = " + fwd(inc) + "\n"
+                        "[includeIf \"gitdir/i:" + fwd(gitdir) + "\"]\n\tpath = " + fwd(inc2) + "\n")
             keys = ["core.foobar", "CORE.FooBar", "remote.WSL.url", "remote.wsl.url", "remote.WSL.fetch",
-                    "credential.https://github.com.helper", "valueless.flag", "pull.ff", "pull.rebase", "no.such"]
+                    "credential.https://github.com.helper", "valueless.flag", "inc.cond", "pull.ff", "pull.rebase", "no.such"]
             run = lambda argv, t=60.0: (lambda r: doctor.Proc(r.returncode, r.stdout, r.stderr))(
                 subprocess.run(argv, env=env, capture_output=True, text=True))
             ctx = Fake().ctx(run=run)
             m = machine()
             m = dataclasses.replace(m, placements={**m.placements, "wsl": dataclasses.replace(m.placements["wsl"], git=git)})
             self.assertEqual(doctor._config(ctx, m, "wsl", repo, "pull.ff"), ["false"])  # the plain include applied
+            self.assertEqual(doctor._config(ctx, m, "wsl", repo, "inc.cond"), ["yes"])  # the includeIf applied
             self.assertEqual(doctor._config(ctx, m, "wsl", repo, "remote.WSL.fetch", all_=True), ["a", "b"])
             for key in keys:
                 for all_ in (False, True):
