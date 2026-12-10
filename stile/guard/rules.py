@@ -18,6 +18,8 @@ name. The shim sees git's real argv only for the alias too; spec 4.6 notes the g
 """
 from __future__ import annotations
 
+import fnmatch
+import glob
 import ntpath
 import os
 import posixpath
@@ -865,6 +867,7 @@ class GitFacts:
     def __init__(self, m: Machine | None, p: Placement, *, timeout_s: float = 5.0, budget_s: float = 3.0) -> None:
         self.m, self.p, self.timeout_s, self.budget_s = m, p, timeout_s, budget_s
         self._cache: dict[tuple[str, str], bool] = {}
+        self._roots: set[str] | None = None
         self._deadline: float | None = None
 
     def _git(self, repo: str, *args: str):
@@ -953,6 +956,89 @@ class GitFacts:
 
     def repo_on_other_fs(self, repo: str | None) -> bool:
         return on_other_fs(repo, self.p)
+
+    def _mod(self):
+        return ntpath if self.p == "windows" else posixpath
+
+    def _norm(self, path: str) -> str:
+        mod = self._mod()
+        return mod.normcase(mod.normpath(path))
+
+    def protected_roots(self) -> set[str]:
+        """The folders no agent may delete by hand: the repos root, and for each repo of this placement its clone and its
+        worktrees folder (normalised). Empty without a machine."""
+        if self._roots is None:
+            roots: set[str] = set()
+            if self.m is not None:
+                roots.add(self._norm(self.m.placements[self.p].repos_root))
+                for r in self.m.repos:
+                    if self.p in r.placements:
+                        roots.add(self._norm(r.clone(self.m, self.p)))
+                        if self.p in r.worktrees:
+                            roots.add(self._norm(r.worktrees[self.p]))
+            self._roots = roots
+        return self._roots
+
+    def _registered_worktree(self, path: str) -> bool:
+        """`path` holds a `.git` file whose gitdir is `<managed clone>/.git/worktrees/<id>`: a worktree of a machine-file
+        repo wherever it sits. Read from this machine's filesystem only; any doubt answers False."""
+        if self.m is None or (self.p == "windows") != (os.name == "nt"):
+            return False
+        try:
+            with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
+                head = f.readline().strip()
+        except OSError:
+            return False
+        if not head.startswith("gitdir:"):
+            return False
+        gitdir = head[len("gitdir:"):].strip()
+        if not gitdir:
+            return False
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.join(path, gitdir)
+        g = self._norm(gitdir)
+        mod = self._mod()
+        for r in self.m.repos:
+            if self.p in r.placements:
+                base = self._norm(mod.join(r.clone(self.m, self.p), ".git", "worktrees"))
+                if g.startswith(base + mod.sep):
+                    return True
+        return False
+
+    def is_worktree_root(self, path: str | None) -> bool:
+        """True when `path` (absolute, in this placement's spelling) is exactly a protected root or a registered worktree."""
+        if not path:
+            return False
+        try:
+            n = self._norm(path)
+            if ".stile-removing-" in self._mod().basename(n):  # what a part-way `stile worktree remove` leaves to clear
+                return False
+            return n in self.protected_roots() or self._registered_worktree(path)
+        except Exception:  # noqa: BLE001 - a fact we cannot read is False
+            return False
+
+    def _glob(self, pattern: str) -> list[str]:
+        """The folders on this machine's disk that `pattern` names (none for the other placement's spelling)."""
+        if self.m is None or (self.p == "windows") != (os.name == "nt"):
+            return []
+        return glob.glob(pattern)[:200]
+
+    def glob_hits_worktree_root(self, pattern: str | None) -> bool:
+        """True when the glob `pattern` (absolute) names a protected root or a registered worktree. Each segment is matched
+        on its own (`*` never crosses a slash); matches on this machine's disk are checked too."""
+        if not pattern:
+            return False
+        try:
+            mod = self._mod()
+            segs = self._norm(pattern).split(mod.sep)
+            for root in self.protected_roots():
+                parts = root.split(mod.sep)
+                if len(parts) == len(segs) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, segs)):
+                    return True
+            return any(self.is_worktree_root(x) for x in self._glob(pattern))
+        except Exception:  # noqa: BLE001
+            return False
+        return False
 
     def dest_on_other_fs(self, paths: Sequence[str | None]) -> bool:
         return any(on_other_fs(x, self.p) for x in paths)
@@ -1065,7 +1151,52 @@ def _dest_args(gargv: Sequence[str]) -> list[str]:
 
 def _command_level(m: Match) -> bool:
     return bool(m.argv or m.argv_any or m.flags_any or m.flags_none or m.repo_on_other_fs or m.dest_on_other_fs
-                or m.git_head_is_main or m.branch_is_other)
+                or m.git_head_is_main or m.branch_is_other or m.target_is_worktree)
+
+
+_GLOB = re.compile(r"[*?\[]")
+_PS_PATH_OPTS = {"-path", "-literalpath", "-lp"}
+_PS_VALUE_OPTS_RM = {"-include", "-exclude", "-filter", "-credential", "-stream", "-ea", "-erroraction", "-ev",
+                     "-errorvariable", "-wa", "-warningaction", "-wv", "-warningvariable", "-iv",
+                     "-informationvariable", "-ia", "-informationaction", "-ov", "-outvariable", "-ob",
+                     "-outbuffer", "-pv", "-pipelinevariable"}
+_CMD_SWITCH = re.compile(r"^/[A-Za-z]$")
+
+
+def _delete_targets(argv: Sequence[str], p: Placement) -> list[str]:
+    """The path arguments of an rm-like command: positionals (all of them after `--`), PowerShell's -Path and
+    -LiteralPath values (comma lists split), never option words or the values of the options that take one."""
+    out: list[str] = []
+    ps = norm0(argv[0]) not in ("rm", "unlink")
+    positional, i = False, 1
+    while i < len(argv):
+        t = argv[i]
+        key, colon, _ = t.lower().partition(":") if ps and t.startswith("-") else (t.lower(), "", "")
+        if positional or not (t.startswith("-") or (p == "windows" and _CMD_SWITCH.match(t))):
+            out.extend(x for x in (t.split(",") if ps else [t]) if x)
+        elif t == "--":
+            positional = True
+        elif key in _PS_PATH_OPTS:
+            raw = t.split(":", 1)[1] if colon else (argv[i + 1] if i + 1 < len(argv) else "")
+            i += 0 if colon else 1
+            out.extend(x for x in raw.split(",") if x)
+        elif ps and key in _PS_VALUE_OPTS_RM and not colon:
+            i += 1
+        i += 1
+    return out
+
+
+def _targets_worktree(s: Simple, call: Call, facts: GitFacts) -> bool:
+    """A path this rm-like command deletes is exactly a worktree root, a clone, a worktrees folder or the repos root.
+    A path inside one (a build dir) or one that cannot be resolved is not a hit."""
+    for t in _delete_targets(s.argv, call.placement):
+        path = resolve(s.cwd, t, call.placement, call.env)
+        if path is None:
+            continue
+        hit = facts.glob_hits_worktree_root(path) if _GLOB.search(t) else facts.is_worktree_root(path)
+        if hit:
+            return True
+    return False
 
 
 def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts) -> bool:
@@ -1093,6 +1224,8 @@ def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts) -> bool:
     if m.git_head_is_main and not facts.head_is_main(repo):
         return False
     if m.branch_is_other and not facts.branch_is_other(repo):
+        return False
+    if m.target_is_worktree and not _targets_worktree(s, call, facts):
         return False
     return True
 
@@ -1173,7 +1306,7 @@ def codex_prefixes(rule: Rule) -> list[tuple[str, ...]]:
         return list(CODEX_FORMS[rule.id])
     m = rule.match
     if m.cwd_under or m.regex or m.reads or m.flags_none or m.repo_on_other_fs or m.dest_on_other_fs \
-            or m.git_head_is_main or m.branch_is_other:
+            or m.git_head_is_main or m.branch_is_other or m.target_is_worktree:
         return []
     prefixes = ([m.argv] if m.argv else []) + list(m.argv_any)
     if m.flags_any:

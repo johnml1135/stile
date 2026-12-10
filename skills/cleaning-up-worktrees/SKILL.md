@@ -16,7 +16,9 @@ not); stile applies the safety.
 
 - Remove only with `stile worktree remove <path>`. Never `git worktree remove`, `git worktree prune`, `rm -rf` of a
   worktree folder, or `git branch -D`. Prune drops registrations whose folders only look missing (another placement's
-  worktrees look missing from here); the guardrails block it.
+  worktrees look missing from here). The guardrails block `git worktree prune` (G-PRUNE), `git worktree remove` on any
+  placement (G-WT-REMOVE) and `rm`, `rmdir` or `Remove-Item` of a worktree root, a clone, a worktrees folder or the
+  repos root (G-RM-WORKTREE). A build dir inside a worktree may still be deleted by hand.
 - Never pass `--force` to get past a blocker you have not read. Read the blocker, decide, then act.
 - Each placement (Windows, WSL) removes its own worktrees. A worktree owned by the other side reports
   `other-placement`: leave it, or run the command from the owning placement.

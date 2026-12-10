@@ -99,5 +99,5 @@ agents. A refusal names what would satisfy it; exit 7 means the process survived
 
 - Hand-fixing drift before running `stile heal`.
 - Editing one placement's machine file only (D-X2 then fails).
-- Running `git worktree prune` or `git worktree remove`; use `stile worktree remove`.
+- Running `git worktree prune`, `git worktree remove` or `rm -rf` of a worktree folder; use `stile worktree remove` (the guard blocks all three).
 - Treating `unknown` in doctor as healthy.
