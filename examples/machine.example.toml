@@ -26,6 +26,8 @@ disks = { d = { path = 'D:\', warn_gb = 150, block_gb = 25 }, c = { path = 'C:\'
 
 [placements.windows.build]
 max_build_jobs = 8
+sccache_port = 4326   # SCCACHE_SERVER_PORT; must differ from wsl's (mirrored networking shares loopback). Default 4326
+# sccache_dir = 'D:\sccache'   # the cache dir the server must report (D-W12); also exported as SCCACHE_DIR
 env = { DOTNET_NOLOGO = "1" }
 
 [placements.windows.admit]
@@ -53,6 +55,7 @@ disks = { root = { path = "/", warn_gb = 40, block_gb = 15 }, work = { path = "/
 nice = 10
 ionice_class = 3
 max_build_jobs = 12
+sccache_port = 4226   # default 4226
 env = { DOTNET_NOLOGO = "1" }
 
 [placements.wsl.admit]

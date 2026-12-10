@@ -953,10 +953,12 @@ def run_checks(m: Machine, p: Placement, ctx: DoctorCtx, only: set[str] | None =
 
 # ---- the real context ----------------------------------------------------------------------------------------
 
-def _run(argv: list[str], timeout_s: float = 60.0) -> Proc:
+def _run(argv: list[str], timeout_s: float = 60.0, env: dict | None = None) -> Proc:
+    """env adds variables to this process's environment for the child (sccache needs its port)."""
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout_s, stdin=subprocess.DEVNULL, **spawn.kw())
+                              timeout=timeout_s, stdin=subprocess.DEVNULL, **spawn.kw(),
+                              **({"env": {**os.environ, **env}} if env else {}))
     except subprocess.TimeoutExpired:
         return Proc(-1, "", "timed out")
     except OSError as e:

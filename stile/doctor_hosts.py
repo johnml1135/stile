@@ -399,13 +399,57 @@ def sccache_configured(m: Machine, p: Placement, env) -> bool:
     return False
 
 
+def sccache_expected_dir(m: Machine, p: Placement) -> str | None:
+    """The cache directory this placement's server must report: build.sccache_dir, else SCCACHE_DIR in build.env."""
+    b = m.placements[p].build
+    return b.sccache_dir or b.env.get("SCCACHE_DIR") or None
+
+
+def sccache_client_env(m: Machine, p: Placement) -> dict:
+    """What a client needs to reach this placement's server (and a started server to use its cache)."""
+    b = m.placements[p].build
+    env = {"SCCACHE_SERVER_PORT": str(b.sccache_port)}
+    if (d := sccache_expected_dir(m, p)):
+        env["SCCACHE_DIR"] = d
+    return env
+
+
+_CACHE_LOC = re.compile(r"^Cache location\s+(.*?)\s*$", re.MULTILINE)
+
+
+def cache_location(stats: str) -> str | None:
+    """The directory of a `Local disk` cache from --show-stats text, or None for another kind of cache (or no line).
+    sccache 0.20 prints `Local disk: "H:\\\\x"` with Debug escaping on Windows: doubled backslashes are undone."""
+    mt = _CACHE_LOC.search(stats)
+    if not mt:
+        return None
+    val = mt.group(1)
+    if not val.lower().startswith("local disk"):
+        return None
+    val = val.split(":", 1)[1].strip()
+    if len(val) >= 2 and val[0] == val[-1] == '"':
+        val = val[1:-1].replace("\\\\", "\\")
+    return val
+
+
+def _norm_dir(d: str) -> str:
+    return d.replace("\\", "/").rstrip("/").lower() if re.match(r"^[A-Za-z]:", d) else d.rstrip("/")
+
+
+def _is_windows_path(d: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[\\/]", d)) or d.startswith("\\\\")
+
+
 def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | None]:
-    """(state, detail, exe): state is 'absent' (not installed), 'ok' or 'broken'. A server that answers
-    `--show-stats` with the communication error, fails it, or does not answer in time is broken."""
+    """(state, detail, exe): state is 'absent' (not installed), 'ok', 'broken', 'wrong-dir' (the server on this
+    placement's port caches somewhere else than expected) or 'wrong-placement' (that server's cache is a path of the
+    other placement: another placement's server owns this port). A server that answers `--show-stats` with the
+    communication error, fails it, or does not answer in time is broken."""
+    port = m.placements[p].build.sccache_port
     for exe in _sccache_exes(p, env):
         if run([exe, "--version"], 30.0).code != 0:
             continue
-        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S)
+        r = run([exe, "--show-stats"], SCCACHE_TIMEOUT_S, env=sccache_client_env(m, p))
         text = (r.err + r.out).strip()
         if r.code == -1 and "timed out" in r.err:
             return "broken", f"`sccache --show-stats` timed out after {SCCACHE_TIMEOUT_S:g}s", exe
@@ -413,6 +457,15 @@ def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | N
             return "broken", "the sccache server cannot be reached: " + text.splitlines()[0][:160], exe
         if r.code != 0:
             return "broken", f"`sccache --show-stats` exits {r.code}: " + (text.splitlines() or [""])[0][:160], exe
+        loc = cache_location(r.out)
+        if loc is not None:
+            if _is_windows_path(loc) != (p == "windows"):
+                other = "wsl" if p == "windows" else "windows"
+                return ("wrong-placement",
+                        f"the sccache server on port {port} caches in {loc}, a {other} path: the {other} placement's server owns this port", exe)
+            want = sccache_expected_dir(m, p)
+            if want and _norm_dir(loc) != _norm_dir(want):
+                return "wrong-dir", f"the sccache server on port {port} caches in {loc}, expected {want}", exe
         return "ok", "sccache --show-stats answers", exe
     return "absent", "sccache is not installed", None
 
@@ -420,7 +473,11 @@ def sccache_probe(m: Machine, p: Placement, run, env) -> tuple[str, str, str | N
 def _sccache_check(id: str, m, p, ctx):
     fix = "stile heal (runs sccache --stop-server, then --start-server)"
     state, detail, _ = sccache_probe(m, p, ctx.run, ctx.env)
-    if state == "broken":
+    if state == "wrong-placement":
+        port = m.placements[p].build.sccache_port
+        return _res(id, p, "fail", detail, f"give each placement its own build.sccache_port in machine.toml (this one is {port}), "
+                    "stop the other placement's server on it when no build runs there, then stile heal; stile heal never stops it")
+    if state in ("broken", "wrong-dir"):
         return _res(id, p, "fail", detail, fix)
     if state == "absent":
         if sccache_configured(m, p, ctx.env):

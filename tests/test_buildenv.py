@@ -22,14 +22,24 @@ class BuildEnvTest(unittest.TestCase):
 
     def test_env_plus_max_build_jobs(self):
         r = buildenv.build_env(self.m, "wsl")
-        self.assertEqual(r["env"], {"DOTNET_NOLOGO": "1", "ODD": "it's", "MAX_BUILD_JOBS": "12"})
+        self.assertEqual(r["env"], {"DOTNET_NOLOGO": "1", "ODD": "it's", "MAX_BUILD_JOBS": "12", "SCCACHE_SERVER_PORT": "4226"})
         self.assertEqual(r["max_build_jobs"], 12)
+
+    def test_each_placement_gets_its_own_sccache_port_and_dir(self):
+        raw = min_raw()
+        raw["placements"]["windows"]["build"] = {"sccache_port": 4400, "sccache_dir": "H:\\cache\\sccache"}
+        m = machine_from_raw(raw)
+        w = buildenv.build_env(m, "windows")["env"]
+        self.assertEqual((w["SCCACHE_SERVER_PORT"], w["SCCACHE_DIR"]), ("4400", "H:\\cache\\sccache"))
+        l = buildenv.build_env(m, "wsl")["env"]
+        self.assertEqual((l["SCCACHE_SERVER_PORT"], "SCCACHE_DIR" in l), ("4226", False))
+        self.assertIn("export SCCACHE_SERVER_PORT='4226'\n", buildenv.shell_lines(buildenv.build_env(m, "wsl")))
 
     def test_wrap_l_only(self):
         self.assertEqual(buildenv.build_env(self.m, "wsl")["wrap"], ["nice", "-n", "10", "ionice", "-c", "3"])
         w = buildenv.build_env(self.m, "windows")
         self.assertEqual(w["wrap"], [])
-        self.assertEqual(w["env"], {"UseSharedCompilation": "false", "MAX_BUILD_JOBS": "8"})
+        self.assertEqual(w["env"], {"UseSharedCompilation": "false", "MAX_BUILD_JOBS": "8", "SCCACHE_SERVER_PORT": "4326"})
 
     def test_shell_lines(self):
         text = buildenv.shell_lines(buildenv.build_env(self.m, "wsl"))

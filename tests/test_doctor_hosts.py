@@ -660,6 +660,39 @@ class SccacheServerChecks(unittest.TestCase):
     def test_timeout_fails(self):
         self.assertEqual("fail", self.status(Proc(-1, "", "timed out")).status)
 
+    def test_expected_dir_and_the_other_placements_server(self):
+        stats = lambda loc: ok(f"Compile requests 3\nCache location                  {loc}\nCache size  0 bytes\n")
+        raw = _raw()
+        raw["placements"]["windows"]["build"] = {"sccache_dir": "H:\\cargo-build-cache\\sccache"}
+        mm = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
+        def status(loc, p):
+            h = Host(W_ENV if p == "windows" else L_ENV, run={"--version": ok("sccache 0.20.1\n"), "--show-stats": stats(loc)})
+            return doctor.run_checks(mm, p, h.ctx(), {"D-W12" if p == "windows" else "D-L12"})[0]
+        good = status('Local disk: "H:\\\\cargo-build-cache\\\\sccache"', "windows")  # Debug-escaped, as sccache prints it
+        self.assertEqual("ok", good.status, good.detail)
+        self.assertEqual("ok", status("Local disk: h:/cargo-build-cache/sccache/", "windows").status)
+        r = status('Local disk: "H:\\\\elsewhere"', "windows")
+        self.assertEqual(("fail", True), (r.status, "expected H:\\cargo-build-cache\\sccache" in r.summary))
+        self.assertIn("stile heal", r.fix)
+        # the real incident: a Windows client answered by the WSL server
+        r = status("Local disk: /home/johnm/.cache/sccache", "windows")
+        self.assertEqual("fail", r.status)
+        self.assertIn("wsl path", r.summary)
+        self.assertIn("build.sccache_port", r.fix)
+        self.assertEqual("fail", status('Local disk: "H:\\\\x"', "wsl").status)
+        self.assertEqual("ok", status("Local disk: /home/johnm/.cache/sccache", "wsl").status)  # no expected dir set: path style only
+        self.assertEqual("ok", status('Redis: "redis://x"', "windows").status)  # not a local cache: nothing to compare
+
+    def test_clients_are_pointed_at_this_placements_port(self):
+        seen = []
+        def run(argv, timeout_s=60.0, env=None):
+            seen.append(env)
+            return ok("sccache 0.20.1\n") if argv[1] == "--version" else ok("Compile requests 1\n")
+        for p, port in (("windows", "4326"), ("wsl", "4226")):
+            seen.clear()
+            doctor_hosts.sccache_probe(M, p, run, {"HOME": "/home/you"})
+            self.assertEqual({"SCCACHE_SERVER_PORT": port}, seen[-1])
+
     def test_not_installed_is_ok_unless_configured_as_the_wrapper(self):
         self.assertEqual("ok", self.status(None, version=False).status)
         self.assertEqual("fail", self.status(None, version=False, env={"RUSTC_WRAPPER": "C:\\bin\\sccache.exe"}).status)

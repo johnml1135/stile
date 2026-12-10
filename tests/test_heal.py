@@ -12,7 +12,8 @@ from unittest import mock
 from stile import clones, heal
 from stile.doctor import Proc
 from tests.fixtures import git, two_clones
-from tests.test_doctor_hosts import machine_digested
+from tests.test_doctor_hosts import _raw, machine_digested
+from tests.fixtures import validate
 
 
 def _commit(clone, name):
@@ -439,7 +440,7 @@ class SccacheHealTest(unittest.TestCase):
     def script(self, stats):
         calls, queue = [], list(stats)
 
-        def run(argv, timeout_s=60.0):
+        def run(argv, timeout_s=60.0, env=None):
             calls.append(argv[1])
             if argv[1] == "--version":
                 return Proc(0, "sccache 0.20.1\n", "")
@@ -476,6 +477,68 @@ class SccacheHealTest(unittest.TestCase):
         acts, calls = self.heal([Proc(-1, "", "timed out"), Proc(0, "ok\n", "")])
         self.assertEqual([], acts)
         self.assertNotIn("--stop-server", calls)
+
+    WSL_STATS = Proc(0, 'Compile requests 1\nCache location                  Local disk: "/home/you/.cache/sccache"\n', "")
+    WIN_STATS = Proc(0, 'Cache location                  Local disk: "H:\\\\cargo-build-cache\\\\sccache"\n', "")
+
+    def heal_with(self, placement, stats, processes, dry=False):
+        calls, queue = [], list(stats)
+
+        def run(argv, timeout_s=60.0, env=None):
+            calls.append((argv[1], env))
+            if argv[1] == "--version":
+                return Proc(0, "sccache 0.20.1\n", "")
+            if argv[1] == "--show-stats":
+                return queue.pop(0) if len(queue) > 1 else queue[0]
+            if argv[0] in ("ps", "powershell.exe"):
+                return processes
+            return Proc(0, "", "")
+        return heal.heal_sccache(self.M, placement, dry, run=run, env={}), calls
+
+    def test_wrong_dir_is_restarted_with_this_placements_port_when_idle(self):
+        raw = _raw()
+        raw["placements"]["wsl"]["build"] = {"sccache_dir": "/home/you/.cache/sccache"}
+        self.M = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
+        wrong = Proc(0, 'Cache location                  Local disk: "/tmp/other"\n', "")
+        idle = Proc(0, "systemd systemd --user\nsccache /home/you/.local/bin/sccache\n", "")  # the bare server is not a build
+        acts, calls = self.heal_with("wsl", [wrong, self.WSL_STATS], idle)
+        self.assertEqual(["fixed"], [a["status"] for a in acts])
+        stop = [e for c, e in calls if c == "--stop-server"]
+        self.assertEqual([{"SCCACHE_SERVER_PORT": "4226", "SCCACHE_DIR": "/home/you/.cache/sccache"}], stop)
+
+    def test_restart_is_deferred_while_builds_run(self):
+        raw = _raw()
+        raw["placements"]["wsl"]["build"] = {"sccache_dir": "/home/you/.cache/sccache"}
+        self.M = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
+        wrong = Proc(0, 'Cache location                  Local disk: "/tmp/other"\n', "")
+        for busy in ("cargo cargo clippy\n", "rustc rustc --crate-name x\n", "sccache sccache rustc -vV\n"):
+            acts, calls = self.heal_with("wsl", [wrong], Proc(0, busy, ""))
+            self.assertEqual(["skipped"], [a["status"] for a in acts], busy)
+            self.assertIn("deferred: builds running", acts[0]["detail"])
+            self.assertNotIn("--stop-server", [c for c, _ in calls])
+        acts, calls = self.heal_with("wsl", [wrong], Proc(1, "", "ps failed"))
+        self.assertIn("deferred", acts[0]["detail"])
+        self.assertNotIn("--stop-server", [c for c, _ in calls])
+
+    def test_windows_builds_are_read_from_the_process_list(self):
+        raw = _raw()
+        raw["placements"]["windows"]["build"] = {"sccache_dir": "H:\\cargo-build-cache\\sccache"}
+        self.M = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
+        wrong = Proc(0, 'Cache location                  Local disk: "H:\\\\elsewhere"\n', "")
+        server = Proc(0, 'sccache.exe|"H:\\dev\\cargo\\bin\\sccache.exe"\n', "")
+        acts, _ = self.heal_with("windows", [wrong, self.WIN_STATS], server)
+        self.assertEqual(["fixed"], [a["status"] for a in acts])
+        client = Proc(0, 'sccache.exe|"H:\\dev\\cargo\\bin\\sccache.exe" rustc -vV\n', "")
+        acts, _ = self.heal_with("windows", [wrong], client)
+        self.assertIn("deferred: builds running", acts[0]["detail"])
+
+    def test_the_other_placements_server_is_never_stopped(self):
+        busy_or_not = Proc(0, "", "")
+        other = Proc(0, 'Cache location                  Local disk: "/home/you/.cache/sccache"\n', "")
+        acts, calls = self.heal_with("windows", [other], busy_or_not)
+        self.assertEqual(["failed"], [a["status"] for a in acts])
+        self.assertIn("wsl placement's server owns this port", acts[0]["detail"])
+        self.assertNotIn("--stop-server", [c for c, _ in calls])
 
     def test_dry_run_only_reports(self):
         acts, calls = self.heal([self.BROKEN], dry=True)
@@ -664,7 +727,7 @@ class DoctorAndHealAgreeTest(unittest.TestCase):
         from stile import doctor
         from stile.doctor import DoctorCtx
 
-        def run(argv, timeout_s=60.0):
+        def run(argv, timeout_s=60.0, env=None):
             r = subprocess.run(argv, capture_output=True, text=True)
             return Proc(r.returncode, r.stdout, r.stderr)
 
