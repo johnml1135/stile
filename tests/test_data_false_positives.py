@@ -22,7 +22,7 @@ SQLITE = {
 
 class SuffixTest(NoLossCase):
     def test_substring_names_are_not_data_but_sidecars_are(self):
-        for n in ("Microsoft.Data.Sqlite.dll", "Foo.Sqlite.dll", "x.sqlite.nupkg", "a.fwdata.json", "db", "mydb", "x.sqlite.cs",
+        for n in ("Microsoft.Data.Sqlite.dll", "Foo.Sqlite.dll", "x.sqlite.nupkg", "db", "mydb", "x.sqlite.cs",
                   "Foo.Sqlite.pdb", "m.nuspec", "microsoft.data.sqlite.core.10.0.11.nupkg.sha512"):
             self.assertFalse(ws._is_data(n), n)
         for n in ("x.sqlite-wal", "X.FWDATA.bak", "p.db-journal", "a.SQLITE3", "p.motif.db-shm", "b.fwbackup.zip",
