@@ -63,11 +63,14 @@ class WaitLoopTest(unittest.TestCase):
         for s in ("sleep 100; echo waited", "until [ -f /tmp/x.done ]; do sleep 5; done",
                   "timeout 3000 bash -c 'until grep -q ^done= /tmp/o 2>/dev/null; do sleep 10; done'",
                   "tail --pid=123 -f /dev/null", "timeout 175 tail --pid=$(pgrep -of run.py | head -1) -f /dev/null",
-                  "while kill -0 99 2>/dev/null; do sleep 2; done"):
+                  "while kill -0 99 2>/dev/null; do sleep 2; done", "tail --pid=$(cat /tmp/x.pid) -f /dev/null",
+                  "until kill -0 $(cat /tmp/x.pid) 2>/dev/null; do sleep 2; done >/dev/null"):
             self.assertTrue(agents.pure_wait_script(s), s)
 
     def test_anything_else_is_not_pure(self):
-        for s in ("sleep 5; dotnet test", "until [ -f x ]; do sleep 5; done; cat out", "dotnet build",
+        for s in ("sleep 3; echo $(echo a; rm -rf x)", "sleep 3; echo $(pgrep x && make)", "sleep 3; echo $(pgrep x)",
+                  "echo hi >/dev/null_log", "echo hi >/dev/nullx", "sleep 1; echo hi 2>/dev/null_log",
+                  "tail --pid=$(pgrep -of x; make) -f /dev/null", "sleep 5; dotnet test", "until [ -f x ]; do sleep 5; done; cat out", "dotnet build",
                   "sleep 5 > out.txt", "sleep $(cat /etc/passwd)", "tail -f log", "echo hi", "", None,
                   "until true; do sleep 1; done; rm -rf /tmp/x"):
             self.assertFalse(agents.pure_wait_script(s), s)
@@ -168,7 +171,7 @@ class SurveyTest(unittest.TestCase):
         done = [user("go"), tool_use("sent", "SubagentHandback")]
         self.t.subagent("dead", "fin", [user("x"), said("ok")], finished=True)
         self.t.subagent("dead", "hb", done)  # no finished flag but a handback
-        self.t.subagent("dead", "lost", [user("Fix the thing\nsecond line"), tool_use("cargo test")], desc="Fix thing", mtime=NOW - 300)
+        self.t.subagent("dead", "lost", [user("Fix the thing\nsecond line"), tool_use("cargo test")], desc="Fix thing", mtime=NOW - 7200)
         self.t.subagent("live", "quiet", [user("q"), said("I am done thinking")], mtime=NOW - 3 * 3600)
         self.t.subagent("live", "busy", [user("b"), tool_use("sleep 1")], mtime=NOW - 120)
         self.t.subagent("dead", "ancient", [user("old")], mtime=NOW - 200 * 3600)  # outside the window
@@ -200,6 +203,34 @@ class SurveyTest(unittest.TestCase):
         res = self.survey(procs)
         self.assertEqual(sorted(r["pid"] for r in self.rows(res, "orphan-process")), [22, 23])
 
+    def test_a_resumed_session_keeps_its_old_background_work(self):
+        self.t.record(11, "sess-a", start="110")  # the session lives on under pid 11
+        old = proc(40, comm="sleep", argv=["sleep", "5"], age=3600, env={"CLAUDE_PID": "777", "CLAUDE_CODE_SESSION_ID": "sess-a"})
+        gone = proc(41, comm="sleep", argv=["sleep", "5"], age=3600, env={"CLAUDE_PID": "778", "CLAUDE_CODE_SESSION_ID": "sess-z"})
+        res = self.survey({11: proc(11, ticks=110), 40: old, 41: gone})
+        by = {r["pid"]: r for r in self.rows(res, "orphan-process")}
+        self.assertEqual((by[40]["reapable"], by[40]["session_live"], by[41]["reapable"]), (False, True, True))
+        self.assertEqual([r["pid"] for r in agents.notable(res) if r["class"] == "orphan-process"], [41])
+
+    def test_a_stale_record_in_another_root_never_makes_a_live_owner_dead(self):
+        other = FixtureTree(os.path.join(self.tmp.name, "other"))
+        other.record(11, "old-session", start="999")  # stale: pid 11 is live under another start time here
+        self.t.record(11, "live", start="110")
+        kid = proc(40, comm="sleep", argv=["sleep", "5"], age=3600, env={"CLAUDE_PID": "11"})
+        res = agents.survey(self.m, "wsl", config_dirs=[self.root, other.root], now=NOW, trees=NoTrees(), home=HOME,
+                            procs={11: proc(11, ticks=110, age=7200), 40: kid})
+        self.assertEqual(self.rows(res, "orphan-process"), [])
+
+    def test_unknown_parent_state_and_recent_writes_are_never_lost(self):
+        self.t.record(11, "nostart", start="")  # no procStart: liveness unknown
+        self.t.subagent("nostart", "u", [user("x"), tool_use("ls")], mtime=NOW - 7200)
+        self.t.subagent("dead", "fresh", [user("x"), tool_use("ls")], mtime=NOW - 5)  # parent just died
+        self.t.subagent("dead", "old", [user("x"), tool_use("ls")], mtime=NOW - 7200)
+        res = self.survey({11: proc(11)})
+        self.assertEqual([r["id"] for r in self.rows(res, "lost-subagent")], ["old"])
+        self.assertEqual([r["id"] for r in self.rows(res, "idle-subagent")], ["u"])
+        self.assertEqual([r["id"] for r in self.rows(res, "working") if r["kind"] == "subagent"], ["fresh"])
+
     def test_reapable_only_when_a_pure_wait_loop_old_enough(self):
         loop = proc(30, comm="bash", argv=harness("until [ -f /x ]; do sleep 5; done"), env={"CLAUDE_PID": "777"}, age=3600)
         kid = proc(31, ppid=30, comm="sleep", argv=["sleep", "5"], env={"CLAUDE_PID": "777"}, age=3600)
@@ -217,7 +248,7 @@ class SurveyTest(unittest.TestCase):
         raw["agents"] = {"default_target": "t-default", "owners": [
             {"path": "/work", "target": "t-work"}, {"path": "/work/lane", "target": "t-lane"}]}
         m = machine_from_raw(raw)
-        self.t.subagent("dead", "a", [user("x"), tool_use("ls")], mtime=NOW - 600)
+        self.t.subagent("dead", "a", [user("x"), tool_use("ls")], mtime=NOW - 7200)
         res = self.survey({}, m)
         row = self.rows(res, "lost-subagent")[0]
         self.assertEqual((row["domain"], row["responsible"]), ("path:/work/lane", "t-lane"))
@@ -353,6 +384,12 @@ class HealDoctorTest(unittest.TestCase):
         acts = heal.heal_agents(self.m, "wsl", False, survey=lambda m, p: self.result(lost=3), reaper=reaper)
         self.assertEqual([(a["kind"], a["status"]) for a in acts], [("agents-orphan", "fixed"), ("agents-lost", "skipped")])
         self.assertIn("3 subagent", acts[1]["detail"])
+
+    def test_a_failing_survey_is_a_failed_act_and_heal_goes_on(self):
+        def boom(m, p):
+            raise KeyError("odd data")
+        acts = heal.heal_agents(self.m, "wsl", False, survey=boom)
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("agents", "failed")])
 
     def test_heal_dry_run_and_windows_do_nothing_to_processes(self):
         called = []
