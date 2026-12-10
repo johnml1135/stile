@@ -72,6 +72,13 @@ MERGED_OF = {"at-base": "ancestor", "merged": "ancestor", "patch-merged": "patch
              "pr-merged": "squash", "pushed-unmerged": "no", "unpushed": "no"}
 LANDED_MERGED = frozenset({"ancestor", "patch-id", "squash"})
 CACHE_LIMIT = 5000
+PATCH_ID_LIMIT = 200000  # commits whose patch id is kept between runs
+TOO_BIG = "!"  # patch-id cache entry: this commit's diff could not be read within the git timeout
+PATCH_ID_CHUNK = 4
+PATCH_ID_TIMEOUT_S = 25  # one git log of a chunk (or of a single commit: past this its diff is TOO_BIG)  # commits diffed per git log
+STATE_BUDGET_S = 75.0  # wall time a survey spends measuring landings; past it, uncached rows answer unknown
+STATE_THREADS = 16  # worktrees read at once by a survey of many
+GH_PR_LIMIT = 1000  # merged pull requests listed per repo in one gh call
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,21 +367,52 @@ def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False):
     return None if r.timed_out or r.code != 0 else r
 
 
-def _patch_ids(m: Machine, p: Placement, clone: str, rng: str) -> set[str] | None:
+def _patch_ids(m: Machine, p: Placement, clone: str, rng: str, cache: "PatchIdCache | None" = None,
+                gave_up=None) -> set[str] | None:
     """The verbatim patch ids of the non-merge commits in `rng`, or None when git could not tell. Verbatim: git's default
     patch id (and `git cherry`) ignores whitespace, and in Python or YAML the indentation is the work. The diffs go to
-    `git patch-id` as raw bytes, so no decoding can make two different changes look alike."""
-    try:
-        log = gitx.run_git(m, p, clone, "log", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--format=commit %H", rng,
-                           timeout_s=_GIT_TIMEOUT_S, check=False, raw=True)
-        if log.timed_out or log.code != 0:
+    `git patch-id` as raw bytes, so no decoding can make two different changes look alike. A commit's patch id never
+    changes, so with a `cache` each commit is diffed once, ever: a later range asks git only for the commits it lacks."""
+    cache = cache if cache is not None else PatchIdCache(None)
+    listed = _git(m, p, clone, "rev-list", "--no-merges", rng)
+    if listed is None:
+        return None
+    commits = listed.out.split()
+    missing = [c for c in commits if cache.get(c) is None]
+    todo = [missing[i:i + PATCH_ID_CHUNK] for i in range(0, len(missing), PATCH_ID_CHUNK)]
+    while todo:
+        if gave_up is not None and gave_up():
+            return None  # out of time: what is diffed so far stays cached for the next run
+        chunk = todo.pop()
+        try:
+            log = gitx.run_git(m, p, clone, "log", "--no-walk=unsorted", "--stdin", "-p", "--no-color", "--no-ext-diff",
+                               "--format=commit %H", timeout_s=PATCH_ID_TIMEOUT_S, check=False, raw=True,
+                               stdin=("\n".join(chunk) + "\n").encode())
+            ids = None
+            if not log.timed_out and log.code == 0:
+                ids = gitx.run_git(m, p, clone, "patch-id", "--verbatim", timeout_s=PATCH_ID_TIMEOUT_S, check=False,
+                                   stdin=log.raw)
+        except (GitError, subprocess.TimeoutExpired):
             return None
-        ids = gitx.run_git(m, p, clone, "patch-id", "--verbatim", timeout_s=_GIT_TIMEOUT_S, check=False, stdin=log.raw)
-    except (GitError, subprocess.TimeoutExpired):
+        if ids is not None and not ids.timed_out and ids.code == 0:
+            found = {}
+            for line in ids.out.splitlines():
+                parts = line.split()
+                if len(parts) == 2:
+                    found[parts[1]] = parts[0]
+            for c in chunk:
+                cache.put(c, found.get(c, ""))  # "" = a commit with no diff: nothing to match, but never asked twice
+        elif log.timed_out or (ids is not None and ids.timed_out):
+            if len(chunk) > 1:  # a few huge diffs: one by one, so the rest still lands in the cache
+                todo += [[c] for c in reversed(chunk)]
+            else:
+                cache.put(chunk[0], TOO_BIG)  # one diff too big to read in time: never retried, the range is unknown
+                return None
+        else:
+            return None
+    if any(cache.get(c) == TOO_BIG for c in commits):
         return None
-    if ids.timed_out or ids.code != 0:
-        return None
-    return {line.split()[0] for line in ids.out.splitlines() if len(line.split()) == 2}
+    return {pid for c in commits if (pid := cache.get(c))}
 
 
 def work_dirty(m: Machine, p: Placement, path: str) -> int | None:
@@ -609,13 +647,16 @@ def _same_as_head(m: Machine, p: Placement, repo: str, rel: str, full: str, size
             proc.wait()
 
 
-def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()) -> list[tuple[str, int]] | None:
+def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = (),
+                 over_budget: Callable[[], bool] | None = None) -> list[tuple[str, int]] | None:
     """Every file under the worktree whose name is a data pattern (untracked, ignored, or tracked and different from HEAD;
     a tracked file whose bytes equal its HEAD blob is in the commit and is not listed; package trees are not entered), as
-    (relative path, size). None when a directory or HEAD could not be read."""
+    (relative path, size). None when a directory or HEAD could not be read, or `over_budget()` turned true mid-walk."""
     found: list[tuple[str, str, int]] = []
     failed: list[OSError] = []
     for root, dirs, files in os.walk(path, onerror=failed.append):
+        if over_budget is not None and over_budget():
+            return None
         if root == path and ".git" in dirs:
             dirs.remove(".git")
         dirs[:] = [d for d in dirs if d not in PACKAGE_TREES]
@@ -913,13 +954,19 @@ class Survey:
 
     def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
                  base: str | None = None, deep: bool = False, landed: dict | None = None, merged: bool = False,
-                 cache_path: str | None = None, now: float | None = None):
+                 cache_path: str | None = None, now: float | None = None, budget_s: float | None = None):
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
         self.want_landing, self.base, self.deep = landing, base, deep
         self.want_merged = merged  # fill `merged` (and a stale worktree's landing) even when landing is not asked
         self.cache = LandedCache(cache_path)
+        self.patch_ids = PatchIdCache(os.path.join(os.path.dirname(cache_path), "patchids.json") if cache_path else None)
+        self._locks: dict[str, threading.Lock] = {}
+        self._gh: dict = {}  # per clone: gh's merged pull requests, asked once per run
+        self._deadline = None if budget_s is None else time.monotonic() + budget_s
+        self._index: dict[str, tuple] | None = None
+        self._listed = True
         self.now = now
         self._regs: dict[str, list | None] = {}
         self._tips: dict[str, frozenset[str] | None] = {}
@@ -970,8 +1017,9 @@ class Survey:
             key = (f.name, head, base, branch if self.deep else None)
             if key not in self._landed:
                 disk = (f.name, head, base)
-                self._landed[key] = self.cache.get(disk) or self._measure(
-                    f, clone, head, base, branch, self._base_branch(f, clone, ref))
+                self._landed[key] = self.cache.get(disk) or (
+                    None if self._over_budget() else  # fail closed: unknown, never a wait without end
+                    self._measure(f, clone, head, base, branch, self._base_branch(f, clone, ref)))
                 if self._landed[key] is not None:
                     self.cache.put(disk, self._landed[key])
             got = self._landed[key]
@@ -982,6 +1030,19 @@ class Survey:
             elif first is None:
                 first = (got[0], got[1], ref)
         return None if unknown or first is None else first
+
+    def warm(self) -> None:
+        """Fill the caches every state shares (worktree lists, the /proc scan) before states run in threads."""
+        self._path_index()
+        if self.procs is not None:
+            self.procs.holders(os.sep)
+
+    def _clone_lock(self, clone: str) -> threading.Lock:
+        with _GH_LOCK:
+            return self._locks.setdefault(clone, threading.Lock())
+
+    def _over_budget(self) -> bool:
+        return self._deadline is not None and time.monotonic() > self._deadline
 
     def _base_branch(self, f, clone: str, ref: str) -> str | None:
         """The branch name a pull request would have been merged into for this base, or None (not a branch)."""
@@ -1029,13 +1090,14 @@ class Survey:
             fork = _git(m, p, clone, "merge-base", base, head)
             if fork is None:
                 return None
-            mine = _patch_ids(m, p, clone, f"{base}..{head}")
-            theirs = _patch_ids(m, p, clone, f"{fork.out.strip()}..{base}")
+            with self._clone_lock(clone):  # threads of one repo share the base side: one diffs it, the rest read the cache
+                mine = _patch_ids(m, p, clone, f"{base}..{head}", self.patch_ids, self._over_budget)
+                theirs = _patch_ids(m, p, clone, f"{fork.out.strip()}..{base}", self.patch_ids, self._over_budget)
             if mine is None or theirs is None:
                 return None
             if mine and mine <= theirs:  # every patch is in the base, byte for byte: rebased, then merged
                 return "patch-merged", unique
-        if self.deep and branch and base_branch and _pr_merged(clone, branch, head, base_branch):
+        if self.deep and branch and base_branch and _pr_merged(clone, branch, head, base_branch, self._gh):
             return "pr-merged", unique
         pushed = _git(m, p, clone, "branch", "-r", "--contains", head)
         if pushed is None:
@@ -1047,16 +1109,8 @@ class Survey:
         m, p = self.m, self.p
         if not placement.own_fs(path, p):
             return WorktreeState(path, p, own_placement=False)
-        found = None
-        listed = True
-        for f in self.repos():
-            regs = self.regs(f)
-            if regs is None:
-                listed = False
-                continue
-            for i, r in enumerate(regs):
-                if worktrees._norm(r.path) == worktrees._norm(path):
-                    found = (f, r, i == 0)
+        index, listed = self._path_index()
+        found = index.get(worktrees._norm(path))
         if found is None:
             return WorktreeState(path, p, registered=False if listed else None)
         f, row, is_main = found
@@ -1126,10 +1180,12 @@ class Survey:
 
     def at_risk(self, repo: str | None, path: str, got=None):
         """(unsaveable work files or None, embedded repos that are work) for a removal's tree."""
+        if self._over_budget():
+            return None, (), 0, None  # out of time: unknown (a blocker), never "may remove"
         if got is None:
             got = self._ignored_of(repo, path)
         data = build_rules(self.m, repo)[1]
-        pdata = project_data(self.m, self.p, path, data)
+        pdata = project_data(self.m, self.p, path, data, self._over_budget)
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
         if files is None:
             return None, (), 0, pdata
@@ -1137,6 +1193,22 @@ class Survey:
         names = [n for n in names if not _is_data(n.rsplit("/", 1)[-1], data)]  # project data is blocked, never rescued
         nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
         return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden), pdata
+
+    def _path_index(self) -> tuple[dict[str, tuple], bool]:
+        """Every registered worktree by normalized path (the last repo to list a path wins), built once: a survey of
+        hundreds of worktrees must not re-resolve every path for each one."""
+        if self._index is None:
+            index: dict[str, tuple] = {}
+            self._listed = True
+            for f in self.repos():
+                regs = self.regs(f)
+                if regs is None:
+                    self._listed = False
+                    continue
+                for i, r in enumerate(regs):
+                    index[worktrees._norm(r.path)] = (f, r, i == 0)
+            self._index = index
+        return self._index, self._listed
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -1200,21 +1272,86 @@ class LandedCache:
                 pass
 
 
-def _pr_merged(clone: str, branch: str, head: str, base_branch: str) -> bool:
-    """True when gh says a merged pull request in this repo, from this branch at exactly this commit, went into
-    `base_branch`. Optional: any failure (no gh, no network, no GitHub remote, not logged in) is False, never an error."""
+class PatchIdCache:
+    """commit sha -> verbatim patch id ("" for a commit with no diff), kept between runs next to landed.json. Immutable
+    facts (a commit's diff never changes), so no invalidation; bounded, and unreadable or unwritable is simply no cache."""
+
+    def __init__(self, path: str | None):
+        self.path, self.data, self.dirty = path, {}, False
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                self.data = {k: v for k, v in loaded.items() if isinstance(v, str)} if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                self.data = {}
+            atexit.register(self.save)
+
+    def get(self, commit: str) -> str | None:
+        return self.data.get(commit)
+
+    def put(self, commit: str, pid: str) -> None:
+        self.data[commit] = pid
+        self.dirty = bool(self.path)
+
+    def save(self) -> None:
+        if not (self.path and self.dirty):
+            return
+        for old in list(self.data)[:max(0, len(self.data) - PATCH_ID_LIMIT)]:
+            del self.data[old]
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+_GH_LOCK = threading.Lock()
+
+
+def _gh_run(clone: str, *args: str):
     gh = shutil.which("gh")
     if gh is None:
-        return False
+        return None
     try:
-        r = subprocess.run([gh, "pr", "list", "--head", branch, "--state", "merged", "--json",
-                            "headRefOid,baseRefName,isCrossRepository"],
-                           cwd=clone, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, check=False, **spawn.kw())
-        return r.returncode == 0 and any(
-            x.get("headRefOid") == head and x.get("baseRefName") == base_branch and x.get("isCrossRepository") is False
-            for x in json.loads(r.stdout or "[]"))
+        r = subprocess.run([gh, "pr", "list", *args], cwd=clone, capture_output=True, text=True, timeout=_GH_TIMEOUT_S,
+                           check=False, **spawn.kw())
+        return json.loads(r.stdout or "[]") if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
+
+
+def _is_pr_of(x, head: str, base_branch: str) -> bool:
+    return x.get("headRefOid") == head and x.get("baseRefName") == base_branch and x.get("isCrossRepository") is False
+
+
+def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict | None = None) -> bool:
+    """True when gh says a merged pull request in this repo, from this branch at exactly this commit, went into
+    `base_branch`. Optional: any failure (no gh, no network, no GitHub remote, not logged in) is False, never an error.
+    With a `cache` (one per run) gh is asked once per repo for its recent merged pull requests, not once per branch; a
+    branch not among them is asked about singly only when that list was cut off at the limit."""
+    if cache is None:
+        rows = _gh_run(clone, "--head", branch, "--state", "merged", "--json", "headRefOid,baseRefName,isCrossRepository")
+        return bool(rows) and any(_is_pr_of(x, head, base_branch) for x in rows)
+    with _GH_LOCK:  # surveys run states in threads: one gh call per repo, the rest wait for its answer
+        if clone not in cache:
+            rows = _gh_run(clone, "--state", "merged", "--limit", str(GH_PR_LIMIT), "--json",
+                           "headRefName,headRefOid,baseRefName,isCrossRepository")
+            cache[clone] = None if rows is None else (rows, len(rows) >= GH_PR_LIMIT)
+        got = cache[clone]
+    if got is None:
         return False
+    rows, cut = got
+    if any(x.get("headRefName") == branch and _is_pr_of(x, head, base_branch) for x in rows):
+        return True
+    return _pr_merged(clone, branch, head, base_branch) if cut else False
 
 
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
@@ -1300,7 +1437,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
                 add("submodule-stash", f"submodule {s.path} of {path} has {s.stash} stash entr"
                     f"{'y' if s.stash == 1 else 'ies'}; apply or drop it", False)
     if state.project_data is None:
-        add("rescue-incomplete", f"{path}: a directory could not be read, so its project data cannot be listed; fix its "
+        add("rescue-incomplete", f"{path}: a directory could not be read (or the survey ran out of time), so its project data cannot be listed; fix its "
             "permissions or move it out", False)
     else:
         held = [(f, n) for f, n in state.project_data if f not in delete_data]
