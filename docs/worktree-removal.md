@@ -50,7 +50,12 @@ pushed. Otherwise it blocks as `nested-repo-dirty`, `nested-repo-stash`, `nested
 with no such clone the unpushed check fails closed.
 
 Any other ignored path blocks with `ignored-files`, listing up to five. `--force` overrides `ignored-files`,
-`nested-repo-*` and `unknown-ignored`; `--rescue` does not (it does not copy files). `state --json` carries the exact
+`nested-repo-*` and `unknown-ignored`; `--rescue` alone does not. With `--rescue --force`, stile first saves every work
+file (modified, untracked, ignored non-build) in a commit on `refs/stile/rescue/<name>-<sha12>-files-<tree12>`, then lists
+that commit's tree and checks it holds each one; only then is the tree deleted. A work file that no rescue commit can
+hold (over 90 MB, or `STILE_RESCUE_MAX_BYTES`; unreadable) blocks as `rescue-incomplete`, with or without `--rescue`,
+and neither `--force` nor `allow` overrides it: stile never deletes what it cannot save. The blocker names each file
+and size; move it out or back it up. Build output is never checked. `state --json` carries the exact
 `ignored_count` and the first 20 paths (`ignored`), and `nested_repos`, never the full list.
 
 ## Per-worktree refs
