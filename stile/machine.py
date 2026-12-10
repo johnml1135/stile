@@ -254,6 +254,7 @@ class AgentsFacts(_Json):
     idle_subagent_hours: float = 1.0  # a subagent with no handback and a live parent is reported as idle-subagent (information only) after this long without a write
     window_hours: float = 72.0  # subagent transcripts untouched for longer than this are not read
     reap_after_minutes: float = 10.0  # a wait-loop orphan must be this old before --reap-orphans signals it
+    stale_record_days: float = 7.0  # `stile heal` deletes a stale-record session file only when it and its session's transcript are older than this
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,7 +467,7 @@ class _Validator:
 
     def agents(self, v, repo_names: set[str] = frozenset()) -> AgentsFacts:
         t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "owners", "default_target", "idle_hours", "working_minutes",
-                                     "idle_subagent_hours", "window_hours", "reap_after_minutes"})
+                                     "idle_subagent_hours", "window_hours", "reap_after_minutes", "stale_record_days"})
         d = AgentsFacts()
 
         def home_or_abs(x, key):
@@ -510,7 +511,8 @@ class _Validator:
             working_minutes=self.get(t, "working_minutes", "agents", positive, d.working_minutes),
             idle_subagent_hours=self.get(t, "idle_subagent_hours", "agents", positive, d.idle_subagent_hours),
             window_hours=self.get(t, "window_hours", "agents", positive, d.window_hours),
-            reap_after_minutes=self.get(t, "reap_after_minutes", "agents", positive, d.reap_after_minutes))
+            reap_after_minutes=self.get(t, "reap_after_minutes", "agents", positive, d.reap_after_minutes),
+            stale_record_days=self.get(t, "stale_record_days", "agents", positive, d.stale_record_days))
 
     def lanes(self, v, repo_names: set[str] = frozenset()) -> LaneFacts:
         t = self.table(v, "lanes", {"env", "keep_markers", "stale_days", "repo_stale_days"})

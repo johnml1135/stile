@@ -141,7 +141,7 @@ A session record is live when its pid exists with the recorded `procStart`. Anyt
 | `lost-subagent` | No `SubagentHandback`, not marked `finished`, and its parent session is dead. Shows description, first prompt line and last message. |
 | `orphan-process` | `CLAUDE_PID` in its environment names a dead pid, or one that started after the process (pid reuse). The parent pid is never used: the harness re-parents live work. Build servers meant to outlive a session (sccache, MSBuild node reuse) are skipped. |
 | `idle-subagent` | Same, but the parent session is live and the subagent has been quiet for `idle_subagent_hours` (default 1): it may be held on purpose, so it is listed for information and never notified. |
-| `stale-record` | A session file naming a dead pid. Never deleted: they are Claude's files. |
+| `stale-record` | A session file `<root>/sessions/<pid>.json` naming a dead pid. `stile heal` deletes it (the only Claude file stile removes, logged in the removal log with caller heal) when the file and its session's transcript are older than `stale_record_days` (default 7) and no live process carries the session id; the text output says how many heal would delete. Transcripts, subagent dirs, memory, tool-results and settings are never touched. WSL only, like the survey. |
 | `pinned-worktree` | A session, subagent or orphan whose cwd is a linked worktree that has landed or may be removed (cheap `worktree state`). |
 
 Each row carries age, last activity, cwd, branch and landed state, CPU, RSS, the child-tree summary, its domain and the
@@ -162,7 +162,7 @@ owners = [                           # a path prefix (longest wins) or a repo na
   { repo = "example-app", target = "lead-b" },
   { path = "/home/you/work/lane-x", target = "lead-c" },
 ]
-# idle_hours = 6, working_minutes = 30, idle_subagent_hours = 1, window_hours = 72, reap_after_minutes = 10
+# idle_hours = 6, working_minutes = 30, idle_subagent_hours = 1, window_hours = 72, reap_after_minutes = 10, stale_record_days = 7
 ```
 
 `--notify` appends a digest to `<state>/agents/digest.md` (unowned items included) and sends one line per lost subagent

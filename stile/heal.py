@@ -785,9 +785,10 @@ def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None
     return acts
 
 
-def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None) -> list[dict]:
+def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None, deleter=None) -> list[dict]:
     """Reap pure wait-loop orphans whose owning session is dead (the one safe class of `stile agents`), and say in one
-    line when subagents were lost. Builds, tests and batches are never touched."""
+    line when subagents were lost. Builds, tests and batches are never touched. It also deletes Claude's stale session
+    record files (`<root>/sessions/<pid>.json` only) older than `[agents] stale_record_days`; see agents.stale_record_deletable."""
     if p != "wsl":
         return []
     from . import agents
@@ -800,6 +801,18 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
                     if r["status"] in ("reaped", "survived", "refused"):
                         acts.append(_act("*", "agents-orphan", "fixed" if r["status"] == "reaped" else "failed",
                                          f"wait-loop orphan pid {r['pid']} with a dead owner: {r['status']}"))
+        stale = [r for r in result["items"] if r["class"] == "stale-record" and r.get("heal_deletes")]
+        if stale and dry:
+            acts.append(_act("*", "agents-stale-records", "would", f"would delete {len(stale)} stale Claude session record(s)"))
+        elif stale:
+            res = (deleter or agents.delete_stale_records)(result, p)
+            for st in ("deleted", "failed"):
+                n = sum(1 for x in res if x["status"] == st)
+                if n:
+                    detail = f"{st} {n} stale Claude session record(s) (removal log, caller heal)"
+                    if st == "failed":
+                        detail += ": " + "; ".join(x["detail"] for x in res if x["status"] == "failed")[:200]
+                    acts.append(_act("*", "agents-stale-records", "fixed" if st == "deleted" else "failed", detail))
         lost = result["counts"].get("lost-subagent", 0)
         if lost:
             acts.append(_act("*", "agents-lost", "skipped",
