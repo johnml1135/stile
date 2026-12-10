@@ -723,11 +723,11 @@ class RoundTwoTest(NoLossCase):
 
     def test_sidecars_backups_and_zips_of_data_are_data(self):
         r = self.new()
-        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.1", "p.sqlite3-wal", "P.FWDATA"):
+        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.orig", "p.sqlite3-wal", "P.FWDATA"):
             Path(r.path, n).write_bytes(b"1")
         code, out = self.remove(r.path, "--force", "--rescue")
         self.assertRefused(code, out)
-        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.1", "p.sqlite3-wal", "P.FWDATA"):
+        for n in ("p.sqlite.bak", "p.fwdata.bak", "p.motif.db.zip", "x.fwbackup.orig", "p.sqlite3-wal", "P.FWDATA"):
             self.assertIn(n, out["error"]["message"])
 
     def test_a_nested_repo_with_local_commits_inside_a_build_dir_blocks(self):  # P2-5

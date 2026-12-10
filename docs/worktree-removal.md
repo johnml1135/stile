@@ -36,10 +36,14 @@ parent that is not wholly ignored never makes its children disposable.
 Project data (the patterns below) blocks every removal as `project-data`, whatever the flags, unless it is a tracked file whose bytes equal its HEAD blob (the commit holds it) or sits under `node_modules`/`.venv`: `--force` and `--rescue`
 do not override it and a rescue never stores it. Name each file with `--delete-data <path>` (repeatable) to let it go.
 
-Data files are never build output, whatever directory they sit in except under `node_modules` and `.venv` (package trees, which stile does not enter): `*.db`, `*.sqlite*`, `*-wal`, `*-shm`,
-`*.motif.db*`, `*.fwdata*`, `*.mdb`, `*-journal`, `*.db-*`, `*.fwbackup*`, plus any patterns under `[build] data` in the manifest. Secrets are never build output
+Data files are never build output, whatever directory they sit in except under `node_modules`, `.venv` and NuGet's `.nuget/packages` (package trees, which stile does not enter).
+A name is data when it ends with `.sqlite`, `.sqlite3`, `.db`, `.fwdata`, `.fwbackup`, `.motif.db` or `.mdb`, or with one of the first six followed by `-wal`, `-shm`, `-journal`, `.bak`, `.zip`,
+`.orig`, `.old` or `.tmp` (case-insensitive), or ends with `-wal`, `-shm` or `-journal`; plus any patterns under `[build] data` in the manifest, as written. The match is by suffix, so
+`Microsoft.Data.Sqlite.dll` and `Foo.Sqlite.xml` are not data while `x.sqlite-wal` and `X.FWDATA.bak` are. A data-named file inside a build directory (`bin`, `obj`, ...) that is
+byte-identical to a file in a NuGet package cache (`**/.nuget/packages` in the worktree, or `$NUGET_PACKAGES`, else `~/.nuget/packages`; compared by size, then SHA-256) is a restored package
+file and is disposable; a modified copy still blocks. Secrets are never build output
 either (`.env*`, `*.pem`, `*.key`, ssh key names, `credentials*`, `*.secret`, `gradle.properties`, `*.netrc`, and `.npmrc` or `.pypirc` that mention a token
-or password). Package trees (`node_modules`, `.venv`) are not scanned.
+or password). Package trees (`node_modules`, `.venv`, `.nuget/packages`) are not scanned.
 
 An ignored nested git repo (for example a pinned clone of a fixture repo) is judged like a worktree, by its own state. It
 is reproducible only if it is clean, has no stash, holds no ignored file that is work (the same scan runs inside it,

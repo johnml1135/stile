@@ -47,7 +47,12 @@ DISPOSABLE_DIRS = ANYWHERE_DIRS | BESIDE_PROJECT_DIRS | BESIDE_PACKAGE_JSON_DIRS
 DISPOSABLE_DIR_PREFIXES: tuple[str, ...] = ()
 # A file matching one of these is data, never build output, whatever directory it sits in (a repo adds to them under
 # [build] data in its manifest).
-DATA_PATTERNS = ("*.db", "*.sqlite*", "*-wal", "*-shm", "*-journal", "*.db-*", "*.motif.db*", "*.fwdata*", "*.fwbackup*", "*.mdb")
+# They match by suffix, never by substring: a name is data when it ends with a DATA_BASES entry, or with one followed by a
+# sidecar or backup suffix (so `Microsoft.Data.Sqlite.dll` is not data and `x.sqlite-wal` is). Bare `-wal`/`-shm`/`-journal`
+# names are SQLite sidecars of a database with any name and stay data.
+DATA_BASES = (".sqlite", ".sqlite3", ".db", ".fwdata", ".fwbackup", ".motif.db", ".mdb")
+DATA_SIDECARS = ("-wal", "-shm", "-journal", ".bak", ".zip", ".orig", ".old", ".tmp")
+DATA_SUFFIXES = DATA_BASES + tuple(b + s for b in DATA_BASES for s in DATA_SIDECARS) + ("-wal", "-shm", "-journal")
 # A build directory name counts only at the worktree root or in a directory that holds one of these project files, so
 # `local/bin/helper.sh` (a person's own `bin`) is work, while `src/App/bin` beside App.csproj is build output.
 PROJECT_FILES = ("*.csproj", "*.sln", "*.fsproj", "*.vbproj", "Cargo.toml", "package.json", "pyproject.toml", "setup.py",
@@ -519,7 +524,82 @@ def _build_dir_here(path: str, rel: str, outputs: frozenset[str], cache: dict) -
 
 def _is_data(name: str, extra: tuple[str, ...] = ()) -> bool:
     low = name.lower()
-    return any(fnmatch.fnmatchcase(low, pat.lower()) for pat in DATA_PATTERNS + extra)
+    return low.endswith(DATA_SUFFIXES) or any(fnmatch.fnmatchcase(low, pat.lower()) for pat in extra)
+
+
+def _is_nuget_cache(parent: str, name: str) -> bool:
+    """`<...>/.nuget/packages`: restored NuGet packages, never user data (not entered)."""
+    return name == "packages" and os.path.basename(parent.rstrip("/\\")) == ".nuget"
+
+
+def _skip_tree(parent: str, name: str) -> bool:
+    return name in PACKAGE_TREES or _is_nuget_cache(parent, name)
+
+
+class _NugetTwins:
+    """Is a data-named file in a build dir a byte-identical copy of a file in a NuGet package cache (one in the worktree,
+    `**/.nuget/packages`, or the user's: $NUGET_PACKAGES, else ~/.nuget/packages)? Each cache is listed once, by name only;
+    a file is read only when a listed file has its name and size."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self._index: dict[str, list[tuple[str, int]]] | None = None
+
+    def _build(self) -> dict[str, list[tuple[str, int]]]:
+        roots = []
+        user = os.environ.get("NUGET_PACKAGES") or os.path.join(os.path.expanduser("~"), ".nuget", "packages")
+        if os.path.isdir(user):
+            roots.append(user)
+        for d, dirs, _ in os.walk(self.root):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            dirs[:] = [x for x in dirs if x not in PACKAGE_TREES]
+            if "packages" in dirs and _is_nuget_cache(d, "packages"):
+                roots.append(os.path.join(d, "packages"))
+                dirs.remove("packages")
+        index: dict[str, list[tuple[str, int]]] = {}
+        for r in roots:
+            for d, _, files in os.walk(r):
+                for f in files:
+                    full = os.path.join(d, f)
+                    try:
+                        index.setdefault(f.lower(), []).append((full, os.lstat(full).st_size))
+                    except OSError:
+                        pass
+        return index
+
+    def same(self, full: str, name: str, size: int) -> bool:
+        if size < 0:
+            return False
+        if self._index is None:
+            self._index = self._build()
+        cands = [c for c, sz in self._index.get(name.lower(), ()) if sz == size]
+        if not cands:
+            return False
+        try:
+            want = _sha(full)
+            return any(_sha(c) == want for c in cands)
+        except OSError:
+            return False
+
+
+def _in_build_path(rel: str, outputs: frozenset[str]) -> bool:
+    return any(c in DISPOSABLE_DIRS or c in outputs for c in rel.rstrip("/").split("/")[:-1])
+
+
+def _file_twin(twins: _NugetTwins, full: str, name: str) -> bool:
+    try:
+        return twins.same(full, name, os.lstat(full).st_size)
+    except OSError:
+        return False
+
+
+def _sha(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def build_rules(m: Machine, repo: str | None) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -574,8 +654,18 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
     return False
 
 
+def _is_nuget_twin(twins: _NugetTwins | None, e: os.DirEntry) -> bool:
+    if twins is None:
+        return False
+    try:
+        size = e.stat(follow_symlinks=False).st_size
+    except OSError:
+        return False
+    return twins.same(e.path, e.name, size)
+
+
 def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = False,
-                repos: list[str] | None = None) -> list[str]:
+                repos: list[str] | None = None, twins: _NugetTwins | None = None) -> list[str]:
     """Secret-looking or data files inside a directory that is otherwise disposable (package trees are not entered). With
     `big` (a directory the manifest declared as output) a regular file over the rescue limit counts too."""
     out: list[str] = []
@@ -593,9 +683,9 @@ def _secrets_in(root: str, rel: str, data: tuple[str, ...] = (), big: bool = Fal
             continue
         for e in entries:
             if e.is_dir(follow_symlinks=False):
-                if e.name not in PACKAGE_TREES:
+                if not _skip_tree(d, e.name):
                     stack.append((e.path, f"{r}/{e.name}"))
-            elif _is_secret(e.path, e.name) or _is_data(e.name, data):
+            elif _is_secret(e.path, e.name) or (_is_data(e.name, data) and not _is_nuget_twin(twins, e)):
                 out.append(f"{r}/{e.name}")
             elif big:
                 try:
@@ -681,10 +771,12 @@ def _same_as_head(m: Machine, p: Placement, repo: str, rel: str, full: str, size
 
 
 def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = (),
-                 over_budget: Callable[[], bool] | None = None) -> list[tuple[str, int]] | None:
+                 over_budget: Callable[[], bool] | None = None,
+                 outputs: frozenset[str] = frozenset()) -> list[tuple[str, int]] | None:
     """Every file under the worktree whose name is a data pattern (untracked, ignored, or tracked and different from HEAD;
     a tracked file whose bytes equal its HEAD blob is in the commit and is not listed; package trees are not entered), as
-    (relative path, size). None when a directory or HEAD could not be read, or `over_budget()` turned true mid-walk."""
+    (relative path, size). A copy in a build directory of a file in a NuGet package cache is not listed, and neither is
+    anything under `.nuget/packages`. None when a directory or HEAD could not be read, or `over_budget()` turned true mid-walk."""
     found: list[tuple[str, str, int]] = []
     failed: list[OSError] = []
     for root, dirs, files in os.walk(path, onerror=failed.append):
@@ -692,7 +784,7 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
             return None
         if root == path and ".git" in dirs:
             dirs.remove(".git")
-        dirs[:] = [d for d in dirs if d not in PACKAGE_TREES]
+        dirs[:] = [d for d in dirs if not _skip_tree(root, d)]
         for f in files:
             if _is_data(f, data):
                 full = os.path.join(root, f)
@@ -703,6 +795,10 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
                 found.append((os.path.relpath(full, path).replace(os.sep, "/"), full, size))
     if failed:
         return None
+    twins = _NugetTwins(path)
+    builds = DISPOSABLE_DIRS | outputs
+    found = [t for t in found
+             if not (_in_build_path(t[0], builds) and twins.same(t[1], t[0].rsplit("/", 1)[-1], t[2]))]
     if not found:
         return []
     r = _git(m, p, path, "ls-tree", "-r", "-l", "-z", "HEAD", raw=True)
@@ -811,6 +907,7 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
     """(work paths, nested repos that are work) among the worktree's ignored content, or None when git could not say.
     `rules` is build_rules for the worktree's repo."""
     outputs, data = rules
+    twins = _NugetTwins(path)
     r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z", raw=True)
     if r is None:
         return None
@@ -846,17 +943,19 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         covered = covered or _covered_by_ancestor(path, x, cache) or in_build_dir(x)
         if not x.endswith("/"):
             if _is_secret(full, name) or _is_data(name, data) or not (covered or _disposable_file(name)):
-                work.append(x)
+                if not (covered and not _is_secret(full, name) and _is_data(name, data) and _in_build_path(x, outputs)
+                        and _file_twin(twins, full, name)):
+                    work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
             for kind in _nested_repo(m, p, full):
                 nested.append((x.rstrip("/"), kind))
             return
-        if name in PACKAGE_TREES:  # fetched packages: their file names say nothing about the person's secrets
+        if _skip_tree(os.path.dirname(full), name):  # fetched packages: their file names say nothing about the person's secrets
             return
         if covered or _build_dir_here(path, x, outputs, pcache):
             repos: list[str] = []
-            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS, repos=repos))
+            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS, repos=repos, twins=twins))
             for rel in repos:  # a clone inside a build dir is judged like one anywhere else
                 for kind in _nested_repo(m, p, os.path.join(path, rel)):
                     nested.append((rel, kind))
@@ -1288,7 +1387,7 @@ class Survey:
         if got is None:
             got = self._ignored_of(repo, path)
         data = build_rules(self.m, repo)[1]
-        pdata = project_data(self.m, self.p, path, data, self._over_budget)
+        pdata = project_data(self.m, self.p, path, data, self._over_budget, build_rules(self.m, repo)[0])
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
         if files is None:
             return None, (), 0, pdata
@@ -1918,8 +2017,9 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 raise Refused(f"{path}: it changed after it was checked (an edit or new file landed while it was "
                               "being removed); nothing was removed")
             saved = set(saved_files) | delete_data
+            twins = _NugetTwins(moved)
             for rel, big in (builds or {}).items():
-                if big is not None and (late := [x for x in _secrets_in(os.path.join(moved, rel), rel, rules[1], big)
+                if big is not None and (late := [x for x in _secrets_in(os.path.join(moved, rel), rel, rules[1], big, twins=twins)
                                                if x not in saved]):
                     put_back()
                     raise Refused(f"{path}: {_show_names(late)} appeared in a build directory after it was checked; "
