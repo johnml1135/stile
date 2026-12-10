@@ -73,6 +73,7 @@ MERGED_OF = {"at-base": "ancestor", "merged": "ancestor", "patch-merged": "patch
 LANDED_MERGED = frozenset({"ancestor", "patch-id", "squash"})
 CACHE_LIMIT = 5000
 PATCH_ID_LIMIT = 200000  # commits whose patch id is kept between runs
+PATCH_ID_REPO_BUDGET_S = 20.0  # wall time per repo a survey spends diffing commits; the cache keeps the progress
 TOO_BIG = "!"  # patch-id cache entry: this commit's diff could not be read within the git timeout
 PATCH_ID_CHUNK = 4
 PATCH_ID_TIMEOUT_S = 25  # one git log of a chunk (or of a single commit: past this its diff is TOO_BIG)  # commits diffed per git log
@@ -962,6 +963,7 @@ class Survey:
         self.want_merged = merged  # fill `merged` (and a stale worktree's landing) even when landing is not asked
         self.cache = LandedCache(cache_path)
         self.patch_ids = PatchIdCache(os.path.join(os.path.dirname(cache_path), "patchids.json") if cache_path else None)
+        self._diff_began: dict[str, float] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._gh: dict = {}  # per clone: gh's merged pull requests, asked once per run
         self._deadline = None if budget_s is None else time.monotonic() + budget_s
@@ -1091,8 +1093,13 @@ class Survey:
             if fork is None:
                 return None
             with self._clone_lock(clone):  # threads of one repo share the base side: one diffs it, the rest read the cache
-                mine = _patch_ids(m, p, clone, f"{base}..{head}", self.patch_ids, self._over_budget)
-                theirs = _patch_ids(m, p, clone, f"{fork.out.strip()}..{base}", self.patch_ids, self._over_budget)
+                first = self._diff_began.setdefault(clone, time.monotonic())
+
+                def gave_up() -> bool:  # one repo's huge diffs never eat the survey: they finish over later runs
+                    return self._over_budget() or time.monotonic() - first > PATCH_ID_REPO_BUDGET_S
+
+                mine = _patch_ids(m, p, clone, f"{base}..{head}", self.patch_ids, gave_up)
+                theirs = _patch_ids(m, p, clone, f"{fork.out.strip()}..{base}", self.patch_ids, gave_up)
             if mine is None or theirs is None:
                 return None
             if mine and mine <= theirs:  # every patch is in the base, byte for byte: rebased, then merged
