@@ -37,7 +37,7 @@ from .paths import paths_for
 CLASSES = ("lost-subagent", "orphan-process", "idle-session", "pinned-worktree", "stale-record", "idle-subagent", "quiet",
            "working")
 BURN_CPU_PCT = 25.0  # an orphan tree whose lifetime average CPU is at least this is "burning" (doctor D-A1)
-NOTIFY_DEDUP_S = 24 * 3600
+NOTIFY_KEEP_S = 30 * 24 * 3600  # how long a sent item id is remembered (a lost subagent leaves the survey window long before)
 TAIL_BYTES = 1 << 20
 HEAD_BYTES = 256 << 10
 LAST_CHARS = 200
@@ -920,50 +920,99 @@ def item_key(r: dict) -> str:
         f"orphan:{r['pid']}:{int(r['starts'][0])}"
 
 
+def item_line(r: dict) -> str:
+    """One item in a notice: kind, age, id, repo/path."""
+    where = r.get("domain") or r.get("cwd") or "?"
+    if r["class"] == "lost-subagent":
+        return f"lost subagent, idle {_age(r.get('idle_s'))}, id {r['id'][:12]}, {where}"
+    return f"orphan process, age {_age(r['age_s'])}, pid {r['pid']}, {where}"
+
+
+def message_for(rows: list[dict]) -> str:
+    """The one short message a pane gets in a run: its new items and the suggested action."""
+    lines = [f"stile agents: {len(rows)} item(s) in your domain"] + [f"- {item_line(r)}" for r in rows]
+    actions = []
+    if any(r["class"] == "lost-subagent" for r in rows):
+        actions.append("re-run or drop the lost subagents")
+    if any(r["class"] != "lost-subagent" for r in rows):
+        actions.append("check the orphans with `stile agents`; wait loops are reaped by `stile heal`")
+    return " | ".join(lines) + " | action: " + "; ".join(actions)
+
+
+def _argv(template: tuple[str, ...], target: str, text: str) -> list[str]:
+    return [a.replace("{target}", target).replace("{pane}", target).replace("{text}", text) for a in template]
+
+
 def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
-           run: Callable[[list[str]], bool] | None = None) -> dict:
-    """Append the digest block, then send one line per lost-subagent or orphan item to its pane (when a notify command is
-    configured and the pane is known), skipping an item sent in the last 24 h."""
+           run: Callable[[list[str]], str | None] | None = None) -> dict:
+    """Append the digest block for items not yet digested, then send each responsible target one message listing its
+    items not yet sent (when a notify command is configured). An item is sent at most once, whatever the age; one with no
+    responsible target is digest only. A send failure is recorded in <state>/agents/notify-failed.json (doctor D-A2) and
+    never raises; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success."""
     folder = state_dir(p)
     os.makedirs(folder, exist_ok=True)
     rows = notable(result)
-    if rows:
+    seen_path = os.path.join(folder, "notified.json")
+    raw = _read_json(seen_path)
+    seen = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
+            if isinstance(v, (int, float)) and now - v < NOTIFY_KEEP_S}
+    digested = [r for r in rows if "d:" + item_key(r) not in seen]
+    if digested:
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
         with open(os.path.join(folder, "digest.md"), "a", encoding="utf-8") as f:
             f.write(f"## {stamp}\n" + "".join(
                 f"- {one_line(r)} (domain {r.get('domain') or '?'}, responsible {r.get('responsible') or 'no owner'})\n"
-                for r in rows) + "\n")
+                for r in digested) + "\n")
+        for r in digested:
+            seen["d:" + item_key(r)] = now
     sent: list[str] = []
     skipped: list[str] = []
-    seen_path = os.path.join(folder, "notified.json")
-    seen = _read_json(seen_path)
-    seen = {k: v for k, v in (seen if isinstance(seen, dict) else {}).items()
-            if isinstance(v, (int, float)) and now - v < NOTIFY_DEDUP_S}
+    failed: dict[str, dict] = {}
     if cfg.notify:
         runner = run or _run_notify
+        by_target: dict[str, list[dict]] = {}
         for r in rows:
             key = item_key(r)
-            if not r.get("responsible") or key in seen:
+            if not r.get("responsible"):
                 skipped.append(key)  # no owner: it stays in the digest; the starter's pane is never the address
-                continue
-            argv = [a.replace("{target}", r["responsible"]).replace("{pane}", r["responsible"])
-                    .replace("{text}", one_line(r)) for a in cfg.notify]
-            if runner(argv):
-                seen[key] = now
-                sent.append(key)
+            elif key in seen:
+                skipped.append(key)
+            else:
+                by_target.setdefault(r["responsible"], []).append(r)
+        for target, items in by_target.items():
+            err = runner(_argv(cfg.notify, target, message_for(items)))
+            if err is None:
+                for r in items:
+                    seen[item_key(r)] = now
+                    sent.append(item_key(r))
+            else:
+                failed[target] = {"at": now, "error": err, "items": len(items)}
     try:
         with open(seen_path, "w", encoding="utf-8") as f:
             json.dump(seen, f)
+        with open(os.path.join(folder, "notify-failed.json"), "w", encoding="utf-8") as f:
+            json.dump(failed, f)
     except OSError:
         pass
-    return {"digest_items": len(rows), "sent": sent, "skipped": skipped}
+    return {"digest_items": len(digested), "sent": sent, "skipped": skipped, "failed": failed}
 
 
-def _run_notify(argv: list[str]) -> bool:
+def notify_failures(p: Placement) -> dict:
+    """Targets the last notify run could not reach: {target: {at, error, items}}; empty when none."""
+    got = _read_json(os.path.join(state_dir(p), "notify-failed.json"))
+    return got if isinstance(got, dict) else {}
+
+
+def _run_notify(argv: list[str]) -> str | None:
+    """Run the argv (no shell); None on success, else why it failed."""
     try:
-        return subprocess.run(argv, capture_output=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw()).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        r = subprocess.run(argv, capture_output=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"{type(e).__name__}: {e}"
+    if r.returncode:
+        tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
+        return f"exit {r.returncode}" + (f": {tail[0][:200]}" if tail else "")
+    return None
 
 
 # ---------------------------------------------------------------- reaping
@@ -1018,7 +1067,9 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
             notes.append("no orphan is a pure wait loop older than the limit with a dead owner; nothing to reap")
     if args.notify:
         payload["notify"] = notify(result, m.agents, p, now)
-        notes.append(f"digest: {payload['notify']['digest_items']} item(s) written, {len(payload['notify']['sent'])} sent")
+        n = payload["notify"]
+        notes.append(f"digest: {n['digest_items']} item(s) written, {len(n['sent'])} sent"
+                     + "".join(f"; send to {t} failed: {f['error']}" for t, f in n["failed"].items()))
     payload["text"] = render(result) + "".join(f"{n}\n" for n in notes)
     return payload
 
@@ -1030,7 +1081,7 @@ def _configure(sub: argparse.ArgumentParser) -> None:
                      help="signal pure wait-loop orphans (dead owner, older than the limit); report everything else")
     sub.add_argument("--dry-run", action="store_true", help="with --reap-orphans: judge and print, signal nothing")
     sub.add_argument("--notify", action="store_true",
-                     help="append a digest to <state>/agents/digest.md and, when [agents] notify is set, message the owning pane")
+                     help="append a digest to <state>/agents/digest.md and, when [agents] notify is set, send each owning pane one message about its new items")
 
 
 cli.register("agents", _configure, cmd_agents, read_only=True)

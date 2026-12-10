@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -279,29 +280,80 @@ class NotifyTest(unittest.TestCase):
         return {"class": "lost-subagent", "id": id, "session": "s", "description": "d", "idle_s": 7200, "last": "x",
                 "pane": pane, "domain": "r", "responsible": responsible}
 
+    def ok(self, sent):
+        return lambda argv: sent.append(argv)  # append returns None: success
+
     def test_a_lost_subagent_from_a_dead_pane_goes_to_the_mapped_target(self):
         sent = []
         res = {"items": [self.lost("a", "t-mapped"), self.lost("b", None)]}
-        out = agents.notify(res, self.cfg, "wsl", NOW, run=lambda argv: sent.append(argv) or True)
+        out = agents.notify(res, self.cfg, "wsl", NOW, run=self.ok(sent))
         self.assertEqual([a[1] for a in sent], ["t-mapped"])  # never the starter's pane
         self.assertEqual(len(out["sent"]), 1)
         digest = Path(self.tmp.name, "agents", "digest.md").read_text()
         self.assertIn("responsible t-mapped", digest)
         self.assertIn("responsible no owner", digest)  # unmapped items are listed, not dropped
 
-    def test_one_message_per_item_per_day(self):
+    def test_unmapped_items_go_to_no_pane(self):
+        sent = []
+        out = agents.notify({"items": [self.lost("a", None)]}, self.cfg, "wsl", NOW, run=self.ok(sent))
+        self.assertEqual((sent, out["sent"], out["digest_items"]), ([], [], 1))
+
+    def test_one_message_per_pane_lists_its_items(self):
+        sent = []
+        res = {"items": [self.lost("a1", "t1"), self.lost("a2", "t1"), self.lost("b1", "t2")]}
+        agents.notify(res, self.cfg, "wsl", NOW, run=self.ok(sent))
+        self.assertEqual(sorted(a[1] for a in sent), ["t1", "t2"])
+        t1 = next(a[2] for a in sent if a[1] == "t1")
+        self.assertIn("a1", t1)
+        self.assertIn("a2", t1)
+        self.assertNotIn("b1", t1)
+        self.assertIn("lost subagent", t1)
+        self.assertIn("idle 2h00m", t1)
+        self.assertIn("action:", t1)
+
+    def test_argv_substitution_is_per_element_without_a_shell(self):
+        argv = agents._argv(("send", "--to={pane}", "{target}", "{text}"), "w1:p2", "hi; rm -rf /")
+        self.assertEqual(argv, ["send", "--to=w1:p2", "w1:p2", "hi; rm -rf /"])
+
+    def test_an_item_is_sent_once_however_old_and_a_new_item_is_sent_alone(self):
         sent = []
         res = {"items": [self.lost("a", "t")]}
-        run = lambda argv: sent.append(argv) or True  # noqa: E731
-        agents.notify(res, self.cfg, "wsl", NOW, run=run)
-        agents.notify(res, self.cfg, "wsl", NOW + 3600, run=run)
+        agents.notify(res, self.cfg, "wsl", NOW, run=self.ok(sent))
+        agents.notify(res, self.cfg, "wsl", NOW + 3600, run=self.ok(sent))
+        agents.notify(res, self.cfg, "wsl", NOW + 25 * 3600, run=self.ok(sent))
         self.assertEqual(len(sent), 1)
-        agents.notify(res, self.cfg, "wsl", NOW + 25 * 3600, run=run)
+        res["items"].append(self.lost("c", "t"))
+        agents.notify(res, self.cfg, "wsl", NOW + 26 * 3600, run=self.ok(sent))
         self.assertEqual(len(sent), 2)
+        self.assertIn("c", sent[1][2])
+        self.assertNotIn("id a", sent[1][2])
+        digest = Path(self.tmp.name, "agents", "digest.md").read_text()
+        self.assertEqual(digest.count("lost subagent a"), 1)  # the digest lists an item once too
+
+    def test_a_failed_send_is_recorded_not_raised_and_retried(self):
+        res = {"items": [self.lost("a", "t")]}
+        out = agents.notify(res, self.cfg, "wsl", NOW, run=lambda argv: "exit 1: no such pane")
+        self.assertEqual((out["sent"], list(out["failed"])), ([], ["t"]))
+        self.assertEqual(agents.notify_failures("wsl")["t"]["error"], "exit 1: no such pane")
+        sent = []
+        out = agents.notify(res, self.cfg, "wsl", NOW + 60, run=self.ok(sent))
+        self.assertEqual(len(sent), 1)  # not marked sent, so resent
+        self.assertEqual(agents.notify_failures("wsl"), {})
+
+    def test_run_notify_reports_a_missing_command_and_a_nonzero_exit(self):
+        self.assertIn("FileNotFoundError", agents._run_notify(["/nonexistent/stile-sender"]))
+        self.assertIn("exit 3", agents._run_notify([sys.executable, "-c", "import sys; sys.exit(3)"]))
+        self.assertIsNone(agents._run_notify([sys.executable, "-c", "pass"]))
+
+    def test_idle_subagent_under_a_live_parent_is_not_sent(self):
+        sent = []
+        row = dict(self.lost("a", "t"), **{"class": "idle-subagent"})
+        agents.notify({"items": [row]}, self.cfg, "wsl", NOW, run=self.ok(sent))
+        self.assertEqual(sent, [])
 
     def test_without_a_notify_command_only_the_digest_is_written(self):
         sent = []
-        agents.notify({"items": [self.lost("a", "t")]}, machine_mod.AgentsFacts(), "wsl", NOW, run=lambda a: sent.append(a))
+        agents.notify({"items": [self.lost("a", "t")]}, machine_mod.AgentsFacts(), "wsl", NOW, run=self.ok(sent))
         self.assertEqual(sent, [])
         self.assertTrue(Path(self.tmp.name, "agents", "digest.md").exists())
 
@@ -497,6 +549,29 @@ class HealDoctorTest(unittest.TestCase):
         r = doctor.check_da1(self.m, "wsl", self.ctx(self.result(lost=2)))
         self.assertEqual((r.id, r.status), ("D-A1", "warn"))
         self.assertEqual(doctor.check_da1(self.m, "wsl", self.ctx(self.result(burning=True))).status, "warn")
+
+
+    def test_heal_sends_notices_and_reports_a_failed_send(self):
+        raw = min_raw()
+        raw["agents"] = {"notify": ["send", "{target}", "{text}"]}
+        m = machine_from_raw(raw)
+        calls = []
+        with mock.patch("stile.agents.notify", lambda *a, **k: calls.append(a) or
+                        {"sent": ["k"], "failed": {"t2": {"error": "exit 1"}}}):
+            acts = heal.heal_agents(m, "wsl", False, survey=lambda m, p: self.result(), reaper=lambda *a: [])
+            heal.heal_agents(m, "wsl", True, survey=lambda m, p: self.result(), reaper=lambda *a: [])
+        self.assertEqual(len(calls), 1)  # a dry run sends nothing
+        self.assertEqual([(a["kind"], a["status"]) for a in acts], [("agents-notify", "fixed"), ("agents-notify", "failed")])
+
+    def test_d_a2_reports_an_undelivered_notice_only_when_sending_is_configured(self):
+        bad = SimpleNamespace(agents_notify_failures=lambda: {"t": {"error": "exit 1"}})
+        self.assertIsNone(doctor.check_da2(self.m, "wsl", bad))
+        raw = min_raw()
+        raw["agents"] = {"notify": ["send", "{target}", "{text}"]}
+        m = machine_from_raw(raw)
+        r = doctor.check_da2(m, "wsl", bad)
+        self.assertEqual((r.id, r.status), ("D-A2", "warn"))
+        self.assertEqual(doctor.check_da2(m, "wsl", SimpleNamespace(agents_notify_failures=lambda: {})).status, "ok")
 
 
 if __name__ == "__main__":

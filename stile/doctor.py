@@ -69,6 +69,7 @@ class DoctorCtx:
     mtime: Callable[[str], float | None]
     exists: Callable[[str], bool]
     guard_status: Callable[[], dict | None] = lambda: None
+    agents_notify_failures: Callable[[], dict] = lambda: {}  # targets the last agents notice could not reach
     agents_survey: Callable[[], dict | None] = lambda: None  # `stile agents` result; None = not asked (tests) or unreadable
     repo_machine_path: str | None = None  # the tracked copy named by placements.windows.machine_source (read on W)
     # Host-check fakes (doctor_hosts.py). See that module's docstring for each contract.
@@ -862,6 +863,17 @@ def check_da1(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
     return _res("D-A1", p, "ok", "no lost subagents and no CPU-burning orphans")
 
 
+def check_da2(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
+    """D-A2: the last `stile agents --notify` (or heal) could not deliver a notice to a responsible pane."""
+    if not m.agents.notify:
+        return None
+    bad = ctx.agents_notify_failures()
+    if bad:
+        return _res("D-A2", p, "warn", "; ".join(f"notice to {t} failed: {f.get('error')}" for t, f in sorted(bad.items())),
+                    "fix the [agents] notify command or the target pane; the next run resends", targets=sorted(bad))
+    return _res("D-A2", p, "ok", "the last agents notices were delivered")
+
+
 def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     """A repo's cached manifest, when it has one, is valid. No manifest is not a finding."""
     out = []
@@ -903,7 +915,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8),
-    ("D-A1", "wsl", check_da1), ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
+    ("D-A1", "wsl", check_da1), ("D-A2", "wsl", check_da2), ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
 ]
 
 from . import doctor_hosts  # noqa: E402 - registered after CHECKS exists; doctor_hosts imports doctor lazily
@@ -1074,7 +1086,15 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
                      powershell=powershell, which=shutil.which, late=late,
-                     agents_survey=lambda: _agents_survey(m, p))
+                     agents_survey=lambda: _agents_survey(m, p), agents_notify_failures=lambda: _agents_failures(p))
+
+
+def _agents_failures(p: Placement) -> dict:
+    try:
+        from . import agents
+        return agents.notify_failures(p)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _agents_survey(m: Machine, p: Placement) -> dict | None:
