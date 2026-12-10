@@ -67,7 +67,7 @@ class RescueCompleteTest(NoLossCase):
         self.assertRefused(code, out)
         self.assertEqual(os.path.getsize(os.path.join(r.path, "data.bin")), BIG)
 
-    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads everything")
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX modes and a non-root user")
     def test_unreadable_file_refuses(self):
         r = self.new()
         f = os.path.join(r.path, "secret.dat")
