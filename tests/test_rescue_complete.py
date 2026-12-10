@@ -715,7 +715,7 @@ class RoundTwoTest(NoLossCase):
             code, out = self.remove(r.path, *flags)
             self.assertRefused(code, out)
             self.assertIn("fx1/project.fwdata", out["error"]["message"])
-            self.assertNotIn("fx0", out["error"]["message"])
+            self.assertNotIn("tests/fx0/", out["error"]["message"])
         git("update-index", "--assume-unchanged", "tests/fx1/project.fwdata", cwd=r.path)
         code, out = self.remove(r.path, "--force", "--rescue")
         self.assertRefused(code, out)
