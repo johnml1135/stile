@@ -1,4 +1,6 @@
 """Project data matches by suffix, and package content is not user data (a built .NET worktree must not refuse)."""
+import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -50,7 +52,7 @@ class NugetContentTest(NoLossCase):
         w = json.loads(out)["worktrees"][0]
         return [b["code"] for b in w["verdict"]["blockers"]]
 
-    def package(self, root, pkg, ver, files, extract=True, nuspec=True):
+    def package(self, root, pkg, ver, files, extract=True, sha=True):
         """A restored NuGet package: the .nupkg zip, and (extract) its files beside it."""
         d = Path(root, pkg, ver)
         d.mkdir(parents=True, exist_ok=True)
@@ -58,6 +60,9 @@ class NugetContentTest(NoLossCase):
             for rel, data in files.items():
                 z.writestr(rel, data)
         (d / ".nupkg.metadata").write_text("{}")
+        if sha:
+            nupkg = d / f"{pkg}.{ver}.nupkg"
+            (d / f"{pkg}.{ver}.nupkg.sha512").write_text(base64.b64encode(hashlib.sha512(nupkg.read_bytes()).digest()).decode())
         for rel, data in files.items():
             if extract:
                 f = d / rel
@@ -148,4 +153,33 @@ class NugetContentTest(NoLossCase):
         link = Path(r.path, BUILD, "Templates", "NewLangProj.fwdata")
         link.parent.mkdir(parents=True)
         link.symlink_to(Path(r.path, "real/NewLangProj.fwdata"))
+        self.assertIn("project-data", self.blockers(r))
+
+    def test_a_local_nupkg_without_a_matching_sha512_is_not_trusted(self):
+        for sha, tag in ((False, "none"), (True, "stale")):
+            r = self.built(tag=f"# {tag}\n")
+            root = os.path.join(r.path, CACHE)
+            self.package(root, "some.templates", "1.0.0", {REL: TEMPLATE, "live.db": b"stale"}, sha=sha)
+            if sha:
+                Path(root, "some.templates/1.0.0/some.templates.1.0.0.nupkg.sha512").write_text("AAAA")
+            self.assertIn("project-data", self.blockers(r), tag)
+            self.put(r, f"{BUILD}/live.db", b"stale")
+            self.assertIn("project-data", self.blockers(r), tag)
+
+    def test_a_corrupt_nupkg_blocks_instead_of_crashing(self):
+        r = self.built()
+        root = os.path.join(r.path, CACHE)
+        self.package(root, "some.templates", "1.0.0", {REL: TEMPLATE * 50})
+        nupkg = Path(root, "some.templates/1.0.0/some.templates.1.0.0.nupkg")
+        raw = bytearray(nupkg.read_bytes())
+        raw[40:60] = b"\xff" * 20  # headers stay intact, the payload does not
+        nupkg.write_bytes(bytes(raw))
+        Path(nupkg.with_name(nupkg.name + ".sha512")).write_text(base64.b64encode(hashlib.sha512(bytes(raw)).digest()).decode())
+        self.put(r, f"{BUILD}/Templates/NewLangProj.fwdata", TEMPLATE * 50)
+        self.assertIn("project-data", self.blockers(r))
+
+    def test_a_doc_xml_beside_a_non_pe_dll_is_data(self):
+        r = self.built()
+        self.put(r, f"{BUILD}/Foo.Sqlite.dll", b"not a dll")
+        self.put(r, f"{BUILD}/Foo.Sqlite.xml", b"<doc/>")
         self.assertIn("project-data", self.blockers(r))
