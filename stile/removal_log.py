@@ -14,6 +14,7 @@ from . import cli, jsonlog
 from .machine import Machine, Placement
 from .paths import paths_for
 
+SUBDIR = "worktree"
 FILE = "removals.jsonl"
 SCHEMA = 1
 CHAIN_LEVELS = 4
@@ -23,7 +24,7 @@ ENV_MARKERS = ("CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID", "HERDR_LANE_NAME", "IN
 
 def log_path(p: Placement, env=None) -> str | None:
     try:
-        return os.path.join(paths_for(p, os.environ if env is None else env).state, "worktree", FILE)
+        return os.path.join(paths_for(p, os.environ if env is None else env).state, SUBDIR, FILE)
     except Exception:  # a machine without HOME or LOCALAPPDATA: no log, never a failed removal
         return None
 
