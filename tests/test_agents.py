@@ -174,12 +174,15 @@ class SurveyTest(unittest.TestCase):
         res = self.survey(procs)
         self.assertEqual(res["finished_subagents"], 2)
         lost = {r["id"]: r for r in self.rows(res, "lost-subagent")}
-        self.assertEqual(sorted(lost), ["lost", "quiet"])
+        self.assertEqual(sorted(lost), ["lost"])  # the quiet one has a live parent: never lost
         self.assertEqual(lost["lost"]["prompt"], "Fix the thing")
         self.assertIn("cargo test", lost["lost"]["last"])
         self.assertEqual((lost["lost"]["description"], lost["lost"]["branch"], lost["lost"]["parent_alive"]),
                          ("Fix thing", "feat", False))
-        self.assertTrue(lost["quiet"]["parent_alive"])
+        self.assertIn("idle-subagent (1)", agents.render(res))
+        quiet = self.rows(res, "idle-subagent")
+        self.assertEqual([(r["id"], r["parent_alive"]) for r in quiet], [("quiet", True)])
+        self.assertNotIn("quiet", [r["id"] for r in agents.notable(res)])  # never notified as orphaned work
         self.assertEqual([r["id"] for r in self.rows(res, "working") if r["kind"] == "subagent"], ["busy"])
 
     def test_orphans_are_judged_by_claude_pid_never_by_ppid(self):

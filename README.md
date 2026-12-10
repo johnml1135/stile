@@ -138,8 +138,9 @@ A session record is live when its pid exists with the recorded `procStart`. Anyt
 |---|---|
 | `working` / `quiet` | A write within `working_minutes` or a running tool / live and between that and `idle_hours`. |
 | `idle-session` | Live, no write for `idle_hours` (default 6). |
-| `lost-subagent` | No `SubagentHandback`, not marked `finished`, and its parent session is dead or it has been quiet for `lost_idle_hours`. Shows description, first prompt line and last message. |
+| `lost-subagent` | No `SubagentHandback`, not marked `finished`, and its parent session is dead. Shows description, first prompt line and last message. |
 | `orphan-process` | `CLAUDE_PID` in its environment names a dead pid, or one that started after the process (pid reuse). The parent pid is never used: the harness re-parents live work. Build servers meant to outlive a session (sccache, MSBuild node reuse) are skipped. |
+| `idle-subagent` | Same, but the parent session is live and the subagent has been quiet for `idle_subagent_hours` (default 1): it may be held on purpose, so it is listed for information and never notified. |
 | `stale-record` | A session file naming a dead pid. Never deleted: they are Claude's files. |
 | `pinned-worktree` | A session, subagent or orphan whose cwd is a linked worktree that has landed or may be removed (cheap `worktree state`). |
 
@@ -161,7 +162,7 @@ owners = [                           # a path prefix (longest wins) or a repo na
   { repo = "example-app", target = "lead-b" },
   { path = "/home/you/work/lane-x", target = "lead-c" },
 ]
-# idle_hours = 6, working_minutes = 30, lost_idle_hours = 1, window_hours = 72, reap_after_minutes = 10
+# idle_hours = 6, working_minutes = 30, idle_subagent_hours = 1, window_hours = 72, reap_after_minutes = 10
 ```
 
 `--notify` appends a digest to `<state>/agents/digest.md` (unowned items included) and sends one line per lost subagent

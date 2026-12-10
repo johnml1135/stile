@@ -247,7 +247,7 @@ class AgentsFacts(_Json):
     default_target: str | None = None  # responsible for items no owner entry claims; with none they are listed as "no owner"
     idle_hours: float = 6.0  # a live session with no write for this long is idle-session
     working_minutes: float = 30.0  # a write or running tool within this long is working
-    lost_idle_hours: float = 1.0  # a subagent with no handback and a live parent is lost after this long without a write
+    idle_subagent_hours: float = 1.0  # a subagent with no handback and a live parent is reported as idle-subagent (information only) after this long without a write
     window_hours: float = 72.0  # subagent transcripts untouched for longer than this are not read
     reap_after_minutes: float = 10.0  # a wait-loop orphan must be this old before --reap-orphans signals it
 
@@ -462,7 +462,7 @@ class _Validator:
 
     def agents(self, v, repo_names: set[str] = frozenset()) -> AgentsFacts:
         t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "owners", "default_target", "idle_hours", "working_minutes",
-                                     "lost_idle_hours", "window_hours", "reap_after_minutes"})
+                                     "idle_subagent_hours", "window_hours", "reap_after_minutes"})
         d = AgentsFacts()
 
         def home_or_abs(x, key):
@@ -504,7 +504,7 @@ class _Validator:
             notify=self.get(t, "notify", "agents", notify, d.notify),
             idle_hours=self.get(t, "idle_hours", "agents", positive, d.idle_hours),
             working_minutes=self.get(t, "working_minutes", "agents", positive, d.working_minutes),
-            lost_idle_hours=self.get(t, "lost_idle_hours", "agents", positive, d.lost_idle_hours),
+            idle_subagent_hours=self.get(t, "idle_subagent_hours", "agents", positive, d.idle_subagent_hours),
             window_hours=self.get(t, "window_hours", "agents", positive, d.window_hours),
             reap_after_minutes=self.get(t, "reap_after_minutes", "agents", positive, d.reap_after_minutes))
 
