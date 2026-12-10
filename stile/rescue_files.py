@@ -57,12 +57,18 @@ def files_at_risk(m: Machine, p: Placement, path: str, ignored_work: tuple[str, 
     if ignored_work is None:
         return None
     out: set[str] = set()
-    mod = _z(_git(m, p, path, "diff", "--name-only", "-z", "--diff-filter=ACMRTU", "HEAD", env={"GIT_OPTIONAL_LOCKS": "0"}))
-    new = _z(_git(m, p, path, "ls-files", "--others", "--exclude-standard", "-z"))
-    if mod is None or new is None:
+    st = _z(_git(m, p, path, "status", "--porcelain=v1", "-z", "--untracked-files=all", env={"GIT_OPTIONAL_LOCKS": "0"}))
+    if st is None:  # the same read the dirty count makes: it leaves the index and its idle clock alone
         return None
-    out.update(mod)
-    out.update(new)
+    skip = False
+    for rec in st:
+        if skip:  # a rename or copy carries its source as the next record
+            skip = False
+            continue
+        xy, name = rec[:2], rec[3:]
+        skip = "R" in xy or "C" in xy
+        if os.path.lexists(os.path.join(path, name)):  # a deleted tracked file leaves nothing to lose
+            out.add(name)
     for x in ignored_work:
         full = os.path.join(path, x.rstrip("/"))
         if x.endswith("/") and os.path.isdir(full) and not os.path.islink(full):
