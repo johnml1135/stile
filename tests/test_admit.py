@@ -478,11 +478,27 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertIn("> 5 x 8 cores = 40", payload["release_blocker_reason_detail"])
         self.assertEqual(payload["release_blocker_repo"], "example-app")
 
-    def test_relaxed_check_refusal_on_the_jobs_cap_reports_that_reason(self):
+    def test_release_blocker_over_the_jobs_cap_is_granted(self):
         code, payload = self.run_main("--release-blocker", "r", load1=30.0, build_jobs=41)
+        self.assertEqual(code, 0)
+        self.assertIs(payload["release_blocker"], True)
+        self.assertIn("job cap skipped", payload["reason"])
+
+    def test_release_blocker_over_the_cap_still_needs_memory_disk_and_double_load(self):
+        for kw in ({"mem_available_gb": 6.2}, {"disks_free_gb": {"root": 10.0}}, {"load1": 41.0}):
+            kw = {"load1": 30.0, **kw, "build_jobs": 41}
+            code, payload = self.run_main("--release-blocker", "r", **kw)
+            self.assertEqual(code, 10, kw)
+            self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
+            self.assertNotIn("build jobs", payload["reason"])
+            self.assertNotIn("build jobs", payload["release_blocker_reason_detail"])
+
+    def test_lease_held_refusal_over_the_cap_does_not_cite_the_jobs_cap(self):
+        self.assertEqual(self.run_main("--release-blocker", "first", load1=30.0, build_jobs=41)[0], 0)
+        code, payload = self.run_main("--release-blocker", "second", load1=30.0, build_jobs=41)
         self.assertEqual(code, 10)
-        self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
-        self.assertIn("build jobs", payload["release_blocker_reason_detail"])
+        self.assertEqual(payload["release_blocker_refused"], "lease-held")
+        self.assertNotIn("build jobs", payload["reason"])
 
     def test_live_other_holder_reports_lease_held_with_its_pid(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
@@ -513,8 +529,8 @@ class ReleaseBlockerTest(unittest.TestCase):
                 if n.endswith(".lease"):
                     os.remove(os.path.join(self.state.name, n))
 
-    def test_jobs_cap_not_raised(self):
-        code, payload = self.run_main("--release-blocker", "r", load1=30.0, build_jobs=30)
+    def test_plain_admit_at_the_jobs_cap_still_waits(self):
+        code, payload = self.run_main(load1=1.0, build_jobs=40)
         self.assertEqual(code, 10)
         self.assertIn("build jobs", payload["reason"])
 
@@ -535,13 +551,12 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertEqual((ok, elevated), (True, True))
         self.assertIn("job cap exempt: 33/30; load 1.4x ceiling", why)
 
-    def test_plain_and_release_blocker_admits_over_the_cap_still_wait(self):
+    def test_plain_admit_over_the_cap_waits_a_release_blocker_does_not(self):
         code, payload = self.run_main("--jobs", "4", build_jobs=29)
         self.assertEqual(code, 10)
         self.assertIn("build jobs 33/30", payload["reason"])
         code, payload = self.run_main("--release-blocker", "r", "--jobs", "4", build_jobs=29)
-        self.assertEqual(code, 10)
-        self.assertIn("build jobs 33/30", payload["reason"])
+        self.assertEqual(code, 0)  # a release blocker skips the cap
 
     def test_seed_over_the_cap_still_needs_memory_disk_load_and_its_one_slot(self):
         self.assertFalse(self.seed(build_jobs=29, mem_available_gb=6.2)[0])

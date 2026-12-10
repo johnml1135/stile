@@ -82,10 +82,10 @@ installed sha.
 
 Before a heavy build or test run `stile admit --jobs <n>`. Exit 10 means wait and retry; never start after a 10.
 `--lease [--hold-pid <pid>]` reserves the jobs until that process exits or `stile admit --release` runs. For work
-that is holding up a release, `stile admit --jobs <n> --release-blocker "reason"` raises the load ceiling to 2x for one
-holder per repo (2 h lease); memory, disk and job limits do not change. When a blocker is asked for and not used, the
+that is holding up a release, `stile admit --jobs <n> --release-blocker "reason"` raises the load ceiling to 2x and skips the max-jobs cap for one
+holder per repo (2 h lease); memory and disk floors do not change. When a blocker is asked for and not used, the
 answer carries `release_blocker_refused` (`relaxed-check` or `lease-held`), `release_blocker_reason_detail` and
-`release_blocker_repo`, and the text adds `release-blocker not granted: <why>`; `reason` stays the plain verdict. D-X11 and `stile heal` clear dead leases.
+`release_blocker_repo`, and the text adds `release-blocker not granted: <why>`; `reason` is the plain verdict, except that it never cites the jobs cap (it carries the same why). D-X11 and `stile heal` clear dead leases.
 
 ## Reaping a stuck process
 
