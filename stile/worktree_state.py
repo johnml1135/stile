@@ -254,11 +254,13 @@ class WorktreeState:
     worktree_refs: tuple[tuple[str, str], ...] | None = None  # (ref, sha) in refs/bisect, refs/worktree, refs/rewritten; None = unknown
     merged: str | None = None  # HEAD in the default branch: ancestor | patch-id | squash | no | unknown; None = not asked
     stale: str | None = None  # why it is stale: idle longer than the machine's [lanes] stale_days; None = not stale
+    hidden_changes: int = 0  # tracked files git hides from status (assume-unchanged, skip-worktree) whose bytes differ from the index
     unsaveable: tuple[rescue_files.Unsaveable, ...] | None = ()  # work files no rescue commit can hold; None = could not tell
 
     def to_json(self) -> dict:
         d = asdict(self)
         d["holders"] = [asdict(h) for h in self.holders]
+        d.pop("hidden_changes")
         d.pop("unsaveable")  # a removal fact, shown through the verdict's rescue-incomplete blocker
         return d
 
@@ -903,9 +905,9 @@ class Survey:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
         elif not exists:
             dirty, subs, icount = 0, (), 0
-        unsave = ()
+        unsave, hid = (), 0
         if rescue_check and exists and not is_main:
-            unsave, embedded = self.at_risk(f.name, path, got)
+            unsave, embedded, hid = self.at_risk(f.name, path, got)
             nested = tuple(dict.fromkeys(nested + embedded))
         stale = None
         days = m.lanes.stale_after(f.name)
@@ -932,7 +934,7 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale, unsave)
+            merged, stale, hid, unsave)
 
     def _ignored_of(self, repo: str | None, path: str):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
@@ -946,10 +948,10 @@ class Survey:
             got = self._ignored_of(repo, path)
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
         if files is None:
-            return None, ()
-        names, embedded, bad = files
+            return None, (), 0
+        names, embedded, bad, hidden = files
         nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
-        return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested
+        return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden)
 
     def all_paths(self, repo: str | None = None) -> list[tuple[str, str]]:
         """(repo, path) for every registered worktree of one repo or all; Refused when a clone's list is unreadable."""
@@ -1120,7 +1122,11 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     if state.dirty is None:
         add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --rescue --force to save what is there and "
             "remove it", saves)
-    elif state.dirty:
+    if state.hidden_changes:
+        add("hidden-changes", f"{path} has {state.hidden_changes} tracked file(s) marked assume-unchanged or "
+            "skip-worktree whose content differs from the index (git status does not show them); --rescue --force saves "
+            "them first", saves)
+    if state.dirty is not None and state.dirty:
         add("dirty", f"{path} has {state.dirty} uncommitted change(s); --rescue --force saves them first (--force alone "
             "never deletes them)", saves)
     if state.ignored_count is None:
@@ -1329,6 +1335,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
         raise Refused(f"{path}: could not lock it for removal (is it already locked?): {e}") from e
     rescued = None
     files_rescued = None
+    saved_commit, saved_files = None, []
     locked = True
     moved: str | None = None
     deleting = False
@@ -1390,13 +1397,16 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             found = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
             if found is None:
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
-            files, _embedded, bad = found
+            files, _embedded, bad, _hidden = found
+            files = rescue_files.savable(path, files)
             if bad:
                 raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
             if files:
                 ref_base = _rescue_ref(m, p, clone, again)
-                files_rescued = rescue_files.save(m, p, path, again.head, files, ref_base)
-                rescued = rescued or files_rescued[0]
+                ref_, count_, saved_commit = rescue_files.save(m, p, path, again.head, files, ref_base)
+                files_rescued = (ref_, count_)
+                saved_files = files
+                rescued = rescued or ref_
         if os.path.isdir(path):
             # Move the tree aside (one atomic rename: after it no write can reach it by its old path), then check
             # that nothing changed since `before`, and only then delete it. A change is moved back and refused.
@@ -1411,6 +1421,12 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                 put_back()
                 raise Refused(f"{path}: it changed after it was checked (an edit or new file landed while it was "
                               "being removed); nothing was removed")
+            if saved_commit:  # the last look before the delete: every byte is still what the rescue commit holds
+                try:
+                    rescue_files.verify(m, p, moved, saved_commit, saved_files, repo=clone)
+                except Refused:
+                    put_back()
+                    raise
             deleting = True
             _delete_tree(moved)
             moved = None

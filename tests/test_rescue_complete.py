@@ -8,6 +8,10 @@ from stile import rescue_files, worktree_state as ws
 from tests.fixtures import git
 from tests.test_no_loss import NoLossCase
 
+class HiddenCounter:
+    n = 0
+
+
 BIG = 2000  # bytes: over the limit the tests set
 
 
@@ -264,7 +268,7 @@ class RescueCompleteTest(NoLossCase):
         with mock.patch.object(rescue_files.gitx, "run_git", side_effect=spy):
             code, out = self.remove(r.path, "--rescue", "--force")
         self.assertEqual(code, 0, out)
-        for verb in ("add", "commit-tree", "update-ref"):
+        for verb in ("hash-object", "commit-tree", "update-ref"):
             call = next(a for a in seen if verb in a)
             self.assertIn("core.fsync=all", call, verb)
 
@@ -301,11 +305,88 @@ class RescueCompleteTest(NoLossCase):
     def test_commit_missing_a_file_is_refused_before_deleting(self):
         r = self.new()
         Path(r.path, "a.txt").write_text("a\n")
-        with mock.patch.object(rescue_files, "files_at_risk", return_value=(["a.txt", "ghost.txt"], [], [])):
+        with mock.patch.object(rescue_files, "files_at_risk", return_value=(["a.txt", "ghost.txt"], [], [], [])):
             code, out = self.remove(r.path, "--rescue", "--force")
         self.assertRefused(code, out)
         self.assertIn("ghost.txt", out["error"]["message"])
         self.assertTrue(os.path.exists(os.path.join(r.path, "a.txt")))
+    def blob(self, ref, name):
+        import subprocess
+        from tests import fixtures
+        return subprocess.run([fixtures.GIT, "cat-file", "blob", f"{ref}:{name}"], cwd=self.win, capture_output=True,
+                              check=True).stdout
+
+    def test_saved_bytes_are_raw_whatever_the_attributes_and_filters_say(self):  # round 2, gap 1
+        r = self.new()
+        git("config", "filter.up.clean", "tr a-z A-Z", cwd=r.path)
+        self.commit(r.path, ".gitattributes", "*.txt text eol=lf\n*.dat filter=up\n*.bin text=auto\n")
+        raw = {"crlf.txt": b"a\r\nb\r\n", "lower.dat": b"lowercase\n", "mixed.bin": b"x\r\ny\n", "plain.md": b"p\r\n"}
+        for name, data in raw.items():
+            Path(r.path, name).write_bytes(data)
+        code, out = self.remove(r.path, "--rescue", "--force")
+        self.assertEqual(code, 0, out)
+        for name, data in raw.items():
+            self.assertEqual(self.blob(out["files_rescued"]["ref"], name), data, name)
+
+    @unittest.skipIf(os.name == "nt", "needs symlinks and exec bits")
+    def test_symlinks_and_exec_bits_are_saved_as_they_are(self):
+        r = self.new()
+        os.symlink("target/elsewhere", os.path.join(r.path, "lnk"))
+        Path(r.path, "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(os.path.join(r.path, "run.sh"), 0o755)
+        code, out = self.remove(r.path, "--rescue", "--force")
+        self.assertEqual(code, 0, out)
+        ls = git("ls-tree", out["files_rescued"]["ref"], cwd=self.win)
+        self.assertIn("120000", ls.split("lnk")[0].splitlines()[-1])
+        self.assertIn("100755", ls.split("run.sh")[0].splitlines()[-1])
+        self.assertEqual(self.blob(out["files_rescued"]["ref"], "lnk"), b"target/elsewhere")
+
+    def test_a_file_changed_after_the_rescue_refuses_and_stays_intact(self):
+        r = self.new()
+        f = os.path.join(r.path, "w.txt")
+        Path(f).write_text("first\n")
+        real = rescue_files.save
+
+        def save_then_edit(*a, **k):
+            res = real(*a, **k)
+            Path(f).write_text("second, after the rescue\n")
+            return res
+        with mock.patch.object(rescue_files, "save", side_effect=save_then_edit), \
+                mock.patch.object(ws, "_fingerprint", return_value={}):  # as if the stat check could not see it
+            code, out = self.remove(r.path, "--rescue", "--force")
+        self.assertRefused(code, out)
+        self.assertIn("changed since", out["error"]["message"])
+        self.assertEqual(Path(f).read_text(), "second, after the rescue\n")
+        self.assertTrue(os.path.isdir(r.path))
+
+    def hidden_case(self, flag):
+        HiddenCounter.n += 1
+        r = self.new(f"h{HiddenCounter.n}")
+        self.commit(r.path, "tracked.txt", "one\n")
+        git("update-index", flag, "tracked.txt", cwd=r.path)
+        return r, os.path.join(r.path, "tracked.txt")
+
+    def test_hidden_tracked_changes_are_work(self):  # round 2, gap 2
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag):
+                r, f = self.hidden_case(flag)
+                Path(f).write_text("edited behind git's back\n")
+                self.assertEqual(git("status", "--porcelain", cwd=r.path), "")
+                for flags in ((), ("--force",)):
+                    code, out = self.remove(r.path, *flags)
+                    self.assertRefused(code, out)
+                    self.assertEqual(Path(f).read_text(), "edited behind git's back\n")
+                code, out = self.remove(r.path, "--force", "--rescue")
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.blob(out["files_rescued"]["ref"], "tracked.txt"), b"edited behind git's back\n")
+
+    def test_hidden_but_unchanged_tracked_files_do_not_block(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag):
+                r, f = self.hidden_case(flag)
+                code, out = self.remove(r.path)
+                self.assertEqual(code, 0, out)
+
 
 if __name__ == "__main__":
     unittest.main()

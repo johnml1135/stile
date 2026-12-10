@@ -60,11 +60,12 @@ def _git(m, p, cwd, *args, env=None, raw=False):
 
 
 def files_at_risk(m: Machine, p: Placement, path: str, ignored_work: tuple[str, ...] | None
-                  ) -> tuple[list[str], list[str], list[Unsaveable]] | None:
+                  ) -> tuple[list[str], list[str], list[Unsaveable], list[str]] | None:
     """What the removal would destroy that is work: (files, embedded repos, problems). `files` are tracked files that
     differ from HEAD, untracked files, and the ignored work paths (a directory is walked); `embedded` are untracked
     directories that hold a git repo (judged by the caller, never saved here); `problems` are names or directories that
-    could not be read at all. Relative, "/" separated, sorted. None when git could not say."""
+    could not be read at all; the fourth list names tracked files hidden from status (assume-unchanged or skip-worktree)
+    whose bytes differ from the index, which are in `files` too. Relative, "/" separated, sorted. None when git could not say."""
     if ignored_work is None:
         return None
     out: set[str] = set()
@@ -104,7 +105,40 @@ def files_at_risk(m: Machine, p: Placement, path: str, ignored_work: tuple[str, 
             out.add(x.rstrip("/"))
         else:
             bad.append(Unsaveable(x, None, "name cannot be read"))
-    return sorted(out), sorted(embedded), bad
+    hidden = _hidden_changes(m, p, path)
+    if hidden is None:
+        return None
+    out.update(hidden)
+    return sorted(out), sorted(embedded), bad, sorted(hidden)
+
+
+def _hidden_changes(m: Machine, p: Placement, path: str) -> list[str] | None:
+    """Tracked files marked assume-unchanged (lowercase tag in `ls-files -v`) or skip-worktree (`S`), which `git status`
+    never reports, whose raw bytes differ from the index blob. A file git hides and that is absent is not a change."""
+    r = _git(m, p, path, "ls-files", "-v", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
+    if r is None:
+        return None
+    hidden = [rec[2:] for rec in os.fsdecode(r.raw).split("\0") if rec and (rec[0].islower() or rec[0] in "S")]
+    if not hidden:
+        return []
+    r = _git(m, p, path, "ls-files", "-s", "-z", env={"GIT_OPTIONAL_LOCKS": "0"}, raw=True)
+    if r is None:
+        return None
+    index = {}
+    for rec in os.fsdecode(r.raw).split("\0"):
+        if rec:
+            meta, _, name = rec.partition("\t")
+            mode, sha, _stage = meta.split(" ")
+            index[name] = (mode, sha)
+    present = [h for h in hidden if h in index and os.path.lexists(os.path.join(path, h))
+               and not os.path.isdir(os.path.join(path, h))]
+    if not present:
+        return []
+    try:
+        now = hash_files(m, p, path, present)
+    except Refused:
+        return present  # cannot be read: treat as changed, so the removal saves it or refuses
+    return [h for h in present if now[h][1] != index[h][1] or (os.name != "nt" and now[h][0] != index[h][0])]
 
 
 def unsaveable(path: str, files: list[str], limit: int | None = None) -> list[Unsaveable]:
@@ -140,38 +174,118 @@ def refusal_text(path: str, bad: list[Unsaveable]) -> str:
             "Move them out of the worktree or back them up, then remove it; --force does not override this")
 
 
-def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str], ref_base: str) -> tuple[str, int]:
-    """Commit `files` (on top of `head`) with a private index, point a new ref at the commit, and check the commit's tree
-    lists every one of them. Returns (ref, count). Raises Refused, with nothing deleted yet, if any step fails or a file
-    is missing from the commit. The ref name carries the tree sha, so it never replaces an earlier rescue."""
+def _mode(st_mode: int) -> str:
+    return "120000" if stat.S_ISLNK(st_mode) else "100755" if st_mode & 0o111 and os.name != "nt" else "100644"
+
+
+def hash_files(m: Machine, p: Placement, dirpath: str, files: list[str], *, write: bool = False,
+               env=None, repo: str | None = None) -> dict[str, tuple[str, str]]:
+    """{name: (mode, blob sha)} of each file's raw bytes (`--no-filters`: no eol conversion, no clean filter), a symlink as
+    its target text with mode 120000. With write the blobs are stored. A file that cannot be read, or a git failure, raises
+    Refused: the caller has deleted nothing yet."""
+    out: dict[str, tuple[str, str]] = {}
+    batch: list[str] = []
+    fs = FSYNC if write else ()
+    wflag = ("-w",) if write else ()
+
+    def hashit(*args, stdin=None):
+        try:
+            r = gitx.run_git(m, p, repo or dirpath, *fs, "hash-object", *wflag, "--no-filters", *args, timeout_s=_GIT_TIMEOUT_S,
+                             check=False, env=env, stdin=stdin)
+        except GitError as e:
+            raise Refused(f"{dirpath}: hashing failed ({e}); nothing was removed") from e
+        if r.timed_out or r.code != 0:
+            raise Refused(f"{dirpath}: hashing failed ({(r.err or r.out).strip()[:200]}); nothing was removed")
+        return r.out
+    for name in files:
+        full = os.path.join(dirpath, name)
+        try:
+            st = os.lstat(full)
+        except OSError as e:
+            raise Refused(f"{dirpath}: {_show(name)} cannot be read ({e.strerror}); nothing was removed") from e
+        if stat.S_ISLNK(st.st_mode):
+            out[name] = ("120000", hashit("--stdin", stdin=os.fsencode(os.readlink(full))).strip())
+        elif not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{dirpath}: {_show(name)} is not a regular file; nothing was removed")
+        elif "\n" in name:
+            out[name] = (_mode(st.st_mode), hashit("--", full).strip())
+        else:
+            batch.append(name)
+            out[name] = (_mode(st.st_mode), "")
+    if batch:
+        shas = hashit("--stdin-paths", stdin=b"".join(os.fsencode(os.path.join(dirpath, n)) + b"\n" for n in batch)).split()
+        if len(shas) != len(batch):
+            raise Refused(f"{dirpath}: hashing returned {len(shas)} ids for {len(batch)} files; nothing was removed")
+        for n, sha in zip(batch, shas):
+            out[n] = (out[n][0], sha)
+    return out
+
+
+def _tree_entries(m, p, path, commit, env=None) -> dict[str, tuple[str, str]]:
+    r = _git(m, p, path, "ls-tree", "-r", "-z", commit, env=env, raw=True)
+    if r is None:
+        raise Refused(f"{path}: could not read the rescue commit's tree; nothing was removed")
+    ents = {}
+    for rec in os.fsdecode(r.raw).split("\0"):
+        if rec:
+            meta, _, name = rec.partition("\t")
+            mode, _typ, sha = meta.split(" ")
+            ents[name] = (mode, sha)
+    return ents
+
+
+def compare(m: Machine, p: Placement, dirpath: str, commit: str, files: list[str], repo: str | None = None) -> list[str]:
+    """Names among `files` whose bytes now in `dirpath` differ from, or are missing in, the blob of `commit`. `repo` is
+    where git runs (default `dirpath`; a tree already moved aside is read from the clone)."""
+    tree = _tree_entries(m, p, repo or dirpath, commit)
+    now = hash_files(m, p, dirpath, files, repo=repo)
+    return [f for f in files if tree.get(f) != now[f]]
+
+
+def verify(m: Machine, p: Placement, dirpath: str, commit: str, files: list[str], repo: str | None = None) -> None:
+    """Raise Refused unless every file in `dirpath` is, byte for byte, the blob the rescue commit holds."""
+    bad = compare(m, p, dirpath, commit, files, repo)
+    if bad:
+        raise Refused(f"{dirpath}: {len(bad)} file(s) differ from the rescue commit or changed since it was made "
+                      f"({', '.join(_show(x) for x in bad[:5])}); nothing was removed")
+
+
+def savable(path: str, files: list[str]) -> list[str]:
+    """`files` without gitlink directories (a submodule is judged as a nested repo, never saved here)."""
+    return [f for f in files if os.path.islink(os.path.join(path, f)) or not os.path.isdir(os.path.join(path, f))]
+
+
+def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str], ref_base: str) -> tuple[str, int, str]:
+    """Store the raw bytes of `files` as blobs, build a commit (on top of `head`) from a private index, point a new ref at
+    it, and check each file's bytes against the commit's blob. Returns (ref, count, commit). Raises Refused, with nothing
+    deleted yet, if any step fails or any file differs. The ref name carries the tree sha, so it never replaces an earlier
+    rescue."""
     tmp = tempfile.TemporaryDirectory(prefix="stile-rescue-index-")  # the private index lives, and goes, in here
     env = {"GIT_INDEX_FILE": os.path.join(tmp.name, "index"), "GIT_OPTIONAL_LOCKS": "0",
            "GIT_AUTHOR_NAME": "stile", "GIT_AUTHOR_EMAIL": "stile@localhost",
            "GIT_COMMITTER_NAME": "stile", "GIT_COMMITTER_EMAIL": "stile@localhost"}
     try:
-        def need(*args, stdin=None, raw=False):
+        def need(*args, stdin=None):
             try:
-                r = gitx.run_git(m, p, path, *args, timeout_s=_GIT_TIMEOUT_S, check=False, env=env, stdin=stdin, raw=raw)
+                r = gitx.run_git(m, p, path, *args, timeout_s=_GIT_TIMEOUT_S, check=False, env=env, stdin=stdin)
             except GitError as e:
                 raise Refused(f"{path}: rescue failed ({e}); nothing was removed") from e
             if r.timed_out or r.code != 0:
-                raise Refused(f"{path}: rescue failed (git: "
-                              f"{(r.err or r.out).strip()[:200]}); nothing was removed")
+                raise Refused(f"{path}: rescue failed (git: {(r.err or r.out).strip()[:200]}); nothing was removed")
             return r
         if head:
             need("read-tree", head)
-        listing = b"\0".join(os.fsencode(f) for f in files) + b"\0"
-        need(*FSYNC, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "--literal-pathspecs", "add", "-f",
-             "--pathspec-from-file=-", "--pathspec-file-nul", stdin=listing)
+        hashed = hash_files(m, p, path, files, write=True, env=env)
+        info = b"".join(f"{mode} {sha}\t".encode() + os.fsencode(name) + b"\0" for name, (mode, sha) in hashed.items())
+        if info:
+            need("update-index", "--add", "-z", "--index-info", stdin=info)
         tree = need("write-tree").out.strip()
         msg = f"stile rescue of {os.path.basename(path.rstrip('/' + os.sep))}: {len(files)} file(s)"
         commit = need(*FSYNC, "commit-tree", tree, *(("-p", head) if head else ()), "-m", msg).out.strip()
-        saved = os.fsdecode(need("ls-tree", "-r", "-z", "--name-only", commit, raw=True).raw).split("\0")
-        have = set(saved)
-        missing = [f for f in files if f not in have]
-        if missing:
-            raise Refused(f"{path}: the rescue commit lacks {len(missing)} file(s) ({', '.join(_show(x) for x in missing[:5])}); "
-                          "nothing was removed")
+        bad = compare(m, p, path, commit, files)
+        if bad:
+            raise Refused(f"{path}: the rescue commit lacks or differs on {len(bad)} file(s) "
+                          f"({', '.join(_show(x) for x in bad[:5])}); nothing was removed")
         ref = f"{ref_base}-files-{tree[:12]}"
         r = gitx.run_git(m, p, path, *FSYNC, "update-ref", ref, commit, "", check=False)
         if r.code != 0 and (_git(m, p, path, "rev-parse", "--verify", "--quiet", ref) or r).out.strip() != commit:
@@ -179,6 +293,6 @@ def save(m: Machine, p: Placement, path: str, head: str | None, files: list[str]
             prior = _git(m, p, path, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}")
             if prior is None or prior.out.strip() != tree:
                 raise Refused(f"{path}: could not save the rescue commit at {ref}; nothing was removed")
-        return ref, len(files)
+        return ref, len(files), commit
     finally:
         tmp.cleanup()

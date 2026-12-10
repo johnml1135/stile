@@ -519,8 +519,8 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         v = worktree_state.verdict(st, args.action)
         if worktree_state.verdict(st, args.action, force=True, rescue=True).may_remove and st.exists and not st.main_checkout:
             # the one more read a removable (or rescue-forceable) worktree needs: could a rescue hold its work files?
-            unsave, embedded = sv.at_risk(st.repo, path)
-            st = replace(st, unsaveable=unsave,
+            unsave, embedded, hid = sv.at_risk(st.repo, path)
+            st = replace(st, unsaveable=unsave, hidden_changes=hid,
                          nested_repos=tuple(dict.fromkeys(st.nested_repos + embedded)))
             v = worktree_state.verdict(st, args.action)
         rows.append(worktree_state.state_json(st, v))
