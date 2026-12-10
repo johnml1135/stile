@@ -355,6 +355,11 @@ class NotifyTest(unittest.TestCase):
         agents.notify({"items": [self.lost("a", "t")]}, self.cfg, "wsl", NOW + 60, run=self.ok(sent))
         self.assertEqual((sent, agents.notify_failures("wsl")), ([], {}))
 
+    def test_a_corrupt_ledger_without_a_notify_command_still_writes_the_digest(self):
+        Path(self.ledger).write_text('{"trunc')
+        agents.notify({"items": [self.lost("a", "t")]}, machine_mod.AgentsFacts(), "wsl", NOW)
+        self.assertIn("lost subagent a", Path(self.tmp.name, "agents", "digest.md").read_text())
+
     def test_the_ledger_is_written_atomically_and_each_pane_is_recorded_after_its_send(self):
         seen_at_send = []
         def run(argv):
@@ -553,6 +558,43 @@ class StaleRecordHealTest(unittest.TestCase):
         self.age(os.path.join(self.root, "sessions", "1.json"), 0)
         out = agents.delete_stale_records(res, "wsl")
         self.assertEqual([o["status"] for o in out], ["kept"])
+
+    def _guarded(self, mutate):
+        self.rec(1, "old", 30, 30)
+        res = self.survey()
+        mutate(os.path.join(self.root, "sessions", "1.json"))
+        out = agents.delete_stale_records(res, "wsl")
+        self.assertEqual([o["status"] for o in out], ["kept"])
+
+    def test_a_symlinked_record_file_is_not_deleted(self):
+        outside = os.path.join(self.tmp.name, "outside.json")
+        def mutate(path):
+            Path(outside).write_text("{}")
+            self.age(outside, 30)
+            os.remove(path)
+            os.symlink(outside, path)
+        self._guarded(mutate)
+        self.assertTrue(os.path.exists(outside))
+
+    def test_a_symlinked_sessions_dir_is_not_deleted_through(self):
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        def mutate(path):
+            sessions = os.path.dirname(path)
+            os.rename(sessions, elsewhere)
+            os.symlink(elsewhere, sessions)
+        self._guarded(mutate)
+        self.assertTrue(os.path.exists(os.path.join(elsewhere, "1.json")))
+
+    def test_a_record_path_outside_the_roots_sessions_dir_is_not_deleted(self):
+        self.rec(1, "old", 30, 30)
+        res = self.survey()
+        stray = os.path.join(self.tmp.name, "stray.json")
+        Path(stray).write_text("{}")
+        self.age(stray, 30)
+        res["items"] = [dict(r, path=stray) for r in res["items"]]
+        out = agents.delete_stale_records(res, "wsl")
+        self.assertEqual([o["status"] for o in out], ["kept"])
+        self.assertTrue(os.path.exists(stray))
 
     def test_render_says_how_many_heal_would_delete(self):
         self.rec(1, "old", 30, 30)
