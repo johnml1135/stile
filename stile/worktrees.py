@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ntpath
 import os
 import sys
@@ -512,7 +513,7 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         raise Usage("give paths, or --repo R, or --all (one of them)")
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
     sv = worktree_state.Survey(m, p, procs, landing=args.base is not None or args.action == "remove-branch",
-                               base=args.base, deep=bool(args.deep), merged=True,
+                               base=args.base, deep=bool(args.deep), merged=True, budget_s=worktree_state.STATE_BUDGET_S,
                                cache_path=os.path.join(paths_for(p, os.environ).state, "landed.json"))
     if args.paths:
         paths = [resolve_user_path(p, x) for x in args.paths]
@@ -520,17 +521,24 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
         if args.repo and args.repo not in {f.name for f in m.repos}:
             raise Usage(f"unknown repo {args.repo!r}")
         paths = [path for _, path in sv.all_paths(args.repo)]
-    rows = []
-    for path in paths:
+    def one(path: str):
         st = sv.state(path)
         v = worktree_state.verdict(st, args.action)
         if worktree_state.verdict(st, args.action, force=True, rescue=True).may_remove and st.exists and not st.main_checkout:
             # the one more read a removable (or rescue-forceable) worktree needs: could a rescue hold its work files?
+            # Rows already refused for another reason skip it; past the survey's time budget it answers unknown.
             unsave, embedded, hid, pdata = sv.at_risk(st.repo, path)
             st = replace(st, unsaveable=unsave, hidden_changes=hid, project_data=pdata,
                          nested_repos=tuple(dict.fromkeys(st.nested_repos + embedded)))
             v = worktree_state.verdict(st, args.action)
-        rows.append(worktree_state.state_json(st, v))
+        return worktree_state.state_json(st, v)
+
+    if len(paths) > 1:  # read what every state shares once, then the worktrees side by side (git does the waiting)
+        sv.warm()
+        with ThreadPoolExecutor(worktree_state.STATE_THREADS) as pool:
+            rows = list(pool.map(one, paths))
+    else:
+        rows = [one(path) for path in paths]
     payload: dict = {"schema": 1, "worktrees": rows}
     if not args.json:
         payload["text"] = "".join(

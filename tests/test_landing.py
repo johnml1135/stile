@@ -185,7 +185,7 @@ class LandingTest(unittest.TestCase):
             self.assertEqual(self.row(r.path)["landing"], "unpushed")
             pr.assert_not_called()
             self.assertEqual(self.row(r.path, "--deep")["landing"], "pr-merged")
-            self.assertEqual(pr.call_args.args[1:], ("a", self.row(r.path)["head"], "main"))
+            self.assertEqual(pr.call_args.args[1:4], ("a", self.row(r.path)["head"], "main"))  # then the per-run gh cache
 
     def test_pr_lookup_without_gh_is_just_false(self):
         with mock.patch.object(ws.shutil, "which", return_value=None):
@@ -210,6 +210,48 @@ class LandingTest(unittest.TestCase):
                               ({**ok, "isCrossRepository": True}, False), ({**ok, "headRefOid": "x"}, False)):
                 with mock.patch.object(ws.subprocess, "run", return_value=gh([row])):
                     self.assertEqual(ws._pr_merged(self.win, "a", "h", "main"), want)
+
+    def test_gh_is_asked_once_per_repo_and_still_matches_branch_head_and_base(self):
+        rows = [{"headRefName": "a", "headRefOid": "h1", "baseRefName": "main", "isCrossRepository": False},
+                {"headRefName": "b", "headRefOid": "h2", "baseRefName": "main", "isCrossRepository": False}]
+        cache = {}
+        with mock.patch.object(ws.shutil, "which", return_value="gh"), mock.patch.object(
+                ws.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(rows))) as run:
+            self.assertTrue(ws._pr_merged(self.win, "a", "h1", "main", cache))
+            self.assertTrue(ws._pr_merged(self.win, "b", "h2", "main", cache))
+            self.assertFalse(ws._pr_merged(self.win, "a", "h2", "main", cache))  # another branch's commit
+            self.assertFalse(ws._pr_merged(self.win, "a", "h1", "release", cache))
+            self.assertFalse(ws._pr_merged(self.win, "c", "h1", "main", cache))
+            self.assertEqual(run.call_count, 1)
+
+    def test_a_cut_off_gh_list_falls_back_to_asking_about_the_branch(self):
+        full = [{"headRefName": f"x{i}", "headRefOid": "h", "baseRefName": "main", "isCrossRepository": False}
+                for i in range(ws.GH_PR_LIMIT)]
+        mine = [{"headRefOid": "h9", "baseRefName": "main", "isCrossRepository": False}]
+        answers = iter([mock.Mock(returncode=0, stdout=json.dumps(full)), mock.Mock(returncode=0, stdout=json.dumps(mine))])
+        with mock.patch.object(ws.shutil, "which", return_value="gh"), mock.patch.object(
+                ws.subprocess, "run", side_effect=lambda *a, **k: next(answers)):
+            self.assertTrue(ws._pr_merged(self.win, "old", "h9", "main", {}))
+
+    def test_patch_ids_are_computed_once_per_commit_and_kept_between_runs(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt", "w\n")
+        path = os.path.join(self.tmp.name, "patchids.json")
+        cache = ws.PatchIdCache(path)
+        first = ws._patch_ids(self.m, "windows", r.path, "main..a", cache)
+        self.assertEqual(len(first), 1)
+        cache.save()
+        with mock.patch.object(ws.gitx, "run_git", wraps=ws.gitx.run_git) as g:
+            again = ws._patch_ids(self.m, "windows", r.path, "main..a", ws.PatchIdCache(path))
+        self.assertEqual(again, first)
+        self.assertNotIn("log", [c.args[3] for c in g.call_args_list])  # only rev-list ran: no diff was recomputed
+
+    def test_past_the_time_budget_an_unmeasured_row_is_unknown(self):
+        r = self.new("a")
+        self.commit(r.path, "w.txt")
+        st = ws.Survey(self.m, "windows", landing=True, budget_s=-1.0).state(r.path)
+        self.assertIsNone(st.landing)
+        self.assertEqual(self.codes(ws.state_json(st, ws.verdict(st, "remove-branch"))), ["unknown-landing"])
 
     def test_pushed_unmerged_and_unpushed(self):
         r = self.new("a")
