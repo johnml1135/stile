@@ -3,15 +3,26 @@
 # Trim Linux file cache above a floor so WSL hands the memory back to Windows.
 # memory.reclaim frees the least recently used pages first; swappiness=0 leaves program memory alone.
 # Floor and minimum excess: /etc/default/wsl-cache-trim (FLOOR_MB, MIN_EXCESS_MB).
-# MEMINFO, RECLAIM and DEFAULTS exist so the tests can point the script at fake files; the unit never sets them.
+# A reclaim that frees almost nothing still costs seconds of kernel CPU, so it is followed by BACKOFF_RUNS skipped runs.
+# MEMINFO, RECLAIM, STATE and DEFAULTS exist so the tests can point the script at fake files; the unit never sets them.
 FLOOR_MB=6144
 MIN_EXCESS_MB=256
+BACKOFF_RUNS=10   # runs to skip after a reclaim that freed under a quarter of the request
 DEFAULTS=${DEFAULTS:-/etc/default/wsl-cache-trim}
 [ -r "$DEFAULTS" ] && . "$DEFAULTS"
 MEMINFO=${MEMINFO:-/proc/meminfo}
 RECLAIM=${RECLAIM:-/sys/fs/cgroup/memory.reclaim}
+STATE=${STATE:-/run/wsl-cache-trim.skip}
+file_kb_of() { awk '/^(Active|Inactive)\(file\):/ {s += $2} END {print s + 0}' "$MEMINFO"; }
+if [ -r "$STATE" ]; then
+  left=$(cat "$STATE" 2>/dev/null); left=${left:-0}
+  if [ "$left" -gt 1 ] 2>/dev/null; then echo $((left - 1)) > "$STATE"; else rm -f "$STATE"; fi
+  exit 0
+fi
 file_kb=$(awk '/^(Active|Inactive)\(file\):/ {s += $2} END {print s + 0}' "$MEMINFO")
 excess_kb=$((file_kb - FLOOR_MB * 1024))
 [ "$excess_kb" -gt $((${MIN_EXCESS_MB:-256} * 1024)) ] || exit 0   # ignore anything under the minimum excess
 # Reclaim can come up short (EAGAIN) when pages are busy; the next run catches up.
 echo "${excess_kb}K swappiness=0" > "$RECLAIM" 2>/dev/null || true
+after_kb=$(file_kb_of)
+if [ $((file_kb - after_kb)) -lt $((excess_kb / 4)) ]; then echo "${BACKOFF_RUNS:-10}" > "$STATE" 2>/dev/null || true; fi

@@ -43,7 +43,7 @@ class ReclaimScriptTest(unittest.TestCase):
         with open(self.defaults, "w", newline="\n") as f:
             f.write(f"FLOOR_MB={floor_mb}\n" + ("" if min_excess_mb is None else f"MIN_EXCESS_MB={min_excess_mb}\n"))
         open(self.reclaim, "w").close()
-        env = dict(os.environ, MEMINFO=self.meminfo, RECLAIM=self.reclaim, DEFAULTS=self.defaults)
+        env = dict(os.environ, MEMINFO=self.meminfo, RECLAIM=self.reclaim, DEFAULTS=self.defaults, STATE=f"{fwd(self.tmp.name)}/skip")
         r = subprocess.run([SH, self.script], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.reclaim, newline="") as f:
@@ -61,6 +61,16 @@ class ReclaimScriptTest(unittest.TestCase):
     def test_exact_excess_written(self):
         self.assertEqual(self.run_script(700, 800, floor_mb=1000), f"{500 * 1024}K swappiness=0\n")
         self.assertEqual(self.run_script(700, 800, floor_mb=1000, min_excess_mb=100), f"{500 * 1024}K swappiness=0\n")
+
+    def test_futile_reclaim_backs_off(self):
+        # the fake reclaim file frees nothing, so meminfo is unchanged: the run writes the skip stamp, the next runs skip
+        self.run_script(700, 800, floor_mb=1000)
+        self.assertEqual(open(f"{fwd(self.tmp.name)}/skip").read().strip(), "10")
+        env = dict(os.environ, MEMINFO=self.meminfo, RECLAIM=self.reclaim, DEFAULTS=self.defaults, STATE=f"{fwd(self.tmp.name)}/skip")
+        open(self.reclaim, "w").close()
+        subprocess.run([SH, self.script], env=env, check=True)
+        self.assertEqual(open(self.reclaim).read(), "")
+        self.assertEqual(open(f"{fwd(self.tmp.name)}/skip").read().strip(), "9")
 
     def test_rendered_files_carry_the_header_and_the_interval(self):
         outs = {o.path.replace("\\", "/").split("/root/", 1)[1]: o.text
