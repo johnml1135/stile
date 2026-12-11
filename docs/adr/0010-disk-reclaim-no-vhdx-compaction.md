@@ -28,12 +28,28 @@ reach.
      device in it, or a folder holding a `.git` (only the worktree remover deletes those). `claude-*` folders are
      opened and their children judged one by one, and a session that is alive keeps its project folder. Windows has no
      `/proc`: the folder is renamed beside itself first, which fails while a process has anything in it open, and process
-     command lines are checked; if they cannot be listed, nothing is deleted.
+     command lines are checked; if they cannot be listed, nothing is deleted. Until the step has been run on a real
+     Windows machine it is report-only there: it lists what it would delete and deletes nothing. It looks only at the
+     current user's own `%TEMP%` inside their profile (never `C:\Windows\Temp` or another profile).
   3. Remove clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the one remover and
      its verdict ([ADR 0009](0009-the-verdict-is-safety-callers-own-policy.md)). Heal adds only the choice of which
      worktrees to ask about; it never passes `--force`, `--rescue` or `allow`, and the branch is kept.
-- Every deletion is logged with its size in the heal record, and the last line says how much was freed. `--dry-run`
+- Temp details: age is the newer of mtime and ctime, so an extracted archive with old mtimes is not stale. Entries under 10 MB
+  go only when deleting everything stale could still lift the disk to `warn_gb`. A process that cannot be read (another
+  user's, non-dumpable) makes the whole temp folder unknown: nothing in it is deleted and one line says so. A disk is
+  identified by its device, so a mount not in `[disks]` (a tmpfs `/tmp`) is never counted against one. Links and junctions are
+  never walked. The sccache trim is also deferred while an admit lease is held, is checked again after the server stops
+  (the server is started again at once, nothing deleted, if a build appeared), and needs a sccache executable to stop.
+- Every deletion is logged with its size: a summary line, one line per entry of 100 MB or more, and every entry in
+  `<state>/heal/reclaim-<time>.txt` (the last 10 are kept) in the heal record, and the last line says how much was freed. `--dry-run`
   prints the same lines as "would" and deletes nothing.
+
+## Known limits
+- Windows: a process that opened its files with `FILE_SHARE_DELETE` (.NET, Node, many editors) does not block the rename
+  probe, so the command-line scan is the authoritative check, and it can miss 8.3 short names and `\\?\` forms. This is why
+  Windows temp deletion stays report-only until it has been run on a real machine.
+- A quiet, live Claude session whose folder is not named for its project directory (for example `/tmp/claude-<uid>/s/<id>`)
+  is protected only by the age rule.
 
 ## Consequences
 - A full disk gets relief without a person, and nothing is removed that the safety rules of ADR 0002 and 0009 would keep.
