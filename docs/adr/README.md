@@ -15,6 +15,7 @@ that replaces an old one is a new file that names it.
 | [0008](0008-one-declared-list-of-machine-units.md) | One declared list of machine units drives install, doctor and heal |
 | [0009](0009-the-verdict-is-safety-callers-own-policy.md) | The verdict is safety, callers own policy, and a test keeps one owner |
 | [0010](0010-disk-reclaim-no-vhdx-compaction.md) | Disk reclaim frees space by deleting, only below `warn_gb`; stile never compacts the WSL disk image |
+| [0010](0010-no-op-check-hold-is-a-request.md) | A failing no-op check requests a hold; only a restore script that honours it makes it a hold |
 
 Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [build-seeds](../build-seeds.md),
 [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).
