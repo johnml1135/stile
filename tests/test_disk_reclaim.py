@@ -47,12 +47,26 @@ class ReclaimCase(unittest.TestCase):
         home = mock.patch.dict(os.environ, {"HOME": os.path.join(self.base, "home")})
         home.start()
         self.addCleanup(home.stop)
-        self.low = lambda path: 1.0  # GB free: below the 100 GB warn line
+        self.low = lambda path: 100.0 - 500 / disk_reclaim.GIB  # a few bytes below the 100 GB warn line, so any entry reaches it
         self.high = lambda path: 500.0
 
     def reclaim(self, dry=False, free_of=None, **kw):
+        if "holders" not in kw:  # the real /proc of a test machine always has processes it cannot read (root's)
+            kw["holders"] = disk_reclaim.Holders()
+            kw["holders"].blind = []
+        kw.setdefault("now", time.time() + 10 * 86400)  # ctime is real, so the tests move the clock instead
+        kw.setdefault("detail_dir", os.path.join(self.base, "state"))
         return heal.heal_disk_reclaim(self.m, "wsl", dry, free_of=free_of or self.low, root=self.tmproot,
                                       env={"HOME": os.path.join(self.base, "home")}, **kw)
+
+    def clean_holders(self):
+        h = disk_reclaim.Holders()
+        h.blind = []
+        return h
+
+    def detail(self):
+        d = os.path.join(self.base, "state", "heal")
+        return "".join(Path(d, n).read_text() for n in sorted(os.listdir(d))) if os.path.isdir(d) else ""
 
     def stale(self, name, size=1000):
         d = os.path.join(self.tmproot, name)
@@ -77,16 +91,11 @@ class GateTest(ReclaimCase):
         acts = self.reclaim()
         self.assertFalse(os.path.exists(d))
         self.assertTrue(os.path.isdir(fresh))  # changed within the age limit
-        line = next(a for a in acts if a["status"] == "fixed" and "old" in a["detail"])
-        self.assertIn(d, line["detail"])
-        self.assertIn("GB", line["detail"])
+        self.assertIn(f"deleted {d} (", self.detail())  # small entries: one detail-file line, one summary action
+        self.assertTrue(any("deleted 1 temp entry" in a["detail"] and "every one is listed in" in a["detail"] for a in acts), acts)
         self.assertTrue(acts[-1]["detail"].startswith("freed "), acts[-1])
 
     def test_a_disk_lifted_above_warn_stops_further_deletion(self):
-        a, b = self.stale("a", 3000), self.stale("b", 1000)
-        # one deletion frees 3000 bytes, which is far below a gigabyte: both go while the disk stays low
-        self.reclaim()
-        self.assertEqual((False, False), (os.path.exists(a), os.path.exists(b)))
         c, d = self.stale("c", 3000), self.stale("d", 1000)
         near = lambda path: 100.0 - 2000 / disk_reclaim.GIB  # 2000 bytes under warn: the largest deletion lifts it
         self.reclaim(free_of=near)
@@ -95,6 +104,7 @@ class GateTest(ReclaimCase):
 
 @posix_only
 class TempHoldersTest(ReclaimCase):
+
     def hold(self, **kw):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **kw)
         self.addCleanup(p.wait)
@@ -133,7 +143,8 @@ class TempHoldersTest(ReclaimCase):
         age(sock)
         os.makedirs(os.path.join(repo, ".git"))
         age(repo)
-        stale, kept = disk_reclaim.stale_temp(self.tmproot, 1.0, time.time(), uid=os.getuid() + 1)
+        stale, kept = disk_reclaim.stale_temp(self.tmproot, 1.0, time.time() + 10 * 86400, uid=os.getuid() + 1,
+                                              holders=self.clean_holders())
         self.assertEqual(([], {"another user's": 3}), (stale, kept))
         self.reclaim()
         self.assertEqual((False, True, True), (os.path.exists(mine), os.path.isdir(sock), os.path.isdir(repo)))
@@ -145,28 +156,164 @@ class TempHoldersTest(ReclaimCase):
             put(os.path.join(d, "t.out"))
             age(d)
         age(root)
-        holders = disk_reclaim.Holders()
+        holders = self.clean_holders()
         holders.claude_cwds.append("/live/project")
         self.reclaim(holders=holders)
         self.assertEqual((True, False, True), (os.path.isdir(live), os.path.exists(dead), os.path.isdir(root)))
 
 
 @posix_only
+class RoundTwoTempTest(ReclaimCase):
+    def test_a_process_that_cannot_be_read_makes_the_temp_root_unknown_and_keeps_everything(self):
+        d = self.stale("old")
+        proc = os.path.join(self.base, "fakeproc")
+        os.makedirs(os.path.join(proc, "4242"))
+        Path(proc, "4242", "cmdline").write_bytes(b"sudo\0make\0")  # cmdline readable, cwd/exe/fd/maps are not there
+        os.makedirs(os.path.join(proc, "7"))
+        Path(proc, "7", "cmdline").write_bytes(b"")  # a kernel thread: no command line, never blocks
+        h = disk_reclaim.Holders(proc)
+        self.assertEqual(["4242"], h.blind)
+        acts = self.reclaim(holders=h)
+        self.assertTrue(os.path.isdir(d))
+        self.assertTrue(any("could not be read" in a["detail"] and a["kind"] == "disk-reclaim" for a in acts), acts)
+        h2 = disk_reclaim.Holders(os.path.join(self.base, "emptyproc-missing"))  # no process list at all: nothing is shown unheld
+        self.reclaim(holders=h2)
+        self.assertTrue(os.path.isdir(d))
+
+    def test_ctime_counts_as_recent_so_an_extracted_old_tree_stays(self):
+        d = self.stale("extracted")  # old mtime, ctime is now
+        self.reclaim(now=time.time())
+        self.assertTrue(os.path.isdir(d))
+
+    def test_small_entries_are_not_deleted_when_warn_cannot_be_reached_but_big_ones_are(self):
+        small = self.stale("small", 1000)
+        big = self.stale("big", disk_reclaim.SMALL + 10)
+        self.reclaim(free_of=lambda path: 1.0)  # 1 GB free against 100 GB warn: deleting 10 MB cannot reach it
+        self.assertEqual((True, False), (os.path.isdir(small), os.path.exists(big)))
+
+    def test_big_deletions_get_their_own_line_small_ones_only_the_summary(self):
+        huge = self.stale("huge", 10)
+        with mock.patch.object(disk_reclaim, "LOUD", 5):
+            acts = self.reclaim(free_of=lambda path: 100.0 - 5 / disk_reclaim.GIB)
+        self.assertTrue(any(a["status"] == "fixed" and huge in a["detail"] for a in acts), acts)
+
+    def test_a_junction_or_link_is_never_walked(self):
+        target = self.stale("target-elsewhere")
+        link = os.path.join(self.tmproot, "link")
+        os.symlink(target, link)
+        stale, kept = disk_reclaim.stale_temp(self.tmproot, 1.0, time.time() + 10 * 86400, uid=os.getuid(), holders=self.clean_holders())
+        self.assertNotIn(link, [s.path for s in stale])
+
+    def test_read_only_files_are_cleared_and_deleted(self):
+        d = os.path.join(self.tmproot, "ro")
+        f = put(os.path.join(d, "sub", "f"))
+        os.chmod(f, 0o444)
+        self.assertIsNone(disk_reclaim.delete_entry(d))
+        self.assertFalse(os.path.exists(d))
+
+    def test_a_mount_other_than_the_listed_disk_is_not_that_disk(self):
+        disks = (DiskFact("t", self.base, 100.0, 1.0),)
+        p = os.path.join(self.tmproot, "x")
+        os.makedirs(p)
+        self.assertEqual("t", disk_reclaim.disk_of("wsl", p, disks).name)
+        real = os.stat
+        fake = lambda path, *a, **k: type("S", (), {"st_dev": 99})() if str(path) == p else real(path, *a, **k)
+        with mock.patch("os.stat", fake):
+            self.assertIsNone(disk_reclaim.disk_of("wsl", p, disks))
+
+    def test_windows_temp_is_only_the_current_users_own_profile_temp(self):
+        env = {"USERPROFILE": "C:\\Users\\me", "TEMP": "C:\\Users\\me\\AppData\\Local\\Temp"}
+        self.assertTrue(disk_reclaim.windows_own_temp(env).lower().endswith("local\\temp"))
+        self.assertIsNone(disk_reclaim.windows_own_temp({**env, "TEMP": "C:\\Windows\\Temp"}))
+        self.assertIsNone(disk_reclaim.windows_own_temp({**env, "TEMP": "C:\\Users\\other\\AppData\\Local\\Temp"}))
+        self.assertIsNone(disk_reclaim.windows_own_temp({"TEMP": "C:\\Users\\me\\Temp"}))
+
+    def test_windows_temp_is_report_only(self):
+        d = self.stale("old")
+        with mock.patch("os.name", "nt"), mock.patch("stile.heal.paths_for", heal.paths_for):
+            acts = self.reclaim(windows_lines=[])
+        self.assertTrue(os.path.isdir(d))
+        self.assertTrue(any("report-only" in a["detail"] and a["status"] == "would" for a in acts), acts)
+
+
+@posix_only
 class DryRunTest(ReclaimCase):
     def test_dry_run_deletes_nothing_and_says_what_it_would(self):
-        d = self.stale("old", 4000)
+        d = self.stale("old", disk_reclaim.SMALL + 10)
         for i, n in enumerate(("a", "b", "c")):
             put(os.path.join(self.cache, f"{n}.bin"), 600_000)
             os.utime(os.path.join(self.cache, f"{n}.bin"), (OLD + i, OLD + i))
         wt = worktrees.new_worktree(self.m, "wsl", "r", "feat", start=None, path=None, detach=None).path
         before = sorted(os.listdir(self.cache)), os.path.isdir(wt)
-        acts = self.reclaim(dry=True, now=time.time() + 100, run=lambda argv, t=60.0, env=None: Proc(0, "", ""))
+        acts = self.reclaim(dry=True, free_of=lambda path: 99.9, run=lambda argv, t=60.0, env=None: Proc(0, "", ""))
         self.assertTrue(os.path.isdir(d))
         self.assertEqual(before, (sorted(os.listdir(self.cache)), os.path.isdir(wt)))
         self.assertTrue(all(a["status"] in ("would", "info") for a in acts), acts)
         text = "\n".join(a["detail"] for a in acts)
-        for needle in (d, wt, "sccache entr", "would free"):
+        for needle in (wt, "sccache entr", "would free"):
             self.assertIn(needle, text)
+        self.assertIn(f"would delete {d} (", self.detail())
+
+
+@posix_only
+class SccacheGuardTest(ReclaimCase):
+    def setUp(self):
+        super().setUp()
+        for i, n in enumerate("abc"):
+            f = put(os.path.join(self.cache, "x", f"{n}.bin"), 600_000)
+            os.utime(f, (OLD + i, OLD + i))
+        self.calls = []
+        self.busy = []  # successive answers of the process list; the last repeats
+        self.start_code = 0
+        self.patch = mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"])
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def run_(self, argv, timeout_s=60.0, env=None):
+        if argv[0] == "ps":
+            self.calls.append("ps")
+            busy = self.busy.pop(0) if len(self.busy) > 1 else (self.busy[0] if self.busy else False)
+            return Proc(0, "cargo cargo build\n" if busy else "", "")
+        self.calls.append(argv[1])
+        if argv[1:] == ["--version"]:
+            return Proc(0, "sccache 0.20.1\n", "")
+        if argv[1:] == ["--show-stats"]:
+            return Proc(0, f'Cache location  Local disk: "{self.cache}"\nMax cache size  1 MiB\n', "")
+        if argv[1] == "--start-server":
+            return Proc(self.start_code, "", "boom" if self.start_code else "")
+        return Proc(0, "", "")
+
+    def files(self):
+        return sorted(os.listdir(os.path.join(self.cache, "x")))
+
+    def test_an_admit_lease_defers_the_trim(self):
+        from stile import admit
+        d = admit._admit_dir("wsl")
+        os.makedirs(d, exist_ok=True)
+        with mock.patch("stile.admit.read_leases", lambda *a, **k: ([object()], [])):
+            acts = self.reclaim(run=self.run_)
+        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
+        self.assertNotIn("--stop-server", self.calls)
+        self.assertTrue(any("admit lease" in a["detail"] for a in acts), acts)
+
+    def test_a_build_that_appears_after_the_stop_gets_its_server_back_and_nothing_is_deleted(self):
+        self.busy = [False, True]
+        acts = self.reclaim(run=self.run_)
+        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
+        self.assertLess(self.calls.index("--stop-server"), self.calls.index("--start-server"))
+        self.assertTrue(any("appeared after the server was stopped" in a["detail"] for a in acts), acts)
+
+    def test_no_sccache_executable_means_no_eviction(self):
+        with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: []):
+            acts = self.reclaim(run=self.run_)
+        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
+        self.assertTrue(any("not found" in a["detail"] for a in acts), acts)
+
+    def test_a_failed_server_start_is_reported_failed_loudly(self):
+        self.start_code = 1
+        acts = self.reclaim(run=self.run_)
+        self.assertEqual(["c.bin"], self.files())
+        self.assertTrue(any(a["status"] == "failed" and "--start-server exits 1" in a["detail"] for a in acts), acts)
 
 
 @posix_only
@@ -274,7 +421,7 @@ class PathHelpersTest(unittest.TestCase):
             d = os.path.join(t, "d")
             put(os.path.join(d, "f"))
             age(d)
-            now = time.time()
+            now = time.time() + 10 * 86400
             go, _ = disk_reclaim.stale_temp(t, 1.0, now, uid=None, windows=True, windows_lines=["C:\\x.exe /other"])
             self.assertEqual([d], [s.path for s in go])
             kept = disk_reclaim.stale_temp(t, 1.0, now, uid=None, windows=True, windows_lines=[f"tool.exe {d}"])[0]

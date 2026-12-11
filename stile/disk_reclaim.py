@@ -15,6 +15,7 @@ import posixpath
 import shutil
 import stat
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -35,13 +36,24 @@ def disk_of(p: Placement, path: str, disks: tuple[DiskFact, ...]) -> DiskFact | 
     """The `[disks]` entry that holds `path`: the longest matching root on WSL, the same drive on Windows."""
     if p == "windows":
         drive = ntpath.splitdrive(path)[0].lower()
-        return next((d for d in disks if drive and ntpath.splitdrive(d.path)[0].lower() == drive), None)
-    best = None
-    for d in disks:
-        root = d.path.rstrip("/")
-        if (path == d.path or path == root or path.startswith(root + "/")) and (best is None or len(d.path) > len(best.path)):
-            best = d
-    return best
+        best = next((d for d in disks if drive and ntpath.splitdrive(d.path)[0].lower() == drive), None)
+    else:
+        best = None
+        for d in disks:
+            root = d.path.rstrip("/")
+            if (path == d.path or path == root or path.startswith(root + "/")) and (best is None or len(d.path) > len(best.path)):
+                best = d
+    if best is None:
+        return None
+    try:
+        want = os.stat(path).st_dev
+    except OSError:
+        return best  # a path that is not there (a pure-logic question): the root decides
+    try:
+        got = os.stat(best.path).st_dev
+    except OSError:
+        return None
+    return best if got == want else None  # another mount (tmpfs, a drive mapped in) than the listed disk: not that disk's space
 
 
 def free_gb(path: str) -> float | None:
@@ -84,16 +96,16 @@ def inspect(path: str, uid: int | None) -> Tree:
             continue
         checkout = checkout or os.path.basename(cur) == ".git"
         size += st.st_size
-        newest = max(newest, st.st_mtime)
+        newest = max(newest, st.st_mtime, st.st_ctime)  # tar, cp -a and unzip keep old mtimes; ctime is when it really arrived
         if uid is not None and st.st_uid != uid:
             foreign = True
-        if stat.S_ISDIR(st.st_mode):
+        if stat.S_ISDIR(st.st_mode) and not os.path.isjunction(cur):  # a junction is a link: never walked
             try:
                 with os.scandir(cur) as it:
                     stack.extend(e.path for e in it)
             except OSError:
                 special = True  # a folder we cannot read is not one we may delete
-        elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or os.path.isjunction(cur)):
             special = True
     return Tree(size, newest, foreign, special, checkout)
 
@@ -109,7 +121,7 @@ class Holders:
         self.paths: list[tuple[str, str]] = []
         self.cmdlines: list[tuple[str, str]] = []  # (pid, command line)
         self.claude_cwds: list[str] = []
-        self.blind = 0
+        self.blind: list[str] = []  # live processes (not kernel threads) whose files and folders could not be read
         self.live = True
         try:
             pids = [x for x in os.listdir(root) if x.isdigit()]
@@ -128,7 +140,8 @@ class Holders:
                 cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
         except OSError:
             return  # gone
-        self.cmdlines.append((pid, cmd))
+        if cmd.strip():
+            self.cmdlines.append((pid, cmd))
         seen_any = False
         cwd = ""
         for link in ("cwd", "exe", "root"):
@@ -162,8 +175,8 @@ class Holders:
             self.paths.extend((t, pid) for t in mapped)
         except OSError:
             pass
-        if not seen_any:
-            self.blind += 1
+        if not seen_any and cmd.strip():  # kernel threads have no command line and hold no temp files
+            self.blind.append(pid)
         if "claude" in cmd.lower() and cwd:
             self.claude_cwds.append(cwd)
 
@@ -204,11 +217,23 @@ def windows_cmdlines(run: Callable[..., subprocess.CompletedProcess] = subproces
 def temp_root(env: dict | None = None) -> str | None:
     """The temp folder of this user: TMPDIR (else /tmp) on WSL, %TEMP% on Windows. None when Windows names none."""
     env = os.environ if env is None else env
-    names = ("TEMP", "TMP") if os.name == "nt" else ("TMPDIR",)
+    if os.name == "nt":
+        return windows_own_temp(env)
+    names = ("TMPDIR",)
     for name in names:
         if env.get(name):
             return os.path.realpath(env[name])
-    return None if os.name == "nt" else "/tmp"
+    return "/tmp"
+
+
+def windows_own_temp(env: dict) -> str | None:
+    """%TEMP% only when it lies inside the current user's own profile (never C:\\Windows\\Temp or another profile)."""
+    profile = env.get("USERPROFILE")
+    temp = env.get("TEMP") or env.get("TMP")
+    if not profile or not temp:
+        return None
+    prof, tmp = ntpath.normcase(ntpath.realpath(profile)).rstrip("\\") + "\\", ntpath.normcase(ntpath.realpath(temp))
+    return ntpath.realpath(temp) if (tmp + "\\").startswith(prof) and tmp != prof.rstrip("\\") else None
 
 
 def _candidates(root: str) -> list[str]:
@@ -255,7 +280,7 @@ def stale_temp(root: str, age_hours: float, now: float, *, uid: int | None, hold
             st = os.lstat(path)
         except OSError:
             continue
-        if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        if stat.S_ISLNK(st.st_mode) or os.path.isjunction(path) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
             keep("not a plain file or folder")
             continue
         if uid is not None and st.st_uid != uid:
@@ -273,6 +298,11 @@ def stale_temp(root: str, age_hours: float, now: float, *, uid: int | None, hold
         else:
             old.append((path, t))
     snapshot = holders if holders is not None else (None if windows else Holders())
+    if snapshot is not None and snapshot.blind and old:
+        # Who holds what is unknown while a process cannot be read (another user's, non-dumpable): keep everything.
+        keep(f"unknown: {len(snapshot.blind)} process(es) could not be read, so no entry is shown to be unheld")
+        kept["entries kept for that"] = len(old)
+        return [], kept
     out = []
     for path, t in old:  # the process list is read after the cheap checks, so it is as fresh as the deletion
         if snapshot is not None:
@@ -290,6 +320,15 @@ def stale_temp(root: str, age_hours: float, now: float, *, uid: int | None, hold
     return out, kept
 
 
+def _clear_readonly(func, path, exc) -> None:
+    """rmtree's error handler: clear a read-only bit (Windows refuses to delete such a file) and retry once."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        func(path)
+    except OSError:
+        raise exc
+
+
 def delete_entry(path: str, *, windows: bool = False) -> str | None:
     """Delete one temp file or folder; None on success, else why not. On Windows the entry is first renamed beside itself:
     the rename fails while any process has a file in it open or its folder as working directory, so a held folder is kept
@@ -300,7 +339,7 @@ def delete_entry(path: str, *, windows: bool = False) -> str | None:
             target = f"{path}.stile-reclaim-{os.getpid()}"
             os.rename(path, target)
         if os.path.isdir(target) and not os.path.islink(target):
-            shutil.rmtree(target)
+            shutil.rmtree(target, onexc=_clear_readonly)
         else:
             os.remove(target)
     except OSError as e:
@@ -357,3 +396,26 @@ def evict(files: list[tuple[str, int]]) -> tuple[int, list[str]]:
         except OSError as e:
             errors.append(f"{full}: {e}")
     return freed, errors
+
+
+# ---------------------------------------------------------------- the record
+
+SMALL = 10 * 1024 ** 2   # below this a temp entry is deleted only when the disk can still reach warn_gb
+LOUD = 100 * 1024 ** 2   # at or above this a deleted entry gets its own heal line; the rest are in the detail file
+KEEP_FILES = 10
+
+
+def write_detail(state_dir: str, lines: list[str], now: float, dry: bool) -> str | None:
+    """Every deletion of one run, one per line, in `<state>/heal/reclaim-<time>.txt`; the last KEEP_FILES are kept."""
+    d = os.path.join(state_dir, "heal")
+    try:
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"reclaim-{'dry-' if dry else ''}{time.strftime('%Y%m%dT%H%M%S', time.gmtime(now))}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        old = sorted(n for n in os.listdir(d) if n.startswith("reclaim-") and n.endswith(".txt"))
+        for n in old[:-KEEP_FILES]:
+            os.remove(os.path.join(d, n))
+        return path
+    except OSError:
+        return None
