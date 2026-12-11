@@ -298,13 +298,14 @@ def stale_temp(root: str, age_hours: float, now: float, *, uid: int | None, hold
         else:
             old.append((path, t))
     snapshot = holders if holders is not None else (None if windows else Holders())
-    if snapshot is not None and snapshot.blind and old:
-        # Who holds what is unknown while a process cannot be read (another user's, non-dumpable): keep everything.
-        keep(f"unknown: {len(snapshot.blind)} process(es) could not be read, so no entry is shown to be unheld")
-        kept["entries kept for that"] = len(old)
-        return [], kept
+    blind_cutoff = now - BLIND_IDLE_H * 3600
     out = []
     for path, t in old:  # the process list is read after the cheap checks, so it is as fresh as the deletion
+        if snapshot is not None and snapshot.blind and t.newest > blind_cutoff:
+            # A process we cannot read may hold it. Unlinking does not break an open file on Linux, so the only risk is a
+            # process still using the path; a tree untouched for BLIND_IDLE_H shows none, a newer one is kept.
+            keep(f"changed within {BLIND_IDLE_H} h while {len(snapshot.blind)} process(es) could not be read")
+            continue
         if snapshot is not None:
             pid = snapshot.holder(path)
             if pid:
@@ -400,6 +401,7 @@ def evict(files: list[tuple[str, int]]) -> tuple[int, list[str]]:
 
 # ---------------------------------------------------------------- the record
 
+BLIND_IDLE_H = 24  # with an unreadable process around, an entry must be idle at least this long (whatever temp_age_hours says)
 SMALL = 10 * 1024 ** 2   # below this a temp entry is deleted only when the disk can still reach warn_gb
 LOUD = 100 * 1024 ** 2   # at or above this a deleted entry gets its own heal line; the rest are in the detail file
 KEEP_FILES = 10

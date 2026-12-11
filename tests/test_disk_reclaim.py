@@ -164,20 +164,29 @@ class TempHoldersTest(ReclaimCase):
 
 @posix_only
 class RoundTwoTempTest(ReclaimCase):
-    def test_a_process_that_cannot_be_read_makes_the_temp_root_unknown_and_keeps_everything(self):
-        d = self.stale("old")
+    def blind_holders(self):
         proc = os.path.join(self.base, "fakeproc")
-        os.makedirs(os.path.join(proc, "4242"))
+        os.makedirs(os.path.join(proc, "4242"), exist_ok=True)
         Path(proc, "4242", "cmdline").write_bytes(b"sudo\0make\0")  # cmdline readable, cwd/exe/fd/maps are not there
-        os.makedirs(os.path.join(proc, "7"))
-        Path(proc, "7", "cmdline").write_bytes(b"")  # a kernel thread: no command line, never blocks
+        os.makedirs(os.path.join(proc, "7"), exist_ok=True)
+        Path(proc, "7", "cmdline").write_bytes(b"")  # a kernel thread: no command line, never blind
         h = disk_reclaim.Holders(proc)
         self.assertEqual(["4242"], h.blind)
-        acts = self.reclaim(holders=h)
-        self.assertTrue(os.path.isdir(d))
-        self.assertTrue(any("could not be read" in a["detail"] and a["kind"] == "disk-reclaim" for a in acts), acts)
-        h2 = disk_reclaim.Holders(os.path.join(self.base, "emptyproc-missing"))  # no process list at all: nothing is shown unheld
-        self.reclaim(holders=h2)
+        return h
+
+    def test_with_a_blind_process_a_tree_idle_over_24h_goes_and_a_newer_one_stays(self):
+        old, recent = self.stale("idle-2d"), self.stale("idle-12h")
+        # ctime is real and cannot be set, so the clock moves 2 days on and "12 h idle" is a tree changed at +36 h
+        age(recent, time.time() + 36 * 3600)
+        # temp_age_hours is 1 here: without a blind process both would be stale
+        acts = self.reclaim(holders=self.blind_holders(), now=time.time() + 2 * 86400)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isdir(recent))
+        self.assertTrue(any("could not be read" in a["detail"] for a in acts), acts)
+
+    def test_a_missing_process_list_still_keeps_everything(self):
+        d = self.stale("old")
+        self.reclaim(holders=disk_reclaim.Holders(os.path.join(self.base, "no-such-proc")))
         self.assertTrue(os.path.isdir(d))
 
     def test_ctime_counts_as_recent_so_an_extracted_old_tree_stays(self):
