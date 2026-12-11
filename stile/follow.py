@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from typing import IO
 
-from . import admit, clones, cli, gitx, manifest, notice, spawn, worktrees
+from . import admit, clones, cli, gitx, manifest, notice, pathglob, spawn, worktrees
 from .errors import Refused, StileError, Usage
 from .machine import FollowMain, Machine, Placement, RepoFacts
 from .paths import Paths, paths_for
@@ -216,34 +216,11 @@ def render_status(st: dict, now: float) -> str:
 
 # ---- scheduling: ignore_paths and debounce ----
 
-def _glob_re(pat: str) -> "re.Pattern[str]":
-    """A git-style glob: `*` and `?` stay inside a folder, `**/` is zero or more folders, a trailing `/**` is everything below."""
-    out, i = "", 0
-    while i < len(pat):
-        c = pat[i]
-        if pat.startswith("**/", i):
-            out += "(?:.*/)?"
-            i += 3
-        elif pat.startswith("**", i):
-            out += ".*"
-            i += 2
-        elif c == "*":
-            out += "[^/]*"
-            i += 1
-        elif c == "?":
-            out += "[^/]"
-            i += 1
-        else:
-            out += re.escape(c)
-            i += 1
-    return re.compile(out + r"\Z")
-
-
 def all_ignored(files: list[str], patterns: tuple[str, ...]) -> bool:
     """True when there are changed files and every one matches an ignore pattern. No patterns, or no files, never skips."""
     if not patterns or not files:
         return False
-    rx = [_glob_re(x) for x in patterns]
+    rx = [pathglob.glob_re(x) for x in patterns]
     return all(any(r.match(f) for r in rx) for f in files)
 
 

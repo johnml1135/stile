@@ -18,7 +18,7 @@ import tomllib
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from . import cli, gitx
+from . import cli, gitx, pathglob
 from .errors import MachineError
 from .machine import FollowMain, Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
 
@@ -29,14 +29,16 @@ _TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 class _ManifestValidator(_Validator):
     def manifest(self, raw: dict, repo: RepoFacts) -> Manifest:
-        t = self.table(raw, "", {"schema", "build", "seed", "tools"}, ("schema",))
+        t = self.table(raw, "", {"schema", "build", "seed", "tools", "worktree"}, ("schema",))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
         modes = self.modes(t.get("build", {}))
         outputs, data = self.build_rules(t.get("build", {}))
         seed = self.seed(t["seed"], modes, repo) if "seed" in t else None
         tools = self.tools(t.get("tools", []))
-        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools, build_outputs=outputs, build_data=data)
+        keep, clean = self.worktree_rules(t.get("worktree", {}))
+        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools, build_outputs=outputs, build_data=data,
+                        worktree_keep=keep, worktree_clean=clean)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes", "outputs", "data"})
@@ -62,6 +64,19 @@ class _ManifestValidator(_Validator):
             if not d or "/" in d or "\\" in d:
                 self.fail(f"build.data[{i}]", "must be a file name pattern with no path")
         return tuple(outputs), tuple(data)
+
+    def worktree_rules(self, v) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """[worktree] keep / clean: globs of ignored or untracked paths. A malformed glob fails the manifest (D-M1), never
+        reads as "no rule": a dropped keep would let a removal delete what the repo said to keep."""
+        t = self.table(v, "worktree", {"keep", "clean"})
+        out = []
+        for name in ("keep", "clean"):
+            globs = self.strlist(t[name], f"worktree.{name}") if name in t else ()
+            for i, g in enumerate(globs):
+                if why := pathglob.problem(g):
+                    self.fail(f"worktree.{name}[{i}]", f"{g!r} {why}")
+            out.append(tuple(globs))
+        return out[0], out[1]
 
     def seed(self, v, modes: Mapping[str, tuple[str, ...]], repo: RepoFacts) -> FollowMain:
         key = "seed"

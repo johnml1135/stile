@@ -26,7 +26,7 @@ import zlib
 from dataclasses import asdict, dataclass, replace
 from typing import Callable, Protocol
 
-from . import gitx, placement, removal_log, rescue_files, spawn, worktrees
+from . import gitx, pathglob, placement, removal_log, rescue_files, spawn, worktrees
 from .errors import GitError, Refused
 from .machine import Machine, Placement
 
@@ -262,6 +262,16 @@ class SubmoduleFact:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleHit:
+    """A path the repo's manifest `[worktree]` rules decided: `rule` is `keep` (blocks), or `clean` with effect `data-name-wins`
+    (a clean rule matched a data or secret name, which stays a blocker). A clean match that made a path disposable is not listed."""
+    path: str  # relative, "/" separated
+    rule: str  # "keep" | "clean"
+    pattern: str
+    effect: str  # "blocks" | "data-name-wins"
+
+
+@dataclass(frozen=True, slots=True)
 class WorktreeState:
     path: str
     placement: Placement | None = None
@@ -294,9 +304,14 @@ class WorktreeState:
     hidden_changes: int = 0  # tracked files git hides from status (assume-unchanged, skip-worktree) whose bytes differ from the index
     unsaveable: tuple[rescue_files.Unsaveable, ...] | None = ()  # work files no rescue commit can hold; None = could not tell
     project_data: tuple[tuple[str, int], ...] | None = ()  # (path, size) of every data file in the tree; None = could not tell
+    rule_hits: tuple[RuleHit, ...] = ()  # paths the manifest's [worktree] keep/clean rules decided against removal
+    manifest_error: str = ""  # the repo's manifest failed validation: its keep rules are unknown, so nothing may go
 
     def to_json(self) -> dict:
         d = asdict(self)
+        d.pop("rule_hits")
+        d.pop("manifest_error")  # shown through the verdict's manifest-error blocker
+        d["rules"] = [asdict(h) for h in self.rule_hits[:MAX_LISTED]]
         d["holders"] = [asdict(h) for h in self.holders]
         d.pop("hidden_changes")
         d.pop("project_data")
@@ -750,6 +765,51 @@ def build_rules(m: Machine, repo: str | None) -> tuple[frozenset[str], tuple[str
     return (frozenset(mf.build_outputs), tuple(mf.build_data)) if mf else (frozenset(), ())
 
 
+def path_rules(m: Machine, repo: str | None) -> tuple[pathglob.Matcher, pathglob.Matcher, str]:
+    """(keep, clean, manifest error) from the repo's manifest `[worktree]` table. Precedence is keep, then clean, then the
+    built-in lists; the data deny-list beats clean. An invalid manifest is reported, never read as "no rules"."""
+    try:
+        r = m.repo(repo) if repo else None
+    except Exception:  # an unknown repo name: no rules
+        r = None
+    if r is None:
+        return pathglob.Matcher(()), pathglob.Matcher(()), ""
+    mf = r.manifest
+    return (pathglob.Matcher(mf.worktree_keep if mf else ()), pathglob.Matcher(mf.worktree_clean if mf else ()),
+            r.manifest_error)
+
+
+def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = ()
+                    ) -> tuple[frozenset[str], tuple[RuleHit, ...]] | None:
+    """(untracked files the manifest's `clean` rules make disposable, keep and data-name hits) among the untracked,
+    not ignored files; None when git could not say. Tracked changes are never touched by a rule."""
+    keep, clean, _err = path_rules(m, repo)
+    if not (keep or clean):
+        return frozenset(), ()
+    try:
+        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
+                         env={"GIT_OPTIONAL_LOCKS": "0"})
+    except (GitError, subprocess.TimeoutExpired):
+        return None
+    if r.timed_out or r.code != 0:
+        return None
+    cleaned: set[str] = set()
+    hits: list[RuleHit] = []
+    for rec in r.out.split("\0"):
+        if not rec.startswith("?? ") or rec.endswith("/"):
+            continue
+        name = rec[3:]
+        base = name.rsplit("/", 1)[-1]
+        if pat := keep.match(name):
+            hits.append(RuleHit(name, "keep", pat, "blocks"))
+        elif pat := clean.match(name):
+            if _is_secret(os.path.join(path, name), base) or _is_data(base, data):
+                hits.append(RuleHit(name, "clean", pat, "data-name-wins"))
+            else:
+                cleaned.add(name)
+    return frozenset(cleaned), tuple(hits)
+
+
 def _disposable_file(name: str) -> bool:
     return name in DISPOSABLE_FILES or name.endswith(DISPOSABLE_SUFFIXES)
 
@@ -1032,10 +1092,15 @@ def _has_unreadable_dir(full: str) -> bool:
     return bool(bad)
 
 
-def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]] = (frozenset(), ())):
-    """(work paths, nested repos that are work) among the worktree's ignored content, or None when git could not say.
-    `rules` is build_rules for the worktree's repo."""
+def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]] = (frozenset(), ()),
+             globs: tuple[pathglob.Matcher, pathglob.Matcher] | None = None):
+    """(work paths, nested repos that are work, rule hits) among the worktree's ignored content, or None when git could not say.
+    `rules` is build_rules for the worktree's repo; `globs` is (keep, clean) from path_rules. A path a keep glob matches is
+    work; one a clean glob matches is disposable unless its name is data or a secret; keep wins over clean, and both win
+    over the built-in lists."""
     outputs, data = rules
+    keep, clean = globs if globs is not None else (pathglob.Matcher(()), pathglob.Matcher(()))
+    hits: list[RuleHit] = []
     twins = _NugetTwins(path)
     r = _git(m, p, path, *_LS_IGNORED, "--directory", "-z", raw=True)
     if r is None:
@@ -1070,20 +1135,44 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         full = os.path.join(path, x.rstrip("/"))
         name = x.rstrip("/").rsplit("/", 1)[-1]
         covered = covered or _covered_by_ancestor(path, x, cache) or in_build_dir(x)
+        rel = x.rstrip("/")
+        cpat = None
         if not x.endswith("/"):
-            if _is_secret(full, name) or _data_here(twins, full, name, data, covered and _in_build_path(x, outputs)) \
-                    or not (covered or _disposable_file(name)):
+            if kpat := keep.match(rel):
+                work.append(x)
+                hits.append(RuleHit(rel, "keep", kpat, "blocks"))
+                return
+            named = _is_secret(full, name) or _data_here(twins, full, name, data, covered and _in_build_path(x, outputs))
+            if cpat := clean.match(rel):
+                if named:
+                    work.append(x)
+                    hits.append(RuleHit(rel, "clean", cpat, "data-name-wins"))
+                return
+            if named or not (covered or _disposable_file(name)):
                 work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
             for kind in _nested_repo(m, p, full):
-                nested.append((x.rstrip("/"), kind))
+                nested.append((rel, kind))
             return
+        if kpat := keep.match(rel, True):
+            work.append(x)
+            hits.append(RuleHit(rel, "keep", kpat, "blocks"))
+            return
+        cpat = clean.match(rel, True)
         if _skip_tree(os.path.dirname(full), name):  # fetched packages: their file names say nothing about the person's secrets
             return
-        if covered or _build_dir_here(path, x, outputs, pcache):
+        if covered or cpat or _build_dir_here(path, x, outputs, pcache):
+            if keep and depth < 4 and (inside := _git(m, p, path, *_LS_IGNORED, "-z", "--", x, raw=True)) is not None:
+                for f in os.fsdecode(inside.raw).split("\0"):  # a disposable directory can still hold one path the repo keeps
+                    if f and (kpat := keep.match(f.rstrip("/"))):
+                        work.append(f)
+                        hits.append(RuleHit(f.rstrip("/"), "keep", kpat, "blocks"))
             repos: list[str] = []
-            work.extend(_secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS, repos=repos, twins=twins))
+            found = _secrets_in(full, x, data, big=name in outputs and name not in DISPOSABLE_DIRS, repos=repos, twins=twins)
+            work.extend(found)
+            if cpat and not (covered or _build_dir_here(path, x, outputs, pcache)):  # only the clean rule made it disposable
+                hits.extend(RuleHit(f, "clean", cpat, "data-name-wins") for f in found)
             for rel in repos:  # a clone inside a build dir is judged like one anywhere else
                 for kind in _nested_repo(m, p, os.path.join(path, rel)):
                     nested.append((rel, kind))
@@ -1102,7 +1191,7 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
     for x in os.fsdecode(r.raw).split("\0"):
         if x:
             classify(x, False)
-    return tuple(work), tuple(nested)
+    return tuple(dict.fromkeys(work)), tuple(nested), tuple(dict.fromkeys(hits))
 
 
 def _build_dirs(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]]
@@ -1456,6 +1545,7 @@ class Survey:
                                    "--tags", "--remotes", "--glob=refs/stile/*"))
         last = _last_activity(path) if exists else None  # before the status read below, which can touch the index
         dirty = subs = icount = None
+        hits: tuple[RuleHit, ...] = ()
         ignored: tuple[str, ...] = ()
         nested: tuple[tuple[str, str], ...] = ()
         common = self.common(f) if not is_main else None
@@ -1469,6 +1559,14 @@ class Survey:
             got = self._ignored_of(f.name, path)
             if got is not None:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
+                hits = got[2]
+            if dirty is not None:
+                unt = untracked_rules(m, p, path, f.name, build_rules(m, f.name)[1])
+                if unt is None:
+                    dirty = None  # the rules could not be applied to the untracked files: unknown, never "clean"
+                else:
+                    dirty -= len(unt[0])
+                    hits = hits + unt[1]
         elif not exists:
             dirty, subs, icount = 0, (), 0
         unsave, hid, pdata = (), 0, ()
@@ -1500,12 +1598,12 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale, hid, unsave, pdata)
+            merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name)[2])
 
     def _ignored_of(self, repo: str | None, path: str):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
         if path not in self._got:
-            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo))
+            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo), path_rules(self.m, repo)[:2])
         return self._got[path]
 
     def at_risk(self, repo: str | None, path: str, got=None):
@@ -1521,8 +1619,12 @@ class Survey:
             return None, (), 0, pdata
         names, embedded, bad, hidden = files
         twins = _NugetTwins(path)
-        names = [n for n in names if not _data_here(twins, os.path.join(path, n), n.rsplit("/", 1)[-1], data,
-                                                    _in_build_path(n, build_rules(self.m, repo)[0]))]  # project data is blocked, never rescued
+        cleaned = untracked_rules(self.m, self.p, path, repo, data)
+        if cleaned is None:
+            return None, (), 0, pdata
+        names = [n for n in names if n not in cleaned[0] and not _data_here(
+            twins, os.path.join(path, n), n.rsplit("/", 1)[-1], data,
+            _in_build_path(n, build_rules(self.m, repo)[0]))]  # project data is blocked, never rescued; a clean-ruled untracked file is not saved
         nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
         return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden), pdata
 
@@ -1776,6 +1878,10 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     if state.locked is not None:
         note = "" if state.locked == "locked" else f": {state.locked}"
         add("locked", f"{path} is locked by git{note}; run git worktree unlock first", False)
+    if state.manifest_error:
+        add("manifest-error", f"{path}: the manifest of {state.repo} is invalid, so its [worktree] keep rules are unknown and "
+            f"nothing may be removed: {state.manifest_error}. Fix .stile/manifest.toml on origin/main, then run "
+            f"`stile manifest refresh {state.repo}`", False)
     if state.keep:
         add("keep", f"{path} is kept: {state.keep} (its build output is meant to stay); delete the marker or the "
             "machine.toml entry first to remove it", False)
@@ -1828,6 +1934,12 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             "delete the folder by hand; --force does not override this", False)
     elif state.unsaveable:
         add("rescue-incomplete", rescue_files.refusal_text(path, list(state.unsaveable)), False)
+    kept = [h for h in state.rule_hits if h.rule == "keep"]
+    if kept:
+        shown = "; ".join(f"{rescue_files._show(h.path)} (keep = {h.pattern!r})" for h in kept[:5]) \
+            + (f"; and {len(kept) - 5} more" if len(kept) > 5 else "")
+        add("manifest-keep", f"{path} has {len(kept)} path(s) the repo's manifest says to keep ([worktree] keep): {shown}; "
+            "move them out, or --rescue --force saves them first (--force alone never deletes them)", saves)
     if state.dirty is None:
         add("unknown-dirty", f"{path}: could not tell whether it is dirty; use --rescue --force to save what is there and "
             "remove it", saves)
@@ -2112,15 +2224,18 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                     raise Refused(f"{path}: could not save {name} at {copy}; nothing was removed")
             rescued = rescued or base_ref
         if (rescue or rescue_work) and os.path.isdir(path):
-            got = _ignored(m, p, path, build_rules(m, again.repo))
+            got = _ignored(m, p, path, build_rules(m, again.repo), path_rules(m, again.repo)[:2])
             found = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
             if found is None:
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")
             files, _embedded, bad, _hidden = found
             files = rescue_files.savable(path, files)
             twins = _NugetTwins(path)
-            files = [f for f in files if not _data_here(twins, os.path.join(path, f), f.rsplit("/", 1)[-1], rules[1],
-                                                        _in_build_path(f, rules[0]))]  # project data is never stored
+            cleaned = untracked_rules(m, p, path, again.repo, rules[1])
+            if cleaned is None:
+                raise Refused(f"{path}: could not apply the manifest's [worktree] rules to its untracked files; nothing was removed")
+            files = [f for f in files if f not in cleaned[0] and not _data_here(
+                twins, os.path.join(path, f), f.rsplit("/", 1)[-1], rules[1], _in_build_path(f, rules[0]))]  # project data is never stored
             if bad:
                 raise Refused(rescue_files.refusal_text(path, bad) + "; nothing was removed")
             if files or rescue_files.index_differs(m, p, path, again.head):

@@ -142,6 +142,8 @@ class Manifest(_Json):
     tools: tuple[Tool, ...] = ()
     build_outputs: tuple[str, ...] = ()  # [build] outputs: directory names that are build output (worktree removal may delete them)
     build_data: tuple[str, ...] = ()  # [build] data: file name patterns that are never build output, wherever they sit
+    worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
+    worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
 
 
 @dataclass(frozen=True, slots=True)
