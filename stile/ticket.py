@@ -49,8 +49,8 @@ def _owed(jobs: float, t: Ticket | None, now: float, relax: float, ramp: bool) -
     or a straight ramp down to it when `ramp`."""
     if t is None or relax <= 0:
         return jobs
-    age = now - t.time
-    return jobs * max(1.0 - age / relax, FLOOR) if ramp else (0.0 if age >= relax else jobs)
+    age = max(now - t.time, 0.0)  # a clock stepped back must not make a ticket count for more than its jobs
+    return jobs * min(max(1.0 - age / relax, FLOOR), 1.0) if ramp else (0.0 if age >= relax else jobs)
 
 
 def load_room(jobs: float, mine: Ticket | None, head: Ticket | None, now: float, *, reserve_after: float = RESERVE_AFTER_S,
