@@ -308,6 +308,7 @@ class GuardAndLimitsTest(CapCase):
             out.append(d)
         return out
 
+    @posix_only
     def test_the_guard_is_checked_again_between_batches_and_stops_the_eviction(self):
         dirs = self.pkgs(120)
         calls = []
@@ -333,6 +334,7 @@ class GuardAndLimitsTest(CapCase):
         self.assertTrue(all(os.path.isdir(d) for d in dirs))
         self.assertTrue(any(a["status"] == "would" and "report-only on Windows" in a["detail"] for a in acts), acts)
 
+    @posix_only
     def test_a_cap_below_the_non_evictable_bytes_never_empties_the_cache(self):
         self.kind = "cargo"
         root = os.path.join(self.base, "registry")
