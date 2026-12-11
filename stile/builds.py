@@ -4,7 +4,7 @@
 duration, reason. It is append-only and rotates at a size (`stile/jsonlog.py`). Nothing here raises an alert, a toast or a
 notice: the log is read by a person (`stile builds`) and by one doctor line (D-F6).
 
-`<state>/builds/held/<repo>` lists the seed shas a failed check held back, one per line. `stile worktree new` passes them
+`<state>/builds/held/<repo>` lists the seed shas a failed check asked to hold back, one per line. `stile worktree new` passes them
 to `.stile/on-worktree-new` as `STILE_SEED_HELD` (comma separated), and a restore script must skip them, so the previous
 passing seed stays the one agents get.
 """
@@ -23,6 +23,7 @@ LOG_MAX_BYTES = 1024 * 1024
 HELD_MAX = 20  # held shas remembered per repo; older ones fall off (their seeds age out of the store anyway)
 WEEK_S = 7 * 86400
 HELD_ENV = "STILE_SEED_HELD"
+RESULTS = ("pass", "fail", "error", "not_run")
 
 
 def dir_(state: str) -> str:
@@ -37,11 +38,18 @@ def held_file(state: str, repo: str) -> str:
     return os.path.join(dir_(state), "held", repo)
 
 
-def record(state: str, *, repo: str, seed: str, check: str, passed: bool | None, work: int | None, duration: float,
-           reason: str, now: float | None = None, max_bytes: int = LOG_MAX_BYTES) -> dict:
-    """Append one check result. `passed` None means the check could not run (nothing was judged). Never raises."""
+def record(state: str, *, repo: str, seed: str, check: str, result: str, work: int | None, duration: float,
+           reason: str, now: float | None = None, honours_hold: bool = False, max_bytes: int = LOG_MAX_BYTES) -> dict:
+    """Append one check result. `result` is pass, fail, error (infrastructure: nothing was judged, never a hold) or not_run;
+    `pass` is true/false for pass/fail and null otherwise. `hold` says what a fail did: "requested" (the held list was
+    written) or "honoured" (the repo's manifest says its restore skips held seeds). Never raises."""
+    if result not in RESULTS:
+        raise ValueError(result)
     entry = {"time": round(time.time() if now is None else now, 1), "repo": repo, "seed": seed, "check": check,
-             "pass": passed, "work": work, "duration": round(duration, 1), "reason": reason}
+             "result": result, "pass": True if result == "pass" else False if result == "fail" else None, "work": work,
+             "duration": round(duration, 1), "reason": reason}
+    if result == "fail":
+        entry["hold"] = "honoured" if honours_hold else "requested"
     jsonlog.append(log_file(state), entry, max_bytes=max_bytes)
     return entry
 
@@ -148,6 +156,11 @@ def report(m: Machine, p: Placement, paths: Paths, now: float) -> dict:
     return {"repos": repos}
 
 
+def hold_words(entry: dict) -> str:
+    """"held back" only when the repo's manifest says its restore skips held seeds; otherwise the hold is only requested."""
+    return "held back" if entry.get("hold") == "honoured" else "hold requested (the repo's restore may not honour STILE_SEED_HELD)"
+
+
 def _ago(secs: float) -> str:
     secs = max(0, int(secs))
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
@@ -170,7 +183,7 @@ def render(data: dict, now: float) -> str:
         if last is None:
             res = "no check yet"
         else:
-            verdict = "not run" if last["pass"] is None else "pass" if last["pass"] else "FAIL"
+            verdict = {"pass": "pass", "fail": "FAIL", "error": "ERROR", "not_run": "not run"}.get(last.get("result"), "?")
             work = f", work {last['work']}" if last.get("work") is not None else ""
             res = f"{verdict} {_short(last['seed'])} {_ago(now - float(last['time']))} ({last['duration']:g}s{work})"
         streak = f"{s['streak']['count']} {'pass' if s['streak']['pass'] else 'fail'}" if s["streak"] else "-"
@@ -184,7 +197,9 @@ def render(data: dict, now: float) -> str:
     for name, s in data["repos"].items():
         last = s["last"]
         if last and last["pass"] is False:
-            lines.append(f"{name}: {_short(last['seed'])} held back: {last['reason']}")
+            lines.append(f"{name}: {_short(last['seed'])} {hold_words(last)}: {last['reason']}")
+        elif last and last.get("result") == "error":
+            lines.append(f"{name}: {_short(last['seed'])} error (nothing judged, no hold): {last['reason']}")
     return "\n".join(lines) + "\n"
 
 

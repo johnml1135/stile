@@ -9,9 +9,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stile import builds, cli, follow, manifest, seedcheck
 from stile.errors import MachineError
+from stile.errors import Refused
 from stile.machine import FollowMain, Incremental, Manifest
 from stile.paths import paths_for
 from tests.fixtures import git, min_raw, two_clones, validate, posix_only
@@ -90,15 +92,29 @@ class ParserTest(unittest.TestCase):
                 seedcheck.measure(Incremental(("x",), "msbuild-corecompile", log="missing.log"), t, out, {}, {}, {})
 
 
+class FlagsTest(unittest.TestCase):
+    def test_with_flags_adds_what_the_counter_needs_only_to_dotnet_and_cargo(self):
+        f = seedcheck.with_flags
+        self.assertEqual(f(Incremental(("dotnet", "build", "x.sln"), "msbuild-corecompile")), ("dotnet", "build", "x.sln", "-v:d"))
+        self.assertEqual(f(Incremental(("dotnet", "build", "-bl"), "msbuild-corecompile")), ("dotnet", "build", "-bl"))
+        self.assertEqual(f(Incremental(("dotnet", "build"), "msbuild-corecompile", log="a.binlog")), ("dotnet", "build"))
+        self.assertEqual(f(Incremental(("pwsh", "./build.ps1"), "msbuild-corecompile")), ("pwsh", "./build.ps1"))
+        self.assertEqual(f(Incremental(("cargo", "build"), "cargo-fresh")), ("cargo", "build", "--message-format=json"))
+        self.assertEqual(f(Incremental(("cargo", "build", "--message-format=json-diagnostic-short"), "cargo-fresh")),
+                         ("cargo", "build", "--message-format=json-diagnostic-short"))
+        self.assertEqual(f(Incremental(("cargo", "build"))), ("cargo", "build"))
+
+
 class ManifestTest(unittest.TestCase):
     def parse(self, text):
         m = validate(min_raw(), strict=False)
         return manifest.parse(text, m.repos[0])
 
     def test_incremental_table(self):
-        mf = self.parse('schema = 1\n[build.incremental]\ncommand = ["./build.sh"]\ncounter = "cargo-fresh"\ntimeout_seconds = 900\n')
-        self.assertEqual(mf.incremental, Incremental(("./build.sh",), "cargo-fresh", "", 900))
+        mf = self.parse('schema = 1\n[build.incremental]\ncommand = ["./build.sh"]\ncounter = "cargo-fresh"\ntimeout_seconds = 900\nhonours_hold = true\n')
+        self.assertEqual(mf.incremental, Incremental(("./build.sh",), "cargo-fresh", "", 900, True))
         self.assertEqual(self.parse('schema = 1\n[build.incremental]\ncommand = ["b"]\n').incremental, Incremental(("b",)))
+        self.assertEqual(self.parse('schema = 1\n[build.incremental]\ncommand = ["b"]\n').incremental.timeout_seconds, 1800)
         self.assertIsNone(self.parse("schema = 1\n").incremental)
 
     def test_bad_incremental_names_the_key(self):
@@ -214,7 +230,7 @@ class CheckTest(unittest.TestCase):
     def test_a_failing_build_command_fails_the_check(self):
         self.code = 7
         e = self.check()
-        self.assertEqual((e["pass"], e["work"]), (False, None))
+        self.assertEqual((e["pass"], e["work"], e["result"]), (False, None, "fail"))
         self.assertIn("exited 7", e["reason"])
         self.assertEqual(builds.held(self.paths.state, "r"), [self.sha])
 
@@ -245,9 +261,57 @@ class CheckTest(unittest.TestCase):
         self.admits = [(False, "load")]
         e = self.check()
         self.assertIsNone(e["pass"])
+        self.assertEqual(e["result"], "not_run")
         self.assertIn("not run", e["reason"])
         self.assertEqual(builds.held(self.paths.state, "r"), [])
         self.assertEqual(len(self.builds), 1)
+
+    def test_no_evidence_is_an_error_not_a_pass_and_never_a_hold(self):
+        for counter, output in (("msbuild-corecompile", "Build succeeded.\n"), ("cargo-fresh", "Finished dev profile\n")):
+            inc = Incremental(("make",), counter)
+            repo = dataclasses.replace(self.repo, manifest=Manifest(incremental=inc, seed=self.cfg))
+            self.output = output
+            e = self.check(repo=repo)
+            self.assertEqual((e["result"], e["pass"], e["work"]), ("error", None, None), counter)
+            self.assertIn("no evidence", e["reason"])
+            self.assertEqual(builds.held(self.paths.state, "r"), [])
+        with self.assertRaises(seedcheck.NoEvidence):
+            seedcheck.measure(Incremental(("x",)), "/x", "/x", {}, {}, {})
+
+    def test_infra_failures_are_errors_and_request_no_hold(self):
+        self.code = seedcheck.TIMEOUT_CODE
+        e = self.check()
+        self.assertEqual((e["result"], e["pass"]), ("error", None))
+        self.assertIn("did not finish", e["reason"])
+        self.code = 0
+        with mock.patch.object(follow.worktrees, "_run_repo_hook", lambda p, path, text, env=None, prefix=(): follow.worktrees.HookRun("failed (1): boom", True)):
+            e = self.check()
+        self.assertEqual(e["result"], "error")
+        self.assertIn("restore hook failed", e["reason"])
+        self.assertEqual(self.builds and len(self.builds), 1)  # the build never ran for the failed restore
+        self.action = lambda cwd: Path(cwd, "obj", "restored.dll").write_text("changed, so this would fail")
+        with mock.patch.object(follow.worktrees, "remove_worktree", side_effect=Refused("busy")):
+            e = self.check()
+        self.assertEqual(e["result"], "error")
+        self.assertIn("cannot be removed", e["reason"])
+        with mock.patch.object(follow.worktrees, "new_worktree", side_effect=Refused("no")):
+            self.assertEqual(self.check()["result"], "error")
+        self.assertEqual(builds.held(self.paths.state, "r"), [])
+
+    def test_the_restore_hook_is_niced_too(self):
+        seen = []
+        real = follow.worktrees._run_repo_hook
+        with mock.patch.object(follow.worktrees, "_run_repo_hook", lambda p, path, text, env=None, prefix=(): (seen.append(prefix), real(p, path, text, env, prefix))[1]):
+            self.check()
+        self.assertEqual(seen[0][0], "nice")
+        self.assertIn("ionice", seen[0])
+
+    def test_hold_is_requested_until_the_manifest_says_it_is_honoured(self):
+        self.action = lambda cwd: Path(cwd, "obj", "restored.dll").write_text("rebuilt, longer")
+        self.assertEqual(self.check()["hold"], "requested")
+        inc = Incremental(("make",), honours_hold=True)
+        repo = dataclasses.replace(self.repo, manifest=Manifest(incremental=inc, seed=self.cfg))
+        self.assertEqual(self.check(repo=repo)["hold"], "honoured")
 
     def test_release_runs_after_the_build(self):
         got = []
@@ -264,7 +328,7 @@ class RoundTest(unittest.TestCase):
         self.t.setUp()
         self.addCleanup(self.t.tearDown)
         self.addCleanup(self.t.tmp.cleanup)
-        self.alerts, self.producer = [], []
+        self.alerts, self.producer, self.calls = [], [], 0
 
     def deps(self):
         t = self.t
@@ -301,13 +365,28 @@ class RoundTest(unittest.TestCase):
         res = self.round()
         self.assertEqual(res["check"]["pass"], False)
         st = follow.read_status(self.t.paths, "r")
-        self.assertIn("held back", st["last_result"])
+        self.assertIn("hold requested", st["last_result"])
         self.assertEqual(st["seed_check"]["pass"], False)
         self.assertEqual(builds.held(self.t.paths.state, "r"), [second])
         self.assertEqual(self.alerts, [])
         data = builds.report(self.t.m, "wsl", self.t.paths, time.time())["repos"]["r"]
         self.assertEqual((data["seed"], data["seed_checked"], data["held"]), (first, True, [second]))
         self.assertEqual((data["streak"], data["passing_seed"]), ({"pass": False, "count": 1}, first))
+
+    def test_the_check_runs_after_the_seed_is_published_and_outside_the_repo_lock(self):
+        seen = {}
+
+        def build(argv, cwd, env, timeout):
+            lock = follow.Lock(os.path.join(follow.state_dir(self.t.paths), "r.lock"))
+            seen["lock_free"] = lock.acquire()
+            lock.release()
+            seen["published"] = follow.read_status(self.t.paths, "r").get("last_seeded_sha")
+            seen["state"] = follow.read_status(self.t.paths, "r").get("state")
+            return self.t.build(argv, cwd, env, timeout)
+        d = self.deps()
+        d.check_build = build
+        follow.run_round(self.t.m, "wsl", self.t.repo, self.t.paths, now=True, d=d)
+        self.assertEqual(seen, {"lock_free": True, "published": self.t.sha, "state": "checking"})
 
     def test_a_check_that_cannot_run_does_not_fail_the_round(self):
         self.t.admits = [(False, "load")]
@@ -320,7 +399,7 @@ NOW = 1_800_000_000.0
 
 
 def entry(i, passed, seed="a" * 40, age_days=0.0, **kw):
-    return {"time": NOW - age_days * 86400 - i, "repo": "r", "seed": seed, "check": "noop", "pass": passed,
+    return {"time": NOW - age_days * 86400 - i, "repo": "r", "seed": seed, "check": "noop", "result": "pass" if passed else "fail" if passed is False else "error", "pass": passed,
             "work": 0 if passed else 4, "duration": 61.5, "reason": "no work" if passed else "4 output files changed", **kw}
 
 
@@ -331,16 +410,16 @@ class LogTest(unittest.TestCase):
         self.state = self.tmp.name
 
     def test_record_appends_one_json_line_with_the_fields(self):
-        e = builds.record(self.state, repo="r", seed="s" * 40, check="noop", passed=False, work=3, duration=12.34, reason="why", now=5.0)
+        e = builds.record(self.state, repo="r", seed="s" * 40, check="noop", result="fail", work=3, duration=12.34, reason="why", now=5.0)
         line = Path(builds.log_file(self.state)).read_text().splitlines()
         self.assertEqual(len(line), 1)
-        self.assertEqual(json.loads(line[0]), {"time": 5.0, "repo": "r", "seed": "s" * 40, "check": "noop", "pass": False, "work": 3,
-                                              "duration": 12.3, "reason": "why"})
+        self.assertEqual(json.loads(line[0]), {"time": 5.0, "repo": "r", "seed": "s" * 40, "check": "noop", "result": "fail", "pass": False,
+                                              "work": 3, "duration": 12.3, "reason": "why", "hold": "requested"})
         self.assertEqual(e, json.loads(line[0]))
 
     def test_the_log_rotates_at_a_size_and_stays_bounded(self):
         for i in range(40):
-            builds.record(self.state, repo="r", seed="s", check="noop", passed=True, work=0, duration=1, reason="x" * 100, max_bytes=2000)
+            builds.record(self.state, repo="r", seed="s", check="noop", result="pass", work=0, duration=1, reason="x" * 100, max_bytes=2000)
         names = sorted(os.listdir(builds.dir_(self.state)))
         self.assertIn("checks.jsonl.1", names)
         self.assertNotIn("checks.jsonl.3", names)
@@ -376,7 +455,7 @@ class BuildsCommandTest(unittest.TestCase):
 
     def test_table_and_json(self):
         for e in (entry(2, True, self.main), entry(1, False, self.main, reason="12 output files changed")):
-            builds.record(self.paths.state, repo="r", seed=e["seed"], check="noop", passed=e["pass"], work=e["work"], duration=e["duration"],
+            builds.record(self.paths.state, repo="r", seed=e["seed"], check="noop", result=e["result"], work=e["work"], duration=e["duration"],
                           reason=e["reason"], now=e["time"])
         data = builds.report(self.m, "wsl", self.paths, NOW)
         text = builds.render(data, NOW)
@@ -386,7 +465,8 @@ class BuildsCommandTest(unittest.TestCase):
         self.assertIn("1 fail", lines[1])
         self.assertIn("1 pass / 1 fail", lines[1])
         self.assertIn(self.main[:9] + " (same)", lines[1])
-        self.assertIn("r: " + self.main[:9] + " held back: 12 output files changed", text)
+        self.assertIn("r: " + self.main[:9] + " hold requested", text)
+        self.assertNotIn("held back", text)
         payload = data["repos"]["r"]
         self.assertEqual((payload["behind"], payload["main"]), (0, self.main))
         json.dumps(data)
@@ -419,13 +499,16 @@ class DoctorTest(unittest.TestCase):
     def test_warns_when_the_latest_check_failed_and_is_ok_when_it_passed(self):
         r = one(run("D-F6", fake(self.log(entry(2, True), entry(1, False, "c" * 40)))), "D-F6")
         self.assertEqual(r.status, "warn")
-        self.assertIn("held back", r.summary)
+        self.assertIn("hold requested", r.summary)
         self.assertIn("4 output files changed", r.summary)
         self.assertEqual(one(run("D-F6", fake(self.log(entry(2, False), entry(1, True)))), "D-F6").status, "ok")
 
     @posix_only
     def test_silent_with_no_log_no_judged_check_or_no_seed(self):
         self.assertEqual(run("D-F6", fake()), [])
-        self.assertEqual(run("D-F6", fake(self.log(entry(1, None)))), [])
+        self.assertEqual(run("D-F6", fake(self.log(entry(1, None, result="not_run")))), [])
+        err = one(run("D-F6", fake(self.log(entry(1, None, reason="restore hook failed")))), "D-F6")
+        self.assertEqual(err.status, "warn")
+        self.assertIn("no hold", err.summary)
         from tests.test_follow_units import machine
         self.assertEqual(run("D-F6", fake(self.log(entry(1, False))), machine(follow_main=False)), [])

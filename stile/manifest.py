@@ -56,11 +56,11 @@ class _ManifestValidator(_Validator):
 
     def incremental(self, v, modes: Mapping[str, tuple[str, ...]]) -> Incremental | None:
         """[build.incremental]: `command` (argv of the build), `counter` (files, msbuild-corecompile or cargo-fresh), `log` and
-        `timeout_seconds`. Absent: the check runs the `build` mode when there is one, counting changed output files."""
+        `timeout_seconds` (1800) and `honours_hold`. Absent: the check runs the `build` mode when there is one, counting changed output files."""
         if "incremental" not in v:
             return None
         key = "build.incremental"
-        t = self.table(v["incremental"], key, {"command", "counter", "log", "timeout_seconds"}, ("command",))
+        t = self.table(v["incremental"], key, {"command", "counter", "log", "timeout_seconds", "honours_hold"}, ("command",))
         counter = self.get(t, "counter", key, lambda x, kk: self.str_(x, kk), "files")
         if counter not in COUNTERS:
             self.fail(f"{key}.counter", f"must be one of {', '.join(COUNTERS)}")
@@ -70,7 +70,8 @@ class _ManifestValidator(_Validator):
         if log and (os.path.isabs(log) or ".." in log.replace("\\", "/").split("/")):
             self.fail(f"{key}.log", "must be a path inside the worktree")
         return Incremental(command=self.strlist(t["command"], f"{key}.command", nonempty=True), counter=counter, log=log,
-                           timeout_seconds=self.get(t, "timeout_seconds", key, lambda x, kk: self.int_(x, kk, 60, 86400), 3600))
+                           timeout_seconds=self.get(t, "timeout_seconds", key, lambda x, kk: self.int_(x, kk, 60, 86400), 1800),
+                           honours_hold=self.get(t, "honours_hold", key, lambda x, kk: x if isinstance(x, bool) else self.fail(kk, "must be true or false"), False))
 
     def build_rules(self, v) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """[build] outputs: plain directory names a removal may delete; [build] data: file name patterns that are never
