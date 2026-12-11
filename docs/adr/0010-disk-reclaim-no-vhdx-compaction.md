@@ -73,6 +73,5 @@ reach.
 - The sweep deletes from outside the worktree owner, so `tests/test_single_owner.py` lists each new deletion with the
   reason it is not a worktree or branch.
 - The disk image never shrinks: a disk that is full of live data needs a bigger disk or less data, not a compact.
-
 - Cache eviction on Windows is not report-only (unlike the temp sweep): the units are the tool's own folders in the user's own
   declared paths, and a unit that a process holds open fails to delete and is reported, not forced. It has only been tested with fake trees on Linux.
