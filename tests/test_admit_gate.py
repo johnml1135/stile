@@ -259,12 +259,9 @@ class ClockAndFailureTest(Base):
             self.assertFalse(admit.ticketed_decide(r, FACTS, DISKS, 1, d=g.d, key="k", pid=1, now=g.now)[0].start)
 
     def test_a_stuck_queue_lock_times_out_into_todays_rule(self):
-        import fcntl
         g = Gate(self, outside=30)
-        with open(os.path.join(g.d, "wait.lock"), "a+b") as f, mock.patch.object(admit, "QUEUE_LOCK_S", 0.2):
-            fcntl.flock(f, fcntl.LOCK_EX)
+        with admit._flock(g.d, "wait.lock"), mock.patch.object(admit, "QUEUE_LOCK_S", 0.2):  # the gate's own cross-platform lock, held by this test
             v, _ = admit.ticketed_decide(reading(load1=30.0, cores=CORES), FACTS, DISKS, 2, d=g.d, key="k", pid=1, now=g.now)
-            fcntl.flock(f, fcntl.LOCK_UN)
         self.assertTrue(v.start)
 
     def test_release_blocker_and_seed_asks_never_hold_a_ticket(self):
