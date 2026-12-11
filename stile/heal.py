@@ -15,8 +15,8 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cli, clones, confine, gitx, manifest, placement, spawn, worktree_state
-from .errors import StileError
+from . import cli, clones, confine, disk_reclaim, gitx, manifest, placement, spawn, worktree_state, worktrees
+from .errors import Refused, StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
 
@@ -379,6 +379,156 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
         return [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]
     return [_act("sccache", "server", "failed",
                  f"restart did not help ({after}; --start-server exit {started.code})")]
+
+
+def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
+                      root: str | None = None, holders=None, windows_lines=None, remover=None) -> list[dict]:
+    """Free space on a disk that is below its `warn_gb` (ADR 0010); a disk at or above it is left alone. Only items on a low
+    disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further:
+      1. sccache entries beyond `build.sccache_cache_size`, oldest first, while the server is stopped (deferred while any
+         build runs), then the server is started again with the cap;
+      2. temp folders and files that nothing changed for `disk_reclaim.temp_age_hours` and no live process holds, that are
+         this user's alone (see disk_reclaim.stale_temp);
+      3. clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours`, through the worktree remover and its verdict,
+         never forced.
+    Every deletion is logged with its size, and the last line says how much was freed. stile never compacts a disk image."""
+    from . import doctor, doctor_hosts as dh
+    facts = m.placements[p]
+    free_of = free_of or disk_reclaim.free_gb
+    env = dict(os.environ if env is None else env)
+    now = time.time() if now is None else now
+    low = disk_reclaim.low_disks(facts.disks, free_of)
+    if not low:
+        return []
+    free0 = {d.name: f for d, f in low}
+    freed: dict[str, int] = {}
+    acts: list[dict] = []
+    verb = "would delete" if dry else "deleted"
+
+    def wanted(path: str) -> str | None:
+        """The name of the low disk `path` sits on, while that disk is still below warn after what is freed so far."""
+        d = disk_reclaim.disk_of(p, path, facts.disks)
+        if d is None or d.name not in free0 or free0[d.name] + freed.get(d.name, 0) / disk_reclaim.GIB >= d.warn_gb:
+            return None
+        return d.name
+
+    def took(disk: str, n: int) -> None:
+        freed[disk] = freed.get(disk, 0) + n
+
+    # 1. sccache
+    cap = facts.build.sccache_cache_size
+    cache_dir = dh.sccache_expected_dir(m, p) or disk_reclaim.default_sccache_dir(env, p == "windows")
+    disk = wanted(cache_dir) if cap and cache_dir and os.path.isdir(cache_dir) else None
+    if disk:
+        size, drop = disk_reclaim.trim_plan(cache_dir, dh.cache_cap_bytes(cap))
+        run = run or doctor._run
+        if drop:
+            what = f"{len(drop)} sccache entr{'y' if len(drop) == 1 else 'ies'} in {cache_dir} ({disk_reclaim.gb(sum(n for _, n in drop))}), " \
+                   f"{disk_reclaim.gb(size)} down to the {cap} cap"
+            busy = sccache_builds(p, run)
+            if busy is None:
+                acts.append(_act("sccache", "disk-reclaim", "skipped", "deferred: cannot tell whether builds are running"))
+            elif busy:
+                acts.append(_act("sccache", "disk-reclaim", "skipped", f"deferred: builds running ({len(busy)} compile processes)"))
+            elif dry:
+                acts.append(_act("sccache", "disk-reclaim", "would", f"would delete {what}"))
+                took(disk, sum(n for _, n in drop))
+            else:
+                _, _, exe = dh.sccache_probe(m, p, run, env)
+                cenv = dh.sccache_client_env(m, p)
+                if exe:
+                    run([exe, "--stop-server"], 60.0, env=cenv)
+                n, errors = disk_reclaim.evict(drop)
+                if exe:
+                    run([exe, "--start-server"], 60.0, env=cenv)
+                took(disk, n)
+                acts.append(_act("sccache", "disk-reclaim", "failed" if errors else "fixed",
+                                 f"deleted {what}: freed {disk_reclaim.gb(n)}" + (f"; {len(errors)} not deleted ({errors[0]})" if errors else "")))
+
+    # 2. temp
+    tmp = root or disk_reclaim.temp_root(env)
+    if tmp and os.path.isdir(tmp) and wanted(tmp):
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        windows = os.name == "nt"
+        lines = windows_lines if windows_lines is not None else (disk_reclaim.windows_cmdlines() if windows else None)
+        stale, kept = disk_reclaim.stale_temp(tmp, facts.disk_reclaim.temp_age_hours, now, uid=uid, holders=holders,
+                                              windows_lines=lines, windows=windows)
+        for item in sorted(stale, key=lambda s: -s.size):
+            disk = wanted(item.path)
+            if disk is None:
+                break
+            line = f"{item.path} ({disk_reclaim.gb(item.size)}, untouched {item.age_h:.0f} h)"
+            if dry:
+                acts.append(_act("temp", "disk-reclaim", "would", f"would delete {line}"))
+                took(disk, item.size)
+                continue
+            why = disk_reclaim.delete_entry(item.path, windows=windows)
+            if why:
+                acts.append(_act("temp", "disk-reclaim", "failed", f"could not delete {line}: {why}"))
+            else:
+                took(disk, item.size)
+                acts.append(_act("temp", "disk-reclaim", "fixed", f"deleted {line}"))
+        if kept:
+            acts.append(_act("temp", "disk-reclaim", "info", "kept in " + tmp + ": " + ", ".join(f"{n} {w}" for w, n in sorted(kept.items()))))
+
+    # 3. worktrees: clean, landed and idle, on the verdict
+    if any(wanted(d.path) for d, _ in low):
+        acts += _reclaim_worktrees(m, p, dry, wanted, took, now, remover)
+
+    total = sum(freed.values())
+    names = ", ".join(f"{d.name} {f:.1f} GB free (warn {d.warn_gb:g})" for d, f in low)
+    if total:
+        acts.append(_act("*", "disk-reclaim", "would" if dry else "fixed",
+                         f"{'would free' if dry else 'freed'} {disk_reclaim.gb(total)} on {names}"))
+    else:
+        acts.append(_act("*", "disk-reclaim", "skipped", f"below warn: {names}; nothing could be {'reclaimed' if not dry else 'found to reclaim'}"))
+    return acts
+
+
+def _reclaim_worktrees(m: Machine, p: Placement, dry: bool, wanted, took, now: float, remover) -> list[dict]:
+    from . import removal_log
+    idle_s = m.placements[p].disk_reclaim.worktree_idle_hours * 3600
+    remover = remover or worktrees.remove_worktree
+    procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
+    sv = worktree_state.Survey(m, p, procs, landing=True, merged=True, now=now,
+                               cache_path=os.path.join(paths_for(p, os.environ).state, "landed.json"))
+    try:
+        paths = sv.all_paths()
+    except Refused as e:
+        return [_act("*", "disk-reclaim", "failed", f"worktrees not looked at: {e}")]
+    acts = []
+    for repo, path in sorted(paths):
+        disk = wanted(path)
+        if disk is None:
+            continue
+        try:
+            st = sv.state(path, work=False)
+            if (st.main_checkout or not st.exists or not st.own_placement or st.landing not in disk_reclaim.LANDED
+                    or st.last_activity is None or now - st.last_activity < idle_s):
+                continue
+            v = worktree_state.verdict(sv.state(path, work=True), "remove")
+        except StileError as e:
+            acts.append(_act(repo, "disk-reclaim", "failed", f"{path}: {e}"))
+            continue
+        if not v.may_remove:
+            continue  # dirty, held, kept or locked: the verdict says no, so it stays
+        size = removal_log.tree_bytes(path)
+        line = f"worktree {path} ({disk_reclaim.gb(size)}, landed as {st.landing}, idle {(now - st.last_activity) / 3600:.0f} h)"
+        if dry:
+            acts.append(_act(repo, "disk-reclaim", "would", f"would remove {line}"))
+            took(disk, size)
+            continue
+        try:
+            remover(m, p, path, force=False)
+        except Refused as e:  # RemovalRefused is one: it was removable a moment ago and no longer is
+            acts.append(_act(repo, "disk-reclaim", "skipped", f"kept {line}: {e}"))
+            continue
+        except StileError as e:
+            acts.append(_act(repo, "disk-reclaim", "failed", f"could not remove {line}: {e}"))
+            continue
+        took(disk, size)
+        acts.append(_act(repo, "disk-reclaim", "fixed", f"removed {line}"))
+    return acts
 
 
 def user_env(env: dict) -> dict:
@@ -894,6 +1044,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         except StileError as e:
             acts.append(_act("*", "follow-main", "failed", str(e)))
         acts += heal_seed_markers(m, p, dry)
+        acts += heal_disk_reclaim(m, p, dry)
     for repo in m.repos:
         if p not in repo.placements or (only and repo.name not in only):
             continue
