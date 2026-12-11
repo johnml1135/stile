@@ -60,9 +60,33 @@ def _ls(path: str) -> list[str]:
         return []
 
 
-def _unit(label: str, paths: list[str], markers: list[str]) -> Unit:
+READ_SAMPLE = 200  # files per unit whose atime is looked at (the first ones found)
+
+
+def _read_stamp(paths: list[str]) -> float:
+    """The newest time a file of the unit was read after it was written: atime where it is later than mtime (relatime and
+    strictatime record a read that way; noatime and NTFS often do not, and then this is 0 and the markers decide)."""
+    seen, best = 0, 0.0
+    for top in paths:
+        for dirpath, _d, names in os.walk(top):
+            for n in names:
+                try:
+                    st = os.lstat(os.path.join(dirpath, n))
+                except OSError:
+                    continue
+                if st.st_atime > st.st_mtime:
+                    best = max(best, st.st_atime)
+                seen += 1
+                if seen >= READ_SAMPLE:
+                    return best
+    return best
+
+
+def _unit(label: str, paths: list[str], markers: list[str], reads: bool = False) -> Unit:
     paths = [x for x in paths if os.path.lexists(x)]
     stamps = [_stamp(x) for x in markers if os.path.lexists(x)] or [_stamp(x) for x in paths]
+    if reads:
+        stamps.append(_read_stamp(paths))
     return Unit(label, tuple(paths), sum(_size(x) for x in paths), max(stamps, default=0.0))
 
 
@@ -84,7 +108,7 @@ def nuget_units(root: str) -> list[Unit]:
             if not os.path.isdir(d) or os.path.islink(d):
                 continue
             marks = [os.path.join(d, n) for n in _ls(d) if n == ".nupkg.metadata" or n.endswith((".nupkg", ".nupkg.sha512"))]
-            out.append(_unit(f"{pkg}/{ver}", [d], marks))
+            out.append(_unit(f"{pkg}/{ver}", [d], marks, reads=True))
     return out
 
 
@@ -98,7 +122,7 @@ def cargo_units(root: str) -> list[Unit]:
     out = []
     for (idx, crate), paths in sorted(keyed.items()):
         marks = [x for x in paths if x.endswith(".crate")] + [os.path.join(x, ".cargo-ok") for x in paths if not x.endswith(".crate")]
-        out.append(_unit(f"{idx}/{crate}", paths, marks))
+        out.append(_unit(f"{idx}/{crate}", paths, marks, reads=True))
     return out
 
 
@@ -108,7 +132,7 @@ def playwright_units(root: str) -> list[Unit]:
         d = os.path.join(root, name)
         if name.startswith(".") or not os.path.isdir(d) or os.path.islink(d):
             continue
-        out.append(_unit(name, [d], [os.path.join(d, "INSTALLATION_COMPLETE")]))
+        out.append(_unit(name, [d], [os.path.join(d, "INSTALLATION_COMPLETE")], reads=True))
     return out
 
 
@@ -137,18 +161,24 @@ def tree_size(root: str) -> int:
     return removal_log.tree_bytes(root)
 
 
-def plan(kind: str, root: str, cap_bytes: int) -> tuple[int, list[Unit]]:
-    """(current size, the least recently used units whose eviction brings the cache to its cap or below)."""
+def plan(kind: str, root: str, cap_bytes: int) -> tuple[int, int, list[Unit]]:
+    """(current size, bytes stile may never evict, the least recently used units whose eviction brings the cache to its cap).
+    When the bytes that are not units (cargo's registry/index, a nuget root file, pip's other folders, ...) alone are over the cap,
+    nothing is planned: evicting every unit would not lift the cache under the cap and would empty it."""
     total = tree_size(root)
     if total <= cap_bytes:
-        return total, []
+        return total, 0, []
+    units = sorted(UNITS[kind](root), key=lambda u: (u.last_use, u.label))
+    fixed = max(0, total - sum(u.size for u in units))
+    if fixed >= cap_bytes:
+        return total, fixed, []
     drop, excess = [], total - cap_bytes
-    for u in sorted(UNITS[kind](root), key=lambda u: (u.last_use, u.label)):
+    for u in units:
         if excess <= 0:
             break
         drop.append(u)
         excess -= u.size
-    return total, drop
+    return total, fixed, drop
 
 
 def _clear_readonly(func, path, exc) -> None:
@@ -159,10 +189,23 @@ def _clear_readonly(func, path, exc) -> None:
         raise exc
 
 
-def evict(units: list[Unit], root: str) -> tuple[int, list[str], list[Unit]]:
-    """Delete whole units; (bytes freed, errors, units fully deleted). A unit that failed part way is reported, not counted."""
-    freed, errors, done = 0, [], []
+BATCH_UNITS = 50
+BATCH_BYTES = GIB
+
+
+def evict(units: list[Unit], root: str, guard: Callable[[], str | None] | None = None) -> tuple[int, list[str], list[Unit], str | None]:
+    """Delete whole units; (bytes freed, errors, units fully deleted, why it stopped early or None). `guard` is called before the
+    first unit and again after every 50 units or 1 GB; a reason from it stops the eviction there. A unit that failed part way is
+    reported, not counted."""
+    freed, errors, done, stopped = 0, [], [], None
+    batch_n = batch_b = 0
     for u in units:
+        if guard and (batch_n == 0 or batch_n >= BATCH_UNITS or batch_b >= BATCH_BYTES):
+            if (stopped := guard()):
+                break
+            batch_n = batch_b = 0
+        batch_n += 1
+        batch_b += u.size
         bad = None
         for path in u.paths:
             try:
@@ -186,7 +229,42 @@ def evict(units: list[Unit], root: str) -> tuple[int, list[str], list[Unit]]:
                 os.rmdir(parent)  # a package folder left without versions; fails (and is kept) when anything remains
             except OSError:
                 pass
-    return freed, errors, done
+    return freed, errors, done, stopped
+
+
+# ---------------------------------------------------------------- is this folder the tool's cache
+
+_HEX1 = re.compile(r"^[0-9a-f]$")
+
+
+def layout_refusal(kind: str, root: str) -> str | None:
+    """Why the folder's contents are not this kind's layout (so evicting from it could delete something else), or None. An
+    empty or missing folder passes: it has nothing to evict."""
+    names = _ls(root)
+    if not names:
+        return None
+    dirs = [n for n in names if os.path.isdir(os.path.join(root, n)) and not os.path.islink(os.path.join(root, n))]
+    if kind == "nuget":
+        for n in dirs:
+            if n.startswith("."):
+                continue
+            vers = [v for v in _ls(os.path.join(root, n)) if os.path.isdir(os.path.join(root, n, v))]
+            if not any(os.path.isfile(os.path.join(root, n, v, ".nupkg.metadata")) for v in vers):
+                return f"{n}/ has no <version>/.nupkg.metadata: not a NuGet packages folder"
+        return None if dirs else "has no package folders"
+    if kind == "sccache":
+        odd = [n for n in dirs if not _HEX1.match(n) and n != "preprocessor"]
+        return f"{odd[0]}/ is not one of sccache's hex folders" if odd else None
+    if kind == "cargo":
+        miss = [n for n in ("cache", "src") if n not in dirs]
+        return f"has no registry/{miss[0]}/: not a cargo registry folder" if miss else None
+    if kind == "playwright":
+        odd = [n for n in dirs if not n.startswith(".") and not re.fullmatch(r"[a-z_]+-[0-9]+", n)]
+        return f"{odd[0]}/ is not a <browser>-<build> folder" if odd else None
+    if kind == "pip":
+        odd = [n for n in dirs if n not in ("wheels", "selfcheck") and not n.startswith("http")]
+        return f"{odd[0]}/ is not one of pip's cache folders" if odd else None
+    return None
 
 
 # ---------------------------------------------------------------- who is using the cache
@@ -232,3 +310,14 @@ def running(kind: str, p: str, run) -> list[str] | None:
         elif stem in ("python", "python3") and kind in ("pip", "uv") and re.search(r"-m\s+(pip|uv)\b", args):
             found.append(stem)
     return found
+
+
+def refusal(m, p: str, c) -> str | None:
+    """Why this declared cache must not be evicted from (a path that is not the kind's cache, or the wrong layout), or None.
+    Checked at load (machine.py), by doctor and again on every heal run."""
+    from .machine import cache_path_refusal, protected_paths
+    facts = m.placements[p]
+    why = cache_path_refusal(p, c.kind, c.path, protected_paths(facts, m.repos, p), facts.build.sccache_dir)
+    if why is None and os.path.isdir(c.path) and (why := layout_refusal(c.kind, c.path)):
+        why = f"{c.path}: {why}"
+    return why

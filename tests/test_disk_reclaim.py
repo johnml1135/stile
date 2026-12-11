@@ -275,7 +275,7 @@ class SccacheGuardTest(ReclaimCase):
     def setUp(self):
         super().setUp()
         for i, n in enumerate("abc"):
-            f = put(os.path.join(self.cache, "x", f"{n}.bin"), 600_000)
+            f = put(os.path.join(self.cache, "a", f"{n}.bin"), 600_000)
             os.utime(f, (OLD + i, OLD + i))
         self.calls = []
         self.busy = []  # successive answers of the process list; the last repeats
@@ -293,13 +293,15 @@ class SccacheGuardTest(ReclaimCase):
         if argv[1:] == ["--version"]:
             return Proc(0, "sccache 0.20.1\n", "")
         if argv[1:] == ["--show-stats"]:
+            if self.start_code and "--start-server" in self.calls:  # the server really is down after a failed start
+                return Proc(1, "", "no server")
             return Proc(0, f'Cache location  Local disk: "{self.cache}"\nMax cache size  1 MiB\n', "")
         if argv[1] == "--start-server":
             return Proc(self.start_code, "", "boom" if self.start_code else "")
         return Proc(0, "", "")
 
     def files(self):
-        return sorted(os.listdir(os.path.join(self.cache, "x")))
+        return sorted(os.listdir(os.path.join(self.cache, "a")))
 
     def test_an_admit_lease_defers_the_trim(self):
         from stile import admit
@@ -312,7 +314,7 @@ class SccacheGuardTest(ReclaimCase):
         self.assertTrue(any("admit lease" in a["detail"] for a in acts), acts)
 
     def test_a_build_that_appears_after_the_stop_gets_its_server_back_and_nothing_is_deleted(self):
-        self.busy = [False, True]
+        self.busy = [False, False, True]
         acts = self.caches(run=self.run_)
         self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
         self.assertLess(self.calls.index("--stop-server"), self.calls.index("--start-server"))
@@ -335,7 +337,7 @@ class SccacheGuardTest(ReclaimCase):
 class SccacheTrimTest(ReclaimCase):
     def test_trims_oldest_entries_to_the_cap_with_the_server_stopped_then_started(self):
         for i, n in enumerate("abc"):
-            f = put(os.path.join(self.cache, "x", f"{n}.bin"), 600_000)
+            f = put(os.path.join(self.cache, "a", f"{n}.bin"), 600_000)
             os.utime(f, (OLD + i, OLD + i))
         calls = []
 
@@ -348,7 +350,7 @@ class SccacheTrimTest(ReclaimCase):
             return Proc(0, "", "")
         with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"]):
             acts = self.caches(run=run)
-        self.assertEqual(["c.bin"], sorted(os.listdir(os.path.join(self.cache, "x"))))
+        self.assertEqual(["c.bin"], sorted(os.listdir(os.path.join(self.cache, "a"))))
         self.assertLess(calls.index(["--stop-server"]), calls.index(["--start-server"]))
         self.assertTrue(any(a["status"] == "fixed" and "down to the 1M cap" in a["detail"] for a in acts), acts)
 

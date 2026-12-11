@@ -39,7 +39,7 @@ ALLOWED = {
     ("stile/disk_reclaim.py", "delete_entry", "os.remove"): (1, "removes one stale temp file in the user's temp folder that no live process holds, only while a disk is below warn_gb (ADR 0010): never a worktree"),
     ("stile/disk_reclaim.py", "delete_entry", "rmtree"): (1, "removes one stale temp folder (a folder holding a .git is never taken, so no worktree or checkout: those go through the worktree remover) while a disk is below warn_gb (ADR 0010)"),
     ("stile/disk_reclaim.py", "write_detail", "os.remove"): (1, "rotates stile's own reclaim-/cache-<name>-<time>.txt detail files under its state dir"),
-    ("stile/cache_cap.py", "evict", "os.remove"): (1, "removes one file unit (an sccache entry, a cargo .crate, a pip http entry) of a cache over its machine-file cap (ADR 0010): a cache, never a worktree"),
+    ("stile/cache_cap.py", "evict", "os.remove"): (1, "removes (only under a path that cache_cap.refusal accepted as the tool's own cache folder, never home or a checkout) one file unit (an sccache entry, a cargo .crate, a pip http entry) of a cache over its machine-file cap (ADR 0010): a cache, never a worktree"),
     ("stile/cache_cap.py", "evict", "rmtree"): (1, "removes one folder unit (a NuGet package version, a cargo src dir, a browser build) of a cache over its machine-file cap (ADR 0010): a cache, never a worktree"),
     ("stile/cache_cap.py", "evict", "os.rmdir"): (1, "removes the empty package folder an evicted NuGet version leaves behind; rmdir cannot remove a folder that holds anything (ADR 0010)"),
     ("stile/doctor_hosts.py", "_agent_config", "worktree remove/prune"): (1, "asks codex's rules whether `git worktree prune` is forbidden; it runs nothing"),

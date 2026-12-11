@@ -50,6 +50,45 @@ class DiskFact(_Json):
 CACHE_KINDS = ("sccache", "nuget", "cargo", "uv", "pip", "playwright")
 
 
+_CACHE_BASENAMES = {"nuget": {"packages"}, "cargo": {"registry"}, "playwright": {"ms-playwright"}, "pip": {"pip"}, "uv": {"uv"}}
+
+
+def _norm(p: Placement, path: str) -> str:
+    path = path.replace("\\", "/").rstrip("/") if p == "windows" else posixpath.normpath(path)
+    return (path.lower() if p == "windows" else path) or "/"
+
+
+def cache_path_refusal(p: Placement, kind: str, path: str, protected: dict[str, tuple[str, bool]], sccache_dir: str | None = None) -> str | None:
+    """Why a cache path must never be evicted from, or None. `protected` maps a label to (path, inside_too): no cache may equal or hold that path, and
+    for repos_root and the worktree roots not sit inside it either (the home folder may hold a cache). The folder's own name must be the one the tool uses, so a path that is
+    merely absolute (`~`, a repo parent) is refused here; heal checks the folder's contents too (cache_cap.layout_refusal)."""
+    n = _norm(p, path)
+    if n == "/" or re.fullmatch(r"[a-z]:", n, re.IGNORECASE):
+        return f"{path} is a disk root"
+    for label, (other, inside) in protected.items():
+        o = _norm(p, other)
+        if n == o or (inside and n.startswith(o.rstrip("/") + "/")) or o.startswith(n.rstrip("/") + "/"):
+            return f"{path} is, holds or sits inside {label} ({other})"
+    base = n.rsplit("/", 1)[-1]
+    if kind == "sccache":
+        if not (base == "sccache" or (sccache_dir and _norm(p, sccache_dir) == n)):
+            return f"{path} is not the sccache directory (a folder named sccache, or build.sccache_dir)"
+    elif base not in _CACHE_BASENAMES[kind]:
+        return f"{path} is not a {kind} cache folder (its name must be {' or '.join(sorted(_CACHE_BASENAMES[kind]))})"
+    return None
+
+
+def protected_paths(facts: "PlacementFacts", repos, pl: Placement) -> dict[str, tuple[str, bool]]:
+    """What no cache path may equal or hold (and, for the checkouts, sit inside): home, repos_root, every worktree root."""
+    prot = {"repos_root": (facts.repos_root, True)}
+    if facts.user and pl == "wsl":
+        prot["the home folder"] = (f"/home/{facts.user}", False)
+    for r in repos:
+        if pl in r.worktrees:
+            prot[f"{r.name} worktrees"] = (r.worktrees[pl], True)
+    return prot
+
+
 @dataclass(frozen=True, slots=True)
 class CacheFact(_Json):
     name: str
@@ -496,6 +535,11 @@ class _Validator:
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
         lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
         agents = self.agents(t.get("agents", {}), {r.name for r in repos})
+        for pl, facts in placements.items():
+            prot = protected_paths(facts, repos, pl)
+            for c in facts.build.caches:
+                if (why := cache_path_refusal(pl, c.kind, c.path, prot, facts.build.sccache_dir)):
+                    self.fail(f"placements.{pl}.build.caches.{c.name}.path", why)
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
                        guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents)
 

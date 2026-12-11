@@ -77,7 +77,7 @@ in the default branch always needs `--rescue`, which saves its HEAD under `refs/
 `[placements.<p>.build.caches]` in the machine file declares size-capped caches (`name = { path, cap }`; kinds sccache, nuget, cargo,
 uv, pip, playwright). On every `stile heal` run, low disk or not, a cache over its cap loses its least recently used whole units
 until it is under the cap (last use is the newest of the unit's own marker files, per kind in
-[ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)); uv is pruned with `uv cache prune` instead. Nothing runs while an admit
+[ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)); uv is pruned with `uv cache prune` instead. A path that is not the tool's own cache folder (home, a repo root, the wrong layout) is refused loudly (load, doctor, heal) and nothing is evicted; eviction is report-only on Windows for now. Nothing runs while an admit
 lease is held or a build tool that uses the cache is running. Every unit is listed in `<state>/heal/cache-<name>-<time>.txt`, and
 `stile heal --dry-run` lists without deleting. The sccache cap is exported as `SCCACHE_CACHE_SIZE` by `stile build-env` (WSL) and the
 persistent user environment on Windows (`stile install --user`), and doctor D-W12 / D-L12 check it.
