@@ -11,6 +11,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -384,12 +385,11 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
 def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
                       root: str | None = None, holders=None, windows_lines=None, remover=None, detail_dir: str | None = None) -> list[dict]:
     """Free space on a disk that is below its `warn_gb` (ADR 0010); a disk at or above it is left alone. Only items on a low
-    disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further:
-      1. sccache entries beyond `build.sccache_cache_size`, oldest first, while the server is stopped (deferred while any
-         build runs), then the server is started again with the cap;
-      2. temp folders and files that nothing changed for `disk_reclaim.temp_age_hours` and no live process holds, that are
+    disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further
+    (cache caps are enforced by `heal_caches` on every run, low disk or not):
+      1. temp folders and files that nothing changed for `disk_reclaim.temp_age_hours` and no live process holds, that are
          this user's alone (see disk_reclaim.stale_temp);
-      3. clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours`, through the worktree remover and its verdict,
+      2. clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours`, through the worktree remover and its verdict,
          never forced.
     Every deletion is logged with its size, and the last line says how much was freed. stile never compacts a disk image."""
     from . import doctor, doctor_hosts as dh
@@ -415,17 +415,7 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
     def took(disk: str, n: int) -> None:
         freed[disk] = freed.get(disk, 0) + n
 
-    # 1. sccache
-    cap = facts.build.sccache_cache_size
-    cache_dir = dh.sccache_expected_dir(m, p) or disk_reclaim.default_sccache_dir(env, p == "windows")
-    disk = wanted(cache_dir) if cap and cache_dir and os.path.isdir(cache_dir) else None
-    if disk:
-        size, drop = disk_reclaim.trim_plan(cache_dir, dh.cache_cap_bytes(cap))
-        run = run or doctor._run
-        if drop:
-            acts += _trim_sccache(m, p, dry, run, env, cache_dir, cap, size, drop, disk, took)
-
-    # 2. temp
+    # 1. temp
     tmp = root or disk_reclaim.temp_root(env)
     windows = os.name == "nt"
     if windows and not root and not tmp:
@@ -435,7 +425,7 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
         acts += _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir)
 
 
-    # 3. worktrees: clean, landed and idle, on the verdict
+    # 2. worktrees: clean, landed and idle, on the verdict
     if any(wanted(d.path) for d, _ in low):
         acts += _reclaim_worktrees(m, p, dry, wanted, took, now, remover)
 
@@ -449,50 +439,109 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
     return acts
 
 
-def _trim_sccache(m, p, dry, run, env, cache_dir, cap, size, drop, disk, took) -> list[dict]:
-    """Trim the cache to its cap without ever failing a compile: nothing runs while an admit lease is held or any compile
-    process exists (checked again after the server is stopped, and the server is started at once if one appeared), and
-    nothing is deleted without a server to stop."""
-    from . import admit, doctor_hosts as dh
-    freed = sum(n for _, n in drop)
-    what = f"{len(drop)} sccache entr{'y' if len(drop) == 1 else 'ies'} in {cache_dir} ({disk_reclaim.gb(freed)}), " \
-           f"{disk_reclaim.gb(size)} down to the {cap} cap"
+def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now: float | None = None,
+                detail_dir: str | None = None) -> list[dict]:
+    """Enforce every cache cap of `build.caches` on every run, whatever the disks hold (ADR 0010): a cache over its cap loses
+    its least recently used units (stile/cache_cap.py), whole units only. The tool's own pruning goes first where one
+    exists (`uv cache prune`; sccache evicts by itself on write, but only then, so an idle over-cap sccache is trimmed here
+    with its server stopped). Nothing runs while an admit lease is held or a tool that uses the cache is running, and every
+    unit is listed in a detail file."""
+    from . import cache_cap, doctor
+    run = run or doctor._run
+    env = dict(os.environ if env is None else env)
+    now = time.time() if now is None else now
+    acts: list[dict] = []
+    for c in m.placements[p].build.caches:
+        if not os.path.isdir(c.path):
+            continue
+        total = cache_cap.tree_size(c.path)
+        if total <= c.cap_bytes:
+            continue
+        acts += _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir)
+    return acts
+
+
+def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]:
+    from . import admit, cache_cap, doctor_hosts as dh
+    name = f"cache {c.name}"
+    over = f"{c.path} is {disk_reclaim.gb(total)}, over its {c.cap} cap"
 
     def skip(why: str) -> list[dict]:
-        return [_act("sccache", "disk-reclaim", "skipped", f"deferred: {why}")]
+        return [_act(c.name, "cache-cap", "skipped", f"deferred: {why} ({over})")]
 
     def active() -> str | None:
         if admit.read_leases(admit._admit_dir(p), prune=False)[0]:
             return "an admit lease is held (a build was admitted)"
-        busy = sccache_builds(p, run)
+        busy = cache_cap.running(c.kind, p, run)
         if busy is None:
             return "cannot tell whether builds are running"
-        return f"builds running ({len(busy)} compile processes)" if busy else None
+        return f"{c.kind} tools running ({len(busy)} processes)" if busy else None
     if (why := active()):
         return skip(why)
+    if c.kind == "uv":
+        return _prune_uv(p, dry, run, env, c, total, over)
+    size, drop = cache_cap.plan(c.kind, c.path, c.cap_bytes)
+    if not drop:
+        return [_act(c.name, "cache-cap", "skipped", f"{over}, and it holds no unit stile may evict")]
+    freed = sum(u.size for u in drop)
+    what = f"{len(drop)} {c.kind} unit{'' if len(drop) == 1 else 's'} ({disk_reclaim.gb(freed)}), {disk_reclaim.gb(size)} down to the {c.cap} cap"
     if dry:
-        took(disk, freed)
-        return [_act("sccache", "disk-reclaim", "would", f"would delete {what}")]
-    _, _, exe = dh.sccache_probe(m, p, run, env)
-    if not exe:
-        return skip("sccache is not found, so its server cannot be stopped before entries are deleted")
-    cenv = dh.sccache_client_env(m, p)
-    run([exe, "--stop-server"], 60.0, env=cenv)
-    if (why := active()):  # something started while the server was stopping: give it its server back, evict nothing
+        return _cache_log(c, what, drop, "would", "would delete", detail_dir, p, now, True, env, [])
+    exe = cenv = None
+    if c.kind == "sccache":
+        _, _, exe = dh.sccache_probe(m, p, run, env)
+        if not exe:
+            return skip("sccache is not found, so its server cannot be stopped before entries are deleted")
+        cenv = dh.sccache_client_env(m, p)
+        run([exe, "--stop-server"], 60.0, env=cenv)
+        if (why := active()):  # something started while the server was stopping: give it its server back, evict nothing
+            started = run([exe, "--start-server"], 60.0, env=cenv)
+            out = skip(f"{why} appeared after the server was stopped; it was started again, nothing deleted")
+            if started.code != 0:
+                out.append(_act(c.name, "cache-cap", "failed", f"--start-server exits {started.code}: {(started.err or started.out).strip()[:160]}"))
+            return out
+    n, errors, done = cache_cap.evict(drop, c.path)
+    out = _cache_log(c, what.replace(disk_reclaim.gb(freed), disk_reclaim.gb(n)), done, "failed" if errors else "fixed", "deleted",
+                     detail_dir, p, now, False, env, errors)
+    if exe:
         started = run([exe, "--start-server"], 60.0, env=cenv)
-        out = skip(f"{why} appeared after the server was stopped; it was started again, nothing deleted")
         if started.code != 0:
-            out.append(_act("sccache", "disk-reclaim", "failed", f"--start-server exits {started.code}: {(started.err or started.out).strip()[:160]}"))
-        return out
-    n, errors = disk_reclaim.evict(drop)
-    started = run([exe, "--start-server"], 60.0, env=cenv)
-    took(disk, n)
-    out = [_act("sccache", "disk-reclaim", "failed" if errors else "fixed",
-                f"deleted {what}: freed {disk_reclaim.gb(n)}" + (f"; {len(errors)} not deleted ({errors[0]})" if errors else ""))]
-    if started.code != 0:
-        out.append(_act("sccache", "disk-reclaim", "failed",
-                        f"--start-server exits {started.code}, so compiles have no cache server: {(started.err or started.out).strip()[:160]}"))
+            out.append(_act(c.name, "cache-cap", "failed",
+                            f"--start-server exits {started.code}, so compiles have no cache server: {(started.err or started.out).strip()[:160]}"))
     return out
+
+
+def _prune_uv(p, dry, run, env, c, total, over) -> list[dict]:
+    exe = shutil.which("uv", path=env.get("PATH"))
+    if not exe:
+        return [_act(c.name, "cache-cap", "skipped", f"uv is not found, so its cache cannot be pruned ({over})")]
+    if dry:
+        return [_act(c.name, "cache-cap", "would", f"would run `uv cache prune` ({over})")]
+    r = run([exe, "cache", "prune"], 600.0, env={"UV_CACHE_DIR": c.path})
+    after = cache_cap_tree(c.path)
+    if r.code != 0:
+        return [_act(c.name, "cache-cap", "failed", f"`uv cache prune` exits {r.code}: {(r.err or r.out).strip()[:160]}")]
+    tail = "" if after <= c.cap_bytes else f"; still {disk_reclaim.gb(after)}, over the {c.cap} cap: uv has no size-based eviction, so stile evicts nothing more"
+    return [_act(c.name, "cache-cap", "fixed" if after <= c.cap_bytes else "skipped",
+                 f"ran `uv cache prune`: {disk_reclaim.gb(total)} to {disk_reclaim.gb(after)}{tail}")]
+
+
+def cache_cap_tree(path: str) -> int:
+    from . import cache_cap
+    return cache_cap.tree_size(path)
+
+
+def _cache_log(c, what, units, status, verb, detail_dir, p, now, dry, env, errors) -> list[dict]:
+    acts = []
+    detail = [f"{verb} {c.kind} unit {u.label} ({disk_reclaim.gb(u.size)}, last used {time.strftime('%Y-%m-%d', time.gmtime(u.last_use))})"
+              for u in units] + [f"FAILED {e}" for e in errors]
+    for u in units:
+        if u.size >= disk_reclaim.LOUD:
+            acts.append(_act(c.name, "cache-cap", "would" if dry else "fixed", f"{verb} {c.kind} unit {u.label} ({disk_reclaim.gb(u.size)})"))
+    path = disk_reclaim.write_detail(detail_dir or paths_for(p, env).state, detail, now, dry, prefix=f"cache-{c.name}")
+    acts.append(_act(c.name, "cache-cap", status, f"{verb} {what}; every unit is listed in {path}"
+                     + (f"; {len(errors)} unit(s) not deleted ({errors[0]})" if errors else "")))
+    return acts
 
 
 def _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir) -> list[dict]:
@@ -1106,6 +1155,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         except StileError as e:
             acts.append(_act("*", "follow-main", "failed", str(e)))
         acts += heal_seed_markers(m, p, dry)
+        acts += heal_caches(m, p, dry)
         acts += heal_disk_reclaim(m, p, dry)
     for repo in m.repos:
         if p not in repo.placements or (only and repo.name not in only):

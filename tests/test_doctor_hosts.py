@@ -722,7 +722,7 @@ class SccacheServerChecks(unittest.TestCase):
 
     def test_cache_cap_is_checked_against_the_servers_max_cache_size(self):
         raw = _raw()
-        raw["placements"]["wsl"]["build"] = {"sccache_cache_size": "10G"}
+        raw["placements"]["wsl"]["build"] = {"caches": {"sccache": {"path": "/home/you/c", "cap": "10G"}}}
         mm = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
 
         def status(extra):

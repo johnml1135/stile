@@ -11,7 +11,7 @@ from unittest import mock
 
 from stile import disk_reclaim, heal, worktree_state, worktrees
 from stile.doctor import Proc
-from stile.machine import DiskFact, DiskReclaimFacts
+from stile.machine import CacheFact, DiskFact, DiskReclaimFacts
 from tests.fixtures import git, posix_only, two_clones
 
 OLD = time.time() - 10 * 86400
@@ -42,7 +42,8 @@ class ReclaimCase(unittest.TestCase):
         wsl = m.placements["wsl"]
         wsl = dataclasses.replace(
             wsl, disks=(DiskFact("t", self.base, 100.0, 1.0),), disk_reclaim=DiskReclaimFacts(1.0, 0.0),
-            build=dataclasses.replace(wsl.build, sccache_dir=self.cache, sccache_cache_size="1M"))
+            build=dataclasses.replace(wsl.build, sccache_dir=self.cache,
+                                      caches=(CacheFact("sccache", "sccache", self.cache, "1M", 1024 ** 2),)))
         self.m = dataclasses.replace(m, placements={**m.placements, "wsl": wsl})
         home = mock.patch.dict(os.environ, {"HOME": os.path.join(self.base, "home")})
         home.start()
@@ -63,6 +64,10 @@ class ReclaimCase(unittest.TestCase):
         h = disk_reclaim.Holders()
         h.blind = []
         return h
+
+    def caches(self, dry=False, **kw):
+        kw.setdefault("detail_dir", os.path.join(self.base, "state"))
+        return heal.heal_caches(self.m, "wsl", dry, env={"HOME": os.path.join(self.base, "home")}, **kw)
 
     def detail(self):
         d = os.path.join(self.base, "state", "heal")
@@ -254,12 +259,13 @@ class DryRunTest(ReclaimCase):
             os.utime(os.path.join(self.cache, f"{n}.bin"), (OLD + i, OLD + i))
         wt = worktrees.new_worktree(self.m, "wsl", "r", "feat", start=None, path=None, detach=None).path
         before = sorted(os.listdir(self.cache)), os.path.isdir(wt)
-        acts = self.reclaim(dry=True, free_of=lambda path: 99.9, run=lambda argv, t=60.0, env=None: Proc(0, "", ""))
+        run = lambda argv, t=60.0, env=None: Proc(0, "", "")
+        acts = self.caches(dry=True, run=run) + self.reclaim(dry=True, free_of=lambda path: 99.9, run=run)
         self.assertTrue(os.path.isdir(d))
         self.assertEqual(before, (sorted(os.listdir(self.cache)), os.path.isdir(wt)))
         self.assertTrue(all(a["status"] in ("would", "info") for a in acts), acts)
         text = "\n".join(a["detail"] for a in acts)
-        for needle in (wt, "sccache entr", "would free"):
+        for needle in (wt, "sccache units", "would free"):
             self.assertIn(needle, text)
         self.assertIn(f"would delete {d} (", self.detail())
 
@@ -300,27 +306,27 @@ class SccacheGuardTest(ReclaimCase):
         d = admit._admit_dir("wsl")
         os.makedirs(d, exist_ok=True)
         with mock.patch("stile.admit.read_leases", lambda *a, **k: ([object()], [])):
-            acts = self.reclaim(run=self.run_)
+            acts = self.caches(run=self.run_)
         self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
         self.assertNotIn("--stop-server", self.calls)
         self.assertTrue(any("admit lease" in a["detail"] for a in acts), acts)
 
     def test_a_build_that_appears_after_the_stop_gets_its_server_back_and_nothing_is_deleted(self):
         self.busy = [False, True]
-        acts = self.reclaim(run=self.run_)
+        acts = self.caches(run=self.run_)
         self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
         self.assertLess(self.calls.index("--stop-server"), self.calls.index("--start-server"))
         self.assertTrue(any("appeared after the server was stopped" in a["detail"] for a in acts), acts)
 
     def test_no_sccache_executable_means_no_eviction(self):
         with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: []):
-            acts = self.reclaim(run=self.run_)
+            acts = self.caches(run=self.run_)
         self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
         self.assertTrue(any("not found" in a["detail"] for a in acts), acts)
 
     def test_a_failed_server_start_is_reported_failed_loudly(self):
         self.start_code = 1
-        acts = self.reclaim(run=self.run_)
+        acts = self.caches(run=self.run_)
         self.assertEqual(["c.bin"], self.files())
         self.assertTrue(any(a["status"] == "failed" and "--start-server exits 1" in a["detail"] for a in acts), acts)
 
@@ -341,7 +347,7 @@ class SccacheTrimTest(ReclaimCase):
                 return Proc(0, f'Cache location  Local disk: "{self.cache}"\nMax cache size  1 MiB\n', "")
             return Proc(0, "", "")
         with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"]):
-            acts = self.reclaim(run=run)
+            acts = self.caches(run=run)
         self.assertEqual(["c.bin"], sorted(os.listdir(os.path.join(self.cache, "x"))))
         self.assertLess(calls.index(["--stop-server"]), calls.index(["--start-server"]))
         self.assertTrue(any(a["status"] == "fixed" and "down to the 1M cap" in a["detail"] for a in acts), acts)
@@ -353,9 +359,9 @@ class SccacheTrimTest(ReclaimCase):
             if argv[0] == "ps":
                 return Proc(0, "cargo cargo build\n", "")
             return Proc(0, "", "")
-        acts = self.reclaim(run=run)
+        acts = self.caches(run=run)
         self.assertTrue(os.path.exists(os.path.join(self.cache, "a.bin")))
-        self.assertTrue(any("deferred: builds running" in a["detail"] for a in acts), acts)
+        self.assertTrue(any("deferred: sccache tools running" in a["detail"] for a in acts), acts)
 
 
 @posix_only

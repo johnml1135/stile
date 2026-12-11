@@ -13,16 +13,31 @@ reach.
 - Space is reclaimed by deleting what is reproducible or stale. stile never compacts, shrinks or rewrites a WSL
   `ext4.vhdx` (or any disk image), in install, heal or any other command. Compaction rewrites the image into a more
   fragmented layout, so it trades free space for slower disk access on every later read (owner, 2026-12-11).
-- Each placement may cap its sccache with `build.sccache_cache_size` in the machine file. `stile install` applies the cap
-  wherever it sets the cache directory (`stile build-env` on WSL, the persistent user environment on Windows), and doctor
-  checks that the running server reports it. No cap is the default: sccache then keeps its own.
+- Every cache gets a cap (owner, 2026-12-11). A placement declares its caches in `build.caches`, a table of
+  `name = { path, cap }` like `[disks]` (the name is the kind, one of sccache, nuget, cargo, uv, pip, playwright, unless `kind`
+  says otherwise; one cap per kind; `~/` is the user's home). The sccache entry replaces the old separate size key (no alias):
+  its path defaults to `build.sccache_dir` and its cap is exported as `SCCACHE_CACHE_SIZE` wherever install sets the cache
+  directory (`stile build-env` on WSL, the persistent user environment on Windows), and doctor checks that the running server
+  reports it. No entry is the default: the tool keeps its own limit.
+- Cap enforcement is a separate heal step that runs on every tick, whether or not a disk is low (a cap is a cap). A cache over
+  its cap loses least-recently-used units until it is under: a unit is the tool's whole entry and is deleted whole or not at
+  all. Last use is the newest mtime (and, for files, atime) among the unit's own marker files, not the content files
+  or the folder (NTFS last-access is often off, a folder's atime moves when anyone lists it):
+  sccache, an entry file (its own times); nuget, a `<pkg>/<ver>` folder (`.nupkg.metadata`, `*.nupkg`, `*.nupkg.sha512`; the emptied
+  package folder goes too); cargo, a crate (`registry/cache/<index>/<crate>.crate` together with `registry/src/<index>/<crate>/`;
+  the `.crate` and the src dir's `.cargo-ok`; `registry/index` is never touched); playwright, a `<browser>-<build>` folder
+  (`INSTALLATION_COMPLETE`); pip, a `wheels/` leaf folder or an `http*/` file (its own files). uv is the exception: its entries
+  refer to one another and it has no size-based eviction, so stile runs `uv cache prune` and reports a cache that is still over
+  its cap, deleting nothing by hand. Where the tool evicts by itself (sccache on write) stile only does so when the cache is
+  idle over its cap: it stops the server, deletes, and starts it again.
+- The same guard covers every kind: nothing is deleted while an admit lease is held or a process that uses that cache is
+  running (compile and package tools; an idle dotnet build server does not count; the bare sccache server is not a build); a
+  process list that cannot be read defers. Each run writes a summary line, a line per unit of 100 MB or more, and a detail file
+  `<state>/heal/cache-<name>-<time>.txt` with every unit.
 - `stile heal` runs a reclaim step only when a `[disks]` entry is below its `warn_gb`, on both placements, and only
   acts on items that sit on a disk still below it. It works in this order and stops acting on a disk once what it
   has freed lifts that disk above `warn_gb`:
-  1. Trim sccache to its cap. sccache evicts only when it next writes, and has no trim command, so heal stops the server,
-     deletes the least recently written entry files down to the cap, and starts the server again. It does nothing while
-     any compile process runs.
-  2. Delete stale temp entries: direct children of the user's temp folder (`/tmp`, `%TEMP%`) that nothing changed for
+  1. Delete stale temp entries: direct children of the user's temp folder (`/tmp`, `%TEMP%`) that nothing changed for
      `disk_reclaim.temp_age_hours` (default 24) and that no live process holds (working directory, executable, mapped
      or open file, or a path on its command line). Never another user's file, a link, a folder with a socket, pipe or
      device in it, or a folder holding a `.git` (only the worktree remover deletes those). `claude-*` folders are
@@ -31,7 +46,7 @@ reach.
      command lines are checked; if they cannot be listed, nothing is deleted. Until the step has been run on a real
      Windows machine it is report-only there: it lists what it would delete and deletes nothing. It looks only at the
      current user's own `%TEMP%` inside their profile (never `C:\Windows\Temp` or another profile).
-  3. Remove clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the one remover and
+  2. Remove clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the one remover and
      its verdict ([ADR 0009](0009-the-verdict-is-safety-callers-own-policy.md)). Heal adds only the choice of which
      worktrees to ask about; it never passes `--force`, `--rescue` or `allow`, and the branch is kept.
 - Temp details: age is the newer of mtime and ctime, so an extracted archive with old mtimes is not stale. Entries under 10 MB
@@ -40,7 +55,7 @@ reach.
   unlinking does not break a process's open files, so the risk is a process still using the path, and a tree idle for a day shows
   none. A missing process list deletes nothing. A disk is
   identified by its device, so a mount not in `[disks]` (a tmpfs `/tmp`) is never counted against one. Links and junctions are
-  never walked. The sccache trim is also deferred while an admit lease is held, is checked again after the server stops
+  never walked. Cache eviction (the sccache trim included) is also deferred while an admit lease is held, is checked again after the server stops
   (the server is started again at once, nothing deleted, if a build appeared), and needs a sccache executable to stop.
 - Every deletion is logged with its size: a summary line, one line per entry of 100 MB or more, and every entry in
   `<state>/heal/reclaim-<time>.txt` (the last 10 are kept) in the heal record, and the last line says how much was freed. `--dry-run`
@@ -58,3 +73,6 @@ reach.
 - The sweep deletes from outside the worktree owner, so `tests/test_single_owner.py` lists each new deletion with the
   reason it is not a worktree or branch.
 - The disk image never shrinks: a disk that is full of live data needs a bigger disk or less data, not a compact.
+
+- Cache eviction on Windows is not report-only (unlike the temp sweep): the units are the tool's own folders in the user's own
+  declared paths, and a unit that a process holds open fails to delete and is reported, not forced. It has only been tested with fake trees on Linux.

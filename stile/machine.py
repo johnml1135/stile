@@ -47,6 +47,18 @@ class DiskFact(_Json):
     block_gb: float
 
 
+CACHE_KINDS = ("sccache", "nuget", "cargo", "uv", "pip", "playwright")
+
+
+@dataclass(frozen=True, slots=True)
+class CacheFact(_Json):
+    name: str
+    kind: str  # what a unit of it is (stile/cache_cap.py): one of CACHE_KINDS
+    path: str
+    cap: str  # "10G": K, M, G or T
+    cap_bytes: int
+
+
 @dataclass(frozen=True, slots=True)
 class BuildFacts(_Json):
     nice: int | None
@@ -55,7 +67,12 @@ class BuildFacts(_Json):
     env: Mapping[str, str]
     sccache_port: int = 4226  # SCCACHE_SERVER_PORT: each placement has its own, since mirrored networking shares loopback
     sccache_dir: str | None = None  # the cache directory this placement's server must report (doctor D-W12 / D-L12)
-    sccache_cache_size: str | None = None  # SCCACHE_CACHE_SIZE, the cache cap such as "10G"; None leaves sccache's own default
+    caches: tuple[CacheFact, ...] = ()  # size-capped caches (`stile heal` evicts least-recently-used units over the cap)
+
+    @property
+    def sccache_cap(self) -> str | None:
+        """The cap of the sccache cache, exported as SCCACHE_CACHE_SIZE; None leaves sccache's own default."""
+        return next((c.cap for c in self.caches if c.kind == "sccache"), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -574,6 +591,32 @@ class _Validator:
             out.append(DiskFact(name, path, warn, block))
         return tuple(out)
 
+    def caches(self, v, key: str, p: Placement, user: str | None, sccache_dir: str | None) -> tuple[CacheFact, ...]:
+        if not isinstance(v, dict):
+            self.fail(key, "must be a table of {name = {path, cap}}")
+        out, kinds = [], set()
+        for name, d in v.items():
+            k = f"{key}.{name}"
+            self.str_(name, k, _NAME)
+            d = self.table(d, k, {"path", "cap", "kind"}, ("cap",))
+            kind = self.get(d, "kind", k, lambda x, kk: self.str_(x, kk), name)
+            if kind not in CACHE_KINDS:
+                self.fail(f"{k}.kind" if "kind" in d else k, f"is not a cache kind stile knows ({', '.join(CACHE_KINDS)}); name it one of them or give `kind`")
+            if kind in kinds:
+                self.fail(k, f"a second {kind} cache: one cap per kind")
+            kinds.add(kind)
+            if "path" in d:
+                path = self.win_abs(d["path"], f"{k}.path") if p == "windows" else self.posix_abs(d["path"], f"{k}.path", user)
+            elif kind == "sccache" and sccache_dir:
+                path = sccache_dir
+            else:
+                self.fail(f"{k}.path", "is required" + (" (or set build.sccache_dir)" if kind == "sccache" else ""))
+            if kind == "sccache" and sccache_dir and path != sccache_dir:
+                self.fail(f"{k}.path", f"must equal build.sccache_dir ({sccache_dir}): one directory per server")
+            cap = self.str_(d["cap"], f"{k}.cap", _CACHE_SIZE, "a size such as '10G' (K, M, G or T)")
+            out.append(CacheFact(name, kind, path, cap, int(cap[:-1]) * {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[cap[-1]]))
+        return tuple(out)
+
     def build_env(self, v, key: str) -> Mapping[str, str]:
         if not isinstance(v, dict):
             self.fail(key, "must be a table of strings")
@@ -587,11 +630,15 @@ class _Validator:
         return MappingProxyType(dict(v))
 
     def common(self, t: dict, p: Placement, k: str, user: str | None):
-        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env", "sccache_port", "sccache_dir", "sccache_cache_size"})
+        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env", "sccache_port", "sccache_dir", "caches"})
         for only_l in ("nice", "ionice_class"):
             if p == "windows" and only_l in build_t:
                 self.fail(f"{k}.build.{only_l}", "applies to the wsl placement only")
         bk = f"{k}.build"
+        sccache_dir = self.get(build_t, "sccache_dir", bk, lambda v, key: self.str_(v, key, re.compile(r"\S.*"), "a directory path"), None)
+        caches = self.caches(build_t.get("caches", {}), f"{bk}.caches", p, user, sccache_dir)
+        if sccache_dir is None:  # the cache's own path is the directory the server must report
+            sccache_dir = next((c.path for c in caches if c.kind == "sccache"), None)
         build = BuildFacts(
             nice=self.get(build_t, "nice", bk, lambda v, key: self.int_(v, key, 0, 19), 10 if p == "wsl" else None),
             ionice_class=self.get(build_t, "ionice_class", bk, lambda v, key: self.int_(v, key, 1, 3),
@@ -601,10 +648,7 @@ class _Validator:
             env=self.get(build_t, "env", bk, self.build_env, MappingProxyType({})),
             sccache_port=self.get(build_t, "sccache_port", bk, lambda v, key: self.int_(v, key, 1024, 65535),
                                   4326 if p == "windows" else 4226),
-            sccache_dir=self.get(build_t, "sccache_dir", bk, lambda v, key: self.str_(v, key, re.compile(r"\S.*"), "a directory path"),
-                                 None),
-            sccache_cache_size=self.get(build_t, "sccache_cache_size", bk,
-                                        lambda v, key: self.str_(v, key, _CACHE_SIZE, "a size such as '10G' (K, M, G or T)"), None))
+            sccache_dir=sccache_dir, caches=caches)
         at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "per_job_mem_mb", "max_jobs", "load_per_core", "grant_interval_s"})
         ak = f"{k}.admit"
         admit = AdmitFacts(

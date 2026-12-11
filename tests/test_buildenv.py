@@ -38,8 +38,8 @@ class BuildEnvTest(unittest.TestCase):
 
     def test_cache_cap_is_exported_where_the_dir_is(self):
         raw = min_raw()
-        raw["placements"]["windows"]["build"] = {"sccache_dir": "H:\\cache\\sccache", "sccache_cache_size": "20G"}
-        raw["placements"]["wsl"]["build"] = {"sccache_cache_size": "10G"}
+        raw["placements"]["windows"]["build"] = {"sccache_dir": "H:\\cache\\sccache", "caches": {"sccache": {"cap": "20G"}}}
+        raw["placements"]["wsl"]["build"] = {"caches": {"sccache": {"path": "/home/you/.cache/sccache", "cap": "10G"}}}
         m = machine_from_raw(raw)
         self.assertEqual("20G", buildenv.build_env(m, "windows")["env"]["SCCACHE_CACHE_SIZE"])
         self.assertIn("export SCCACHE_CACHE_SIZE='10G'\n", buildenv.shell_lines(buildenv.build_env(m, "wsl")))
@@ -48,7 +48,7 @@ class BuildEnvTest(unittest.TestCase):
     def test_cache_cap_is_validated_and_not_settable_through_env(self):
         for bad in ("10", "10GB", "0G", "g", "1.5G", 10):
             raw = min_raw()
-            raw["placements"]["wsl"]["build"] = {"sccache_cache_size": bad}
+            raw["placements"]["wsl"]["build"] = {"caches": {"sccache": {"path": "/home/you/s", "cap": bad}}}
             with self.assertRaises(MachineError, msg=repr(bad)):
                 machine_from_raw(raw)
         raw = min_raw()

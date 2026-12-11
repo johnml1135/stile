@@ -210,12 +210,12 @@ class SccacheEnvStepTest(TmpCase):
 
     def test_cache_cap_is_set_beside_the_port(self):
         raw = tomllib.loads(M_TEXT)
-        raw["placements"]["windows"]["build"] = {"sccache_cache_size": "20G"}
+        raw["placements"]["windows"]["build"] = {"caches": {"sccache": {"path": "H:\\sccache", "cap": "20G"}}}
         m = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
         paths = win_paths(self.tmp)
         self.assertIn("SCCACHE_CACHE_SIZE=20G", install.step_sccache_env(m, "windows", True, paths, self.run_)["detail"])
         install.step_sccache_env(m, "windows", False, paths, self.run_)
-        self.assertEqual({"SCCACHE_SERVER_PORT": "4326", "SCCACHE_CACHE_SIZE": "20G"}, self.run_.userenv)
+        self.assertEqual({"SCCACHE_SERVER_PORT": "4326", "SCCACHE_DIR": "H:\\sccache", "SCCACHE_CACHE_SIZE": "20G"}, self.run_.userenv)
         self.assertFalse(install.step_sccache_env(m, "windows", False, paths, self.run_)["changed"])
 
 

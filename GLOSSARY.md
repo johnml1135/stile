@@ -85,5 +85,8 @@ worktrees the verdict allows. It deletes and never compacts a disk image.
 _Avoid_: Cleanup, compaction, vacuum
 
 **Cache cap**:
-The size limit the machine file gives a placement's build cache. Install applies it and heal trims to it.
+A size limit on a cache; stile evicts least-recently-used entries over it.
 _Avoid_: Quota, cache limit
+
+**Unit** (of a cache):
+The tool's own whole entry in a cache (a package version, a crate, a browser build). Eviction takes whole units only.

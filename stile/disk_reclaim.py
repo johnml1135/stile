@@ -350,54 +350,6 @@ def delete_entry(path: str, *, windows: bool = False) -> str | None:
 
 # ---------------------------------------------------------------- sccache
 
-def default_sccache_dir(env: dict, windows: bool) -> str | None:
-    if env.get("SCCACHE_DIR"):
-        return env["SCCACHE_DIR"]
-    if windows:
-        base = env.get("LOCALAPPDATA")
-        return ntpath.join(base, "Mozilla", "sccache", "cache") if base else None
-    home = env.get("HOME")
-    return posixpath.join(env.get("XDG_CACHE_HOME") or posixpath.join(home, ".cache"), "sccache") if home else None
-
-
-def trim_plan(cache_dir: str, cap_bytes: int) -> tuple[int, list[tuple[str, int]]]:
-    """(current size, the oldest files whose removal brings the cache down to the cap). sccache evicts only when it next
-    writes, and has no trim command, so heal evicts the least recently written entries itself while the server is stopped."""
-    files: list[tuple[float, str, int]] = []
-    total = 0
-    for dirpath, _dirs, names in os.walk(cache_dir):
-        for n in names:
-            full = os.path.join(dirpath, n)
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                files.append((st.st_mtime, full, st.st_size))
-                total += st.st_size
-    excess = total - cap_bytes
-    drop: list[tuple[str, int]] = []
-    for _m, full, size in sorted(files):
-        if excess <= 0:
-            break
-        drop.append((full, size))
-        excess -= size
-    return total, drop
-
-
-def evict(files: list[tuple[str, int]]) -> tuple[int, list[str]]:
-    """Remove cache entry files; (bytes freed, errors)."""
-    freed, errors = 0, []
-    for full, size in files:
-        try:
-            os.remove(full)
-            freed += size
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            errors.append(f"{full}: {e}")
-    return freed, errors
-
 
 # ---------------------------------------------------------------- the record
 
@@ -407,15 +359,15 @@ LOUD = 100 * 1024 ** 2   # at or above this a deleted entry gets its own heal li
 KEEP_FILES = 10
 
 
-def write_detail(state_dir: str, lines: list[str], now: float, dry: bool) -> str | None:
+def write_detail(state_dir: str, lines: list[str], now: float, dry: bool, prefix: str = "reclaim") -> str | None:
     """Every deletion of one run, one per line, in `<state>/heal/reclaim-<time>.txt`; the last KEEP_FILES are kept."""
     d = os.path.join(state_dir, "heal")
     try:
         os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, f"reclaim-{'dry-' if dry else ''}{time.strftime('%Y%m%dT%H%M%S', time.gmtime(now))}.txt")
+        path = os.path.join(d, f"{prefix}-{'dry-' if dry else ''}{time.strftime('%Y%m%dT%H%M%S', time.gmtime(now))}.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        old = sorted(n for n in os.listdir(d) if n.startswith("reclaim-") and n.endswith(".txt"))
+        old = sorted(n for n in os.listdir(d) if n.startswith(prefix + "-") and n.endswith(".txt"))
         for n in old[:-KEEP_FILES]:
             os.remove(os.path.join(d, n))
         return path
