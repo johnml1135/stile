@@ -28,6 +28,7 @@ disks = { d = { path = 'D:\', warn_gb = 150, block_gb = 25 }, c = { path = 'C:\'
 max_build_jobs = 8
 sccache_port = 4326   # SCCACHE_SERVER_PORT; must differ from wsl's (mirrored networking shares loopback). Default 4326
 # sccache_dir = 'D:\sccache'   # the cache dir the server must report (D-W12); also exported as SCCACHE_DIR
+sccache_cache_size = "20G"   # SCCACHE_CACHE_SIZE: the cache cap (K, M, G or T); stile install sets it, heal trims to it, D-W12 checks it
 env = { DOTNET_NOLOGO = "1" }
 
 [placements.windows.admit]
@@ -56,6 +57,7 @@ nice = 10
 ionice_class = 3
 max_build_jobs = 12
 sccache_port = 4226   # default 4226
+sccache_cache_size = "10G"   # SCCACHE_CACHE_SIZE, exported by stile build-env; D-L12 checks the server's cap
 env = { DOTNET_NOLOGO = "1" }
 
 [placements.wsl.admit]

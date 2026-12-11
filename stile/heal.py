@@ -362,7 +362,7 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
         state, detail, exe = dh.sccache_probe(m, p, run, env)
     if state == "wrong-placement":
         return [_act("sccache", "server", "failed", f"{detail}; not stopped, set a distinct build.sccache_port per placement")]
-    if state not in ("broken", "wrong-dir"):
+    if state not in ("broken", "wrong-dir", "wrong-size"):
         return []
     busy = sccache_builds(p, run)
     if busy is None:

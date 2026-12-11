@@ -411,6 +411,8 @@ def sccache_client_env(m: Machine, p: Placement) -> dict:
     env = {"SCCACHE_SERVER_PORT": str(b.sccache_port)}
     if (d := sccache_expected_dir(m, p)):
         env["SCCACHE_DIR"] = d
+    if (size := m.placements[p].build.sccache_cache_size):
+        env["SCCACHE_CACHE_SIZE"] = size
     return env
 
 
@@ -432,6 +434,21 @@ def cache_location(stats: str) -> str | None:
     return val
 
 
+_MAX_SIZE = re.compile(r"^Max cache size\s+([0-9.]+)\s*([KMGT])i?B\b", re.MULTILINE)
+_UNITS = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+
+
+def cache_cap_bytes(size: str) -> int:
+    """The bytes in a machine-file cap such as '10G'."""
+    return int(size[:-1]) * _UNITS[size[-1]]
+
+
+def max_cache_bytes(stats: str) -> float | None:
+    """The cap a server reports (`Max cache size  10 GiB`, rounded for display), or None when there is no such line."""
+    mt = _MAX_SIZE.search(stats)
+    return float(mt.group(1)) * _UNITS[mt.group(2)] if mt else None
+
+
 def _norm_dir(d: str) -> str:
     return d.replace("\\", "/").rstrip("/").lower() if re.match(r"^[A-Za-z]:", d) else d.rstrip("/")
 
@@ -442,7 +459,7 @@ def _is_windows_path(d: str) -> bool:
 
 def sccache_probe(m: Machine, p: Placement, run, env, client_env: dict | None = None) -> tuple[str, str, str | None]:
     """(state, detail, exe): state is 'absent' (not installed), 'ok', 'broken', 'wrong-dir' (the server on this
-    placement's port caches somewhere else than expected) or 'wrong-placement' (that server's cache is a path of the
+    placement's port caches somewhere else than expected), 'wrong-size' (its cap is not build.sccache_cache_size) or 'wrong-placement' (that server's cache is a path of the
     other placement: another placement's server owns this port). A server that answers `--show-stats` with the
     communication error, fails it, or does not answer in time is broken."""
     port = (client_env or {}).get("SCCACHE_SERVER_PORT") or m.placements[p].build.sccache_port
@@ -470,6 +487,13 @@ def sccache_probe(m: Machine, p: Placement, run, env, client_env: dict | None = 
             want = sccache_expected_dir(m, p)
             if want and _norm_dir(loc) != _norm_dir(want):
                 return "wrong-dir", f"the sccache server on port {port} caches in {loc}, expected {want}", exe
+            cap = m.placements[p].build.sccache_cache_size
+            if cap:
+                got = max_cache_bytes(r.out)
+                if got is None:
+                    return "unreadable", f"cannot tell the sccache cache cap: no `Max cache size` line in the --show-stats output (expected {cap})", exe
+                if abs(got - cache_cap_bytes(cap)) > 0.01 * cache_cap_bytes(cap):
+                    return "wrong-size", f"the sccache server on port {port} has a cache cap of {got / 1024 ** 3:.3g} GiB, expected {cap}", exe
         return "ok", "sccache --show-stats answers", exe
     return "absent", "sccache is not installed", None
 
@@ -493,7 +517,7 @@ def _sccache_check(id: str, m, p, ctx):
         port = m.placements[p].build.sccache_port
         return _res(id, p, "fail", detail, f"give each placement its own build.sccache_port in machine.toml (this one is {port}), "
                     "stop the other placement's server on it when no build runs there, then stile heal; stile heal never stops it")
-    if state in ("broken", "wrong-dir"):
+    if state in ("broken", "wrong-dir", "wrong-size"):
         return _res(id, p, "fail", detail, fix)
     if state == "unreadable":
         return _res(id, p, "fail", detail, "run `sccache --show-stats` and check its `Cache location` line is `Local disk: <dir>`; "
