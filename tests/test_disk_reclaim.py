@@ -15,12 +15,13 @@ from stile.machine import CacheFact, DiskFact, DiskReclaimFacts
 from tests.fixtures import git, posix_only, two_clones
 
 OLD = time.time() - 10 * 86400
+NOFOLLOW = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
 
 
 def age(path, when=OLD):
     for dirpath, dirs, files in os.walk(path, topdown=False):
         for n in files + dirs:
-            os.utime(os.path.join(dirpath, n), (when, when), follow_symlinks=False)
+            os.utime(os.path.join(dirpath, n), (when, when), **NOFOLLOW)
     os.utime(path, (when, when))
 
 
