@@ -736,7 +736,7 @@ def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
 FOLLOW_STALE_S = 30 * 60
 FOLLOW_IDLE_STALE_S = 6 * 3600  # idle, stale and no main-move time: the status is all there is to go on
 FOLLOW_ROUND_MAX_S = 2 * 3600  # one round (admission waits, Windows fast-forward, bridge wait, build) in flight longer than this is stuck
-FOLLOW_IN_FLIGHT = ("quiet", "syncing", "admitting", "building", "deferred")
+FOLLOW_IN_FLIGHT = ("quiet", "syncing", "admitting", "building", "checking", "deferred")
 
 
 def _follow_status(m: Machine, p: Placement, ctx: DoctorCtx, repo: str) -> dict | None:
@@ -912,6 +912,27 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     return out
 
 
+def check_df6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """The latest no-op check of each follow-main repo's seed passed (docs/build-seeds.md). A failed seed is held back, so
+    agents still get the previous passing seed; this line says a repo's builds are not incremental. Read `stile builds`."""
+    from . import builds
+    out = []
+    raw = ctx.read_file(builds.log_file(paths_mod.paths_for(p, ctx.env).state))
+    rows = builds.parse_lines(raw.decode("utf-8", "replace")) if raw else []
+    for repo in _follow_wanted(m, p, ctx, "D-F6", out):
+        judged = [e for e in rows if e["repo"] == repo.name and e.get("pass") is not None]
+        if not judged:
+            continue  # no check yet (or the repo declares no build command): nothing to say
+        last = judged[-1]
+        base = {"repo": repo.name, "seed": last.get("seed"), "work": last.get("work")}
+        if last["pass"]:
+            out.append(_res("D-F6", p, "ok", f"{repo.name}: the latest no-op check passed ({str(last.get('seed'))[:12]})", **base))
+        else:
+            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check failed for seed {str(last.get('seed'))[:12]}, which is held back: {last.get('reason')}",
+                            f"stile builds  (the repo's own lead fixes its restore or build; the previous passing seed stays in use)", **base))
+    return out
+
+
 # ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
 
 def check_da1(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
@@ -977,7 +998,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
     ("D-X7", "each", check_dx7), ("D-X8", "each", check_dx8), ("D-X9", "wsl", check_dx9),
     ("D-X10", "wsl", check_dx10), ("D-X11", "each", check_dx11), ("D-X12", "each", check_dx12), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
-    ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5),
+    ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5), ("D-F6", "wsl", check_df6),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8), ("D-R9", "repo", check_dr9),

@@ -20,9 +20,10 @@ from types import MappingProxyType
 
 from . import cli, gitx, pathglob
 from .errors import MachineError
-from .machine import FollowMain, Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
+from .machine import FollowMain, Incremental, Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
 
 MANIFEST_PATH = ".stile/manifest.toml"
+COUNTERS = ("files", "msbuild-corecompile", "cargo-fresh")
 _MODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
@@ -35,13 +36,14 @@ class _ManifestValidator(_Validator):
         modes = self.modes(t.get("build", {}))
         outputs, data = self.build_rules(t.get("build", {}))
         seed = self.seed(t["seed"], modes, repo) if "seed" in t else None
+        incremental = self.incremental(t.get("build", {}), modes)
         tools = self.tools(t.get("tools", []))
         keep, clean = self.worktree_rules(t.get("worktree", {}))
         return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools, build_outputs=outputs, build_data=data,
-                        worktree_keep=keep, worktree_clean=clean)
+                        incremental=incremental, worktree_keep=keep, worktree_clean=clean)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
-        build = self.table(v, "build", {"modes", "outputs", "data"})
+        build = self.table(v, "build", {"modes", "outputs", "data", "incremental"})
         raw = build.get("modes", {})
         if not isinstance(raw, dict):
             self.fail("build.modes", "must be a table of mode name = [argv]")
@@ -51,6 +53,24 @@ class _ManifestValidator(_Validator):
                 self.fail(f"build.modes.{name}", "a mode name is letters, digits, '.', '_' or '-'")
             out[name] = self.strlist(argv, f"build.modes.{name}", nonempty=True)
         return out
+
+    def incremental(self, v, modes: Mapping[str, tuple[str, ...]]) -> Incremental | None:
+        """[build.incremental]: `command` (argv of the build), `counter` (files, msbuild-corecompile or cargo-fresh), `log` and
+        `timeout_seconds`. Absent: the check runs the `build` mode when there is one, counting changed output files."""
+        if "incremental" not in v:
+            return None
+        key = "build.incremental"
+        t = self.table(v["incremental"], key, {"command", "counter", "log", "timeout_seconds"}, ("command",))
+        counter = self.get(t, "counter", key, lambda x, kk: self.str_(x, kk), "files")
+        if counter not in COUNTERS:
+            self.fail(f"{key}.counter", f"must be one of {', '.join(COUNTERS)}")
+        log = self.get(t, "log", key, lambda x, kk: self.str_(x, kk), "")
+        if log and counter != "msbuild-corecompile":
+            self.fail(f"{key}.log", "applies only to the msbuild-corecompile counter")
+        if log and (os.path.isabs(log) or ".." in log.replace("\\", "/").split("/")):
+            self.fail(f"{key}.log", "must be a path inside the worktree")
+        return Incremental(command=self.strlist(t["command"], f"{key}.command", nonempty=True), counter=counter, log=log,
+                           timeout_seconds=self.get(t, "timeout_seconds", key, lambda x, kk: self.int_(x, kk, 60, 86400), 3600))
 
     def build_rules(self, v) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """[build] outputs: plain directory names a removal may delete; [build] data: file name patterns that are never

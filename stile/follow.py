@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from typing import IO
 
-from . import admit, clones, cli, gitx, manifest, notice, pathglob, spawn, worktrees
+from . import admit, builds, clones, cli, gitx, manifest, notice, pathglob, seedcheck, spawn, worktrees
 from .errors import Refused, StileError, Usage
 from .machine import FollowMain, Machine, Placement, RepoFacts
 from .paths import Paths, paths_for
@@ -305,6 +305,7 @@ class Deps:
     build: Callable[[list[str], str, dict], int] | None = None
     alert: Callable[[Paths, str], None] | None = None
     winrun: Callable[[list[str], str], "subprocess.CompletedProcess[str]"] | None = None  # (argv, windows cwd) -> result
+    check_build: seedcheck.Build | None = None  # (argv, cwd, env, timeout) -> (exit code, output file) for the no-op check's build
     refresh: Callable[[Machine, Placement, RepoFacts, str], RepoFacts] | None = None  # (m, p, repo, state) -> repo with origin/main's manifest
 
 
@@ -473,6 +474,31 @@ def niced(m: Machine, p: Placement, argv: list[str]) -> list[str]:
     return ["nice", "-n", str(b.nice if b.nice is not None else 10), "ionice", "-c", str(b.ionice_class or 3), *argv]
 
 
+def _noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths: Paths, sha: str, d: Deps) -> dict | None:
+    """The no-op check of the seed just built (stile/seedcheck.py). It never raises and never alerts: the result goes to the
+    one check log, and a failing seed is held back there. A producer that admits its own steps gets the check's build
+    unadmitted too (its script admits); any other build is admitted like the producer's."""
+    admit_fn = None
+    if not cfg.producer_admits:
+        def admit_fn() -> tuple[bool, str]:
+            if d.admit_verdict is None and cfg.seed_priority:
+                return _admit_verdict(m, p, cfg.jobs, f"follow-main check {repo.name}@{sha[:9]}", repo.name)
+            return (d.admit_verdict or _admit_verdict)(m, p, cfg.jobs)
+
+    def release() -> None:
+        if d.admit_verdict is None and not cfg.producer_admits:
+            admit.release_lease(p, os.getpid())
+            if cfg.seed_priority:
+                admit.release_seed_lease(p, repo.name, os.getpid())
+    try:
+        return seedcheck.noop_check(m, p, repo, cfg, paths, sha, admit=admit_fn, release=release, build=d.check_build or seedcheck.run_build,
+                                    sleep=d.sleep, clock=d.clock, wall=d.wall, log=d.log)
+    except (StileError, OSError) as e:  # a broken check must not fail the round: say so in the log, judge nothing
+        d.log(f"no-op check could not run: {e}")
+        return builds.record(paths.state, repo=repo.name, seed=sha, check=seedcheck.CHECK, passed=None, work=None, duration=0.0,
+                             reason=f"not run: {e}", now=d.wall())
+
+
 def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, command: list[str] | None = None,
               now: bool = False, timeout_s: float = 3600.0, interval_s: float = 30.0, d: Deps | None = None) -> dict:
     """One round. Returns {ok, result, ...}; a refusal raises after it is logged, alerted and written to the status file."""
@@ -625,9 +651,16 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         timings = {"sync": round(t_sync, 1), "admit_deferred": round(t0 - started, 1), "build": round(t_build, 1)}
                         if code != 0:
                             raise Refused(f"build exited {code} at {sha[:12]} in {path} ({' '.join(argv)}); not retrying until main moves")
-                        put(state="idle", last_seeded_sha=sha, last_result=f"ok: seeded {sha[:12]}", last_error=None,
-                            timings=timings)
-                        return {"ok": True, "result": "seeded", "sha": sha, "path": path, "timings": timings}
+                        put(state="checking")
+                        check = _noop_check(m, p, repo, cfg, paths, sha, d)
+                        verdict = None
+                        if check is not None:
+                            verdict = {"pass": check["pass"], "work": check["work"], "reason": check["reason"]}
+                        held = check is not None and check["pass"] is False
+                        put(state="idle", last_seeded_sha=sha, seed_check=verdict, last_error=None, timings=timings,
+                            last_result=f"seeded {sha[:12]}, held back: {check['reason']}" if held else f"ok: seeded {sha[:12]}")
+                        return {"ok": True, "result": "seeded", "sha": sha, "path": path, "timings": timings,
+                                **({"check": verdict} if verdict else {})}
             finally:
                 lock.release()
             # stile admit (or the producer's own admission) said wait: queue nothing. Back off, then look at the tip again and build only the newest.
