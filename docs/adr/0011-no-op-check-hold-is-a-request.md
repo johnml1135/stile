@@ -1,4 +1,4 @@
-# 0010. A failing no-op check requests a hold; it does not hold a seed
+# 0011. A failing no-op check requests a hold; it does not hold a seed
 
 Status: accepted (stile#81)
 
