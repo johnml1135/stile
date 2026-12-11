@@ -23,6 +23,7 @@ control and will never carry a `.stile/` file; their route must still be declare
 | `schema = 1` | required; everything else is optional |
 | `[build.modes]` | named build modes, `mode = ["argv", ...]`. Documentation for people and agents, and the commands a `[seed]` refers to |
 | `[build] outputs`, `[build] data` | `outputs`: plain directory names whose ignored contents a worktree removal may delete as build output (on top of `bin`, `obj`, `target`, `node_modules`, `__pycache__`, `.pytest_cache`, `.hypothesis`, `.mypy_cache`, `.gradle`). `data`: file name patterns that are never build output, wherever they sit (on top of `*.db`, `*.sqlite`, `*.sqlite3`, `*-wal`, `*-shm`, `*.motif.db*`, `*.fwdata`, `*.mdb`) |
+| `[build.incremental]` | the no-op check's build: `command` (argv, required), `counter` (`files` default, `msbuild-corecompile`, `cargo-fresh`), `log` (msbuild only: a detailed log or `.binlog` the build writes) and `timeout_seconds` (3600). Without the table the check runs the `build` mode, if any, with the `files` counter ([build-seeds.md](../build-seeds.md#no-op-check)) |
 | `[seed]` | present = the repo opts in to `stile follow-main` (was `follow_main`; WSL only). `producer` (required) names a build mode; `worktree` (`seed-main`), `jobs` (4), `priority` (was `seed_priority`), `producer_admits`, `ignore_paths`, `quiet_seconds`, `max_stale_seconds` keep their meaning from [0003](0003-build-seeds-at-main-tip.md) |
 | `[[tools]]` | executables the repo needs on PATH: `name` (required), `why`, `fix` (how to install), `placements` (default both) |
 

@@ -140,6 +140,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `notice set\|clear` | Set or clear the profile notice. |
 | `wait-main <repo>` | Poll GitHub (conditional `gh api`) until the repo's default branch tip moves; print the sha, exit 124 on timeout. |
 | `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |
+| `builds` | The build-check log per repo: last result, pass/fail streak, last 7 days, seed in use versus main (`--json`). |
 | `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo whose manifest has a `[seed]` table (WSL only). |
 | `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
@@ -229,7 +230,7 @@ required; `worktree` defaults to `seed-main`, `jobs` to 4; WSL only), read from 
 takes `follow_main`; `merge` stays.
 
 - Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo whose manifest has `[seed]`, and disables and stops the instance of a repo that lost it.
-- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers. D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
+- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers, D-F6 the latest [no-op check](docs/build-seeds.md#no-op-check) (warns when it failed). D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
 - Heal: `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one).
 - Pause: `stile follow-main pause <repo> [--reason ...]` writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit, so a reboot does not restart it (a paused round also exits at once). `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused) and doctor shows one WARN (D-F1) with the reason and the resume command.
 - Resume: `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). Do not mask or hand-stop the unit: that is what pause is for.

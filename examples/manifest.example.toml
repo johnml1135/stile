@@ -19,6 +19,13 @@ ignore_paths = ["docs/**", "*.md", ".github/**"]
 quiet_seconds = 300          # build once main has been still this long ...
 max_stale_seconds = 1200     # ... but never later than this after the first unseeded tip
 
+# The no-op check (docs/build-seeds.md): after each seed, an ordinary build in a fresh seeded worktree must do no work.
+# Optional; without it the check runs the `build` mode, counting build-output files that changed.
+[build.incremental]
+command = ["pwsh", "-NoProfile", "-File", "./build.ps1", "-Verbosity", "detailed"]
+counter = "msbuild-corecompile"   # or "cargo-fresh" (command passes --message-format=json); default "files"
+# log = "build.binlog"            # msbuild-corecompile only: read this log or .binlog instead of the build's output
+
 # Tools the repo's build or tests need on PATH; `stile doctor` (D-M2) checks each, generically.
 [[tools]]
 name = "sccache"
