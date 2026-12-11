@@ -199,6 +199,15 @@ class Tool(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class Incremental(_Json):
+    """`[build.incremental]`: how the no-op check builds and counts work (docs/build-seeds.md, "No-op check")."""
+    command: tuple[str, ...]  # argv of the repo's ordinary build, run in a fresh seeded worktree
+    counter: str = "files"  # "files" (build-output files changed), "msbuild-corecompile" or "cargo-fresh"
+    log: str = ""  # msbuild-corecompile: a detailed text log or .binlog the build writes (relative to the worktree); "" reads the build's output
+    timeout_seconds: int = 3600
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest(_Json):
     """The repo's own rules, read from `.stile/manifest.toml` at origin/main (docs/adr/0007)."""
     modes: Mapping[str, tuple[str, ...]] = MappingProxyType({})  # named build modes: mode -> argv
@@ -207,6 +216,7 @@ class Manifest(_Json):
     build_outputs: tuple[str, ...] = ()  # [build] outputs: directory names that are build output (worktree removal may delete them)
     build_data: tuple[str, ...] = ()  # [build] data: file name patterns that are never build output, wherever they sit
     worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
+    incremental: Incremental | None = None  # [build.incremental]: the no-op check's build command and counter
     worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
 
 
