@@ -28,6 +28,7 @@
    "placement": "windows",
    "registered": true,
    "repo": "r",
+   "rules": [],
    "stale": null,
    "submodules": [],
    "verdict": {
@@ -68,6 +69,7 @@
    "placement": "windows",
    "registered": true,
    "repo": "r",
+   "rules": [],
    "stale": null,
    "submodules": [],
    "verdict": {
@@ -102,6 +104,7 @@
    "placement": "windows",
    "registered": true,
    "repo": "r",
+   "rules": [],
    "stale": null,
    "submodules": [],
    "verdict": {

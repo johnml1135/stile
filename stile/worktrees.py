@@ -564,7 +564,8 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
     if not args.json:
         payload["text"] = "".join(
             f"{r['path']}\t{'may-remove' if r['verdict']['may_remove'] else 'blocked'}\t"
-            f"{','.join(b['code'] for b in r['verdict']['blockers'])}\n" for r in rows)
+            f"{','.join(b['code'] for b in r['verdict']['blockers'])}"
+            + "".join(f"\t{x['path']}: {x['rule']} {x['pattern']!r} ({x['effect']})" for x in r["rules"]) + "\n" for r in rows)
     return payload
 
 

@@ -9,6 +9,7 @@ removed. It changes nothing.
   "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash"}], "holders": [{"pid", "kind"}],
   "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored_count", "ignored", "nested_repos", "worktree_refs",
   "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere", "merged", "stale",
+  "rules": [{"path", "rule", "pattern", "effect"}],
   "verdict": {"may_remove": bool, "blockers": [{"code", "detail", "overridable"}]}}]}
 ```
 
@@ -20,6 +21,9 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
 
+`rules` lists (first 20) the paths the repo's manifest `[worktree]` rules decided against removal; see "Manifest keep and clean" below. Without `--json`
+a worktree's line carries one more tab-separated column per rule hit (`path: rule 'pattern' (effect)`).
+
 `keep` is the first keep reason found: the repo's follow-main seed worktree (its manifest `[seed]`; `seed-unknown` when the manifest could not be confirmed, which protects the default folder name), an `adopt_keep` entry, a `.stile-keep` or `[lanes] keep_markers` marker
 at the root, or a `.keep` file in a build dir. A caller with its own policy (`twin remove`) may accept named overridable blockers through
 `allow`; it never reaches `busy`, `keep`, `locked` or the refs blockers.
@@ -27,6 +31,29 @@ at the root, or a `.keep` file in a build dir. A caller with its own policy (`tw
 Golden documents for real fixture repos (clean, squash-merged, unpushed branch, dirty, keep marker, detached commits) are in
 `tests/golden/state/`; a sweeper can pin to them, and a change to a code, its wording or its `overridable` flag fails
 `tests/test_state_goldens.py`. Why the verdict is safety and callers own policy: ADR 0009.
+
+## Manifest keep and clean
+
+A repo declares which ignored or untracked paths are disposable and which must stay in `.stile/manifest.toml` (read from origin/main like `[build]`):
+
+```
+[worktree]
+keep  = ["notes/**", "apps/web/local.settings.json"]
+clean = ["**/.tsc/**", "out/"]
+```
+
+- Globs are repo-relative, "/" separated and gitignore style: `*` and `?` stay inside a folder, `**` crosses folders; a pattern with no `/` matches a name at
+  any depth, one with a `/` is anchored at the repo root, a trailing `/` means a directory, and a path matches when the pattern matches it or a folder above it.
+  No `[..]`, `{..}`, backslash, leading `/` or `!`, and no `..` component. A malformed glob fails the whole manifest (doctor D-M1), and a repo whose manifest
+  is invalid blocks every removal with `manifest-error` (a dropped keep rule must not read as "keep nothing"); fix the file on origin/main, then `stile manifest refresh <repo>`.
+- Precedence: `keep`, then `clean`, then the built-in lists; a path matching none still blocks as before. `.gitignore` is never read as a clean list.
+- `keep` makes a matched path the blocker `manifest-keep` (also counted under `ignored-files` or `dirty`). Only `--rescue --force` overrides it, and saves the path first. Hits show in `rules` as
+  `{"rule": "keep", "effect": "blocks"}`.
+- `clean` makes a matched ignored or untracked path disposable (an untracked one no longer counts in `dirty` and is not saved by a rescue). Tracked changes are never touched. The data deny-list of ADR 0009 still
+  wins: a data-named file (or secret) matched only by `clean` still blocks (`project-data`, `ignored-files`), and `rules` says so with `{"rule": "clean", "effect": "data-name-wins"}`.
+- `[build] outputs` is a different, narrower list of plain folder names: such a name is build output at the worktree root or beside a project file (ADR 0009), by design, so
+  `outputs = [".tsc"]` does not free `apps/web/.tsc` unless `apps/web` holds a `package.json` or another project file. Use `clean = ["**/.tsc/**"]` for any depth.
+- The `rules` field is additive, so `schema` stays 1.
 
 ## Merged and stale
 
