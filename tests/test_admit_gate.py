@@ -276,9 +276,9 @@ class ClockAndFailureTest(Base):
         self.assertFalse(g.ask("plain", 4)[0].start)
         self.assertEqual([t.key for t in g.tickets()], ["plain"])
 
-    def test_the_key_includes_the_calling_process(self):
-        self.assertNotEqual(admit.ask_key("/w", "build.sh", 4, 100), admit.ask_key("/w", "build.sh", 4, 101))
-        self.assertEqual(admit.ask_key("/w", "build.sh", 4, 100), admit.ask_key("/w", "build.sh", 4, 100))
+    def test_the_key_is_stable_across_a_fresh_shell_per_poll(self):
+        self.assertEqual(admit.ask_key("/w", "build.sh", 4), admit.ask_key("/w", "build.sh", 4))
+        self.assertNotEqual(admit.ask_key("/w", "build.sh", 4), admit.ask_key("/w", "build.sh", 5))
 
 
 class CliTest(Base):
