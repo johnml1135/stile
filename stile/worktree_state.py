@@ -995,7 +995,39 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
              if not twins.exempt(t[1], t[0].rsplit("/", 1)[-1], _in_build_path(t[0], builds))]
     if not found:
         return []
-    r = _git(m, p, path, "ls-tree", "-r", "-l", "-z", "HEAD", raw=True)
+    owners: dict[str, list[tuple[str, str, int]]] = {}  # git root that holds the file -> (path inside it, full path, size)
+    for rel, full, size in found:
+        root = _git_root_of(path, full)
+        owners.setdefault(root, []).append((os.path.relpath(full, root).replace(os.sep, "/"), full, size))
+    out: list[tuple[str, int]] = []
+    for root, items in owners.items():
+        head = _head_blobs(m, p, root)
+        if head is None:
+            if root == path:
+                return None
+            head = {}  # a nested repo with no readable HEAD holds none of these files: they stay listed
+        fmt = _git(m, p, root, "rev-parse", "--show-object-format")
+        algo = "sha256" if fmt is not None and fmt.out.strip() == "sha256" else "sha1"
+        for rel, full, size in items:
+            if rel not in head or not _same_as_head(m, p, root, rel, full, size, head[rel], algo):
+                out.append((os.path.relpath(full, path).replace(os.sep, "/"), size))
+    return sorted(out)
+
+
+def _git_root_of(top: str, full: str) -> str:
+    """The folder of the nearest git repo (a `.git` folder or file) that holds `full`, never above `top`: a data file in a
+    nested clone is judged against that clone's HEAD, since the worktree's own git does not track it."""
+    d = os.path.dirname(full)
+    while d != top and len(d) > len(top):
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        d = os.path.dirname(d)
+    return top
+
+
+def _head_blobs(m: Machine, p: Placement, root: str) -> dict[str, tuple[str, str]] | None:
+    """{path: (size, blob id)} of every file in the HEAD tree of the repo at `root`; None when HEAD could not be read."""
+    r = _git(m, p, root, "ls-tree", "-r", "-l", "-z", "HEAD", raw=True)
     if r is None:
         return None
     head: dict[str, tuple[str, str]] = {}
@@ -1005,10 +1037,7 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
             parts = meta.split()
             if len(parts) == 4:
                 head[name] = (parts[3], parts[2])
-    fmt = _git(m, p, path, "rev-parse", "--show-object-format")
-    algo = "sha256" if fmt is not None and fmt.out.strip() == "sha256" else "sha1"
-    return sorted((rel, size) for rel, full, size in found
-                  if rel not in head or not _same_as_head(m, p, path, rel, full, size, head[rel], algo))
+    return head
 
 
 def _norm_url(u: str) -> str:
