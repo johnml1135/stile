@@ -24,6 +24,8 @@ max_stale_seconds = 1200     # ... but never later than this after the first uns
 [build.incremental]
 command = ["pwsh", "-NoProfile", "-File", "./build.ps1", "-Verbosity", "detailed"]
 counter = "msbuild-corecompile"   # or "cargo-fresh" (command passes --message-format=json); default "files"
+# honours_hold = false            # true once the repo's restore skips the shas in STILE_SEED_HELD (ADR 0010)
+# timeout_seconds = 1800
 # log = "build.binlog"            # msbuild-corecompile only: read this log or .binlog instead of the build's output
 
 # Tools the repo's build or tests need on PATH; `stile doctor` (D-M2) checks each, generically.

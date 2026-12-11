@@ -92,5 +92,5 @@ _Avoid_: Quota, cache limit
 The tool's own whole entry in a cache (a package version, a crate, a browser build). Eviction takes whole units only.
 
 **No-op check**:
-The test `stile follow-main` runs on each seed it produces: restore the seed into a fresh scratch worktree as an agent gets it, run the repo's declared build, and count the work done (build-output files changed, or the repo's own counter in `[build.incremental]`). Zero work passes. A failing seed is held back, so restores keep the previous passing seed, and the result goes to the check log (`stile builds`, doctor D-F6); it raises no alert.
+The test `stile follow-main` runs on each seed it produces: restore the seed into a fresh scratch worktree as an agent gets it, run the repo's declared build, and count the work done (build-output files changed, or the repo's own counter in `[build.incremental]`). Zero work with evidence passes. A failing seed gets a hold request (a real hold only where the repo's restore honours `STILE_SEED_HELD`); infrastructure failures are errors and request nothing. The result goes to the check log (`stile builds`, doctor D-F6); it raises no alert.
 _Avoid_: Smoke test, seed validation
