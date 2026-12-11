@@ -26,6 +26,8 @@ ALLOWED = {
     ("stile/admit.py", "release_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
+    ("stile/ticket.py", "drop_ticket", "os.remove"): (1, "removes the admit queue's own wait ticket file, a stile state file"),
+    ("stile/ticket.py", "read_tickets", "os.remove"): (1, "removes an expired or unreadable admit wait ticket file, a stile state file"),
     ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),
     ("stile/agents.py", "delete_stale_records", "os.remove"): (1, "removes one Claude session record file <config dir>/sessions/<pid>.json that stile agents classified stale-record (re-checked, logged with caller heal): a pid record, no worktree or branch"),
     ("stile/agents.py", "_write_json_atomic", "os.unlink"): (1, "removes the notify ledger writer's own failed temp file next to notified.json: a stile state file, no worktree or branch"),
