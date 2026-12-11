@@ -36,7 +36,8 @@ class CapCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = os.path.realpath(self.tmp.name)
-        self.root = os.path.join(self.base, "cache")
+        self.root = os.path.join(self.base, {"nuget": "packages", "cargo": "registry", "playwright": "ms-playwright",
+                                              "pip": "pip", "uv": "uv", "sccache": "sccache"}[self.kind])
         os.makedirs(self.root)
         _, _, m = two_clones(self.base, self)
         self.m0 = m
@@ -77,7 +78,7 @@ class NugetTest(CapCase):
         put(os.path.join(d, f"{name}.{ver}.nupkg"), 10)
         used(os.path.join(d, ".nupkg.metadata"), days)
         used(os.path.join(d, f"{name}.{ver}.nupkg"), days)
-        os.utime(os.path.join(d, "lib", "a.dll"), (NOW, NOW))  # content times do not decide: the markers do
+        os.utime(os.path.join(d, "lib", "a.dll"), (NOW - 400 * DAY,) * 2)  # content mtime never decides
         return d
 
     def test_least_recently_used_whole_package_versions_go_until_under_the_cap(self):
@@ -91,6 +92,14 @@ class NugetTest(CapCase):
         self.assertTrue(any(a["status"] == "fixed" and "deleted 2 nuget units" in a["detail"] for a in acts), acts)
         self.assertIn("nuget unit b/2.0.0", "".join(Path(self.base, "state", "heal", n).read_text()
                                                    for n in os.listdir(os.path.join(self.base, "state", "heal"))))
+
+    def test_a_package_read_since_install_is_kept_over_an_older_one(self):
+        old, newer = self.pkg("a", "1.0.0", 90), self.pkg("b", "1.0.0", 80)
+        dll = os.path.join(old, "lib", "a.dll")  # read yesterday (atime after mtime) although installed 90 days ago
+        os.utime(dll, (NOW - DAY, NOW - 400 * DAY))
+        self.heal(5000)
+        self.assertTrue(os.path.isdir(old))
+        self.assertFalse(os.path.exists(newer))
 
     def test_under_the_cap_nothing_happens_and_dry_run_deletes_nothing(self):
         d = self.pkg("a", "1.0.0", 90)
@@ -211,6 +220,142 @@ class SccacheTest(CapCase):
         with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"]):
             self.heal(5000)
         self.assertEqual((False, True), (os.path.exists(a), os.path.exists(b)))
+
+
+class RefusalTest(unittest.TestCase):
+    """A cache path that is not the tool's own folder is refused at load, by heal and by doctor, and nothing is deleted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.realpath(self.tmp.name)
+        _, _, self.m0 = two_clones(self.base, self)
+
+    def machine(self, kind, path, cap=1024):
+        wsl = self.m0.placements["wsl"]
+        c = CacheFact(kind, kind, path, "1K", cap)
+        wsl = dataclasses.replace(wsl, build=dataclasses.replace(wsl.build, caches=(c,)))
+        return dataclasses.replace(self.m0, placements={**self.m0.placements, "wsl": wsl}), c
+
+    def refused(self, kind, path):
+        m, c = self.machine(kind, path)
+        victim = os.path.join(path, "pkg", "1.0")
+        os.makedirs(victim, exist_ok=True)
+        acts = heal.heal_caches(m, "wsl", False, run=lambda a, t=60.0, env=None: Proc(0, "", ""), detail_dir=os.path.join(self.base, "st"))
+        self.assertTrue(os.path.isdir(victim), (kind, path, acts))
+        self.assertEqual(["failed"], [a["status"] for a in acts], acts)
+        self.assertIn("refused", acts[0]["detail"])
+        return acts[0]["detail"]
+
+    def test_home_a_repo_root_a_parent_of_either_and_a_wrong_name_are_refused(self):
+        wsl = self.m0.placements["wsl"]
+        home = f"/home/{wsl.user}"
+        for kind in ("nuget", "cargo", "playwright", "pip", "sccache"):
+            for path in (wsl.repos_root, os.path.dirname(wsl.repos_root), os.path.join(wsl.repos_root, "packages"),
+                         self.base, os.path.join(self.base, "wrongname")):
+                with self.subTest(kind=kind, path=path):
+                    self.refused(kind, path)
+
+    def test_home_and_root_and_a_drive_root_are_refused_by_the_rule(self):
+        from stile.machine import cache_path_refusal
+        prot = {"the home folder": ("/home/u", False), "repos_root": ("/home/u/work", True)}
+        for kind, path in (("nuget", "/"), ("nuget", "/home"), ("nuget", "/home/u"), ("nuget", "/home/u/work"),
+                           ("cargo", "/home/u/work/registry"), ("pip", "/home/u/work/x/pip")):
+            self.assertTrue(cache_path_refusal("wsl", kind, path, prot), path)
+        self.assertTrue(cache_path_refusal("windows", "nuget", "C:\\", {}))
+        self.assertTrue(cache_path_refusal("windows", "nuget", "C:\\Users\\u\\work", {"repos_root": ("C:\\Users\\u\\work", True)}))
+        self.assertIsNone(cache_path_refusal("wsl", "nuget", "/home/u/.nuget/packages", prot))
+        self.assertIsNone(cache_path_refusal("windows", "nuget", "C:\\Users\\u\\.nuget\\packages", {"repos_root": ("H:\\work", True)}))
+
+    def test_the_machine_file_refuses_them_at_load(self):
+        from stile.errors import MachineError
+        from tests.fixtures import machine_from_raw, min_raw
+        raw = min_raw()
+        root = raw["placements"]["wsl"]["repos_root"]
+        for path in ("~", root, root + "/packages", "/home/you/other"):
+            raw["placements"]["wsl"]["build"] = {"caches": {"nuget": {"path": path, "cap": "1G"}}}
+            with self.assertRaises(MachineError, msg=path):
+                machine_from_raw(raw)
+
+    def test_wrong_layout_under_the_right_name_is_refused_by_heal(self):
+        for kind, name, fake in (("nuget", "packages", "pkg/1.0/readme.txt"), ("cargo", "registry", "x/y"),
+                                 ("playwright", "ms-playwright", "notes/a"), ("sccache", "sccache", "src/a"), ("pip", "pip", "stuff/a")):
+            path = os.path.join(self.base, kind + "x", name)
+            os.makedirs(os.path.join(path, os.path.dirname(fake)))
+            Path(path, fake).write_bytes(b"x" * 5000)
+            m, c = self.machine(kind, path)
+            acts = heal.heal_caches(m, "wsl", False, run=lambda a, t=60.0, env=None: Proc(0, "", ""), detail_dir=os.path.join(self.base, "st"))
+            self.assertTrue(os.path.exists(os.path.join(path, fake)), kind)
+            self.assertEqual("failed", acts[0]["status"], (kind, acts))
+
+    def test_doctor_fails_loudly_on_a_refused_cache(self):
+        from stile import doctor_hosts
+        m, c = self.machine("nuget", self.m0.placements["wsl"].repos_root)
+        ctx = mock.Mock()
+        r = doctor_hosts._sccache_check("D-L12", m, "wsl", ctx)
+        self.assertEqual("fail", r.status if hasattr(r, "status") else r["status"])
+
+
+class GuardAndLimitsTest(CapCase):
+    kind = "nuget"
+
+    def pkgs(self, n, size=2000):
+        out = []
+        for i in range(n):
+            d = os.path.join(self.root, f"p{i:03}", "1.0")
+            put(os.path.join(d, "a.dll"), size, NOW)
+            put(os.path.join(d, ".nupkg.metadata"), 5, NOW - (100 - i) * DAY)
+            out.append(d)
+        return out
+
+    def test_the_guard_is_checked_again_between_batches_and_stops_the_eviction(self):
+        dirs = self.pkgs(120)
+        calls = []
+
+        def leases(*a, **k):
+            calls.append(1)
+            return ([object()] if len(calls) >= 4 else [], [])
+        with mock.patch("stile.admit.read_leases", leases):
+            acts = self.heal(1)
+        gone = [d for d in dirs if not os.path.exists(d)]
+        self.assertEqual(50, len(gone))  # guard calls: before planning, after planning, first batch, second batch (lease)
+        self.assertTrue(any("stopped after" in a["detail"] and "admit lease" in a["detail"] for a in acts), acts)
+
+    def test_windows_eviction_is_report_only(self):
+        dirs = self.pkgs(3)
+        m = self.machine(1)
+        # the windows placement here is a posix fake; the switch is on the placement name
+        w = m.placements["windows"]
+        w = dataclasses.replace(w, build=dataclasses.replace(w.build, caches=m.placements["wsl"].build.caches))
+        m = dataclasses.replace(m, placements={**m.placements, "windows": w})
+        with mock.patch("stile.cache_cap.refusal", lambda *a: None):
+            acts = heal.heal_caches(m, "windows", False, run=self.run_, env={}, detail_dir=os.path.join(self.base, "state"), now=NOW)
+        self.assertTrue(all(os.path.isdir(d) for d in dirs))
+        self.assertTrue(any(a["status"] == "would" and "report-only on Windows" in a["detail"] for a in acts), acts)
+
+    def test_a_cap_below_the_non_evictable_bytes_never_empties_the_cache(self):
+        self.kind = "cargo"
+        root = os.path.join(self.base, "registry")
+        put(os.path.join(root, "index", "big"), 50000, NOW)
+        for n, d in (("a-1.0.0", 3), ("b-1.0.0", 2)):
+            put(os.path.join(root, "cache", "idx", n + ".crate"), 1000, NOW - d * DAY)
+            put(os.path.join(root, "src", "idx", n, ".cargo-ok"), 2, NOW - d * DAY)
+        m = self.machine(10000, "cargo")
+        m = dataclasses.replace(m, placements={**m.placements, "wsl": dataclasses.replace(m.placements["wsl"], build=dataclasses.replace(
+            m.placements["wsl"].build, caches=(dataclasses.replace(m.placements["wsl"].build.caches[0], path=root),)))})
+        acts = heal.heal_caches(m, "wsl", False, run=self.run_, env={}, detail_dir=os.path.join(self.base, "state"), now=NOW)
+        self.assertTrue(os.path.exists(os.path.join(root, "cache", "idx", "a-1.0.0.crate")))
+        self.assertTrue(any(a["status"] == "failed" and "not evictable" in a["detail"] for a in acts), acts)
+
+    def test_a_server_that_is_already_running_is_not_a_failed_start(self):
+        calls = []
+
+        def run(argv, t=60.0, env=None):
+            calls.append(argv[-1])
+            return Proc(1 if argv[-1] == "--start-server" else 0, "", "already running")
+        out = heal._start_server(run, "sccache", {}, mock.Mock(name="c"))
+        self.assertEqual([], out)
+        self.assertIn("--show-stats", calls)
 
 
 class RunsEveryTickTest(unittest.TestCase):

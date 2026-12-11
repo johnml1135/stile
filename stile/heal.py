@@ -444,26 +444,29 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
     """Enforce every cache cap of `build.caches` on every run, whatever the disks hold (ADR 0010): a cache over its cap loses
     its least recently used units (stile/cache_cap.py), whole units only. The tool's own pruning goes first where one
     exists (`uv cache prune`; sccache evicts by itself on write, but only then, so an idle over-cap sccache is trimmed here
-    with its server stopped). Nothing runs while an admit lease is held or a tool that uses the cache is running, and every
-    unit is listed in a detail file."""
+    with its server stopped). A path that is not the kind's cache (home, a repo root, the wrong layout) is refused with a failed
+    action and nothing is deleted. Nothing runs while an admit lease is held or a tool that uses the cache is running, and
+    that is checked again before every batch of deletions. On Windows eviction is report-only until it has been live-tested."""
     from . import cache_cap, doctor
     run = run or doctor._run
     env = dict(os.environ if env is None else env)
     now = time.time() if now is None else now
     acts: list[dict] = []
     for c in m.placements[p].build.caches:
+        if (why := cache_cap.refusal(m, p, c)):
+            acts.append(_act(c.name, "cache-cap", "failed", f"refused, nothing deleted: {why}"))
+            continue
         if not os.path.isdir(c.path):
             continue
         total = cache_cap.tree_size(c.path)
         if total <= c.cap_bytes:
             continue
-        acts += _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir)
+        acts += _enforce_cache(m, p, dry or p == "windows", run, env, c, total, now, detail_dir)
     return acts
 
 
 def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]:
     from . import admit, cache_cap, doctor_hosts as dh
-    name = f"cache {c.name}"
     over = f"{c.path} is {disk_reclaim.gb(total)}, over its {c.cap} cap"
 
     def skip(why: str) -> list[dict]:
@@ -480,13 +483,19 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
         return skip(why)
     if c.kind == "uv":
         return _prune_uv(p, dry, run, env, c, total, over)
-    size, drop = cache_cap.plan(c.kind, c.path, c.cap_bytes)
+    size, fixed, drop = cache_cap.plan(c.kind, c.path, c.cap_bytes)
     if not drop:
+        if fixed >= c.cap_bytes:
+            return [_act(c.name, "cache-cap", "failed", f"{over}, but {disk_reclaim.gb(fixed)} of it is not evictable units "
+                         f"(index, metadata, other folders), so the cap can never be met by eviction: nothing deleted; raise the cap or empty it by hand")]
         return [_act(c.name, "cache-cap", "skipped", f"{over}, and it holds no unit stile may evict")]
+    if (why := active()):  # planning walked the whole cache; whatever started meanwhile gets the cache back
+        return skip(why)
     freed = sum(u.size for u in drop)
     what = f"{len(drop)} {c.kind} unit{'' if len(drop) == 1 else 's'} ({disk_reclaim.gb(freed)}), {disk_reclaim.gb(size)} down to the {c.cap} cap"
     if dry:
-        return _cache_log(c, what, drop, "would", "would delete", detail_dir, p, now, True, env, [])
+        return _cache_log(c, what + (" (report-only on Windows until live-tested)" if p == "windows" else ""), drop, "would", "would delete",
+                          detail_dir, p, now, True, env, [])
     exe = cenv = None
     if c.kind == "sccache":
         _, _, exe = dh.sccache_probe(m, p, run, env)
@@ -495,20 +504,25 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
         cenv = dh.sccache_client_env(m, p)
         run([exe, "--stop-server"], 60.0, env=cenv)
         if (why := active()):  # something started while the server was stopping: give it its server back, evict nothing
-            started = run([exe, "--start-server"], 60.0, env=cenv)
             out = skip(f"{why} appeared after the server was stopped; it was started again, nothing deleted")
-            if started.code != 0:
-                out.append(_act(c.name, "cache-cap", "failed", f"--start-server exits {started.code}: {(started.err or started.out).strip()[:160]}"))
+            out += _start_server(run, exe, cenv, c)
             return out
-    n, errors, done = cache_cap.evict(drop, c.path)
+    n, errors, done, stopped = cache_cap.evict(drop, c.path, active)
     out = _cache_log(c, what.replace(disk_reclaim.gb(freed), disk_reclaim.gb(n)), done, "failed" if errors else "fixed", "deleted",
                      detail_dir, p, now, False, env, errors)
+    if stopped:
+        out.append(_act(c.name, "cache-cap", "skipped", f"stopped after {len(done)} of {len(drop)} units: {stopped}"))
     if exe:
-        started = run([exe, "--start-server"], 60.0, env=cenv)
-        if started.code != 0:
-            out.append(_act(c.name, "cache-cap", "failed",
-                            f"--start-server exits {started.code}, so compiles have no cache server: {(started.err or started.out).strip()[:160]}"))
+        out += _start_server(run, exe, cenv, c)
     return out
+
+
+def _start_server(run, exe, cenv, c) -> list[dict]:
+    started = run([exe, "--start-server"], 60.0, env=cenv)
+    if started.code == 0 or run([exe, "--show-stats"], 60.0, env=cenv).code == 0:  # a client already started one: that is fine
+        return []
+    return [_act(c.name, "cache-cap", "failed",
+                 f"--start-server exits {started.code}, so compiles have no cache server: {(started.err or started.out).strip()[:160]}")]
 
 
 def _prune_uv(p, dry, run, env, c, total, over) -> list[dict]:

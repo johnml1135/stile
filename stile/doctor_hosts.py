@@ -512,6 +512,11 @@ def _plain_shell_env(ctx) -> dict:
 
 def _sccache_check(id: str, m, p, ctx):
     fix = "stile heal (runs sccache --stop-server, then --start-server)"
+    from . import cache_cap
+    bad = [f"cache {c.name}: {why}" for c in m.placements[p].build.caches if (why := cache_cap.refusal(m, p, c))]
+    if bad:  # heal refuses to evict from these; a person must fix the path in machine.toml
+        return _res(id, p, "fail", "; ".join(bad), "fix build.caches in machine.toml: the path must be the tool's own cache folder "
+                    "(never home, a repo root or another folder); stile heal evicts nothing from it until then")
     state, detail, _ = sccache_probe(m, p, ctx.run, ctx.env)
     if state == "wrong-placement":
         port = m.placements[p].build.sccache_port
