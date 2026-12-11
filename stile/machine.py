@@ -55,6 +55,7 @@ class BuildFacts(_Json):
     env: Mapping[str, str]
     sccache_port: int = 4226  # SCCACHE_SERVER_PORT: each placement has its own, since mirrored networking shares loopback
     sccache_dir: str | None = None  # the cache directory this placement's server must report (doctor D-W12 / D-L12)
+    sccache_cache_size: str | None = None  # SCCACHE_CACHE_SIZE, the cache cap such as "10G"; None leaves sccache's own default
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,8 +333,9 @@ _WIN_ROOT = re.compile(r"^[A-Za-z]:[\\/]?$")
 _NOTE = re.compile(r"^[^\x00-\x1f]{1,300}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _MARKER = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
-_REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "SCCACHE_SERVER_PORT")  # the last is build.sccache_port
+_REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "SCCACHE_SERVER_PORT", "SCCACHE_CACHE_SIZE")  # build.sccache_port and build.sccache_cache_size
 _REFUSED_ENV_PREFIX = ("STILE_",)
+_CACHE_SIZE = re.compile(r"^[1-9][0-9]*[KMGT]$")
 _REQUIRED = object()
 
 # machine.toml keys that moved into the repo's manifest (docs/adr/0007); the value names the manifest key.
@@ -578,7 +580,7 @@ class _Validator:
         return MappingProxyType(dict(v))
 
     def common(self, t: dict, p: Placement, k: str, user: str | None):
-        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env", "sccache_port", "sccache_dir"})
+        build_t = self.table(t.get("build", {}), f"{k}.build", {"nice", "ionice_class", "max_build_jobs", "env", "sccache_port", "sccache_dir", "sccache_cache_size"})
         for only_l in ("nice", "ionice_class"):
             if p == "windows" and only_l in build_t:
                 self.fail(f"{k}.build.{only_l}", "applies to the wsl placement only")
@@ -593,7 +595,9 @@ class _Validator:
             sccache_port=self.get(build_t, "sccache_port", bk, lambda v, key: self.int_(v, key, 1024, 65535),
                                   4326 if p == "windows" else 4226),
             sccache_dir=self.get(build_t, "sccache_dir", bk, lambda v, key: self.str_(v, key, re.compile(r"\S.*"), "a directory path"),
-                                 None))
+                                 None),
+            sccache_cache_size=self.get(build_t, "sccache_cache_size", bk,
+                                        lambda v, key: self.str_(v, key, _CACHE_SIZE, "a size such as '10G' (K, M, G or T)"), None))
         at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "per_job_mem_mb", "max_jobs", "load_per_core", "grant_interval_s"})
         ak = f"{k}.admit"
         admit = AdmitFacts(

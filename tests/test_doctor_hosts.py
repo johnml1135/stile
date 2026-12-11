@@ -720,6 +720,21 @@ class SccacheServerChecks(unittest.TestCase):
         self.assertEqual("fail", status('Local disk: "H:\\\\x"', "wsl").status)
         self.assertEqual("ok", status("Local disk: /home/johnm/.cache/sccache", "wsl").status)  # no expected dir set: path style only
 
+    def test_cache_cap_is_checked_against_the_servers_max_cache_size(self):
+        raw = _raw()
+        raw["placements"]["wsl"]["build"] = {"sccache_cache_size": "10G"}
+        mm = validate(raw, source="test", digest="a1b2c3d4" + "0" * 56)
+
+        def status(extra):
+            stats = ok(f'Cache location                  Local disk: "/home/you/c"\n{extra}')
+            h = Host(L_ENV, run={"--version": ok("sccache 0.20.1\n"), "--show-stats": stats})
+            return doctor.run_checks(mm, "wsl", h.ctx(), {"D-L12"})[0]
+        self.assertEqual("ok", status("Max cache size                 10 GiB\n").status)
+        r = status("Max cache size                 21 GiB\n")
+        self.assertEqual(("fail", True), (r.status, "expected 10G" in r.summary))
+        self.assertIn("stile heal", r.fix)
+        self.assertEqual("fail", status("").status)  # a cap is set but the server does not say its own
+
     def test_clients_are_pointed_at_this_placements_port(self):
         seen = []
         def run(argv, timeout_s=60.0, env=None):
