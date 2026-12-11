@@ -913,23 +913,26 @@ def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
 
 
 def check_df6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The latest no-op check of each follow-main repo's seed passed (docs/build-seeds.md). A failed seed is held back, so
-    agents still get the previous passing seed; this line says a repo's builds are not incremental. Read `stile builds`."""
+    """The latest no-op check of each follow-main repo's seed passed (docs/build-seeds.md). A failed seed gets a hold request (a
+    hold only works where the repo's restore honours it); this line says a repo's builds are not incremental. Read `stile builds`."""
     from . import builds
     out = []
     raw = ctx.read_file(builds.log_file(paths_mod.paths_for(p, ctx.env).state))
     rows = builds.parse_lines(raw.decode("utf-8", "replace")) if raw else []
     for repo in _follow_wanted(m, p, ctx, "D-F6", out):
-        judged = [e for e in rows if e["repo"] == repo.name and e.get("pass") is not None]
+        judged = [e for e in rows if e["repo"] == repo.name and e.get("result") != "not_run"]
         if not judged:
             continue  # no check yet (or the repo declares no build command): nothing to say
         last = judged[-1]
         base = {"repo": repo.name, "seed": last.get("seed"), "work": last.get("work")}
-        if last["pass"]:
+        if last.get("result") == "error":
+            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check could not judge seed {str(last.get('seed'))[:12]} (error, no hold): {last.get('reason')}",
+                            "stile builds", **base))
+        elif last["pass"]:
             out.append(_res("D-F6", p, "ok", f"{repo.name}: the latest no-op check passed ({str(last.get('seed'))[:12]})", **base))
         else:
-            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check failed for seed {str(last.get('seed'))[:12]}, which is held back: {last.get('reason')}",
-                            f"stile builds  (the repo's own lead fixes its restore or build; the previous passing seed stays in use)", **base))
+            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check failed for seed {str(last.get('seed'))[:12]}, {builds.hold_words(last)}: {last.get('reason')}",
+                            "stile builds  (the repo's lead fixes its restore or build; a hold is only requested until the manifest says honours_hold)", **base))
     return out
 
 

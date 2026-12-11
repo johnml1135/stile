@@ -90,7 +90,7 @@ class TwinTest(unittest.TestCase):
     def failing_hook(self, only):
         from stile import worktrees
         bad = worktrees.HookRun("failed (1): boom", True, ("boom",))
-        return mock.patch.object(worktrees, "_run_repo_hook", lambda p, path, text, env=None: bad if p == only else None)
+        return mock.patch.object(worktrees, "_run_repo_hook", lambda p, path, text, env=None, prefix=(): bad if p == only else None)
 
     def test_failed_hook_on_own_side_fails_the_twin_and_rolls_back(self):
         from stile.errors import Refused

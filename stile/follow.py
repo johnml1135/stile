@@ -495,8 +495,8 @@ def _noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, path
                                     sleep=d.sleep, clock=d.clock, wall=d.wall, log=d.log)
     except (StileError, OSError) as e:  # a broken check must not fail the round: say so in the log, judge nothing
         d.log(f"no-op check could not run: {e}")
-        return builds.record(paths.state, repo=repo.name, seed=sha, check=seedcheck.CHECK, passed=None, work=None, duration=0.0,
-                             reason=f"not run: {e}", now=d.wall())
+        return builds.record(paths.state, repo=repo.name, seed=sha, check=seedcheck.CHECK, result="error", work=None, duration=0.0,
+                             reason=f"the check could not run: {e}", now=d.wall())
 
 
 def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, command: list[str] | None = None,
@@ -651,16 +651,10 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         timings = {"sync": round(t_sync, 1), "admit_deferred": round(t0 - started, 1), "build": round(t_build, 1)}
                         if code != 0:
                             raise Refused(f"build exited {code} at {sha[:12]} in {path} ({' '.join(argv)}); not retrying until main moves")
-                        put(state="checking")
-                        check = _noop_check(m, p, repo, cfg, paths, sha, d)
-                        verdict = None
-                        if check is not None:
-                            verdict = {"pass": check["pass"], "work": check["work"], "reason": check["reason"]}
-                        held = check is not None and check["pass"] is False
-                        put(state="idle", last_seeded_sha=sha, seed_check=verdict, last_error=None, timings=timings,
-                            last_result=f"seeded {sha[:12]}, held back: {check['reason']}" if held else f"ok: seeded {sha[:12]}")
-                        return {"ok": True, "result": "seeded", "sha": sha, "path": path, "timings": timings,
-                                **({"check": verdict} if verdict else {})}
+                        put(state="idle", last_seeded_sha=sha, last_result=f"ok: seeded {sha[:12]}", last_error=None,
+                            timings=timings)
+                        publish = {"ok": True, "result": "seeded", "sha": sha, "path": path, "timings": timings}
+                        break  # published: the lock is released and the check runs after it
             finally:
                 lock.release()
             # stile admit (or the producer's own admission) said wait: queue nothing. Back off, then look at the tip again and build only the newest.
@@ -680,6 +674,16 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                     put(last_tip=tip)
             except (RuntimeError, OSError) as e:
                 d.log(f"transient failure re-reading the tip while deferred: {e}")
+        # The seed is published and the repo lock is free: judge it now, so a long check never delays the next seed or counts
+        # against one round's time (doctor D-F3). Its failure never fails the round and never alerts.
+        put(state="checking")
+        check = _noop_check(m, p, repo, cfg, paths, sha, d)
+        verdict = {"result": check["result"], "pass": check["pass"], "work": check["work"], "reason": check["reason"],
+                   "hold": check.get("hold")} if check is not None else None
+        held = bool(check and check["result"] == "fail")
+        put(state="idle", seed_check=verdict,
+            last_result=f"seeded {sha[:12]}; check failed, {builds.hold_words(check)}: {check['reason']}" if held else f"ok: seeded {sha[:12]}")
+        return {**publish, **({"check": verdict} if verdict else {})}
     except Refused as e:
         d.log(f"FAILED: {e}")
         put(state="failed", last_result=f"failed: {e}", last_error=str(e))

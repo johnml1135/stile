@@ -204,7 +204,8 @@ class Incremental(_Json):
     command: tuple[str, ...]  # argv of the repo's ordinary build, run in a fresh seeded worktree
     counter: str = "files"  # "files" (build-output files changed), "msbuild-corecompile" or "cargo-fresh"
     log: str = ""  # msbuild-corecompile: a detailed text log or .binlog the build writes (relative to the worktree); "" reads the build's output
-    timeout_seconds: int = 3600
+    timeout_seconds: int = 1800  # the check's own limit for its one build (it runs outside the round)
+    honours_hold: bool = False  # the repo's restore script skips STILE_SEED_HELD shas: only then is a failing seed really held back
 
 
 @dataclass(frozen=True, slots=True)

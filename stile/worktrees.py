@@ -195,11 +195,11 @@ class _HookTimeout(Exception):
         self.output = output
 
 
-def _spawn_hook(script: str, path: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def _spawn_hook(script: str, path: str, env: dict[str, str] | None = None, prefix: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """Runs sh on the script in its own session, so a timeout can kill the whole tree (pwsh, dotnet) and nothing keeps
     writing into the worktree afterwards. stdout and stderr are merged into one stream, in order."""
     posix = os.name == "posix"
-    proc = subprocess.Popen(["sh", script], cwd=path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    proc = subprocess.Popen([*prefix, "sh", script], cwd=path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=posix,
                             env={**os.environ, **(env or {})}, **spawn.kw())
     try:
@@ -217,7 +217,8 @@ def _spawn_hook(script: str, path: str, env: dict[str, str] | None = None) -> su
     return subprocess.CompletedProcess(proc.args, proc.returncode, out or "", "")
 
 
-def _run_repo_hook(p: Placement, path: str, text: str | None, env: dict[str, str] | None = None) -> HookRun | None:
+def _run_repo_hook(p: Placement, path: str, text: str | None, env: dict[str, str] | None = None,
+                   prefix: tuple[str, ...] = ()) -> HookRun | None:
     """Runs the default branch's .stile/on-worktree-new with sh in a worktree just created.
 
     A non-zero exit, a timeout (300 s) or a launch error is a failure: the caller reports it and exits non-zero, and the
@@ -230,7 +231,7 @@ def _run_repo_hook(p: Placement, path: str, text: str | None, env: dict[str, str
             script = os.path.join(tmp, "on-worktree-new.sh")
             with open(script, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
-            proc = _spawn_hook(script, path, env)
+            proc = _spawn_hook(script, path, env, prefix)
     except _HookTimeout as e:
         lines = tuple(e.output.strip().splitlines()[-HOOK_OUTPUT_LINES:])
         return HookRun(f"failed (timeout after {HOOK_TIMEOUT_S} s; its process group was killed)", True, lines)
@@ -245,7 +246,7 @@ def _run_repo_hook(p: Placement, path: str, text: str | None, env: dict[str, str
 
 def new_worktree(m: Machine, p: Placement, repo: str | RepoFacts, branch: str | None, *, start: str | None,
                  path: str | None, detach: str | None, mode: Mode | None = None,
-                 reset_to_main: bool = False) -> NewResult:
+                 reset_to_main: bool = False, hook_prefix: tuple[str, ...] = ()) -> NewResult:
     facts = _facts(m, repo)
     clone = _own_clone(m, p, facts)
     branch, start, detach = branch or None, start or None, detach or None
@@ -346,7 +347,7 @@ def new_worktree(m: Machine, p: Placement, repo: str | RepoFacts, branch: str | 
         gitx.run_git(m, p, clone, "branch", "-f", branch, main_sha)  # a fast-forward: nothing is unique to it
     gitx.run_git(m, p, clone, *argv)
     head = gitx.run_git(m, p, path, "rev-parse", "HEAD").out.strip()
-    hook = _run_repo_hook(p, path, _repo_hook_text(m, p, clone, facts.main), _hook_env(p, facts))
+    hook = _run_repo_hook(p, path, _repo_hook_text(m, p, clone, facts.main), _hook_env(p, facts), hook_prefix)
     if hook is None:
         return NewResult(facts.name, p, path, branch, sha, head, True, reuse=reuse, note=note)
     return NewResult(facts.name, p, path, branch, sha, head, True, hook.note, hook.failed,
