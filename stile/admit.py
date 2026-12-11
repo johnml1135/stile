@@ -337,9 +337,10 @@ QUEUE_LOCK_S = 5.0  # the queue lock is held for a few small file operations; wa
 QUEUE_ERRORS_FILE = "queue-errors.jsonl"
 
 
-def ask_key(cwd: str, cmd: str, jobs: int, pid: int) -> str:
-    """Who is asking: directory, command line, jobs and the calling process, so identical commands do not share a place."""
-    return _digest(cwd, cmd, jobs, pid)
+def ask_key(cwd: str, cmd: str, jobs: int) -> str:
+    """Who is asking, stable across a fresh shell per poll (the decision log's asker): directory, command line, jobs.
+    Known limit: two identical commands in one directory share one ticket."""
+    return _digest(cwd, cmd, jobs)
 
 
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int, *, d: str, key: str, pid: int,
@@ -1099,7 +1100,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     reading = gather(m, p)
     leases, _ = read_leases(d)
     reading = with_leases(reading, leases, now, exclude_pid=holder)
-    key = ask_key(cwd, caller_cmd(), args.jobs, holder or os.getppid())
+    key = ask_key(cwd, caller_cmd(), args.jobs)
     kind = "release-blocker" if blocker is not None else "lease" if holder is not None else "plain"
     v, waited = ticketed_decide(reading, facts.admit, facts.disks, args.jobs, d=d, key=key, pid=holder or os.getppid(), now=now, kind=kind)
     used = False
