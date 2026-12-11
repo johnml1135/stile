@@ -333,9 +333,13 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
 WAITING_REASONS = ("load ", "build jobs", "a run was admitted")  # refusals that are a wait for room: the asker takes a ticket
 
 
-def ask_key(cwd: str, cmd: str, jobs: int) -> str:
-    """Who is asking, stable across a fresh shell per poll (the decision log's asker): directory, command line, jobs."""
-    return _digest(cwd, cmd, jobs)
+QUEUE_LOCK_S = 5.0  # the queue lock is held for a few small file operations; waiting longer means something is stuck
+QUEUE_ERRORS_FILE = "queue-errors.jsonl"
+
+
+def ask_key(cwd: str, cmd: str, jobs: int, pid: int) -> str:
+    """Who is asking: directory, command line, jobs and the calling process, so identical commands do not share a place."""
+    return _digest(cwd, cmd, jobs, pid)
 
 
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int, *, d: str, key: str, pid: int,
@@ -345,7 +349,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
     A refusal for room writes this asker's ticket (its first refusal keeps its arrival time). Returns the verdict and how
     long this asker has waited. A grant is settled by `settle_grant`, once the caller knows it is final."""
     try:
-        with _flock(d, "wait.lock"):
+        with _flock(d, "wait.lock", QUEUE_LOCK_S):
             tickets = ticket.read_tickets(d, now, _pid_alive)
             grants = ticket.read_grants(d, now, exclude_key=key)
             mine = next((t for t in tickets if t.key == key), None)
@@ -364,19 +368,21 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             else:
                 note = f"this ask's {jobs} jobs"
             v = decide(r, f, disks, jobs, load_room=room, room_note=note)
-            if not v.start and v.reason.startswith(WAITING_REASONS):
+            if not v.start and v.reason.startswith(WAITING_REASONS) and kind not in ("seed", "release-blocker"):
                 ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, jobs=jobs, time=mine.time if mine else now, seen=now, kind=kind))
             elif mine is not None:
                 ticket.drop_ticket(d, key)  # refused for memory or disk, or granted: not waiting for room any more
             return v, waited
-    except (LockBusy, OSError):  # a queue that cannot be read or written does not stop an admit: the projection-free rule, no ticket
-        return decide(r, f, disks, jobs, load_room=jobs), 0.0
+    except Exception as e:  # noqa: BLE001 - a queue that cannot be read, written or locked never stops an admit: today's rule, no ticket
+        with contextlib.suppress(Exception):
+            jsonlog.append(os.path.join(d, QUEUE_ERRORS_FILE), {"time": round(now, 3), "key": key, "error": f"{type(e).__name__}: {e}"[:300]})
+        return decide(r, f, disks, jobs), 0.0
 
 
 def settle_grant(d: str, key: str, now: float, jobs: int) -> None:
     """A grant is final: drop the asker's ticket and count the jobs toward the projected load until load1 shows them."""
     with contextlib.suppress(Exception):
-        with _flock(d, "wait.lock"):
+        with _flock(d, "wait.lock", QUEUE_LOCK_S):
             ticket.drop_ticket(d, key)
             ticket.record_grant(d, now, jobs, key)
 
@@ -608,7 +614,8 @@ def _state_lock(d: str):
 
 
 @contextlib.contextmanager
-def _flock(d: str, name: str):
+def _flock(d: str, name: str, timeout: float | None = None):
+    """Hold the lock `name`; with `timeout` seconds, give up with LockBusy (Windows always gives up after about 10 s)."""
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, name), "a+b") as f:
         if os.name == "nt":
@@ -625,7 +632,18 @@ def _flock(d: str, name: str):
                 msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
-            fcntl.flock(f, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as e:
+                        if time.monotonic() >= deadline:
+                            raise LockBusy(str(e)) from e
+                        time.sleep(0.05)
             try:
                 yield
             finally:
@@ -1081,7 +1099,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     reading = gather(m, p)
     leases, _ = read_leases(d)
     reading = with_leases(reading, leases, now, exclude_pid=holder)
-    key = ask_key(cwd, caller_cmd(), args.jobs)
+    key = ask_key(cwd, caller_cmd(), args.jobs, holder or os.getppid())
     kind = "release-blocker" if blocker is not None else "lease" if holder is not None else "plain"
     v, waited = ticketed_decide(reading, facts.admit, facts.disks, args.jobs, d=d, key=key, pid=holder or os.getppid(), now=now, kind=kind)
     used = False

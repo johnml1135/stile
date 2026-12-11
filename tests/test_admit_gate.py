@@ -234,6 +234,53 @@ class DecideLoadRoomTest(Base):
         self.assertEqual(v.reason, "load 50.5 > 2.5 x 20 cores = 50")
 
 
+class ClockAndFailureTest(Base):
+    def test_a_clock_stepped_back_does_not_inflate_the_asks_jobs(self):
+        t = ticket.Ticket("k", 1, 12, time=5000.0, seen=5000.0)  # first refused an hour "in the future"
+        self.assertEqual(ticket.load_room(12, t, None, 1400.0), 12)  # age clamps to 0: its own jobs, never more
+        self.assertEqual(ticket.load_room(2, None, t, 1400.0), 2)  # a future-dated head reserves nothing
+
+    def test_the_ramp_stays_between_the_floor_and_the_jobs(self):
+        t = ticket.Ticket("k", 1, 12, time=1000.0, seen=1000.0)
+        for now in (-1e6, 900.0, 1000.0, 1150.0, 1300.0, 1e9):
+            self.assertTrue(0 <= ticket.load_room(12, t, None, now) <= 12, now)
+
+    def test_any_failure_inside_the_queue_falls_back_to_todays_rule_and_is_logged(self):
+        g = Gate(self, outside=30)
+        r = reading(load1=30.0, cores=CORES)
+        with mock.patch.object(ticket, "read_tickets", side_effect=OverflowError("boom")):
+            v, waited = admit.ticketed_decide(r, FACTS, DISKS, 12, d=g.d, key="k", pid=1, now=g.now)
+        self.assertTrue(v.start)  # 30 <= 50: today's rule, which ignores the jobs asked
+        self.assertEqual(waited, 0.0)
+        rows = [json.loads(x) for x in open(os.path.join(g.d, admit.QUEUE_ERRORS_FILE))]
+        self.assertIn("OverflowError", rows[0]["error"])
+        r = reading(load1=51.0, cores=CORES)
+        with mock.patch.object(ticket, "read_tickets", side_effect=KeyError("x")):
+            self.assertFalse(admit.ticketed_decide(r, FACTS, DISKS, 1, d=g.d, key="k", pid=1, now=g.now)[0].start)
+
+    def test_a_stuck_queue_lock_times_out_into_todays_rule(self):
+        import fcntl
+        g = Gate(self, outside=30)
+        with open(os.path.join(g.d, "wait.lock"), "a+b") as f, mock.patch.object(admit, "QUEUE_LOCK_S", 0.2):
+            fcntl.flock(f, fcntl.LOCK_EX)
+            v, _ = admit.ticketed_decide(reading(load1=30.0, cores=CORES), FACTS, DISKS, 2, d=g.d, key="k", pid=1, now=g.now)
+            fcntl.flock(f, fcntl.LOCK_UN)
+        self.assertTrue(v.start)
+
+    def test_release_blocker_and_seed_asks_never_hold_a_ticket(self):
+        g = Gate(self, outside=60)
+        for kind in ("release-blocker", "seed"):
+            v, _ = admit.ticketed_decide(reading(load1=60.0, cores=CORES), FACTS, DISKS, 4, d=g.d, key=kind, pid=1, now=g.now, kind=kind)
+            self.assertFalse(v.start)
+        self.assertEqual(g.tickets(), [])
+        self.assertFalse(g.ask("plain", 4)[0].start)
+        self.assertEqual([t.key for t in g.tickets()], ["plain"])
+
+    def test_the_key_includes_the_calling_process(self):
+        self.assertNotEqual(admit.ask_key("/w", "build.sh", 4, 100), admit.ask_key("/w", "build.sh", 4, 101))
+        self.assertEqual(admit.ask_key("/w", "build.sh", 4, 100), admit.ask_key("/w", "build.sh", 4, 100))
+
+
 class CliTest(Base):
     """Through `stile admit`: the log records waited_s, a release blocker does not queue, and every start is counted."""
 
