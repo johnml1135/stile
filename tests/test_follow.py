@@ -523,7 +523,7 @@ class RoundTest(unittest.TestCase):
     def test_default_admission_leases_for_the_build_and_releases_on_success(self):
         res, seen, leftover = self.lease_round(load1=1.0)
         self.assertEqual(res["result"], "seeded")
-        self.assertEqual(seen, [[f"admit.lock", f"lease.{os.getpid()}.json"]])
+        self.assertEqual(seen, [["admit.lock", f"lease.{os.getpid()}.json", "recent-grants.json", "wait.lock"]])  # the gate also counts the grant until load1 shows it
         self.assertEqual(leftover, [])
 
     def test_default_admission_releases_the_lease_when_the_build_fails(self):
