@@ -14,15 +14,27 @@ MEMINFO=${MEMINFO:-/proc/meminfo}
 RECLAIM=${RECLAIM:-/sys/fs/cgroup/memory.reclaim}
 STATE=${STATE:-/run/wsl-cache-trim.skip}
 file_kb_of() { awk '/^(Active|Inactive)\(file\):/ {s += $2} END {print s + 0}' "$MEMINFO"; }
-if [ -r "$STATE" ]; then
-  left=$(cat "$STATE" 2>/dev/null); left=${left:-0}
-  if [ "$left" -gt 1 ] 2>/dev/null; then echo $((left - 1)) > "$STATE"; else rm -f "$STATE"; fi
-  exit 0
-fi
-file_kb=$(awk '/^(Active|Inactive)\(file\):/ {s += $2} END {print s + 0}' "$MEMINFO")
+avail_kb=$(awk '/^MemAvailable:/ {print $2}' "$MEMINFO")
+file_kb=$(file_kb_of)
 excess_kb=$((file_kb - FLOOR_MB * 1024))
 [ "$excess_kb" -gt $((${MIN_EXCESS_MB:-256} * 1024)) ] || exit 0   # ignore anything under the minimum excess
+if [ -r "$STATE" ]; then
+  read -r left last_kb < "$STATE" || true
+  left=${left:-0}; last_kb=${last_kb:-0}
+  # Real pressure ends the backoff: little available memory, or the cache grew well past the last request.
+  if { [ -n "$avail_kb" ] && [ "$avail_kb" -lt $((FLOOR_MB * 2 * 1024)) ]; } || [ $((excess_kb * 2)) -gt $((last_kb * 3)) ]; then
+    rm -f "$STATE"
+  elif [ "$left" -gt 1 ] 2>/dev/null; then
+    echo "$((left - 1)) $last_kb" > "$STATE"; exit 0
+  else
+    rm -f "$STATE"   # countdown finished: try again now
+  fi
+fi
 # Reclaim can come up short (EAGAIN) when pages are busy; the next run catches up.
 echo "${excess_kb}K swappiness=0" > "$RECLAIM" 2>/dev/null || true
 after_kb=$(file_kb_of)
-if [ $((file_kb - after_kb)) -lt $((excess_kb / 4)) ]; then echo "${BACKOFF_RUNS:-10}" > "$STATE" 2>/dev/null || true; fi
+if [ $((file_kb - after_kb)) -lt $((excess_kb / 4)) ]; then
+  echo "${BACKOFF_RUNS:-10} $excess_kb" > "$STATE" 2>/dev/null || true
+else
+  rm -f "$STATE"
+fi
