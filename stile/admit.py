@@ -369,7 +369,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             elif mine is not None:
                 ticket.drop_ticket(d, key)  # refused for memory or disk, or granted: not waiting for room any more
             return v, waited
-    except LockBusy:
+    except (LockBusy, OSError):  # a queue that cannot be read or written does not stop an admit: the projection-free rule, no ticket
         return decide(r, f, disks, jobs, load_room=jobs), 0.0
 
 
