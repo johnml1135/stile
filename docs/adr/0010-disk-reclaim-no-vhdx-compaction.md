@@ -35,8 +35,10 @@ reach.
      its verdict ([ADR 0009](0009-the-verdict-is-safety-callers-own-policy.md)). Heal adds only the choice of which
      worktrees to ask about; it never passes `--force`, `--rescue` or `allow`, and the branch is kept.
 - Temp details: age is the newer of mtime and ctime, so an extracted archive with old mtimes is not stale. Entries under 10 MB
-  go only when deleting everything stale could still lift the disk to `warn_gb`. A process that cannot be read (another
-  user's, non-dumpable) makes the whole temp folder unknown: nothing in it is deleted and one line says so. A disk is
+  go only when deleting everything stale could still lift the disk to `warn_gb`. A process that cannot be read (another user's, non-dumpable; kernel threads do not count) does not stop the sweep, but while one exists an entry is
+  deleted only if the newest mtime or ctime anywhere in its tree is older than 24 h, whatever `temp_age_hours` says: on Linux
+  unlinking does not break a process's open files, so the risk is a process still using the path, and a tree idle for a day shows
+  none. A missing process list deletes nothing. A disk is
   identified by its device, so a mount not in `[disks]` (a tmpfs `/tmp`) is never counted against one. Links and junctions are
   never walked. The sccache trim is also deferred while an admit lease is held, is checked again after the server stops
   (the server is started again at once, nothing deleted, if a build appeared), and needs a sccache executable to stop.
