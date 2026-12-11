@@ -1,5 +1,6 @@
 """Issue #44: a rescue is complete or the removal refuses; a file no rescue can hold is never deleted."""
 import glob
+import json
 import os
 import time
 import unittest
@@ -720,6 +721,61 @@ class RoundTwoTest(NoLossCase):
         code, out = self.remove(r.path, "--force", "--rescue")
         self.assertRefused(code, out)
         self.assertEqual(Path(f).read_text(), "<changed/>")
+
+    def clone_with_data(self, r):
+        """A pushed clone inside an ignored folder, as PanGloss keeps `conformance/`: its HEAD tracks fixtures/p.fwdata."""
+        self.commit(r.path, ".gitignore", "/conformance/\n")
+        origin = os.path.join(os.path.dirname(r.path), "fpc-origin-" + os.path.basename(r.path))
+        git("init", "-q", "--bare", "-b", "main", origin, cwd=r.path)
+        n = os.path.join(r.path, "conformance")
+        git("clone", "-q", origin, n, cwd=r.path)
+        Path(n, "fixtures").mkdir()
+        Path(n, "fixtures/p.fwdata").write_text("<xml/>\n")
+        git("add", "-A", cwd=n)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "fixtures", cwd=n)
+        git("push", "-q", "origin", "HEAD:main", cwd=n)
+        git("branch", "-q", "-u", "origin/main", cwd=n)
+        return n
+
+    def data_files(self, r):
+        return [f for f, _ in ws.project_data(self.m, "windows", r.path)]
+
+    def data_blocked(self, r):
+        code, out = self.cli("worktree", "state", r.path, "--json", "--action", "remove")
+        self.assertEqual(code, 0, out)
+        return "project-data" in [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]]
+
+    def test_a_data_file_tracked_and_unchanged_in_a_nested_clone_does_not_block(self):  # #86
+        r = self.new()
+        self.clone_with_data(r)
+        self.assertEqual(self.data_files(r), [])
+        self.assertFalse(self.data_blocked(r))
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+
+    def test_a_modified_staged_or_untracked_data_file_in_a_nested_clone_blocks(self):  # #86
+        r = self.new()
+        n = self.clone_with_data(r)
+        want = ["conformance/fixtures/p.fwdata"]
+        Path(n, "fixtures/p.fwdata").write_text("<changed/>\n")
+        self.assertEqual(self.data_files(r), want)  # modified
+        git("add", "fixtures/p.fwdata", cwd=n)
+        self.assertEqual(self.data_files(r), want)  # staged
+        code, out = self.remove(r.path, "--force", "--rescue")
+        self.assertRefused(code, out)
+        git("checkout", "-q", "HEAD", "--", "fixtures/p.fwdata", cwd=n)
+        self.assertEqual(self.data_files(r), [])
+        Path(n, "fixtures/new.fwdata").write_text("<xml/>\n")
+        self.assertEqual(self.data_files(r), ["conformance/fixtures/new.fwdata"])  # untracked
+
+    def test_a_staged_tracked_data_file_blocks(self):  # #86
+        self.committed_fixtures(2)
+        r = self.new()
+        self.assertFalse(self.data_blocked(r))
+        f = Path(r.path, "tests/fx0/project.fwdata")
+        f.write_text("<changed/>")
+        git("add", "tests/fx0/project.fwdata", cwd=r.path)
+        self.assertTrue(self.data_blocked(r))
 
     def test_sidecars_backups_and_zips_of_data_are_data(self):
         r = self.new()
