@@ -72,15 +72,23 @@ overrides it per repo (`example-app = 30`; `0` exempts that repo). Removing a st
 in the default branch always needs `--rescue`, which saves its HEAD under `refs/stile/rescue/` first. See
 [examples/machine.example.toml](examples/machine.example.toml).
 
+## Cache caps
+
+`[placements.<p>.build.caches]` in the machine file declares size-capped caches (`name = { path, cap }`; kinds sccache, nuget, cargo,
+uv, pip, playwright). On every `stile heal` run, low disk or not, a cache over its cap loses its least recently used whole units
+until it is under the cap (last use is the newest of the unit's own marker files, per kind in
+[ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)); uv is pruned with `uv cache prune` instead. Nothing runs while an admit
+lease is held or a build tool that uses the cache is running. Every unit is listed in `<state>/heal/cache-<name>-<time>.txt`, and
+`stile heal --dry-run` lists without deleting. The sccache cap is exported as `SCCACHE_CACHE_SIZE` by `stile build-env` (WSL) and the
+persistent user environment on Windows (`stile install --user`), and doctor D-W12 / D-L12 check it.
+
 ## Disk reclaim
 
-`stile heal` frees space only while a `[disks]` entry is below its `warn_gb`, and only items on that disk
-([ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)). It trims sccache to `build.sccache_cache_size` (oldest entries first,
-server stopped, deferred while a build runs), deletes temp folders untouched for `disk_reclaim.temp_age_hours` (default 24; report-only on Windows for now) that no live
+`stile heal` frees space beyond the caps only while a `[disks]` entry is below its `warn_gb`, and only items on that disk
+([ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)). It deletes temp folders untouched for `disk_reclaim.temp_age_hours` (default 24; report-only on Windows for now) that no live
 process holds, and removes clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the worktree verdict,
 never forced. Each deletion is logged with its size and the run says how much it freed; `stile heal --dry-run` shows the same lines
-and deletes nothing. stile never compacts the WSL `ext4.vhdx`. The cap is exported as `SCCACHE_CACHE_SIZE` by `stile build-env` (WSL)
-and the persistent user environment on Windows (`stile install --user`), and doctor D-W12 / D-L12 check it.
+and deletes nothing. stile never compacts the WSL `ext4.vhdx`.
 
 ## Units
 

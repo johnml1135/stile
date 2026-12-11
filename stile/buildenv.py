@@ -18,8 +18,8 @@ def build_env(m: Machine, p: Placement) -> dict:
     env = {**facts.env, "MAX_BUILD_JOBS": str(facts.max_build_jobs), "SCCACHE_SERVER_PORT": str(facts.sccache_port)}
     if facts.sccache_dir:
         env["SCCACHE_DIR"] = facts.sccache_dir
-    if facts.sccache_cache_size:
-        env["SCCACHE_CACHE_SIZE"] = facts.sccache_cache_size
+    if facts.sccache_cap:
+        env["SCCACHE_CACHE_SIZE"] = facts.sccache_cap
     return {"env": env, "wrap": wrap, "max_build_jobs": facts.max_build_jobs}
 
 

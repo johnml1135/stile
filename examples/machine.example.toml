@@ -28,8 +28,15 @@ disks = { d = { path = 'D:\', warn_gb = 150, block_gb = 25 }, c = { path = 'C:\'
 max_build_jobs = 8
 sccache_port = 4326   # SCCACHE_SERVER_PORT; must differ from wsl's (mirrored networking shares loopback). Default 4326
 # sccache_dir = 'D:\sccache'   # the cache dir the server must report (D-W12); also exported as SCCACHE_DIR
-sccache_cache_size = "20G"   # SCCACHE_CACHE_SIZE: the cache cap (K, M, G or T); stile install sets it, heal trims to it, D-W12 checks it
 env = { DOTNET_NOLOGO = "1" }
+
+# Size-capped caches, like [disks]: `stile heal` evicts least-recently-used units (whole NuGet packages, cargo crates, ...) from
+# a cache over its cap on every run. The sccache cap is also exported as SCCACHE_CACHE_SIZE (`stile install --user` on Windows).
+# Kinds: sccache, nuget, cargo, uv, pip, playwright; the name is the kind unless `kind` says otherwise. sccache's path defaults to sccache_dir.
+[placements.windows.build.caches]
+sccache = { path = 'D:\sccache', cap = "20G" }
+nuget = { path = 'C:\Users\you\.nuget\packages', cap = "10G" }
+cargo = { path = 'C:\Users\you\.cargo\registry', cap = "5G" }
 
 [placements.windows.disk_reclaim]   # what `stile heal` may free while a disk is below its warn_gb
 temp_age_hours = 24          # delete temp folders nothing has touched for this long (and no live process holds)
@@ -61,8 +68,15 @@ nice = 10
 ionice_class = 3
 max_build_jobs = 12
 sccache_port = 4226   # default 4226
-sccache_cache_size = "10G"   # SCCACHE_CACHE_SIZE, exported by stile build-env; D-L12 checks the server's cap
 env = { DOTNET_NOLOGO = "1" }
+
+[placements.wsl.build.caches]   # ~ is /home/<user>
+sccache = { path = "~/.cache/sccache", cap = "10G" }
+nuget = { path = "~/.nuget/packages", cap = "10G" }
+cargo = { path = "~/.cargo/registry", cap = "5G" }
+uv = { path = "~/.cache/uv", cap = "5G" }          # uv has no size eviction: heal runs `uv cache prune`
+pip = { path = "~/.cache/pip", cap = "2G" }
+playwright = { path = "~/.cache/ms-playwright", cap = "3G" }
 
 [placements.wsl.admit]
 reserve_mem_gb = 6.0

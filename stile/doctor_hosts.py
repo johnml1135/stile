@@ -411,7 +411,7 @@ def sccache_client_env(m: Machine, p: Placement) -> dict:
     env = {"SCCACHE_SERVER_PORT": str(b.sccache_port)}
     if (d := sccache_expected_dir(m, p)):
         env["SCCACHE_DIR"] = d
-    if (size := m.placements[p].build.sccache_cache_size):
+    if (size := m.placements[p].build.sccache_cap):
         env["SCCACHE_CACHE_SIZE"] = size
     return env
 
@@ -459,7 +459,7 @@ def _is_windows_path(d: str) -> bool:
 
 def sccache_probe(m: Machine, p: Placement, run, env, client_env: dict | None = None) -> tuple[str, str, str | None]:
     """(state, detail, exe): state is 'absent' (not installed), 'ok', 'broken', 'wrong-dir' (the server on this
-    placement's port caches somewhere else than expected), 'wrong-size' (its cap is not build.sccache_cache_size) or 'wrong-placement' (that server's cache is a path of the
+    placement's port caches somewhere else than expected), 'wrong-size' (its cap is not the sccache cache's cap in build.caches) or 'wrong-placement' (that server's cache is a path of the
     other placement: another placement's server owns this port). A server that answers `--show-stats` with the
     communication error, fails it, or does not answer in time is broken."""
     port = (client_env or {}).get("SCCACHE_SERVER_PORT") or m.placements[p].build.sccache_port
@@ -487,7 +487,7 @@ def sccache_probe(m: Machine, p: Placement, run, env, client_env: dict | None = 
             want = sccache_expected_dir(m, p)
             if want and _norm_dir(loc) != _norm_dir(want):
                 return "wrong-dir", f"the sccache server on port {port} caches in {loc}, expected {want}", exe
-            cap = m.placements[p].build.sccache_cache_size
+            cap = m.placements[p].build.sccache_cap
             if cap:
                 got = max_cache_bytes(r.out)
                 if got is None:
