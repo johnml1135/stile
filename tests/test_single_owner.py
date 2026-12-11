@@ -64,6 +64,10 @@ ALLOWED = {
     ("stile/manifest.py", "manifest", "worktree dynamic subcommand"): (1, "a key name and its default in the manifest validator"),
     ("stile/manifest.py", "worktree_rules", "worktree dynamic subcommand"): (1, "a key name and its default in the manifest validator"),
     ("stile/notice.py", "clear", "os.remove"): (1, "removes stile's own notice file"),
+    ("stile/seedcheck.py", "measure", "os.unlink"): (1, "removes the temp text log a binlog replay made"),
+    ("stile/seedcheck.py", "noop_check", "os.unlink"): (1, "removes the build's temp output file"),
+    ("stile/seedcheck.py", "replay_binlog", "os.unlink"): (1, "removes its own empty temp log after a failed replay"),
+    ("stile/seedcheck.py", "run_build", "os.unlink"): (1, "removes its own temp output file when the build could not start"),
     ("stile/twin.py", "_remove_local", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref, a stile ref and no branch; the twin's worktree goes through worktrees.remove_worktree"),
     ("stile/twin.py", "new_twin", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref on rollback, a stile ref and no branch"),
 }
