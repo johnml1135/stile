@@ -195,13 +195,18 @@ class SeedKeepTest(unittest.TestCase):
                 self.assertIn("seed-unknown", st.keep or "")
                 v = ws.verdict(st, force=True)
                 self.assertFalse(v.may_remove)
-                self.assertEqual([b.code for b in v.blockers], ["keep"])
+                # an unconfirmed manifest with no cache also leaves the [worktree] keep rules unknown (#77)
+                self.assertEqual([b.code for b in v.blockers], (["manifest-error"] if "manifest_unconfirmed" in what else []) + ["keep"])
                 with self.assertRaises(ws.RemovalRefused):
                     ws.remove(m, "wsl", path, force=True)
                 self.assertTrue(os.path.isdir(path))
                 other = worktrees.new_worktree(m, "wsl", "r", "b" + str(len(what)), start=None, path=None, detach=None).path
                 self.assertIsNone(ws.survey(m, "wsl", other).keep)
-                ws.remove(m, "wsl", other)
+                if "manifest_unconfirmed" in what:
+                    with self.assertRaises(ws.RemovalRefused):
+                        ws.remove(m, "wsl", other)
+                else:
+                    ws.remove(m, "wsl", other)
                 os.rename(path, path + ".away")
                 self.assertIn("seed-unknown", ws.survey(m, "wsl", path).keep or "")  # kept even with its folder missing
                 os.rename(path + ".away", path)
