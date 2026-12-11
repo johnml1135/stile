@@ -138,6 +138,7 @@ class ManifestTest(unittest.TestCase):
 HOOK = 'mkdir -p obj\necho "$STILE_SEED_HELD" > obj/held-seen.txt\necho one > obj/restored.dll\necho "restored the seed"\n'
 
 
+@posix_only
 class CheckTest(unittest.TestCase):
     """The check on a real two-clone repo: the restore hook is a committed script, the build is a fake that touches files."""
 
@@ -320,6 +321,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(got, [1])
 
 
+@posix_only
 class RoundTest(unittest.TestCase):
     """follow-main wires the check in: a pass publishes, a failure is held back with no alert, and the status says so."""
 
