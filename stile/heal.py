@@ -382,7 +382,7 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
 
 
 def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
-                      root: str | None = None, holders=None, windows_lines=None, remover=None) -> list[dict]:
+                      root: str | None = None, holders=None, windows_lines=None, remover=None, detail_dir: str | None = None) -> list[dict]:
     """Free space on a disk that is below its `warn_gb` (ADR 0010); a disk at or above it is left alone. Only items on a low
     disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further:
       1. sccache entries beyond `build.sccache_cache_size`, oldest first, while the server is stopped (deferred while any
@@ -423,53 +423,17 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
         size, drop = disk_reclaim.trim_plan(cache_dir, dh.cache_cap_bytes(cap))
         run = run or doctor._run
         if drop:
-            what = f"{len(drop)} sccache entr{'y' if len(drop) == 1 else 'ies'} in {cache_dir} ({disk_reclaim.gb(sum(n for _, n in drop))}), " \
-                   f"{disk_reclaim.gb(size)} down to the {cap} cap"
-            busy = sccache_builds(p, run)
-            if busy is None:
-                acts.append(_act("sccache", "disk-reclaim", "skipped", "deferred: cannot tell whether builds are running"))
-            elif busy:
-                acts.append(_act("sccache", "disk-reclaim", "skipped", f"deferred: builds running ({len(busy)} compile processes)"))
-            elif dry:
-                acts.append(_act("sccache", "disk-reclaim", "would", f"would delete {what}"))
-                took(disk, sum(n for _, n in drop))
-            else:
-                _, _, exe = dh.sccache_probe(m, p, run, env)
-                cenv = dh.sccache_client_env(m, p)
-                if exe:
-                    run([exe, "--stop-server"], 60.0, env=cenv)
-                n, errors = disk_reclaim.evict(drop)
-                if exe:
-                    run([exe, "--start-server"], 60.0, env=cenv)
-                took(disk, n)
-                acts.append(_act("sccache", "disk-reclaim", "failed" if errors else "fixed",
-                                 f"deleted {what}: freed {disk_reclaim.gb(n)}" + (f"; {len(errors)} not deleted ({errors[0]})" if errors else "")))
+            acts += _trim_sccache(m, p, dry, run, env, cache_dir, cap, size, drop, disk, took)
 
     # 2. temp
     tmp = root or disk_reclaim.temp_root(env)
-    if tmp and os.path.isdir(tmp) and wanted(tmp):
-        uid = os.getuid() if hasattr(os, "getuid") else None
-        windows = os.name == "nt"
-        lines = windows_lines if windows_lines is not None else (disk_reclaim.windows_cmdlines() if windows else None)
-        stale, kept = disk_reclaim.stale_temp(tmp, facts.disk_reclaim.temp_age_hours, now, uid=uid, holders=holders,
-                                              windows_lines=lines, windows=windows)
-        for item in sorted(stale, key=lambda s: -s.size):
-            disk = wanted(item.path)
-            if disk is None:
-                break
-            line = f"{item.path} ({disk_reclaim.gb(item.size)}, untouched {item.age_h:.0f} h)"
-            if dry:
-                acts.append(_act("temp", "disk-reclaim", "would", f"would delete {line}"))
-                took(disk, item.size)
-                continue
-            why = disk_reclaim.delete_entry(item.path, windows=windows)
-            if why:
-                acts.append(_act("temp", "disk-reclaim", "failed", f"could not delete {line}: {why}"))
-            else:
-                took(disk, item.size)
-                acts.append(_act("temp", "disk-reclaim", "fixed", f"deleted {line}"))
-        if kept:
-            acts.append(_act("temp", "disk-reclaim", "info", "kept in " + tmp + ": " + ", ".join(f"{n} {w}" for w, n in sorted(kept.items()))))
+    windows = os.name == "nt"
+    if windows and not root and not tmp:
+        acts.append(_act("temp", "disk-reclaim", "skipped", "temp folder is not inside the current user's own profile (shared or "
+                         "unknown): not touched"))
+    elif tmp and os.path.isdir(tmp) and wanted(tmp):
+        acts += _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir)
+
 
     # 3. worktrees: clean, landed and idle, on the verdict
     if any(wanted(d.path) for d, _ in low):
@@ -482,6 +446,104 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
                          f"{'would free' if dry else 'freed'} {disk_reclaim.gb(total)} on {names}"))
     else:
         acts.append(_act("*", "disk-reclaim", "skipped", f"below warn: {names}; nothing could be {'reclaimed' if not dry else 'found to reclaim'}"))
+    return acts
+
+
+def _trim_sccache(m, p, dry, run, env, cache_dir, cap, size, drop, disk, took) -> list[dict]:
+    """Trim the cache to its cap without ever failing a compile: nothing runs while an admit lease is held or any compile
+    process exists (checked again after the server is stopped, and the server is started at once if one appeared), and
+    nothing is deleted without a server to stop."""
+    from . import admit, doctor_hosts as dh
+    freed = sum(n for _, n in drop)
+    what = f"{len(drop)} sccache entr{'y' if len(drop) == 1 else 'ies'} in {cache_dir} ({disk_reclaim.gb(freed)}), " \
+           f"{disk_reclaim.gb(size)} down to the {cap} cap"
+
+    def skip(why: str) -> list[dict]:
+        return [_act("sccache", "disk-reclaim", "skipped", f"deferred: {why}")]
+
+    def active() -> str | None:
+        if admit.read_leases(admit._admit_dir(p), prune=False)[0]:
+            return "an admit lease is held (a build was admitted)"
+        busy = sccache_builds(p, run)
+        if busy is None:
+            return "cannot tell whether builds are running"
+        return f"builds running ({len(busy)} compile processes)" if busy else None
+    if (why := active()):
+        return skip(why)
+    if dry:
+        took(disk, freed)
+        return [_act("sccache", "disk-reclaim", "would", f"would delete {what}")]
+    _, _, exe = dh.sccache_probe(m, p, run, env)
+    if not exe:
+        return skip("sccache is not found, so its server cannot be stopped before entries are deleted")
+    cenv = dh.sccache_client_env(m, p)
+    run([exe, "--stop-server"], 60.0, env=cenv)
+    if (why := active()):  # something started while the server was stopping: give it its server back, evict nothing
+        started = run([exe, "--start-server"], 60.0, env=cenv)
+        out = skip(f"{why} appeared after the server was stopped; it was started again, nothing deleted")
+        if started.code != 0:
+            out.append(_act("sccache", "disk-reclaim", "failed", f"--start-server exits {started.code}: {(started.err or started.out).strip()[:160]}"))
+        return out
+    n, errors = disk_reclaim.evict(drop)
+    started = run([exe, "--start-server"], 60.0, env=cenv)
+    took(disk, n)
+    out = [_act("sccache", "disk-reclaim", "failed" if errors else "fixed",
+                f"deleted {what}: freed {disk_reclaim.gb(n)}" + (f"; {len(errors)} not deleted ({errors[0]})" if errors else ""))]
+    if started.code != 0:
+        out.append(_act("sccache", "disk-reclaim", "failed",
+                        f"--start-server exits {started.code}, so compiles have no cache server: {(started.err or started.out).strip()[:160]}"))
+    return out
+
+
+def _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir) -> list[dict]:
+    """Delete stale temp entries, largest first, while the disk is below warn. Entries under SMALL go only when the disk can
+    still reach warn_gb by deleting everything stale (else they are not worth the churn). One line per entry at or above
+    LOUD, one summary line, and every entry in a detail file. On Windows nothing is deleted yet: the step reports only,
+    until it has been run on a real machine (ADR 0010)."""
+    facts = m.placements[p]
+    dry = dry or windows
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    lines = windows_lines if windows_lines is not None else (disk_reclaim.windows_cmdlines() if windows else None)
+    stale, kept = disk_reclaim.stale_temp(tmp, facts.disk_reclaim.temp_age_hours, now, uid=uid, holders=holders,
+                                          windows_lines=lines, windows=windows)
+    by_disk: dict[str, int] = {}
+    for s in stale:
+        d = disk_reclaim.disk_of(p, s.path, facts.disks)
+        if d:
+            by_disk[d.name] = by_disk.get(d.name, 0) + s.size
+    reach = {d.name: free0.get(d.name, 0) + (freed.get(d.name, 0) + by_disk.get(d.name, 0)) / disk_reclaim.GIB >= d.warn_gb
+             for d in facts.disks}
+    acts, detail, n_small, bytes_small = [], [], 0, 0
+    verb = "would delete" if dry else "deleted"
+    for item in sorted(stale, key=lambda s: -s.size):
+        disk = wanted(item.path)
+        if disk is None:
+            continue
+        if item.size < disk_reclaim.SMALL and not reach.get(disk):
+            continue
+        line = f"{item.path} ({disk_reclaim.gb(item.size)}, untouched {item.age_h:.0f} h)"
+        if not dry:
+            why = disk_reclaim.delete_entry(item.path, windows=windows)
+            if why:
+                acts.append(_act("temp", "disk-reclaim", "failed", f"could not delete {line}: {why}"))
+                detail.append(f"FAILED {line}: {why}")
+                continue
+        took(disk, item.size)
+        detail.append(f"{verb} {line}")
+        if item.size >= disk_reclaim.LOUD:
+            acts.append(_act("temp", "disk-reclaim", "would" if dry else "fixed", f"{verb} {line}"))
+        else:
+            n_small += 1
+            bytes_small += item.size
+    if detail:
+        state = paths_for(p, env).state
+        path = disk_reclaim.write_detail(detail_dir or state, detail, now, dry)
+        acts.append(_act("temp", "disk-reclaim", "would" if dry else "fixed",
+                         f"{verb} {len(detail)} temp entr{'y' if len(detail) == 1 else 'ies'} in {tmp}"
+                         f" ({n_small} smaller than {disk_reclaim.LOUD // 1024 ** 2} MB, {disk_reclaim.gb(bytes_small)}); every one is listed in {path}"
+                         + ("; Windows temp is report-only until it has been run on a real machine" if windows else "")))
+    if kept:
+        acts.append(_act("temp", "disk-reclaim", "info", "kept in " + tmp + ": " + ", ".join(f"{n} {w}" for w, n in sorted(kept.items()))))
     return acts
 
 

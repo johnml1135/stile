@@ -38,6 +38,7 @@ ALLOWED = {
     ("stile/adopt.py", "rollback", "update-ref delete"): (1, "update-ref -d, guarded by the old value, of the branch this same adopt run created in the target clone; nothing else held it"),
     ("stile/disk_reclaim.py", "delete_entry", "os.remove"): (1, "removes one stale temp file in the user's temp folder that no live process holds, only while a disk is below warn_gb (ADR 0010): never a worktree"),
     ("stile/disk_reclaim.py", "delete_entry", "rmtree"): (1, "removes one stale temp folder (a folder holding a .git is never taken, so no worktree or checkout: those go through the worktree remover) while a disk is below warn_gb (ADR 0010)"),
+    ("stile/disk_reclaim.py", "write_detail", "os.remove"): (1, "rotates stile's own reclaim-<time>.txt detail files under its state dir"),
     ("stile/disk_reclaim.py", "evict", "os.remove"): (1, "removes one sccache entry file beyond the cache cap while the sccache server is stopped (ADR 0010): a cache, no worktree"),
     ("stile/doctor_hosts.py", "_agent_config", "worktree remove/prune"): (1, "asks codex's rules whether `git worktree prune` is forbidden; it runs nothing"),
     ("stile/doctor_hosts.py", "check_dw3", "git command text"): (1, "asks the guard whether `git worktree prune` is blocked; it runs nothing"),
