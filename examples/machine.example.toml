@@ -31,6 +31,10 @@ sccache_port = 4326   # SCCACHE_SERVER_PORT; must differ from wsl's (mirrored ne
 sccache_cache_size = "20G"   # SCCACHE_CACHE_SIZE: the cache cap (K, M, G or T); stile install sets it, heal trims to it, D-W12 checks it
 env = { DOTNET_NOLOGO = "1" }
 
+[placements.windows.disk_reclaim]   # what `stile heal` may free while a disk is below its warn_gb
+temp_age_hours = 24          # delete temp folders nothing has touched for this long (and no live process holds)
+worktree_idle_hours = 24     # remove clean, landed worktrees idle for this long (through the worktree verdict)
+
 [placements.windows.admit]
 reserve_mem_gb = 6.0
 per_job_mem_mb = 500

@@ -75,6 +75,12 @@ class ReclaimFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class DiskReclaimFacts(_Json):
+    temp_age_hours: float = 24.0  # a temp folder is stale when nothing under it changed for this long
+    worktree_idle_hours: float = 24.0  # a landed, clean worktree is reclaimed when it has been idle this long
+
+
+@dataclass(frozen=True, slots=True)
 class PlacementFacts(_Json):
     name: Placement
     repos_root: str
@@ -85,6 +91,7 @@ class PlacementFacts(_Json):
     disks: tuple[DiskFact, ...]
     build: BuildFacts
     admit: AdmitFacts
+    disk_reclaim: DiskReclaimFacts = DiskReclaimFacts()  # what `stile heal` may free when a disk is below warn_gb
     defender_exclusions: tuple[str, ...] = ()  # windows only
     machine_source: str | None = None  # windows only: the tracked copy of this machine file, so doctor D-X2 can compare it
     shared_dirs: tuple[str, ...] = ()  # wsl only: top-level folders of repos_root that are never a lane, beside the built-in shared names (tmp, accum-bin, .orphans, _briefs)
@@ -342,9 +349,9 @@ _REQUIRED = object()
 MOVED_REPO_KEYS = {"follow_main": "the `[seed]` table (and its build command under `[build.modes]`)"}
 
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
-           "defender_exclusions", "machine_source", "disks", "build", "admit"}
+           "defender_exclusions", "machine_source", "disks", "build", "admit", "disk_reclaim"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "disk_reclaim"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -608,6 +615,13 @@ class _Validator:
             grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 15.0))
         return build, admit
 
+    def disk_reclaim(self, t: dict, k: str) -> DiskReclaimFacts:
+        dk = f"{k}.disk_reclaim"
+        dt = self.table(t.get("disk_reclaim", {}), dk, {"temp_age_hours", "worktree_idle_hours"})
+        return DiskReclaimFacts(
+            temp_age_hours=self.get(dt, "temp_age_hours", dk, lambda v, key: self.num(v, key, 0), 24.0),
+            worktree_idle_hours=self.get(dt, "worktree_idle_hours", dk, lambda v, key: self.num(v, key, 0), 24.0))
+
     def windows(self, t) -> PlacementFacts:
         k = "placements.windows"
         t = self.table(t, k, _W_KEYS, ("repos_root", "python"))
@@ -621,7 +635,7 @@ class _Validator:
             gh=self.get(t, "gh", k, self.win_abs, "C:\\Program Files\\GitHub CLI\\gh.exe"),
             bridge_port=self.get(t, "bridge_port", k, self.port, 9418),
             disks=self.disks(t.get("disks", {}), f"{k}.disks", "windows", None),
-            build=build, admit=admit,
+            build=build, admit=admit, disk_reclaim=self.disk_reclaim(t, k),
             machine_source=self.get(t, "machine_source", k, self.win_abs, None),
             defender_exclusions=self.get(t, "defender_exclusions", k,
                                          lambda v, key: self.strlist(v, key, self.win_abs), ()))
@@ -695,7 +709,7 @@ class _Validator:
             git=self.get(t, "git", k, git, "/usr/bin/git"),
             gh=self.get(t, "gh", k, posix, "/usr/bin/gh"),
             bridge_port=self.get(t, "bridge_port", k, self.port, 9419),
-            disks=disks, build=build, admit=admit, distro=distro, user=user,
+            disks=disks, build=build, admit=admit, disk_reclaim=self.disk_reclaim(t, k), distro=distro, user=user,
             vhdx=self.win_abs(t["vhdx"], f"{k}.vhdx"),
             disk_gb=self.int_(t["disk_gb"], f"{k}.disk_gb", 64, 4096),
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,

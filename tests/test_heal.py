@@ -54,6 +54,10 @@ class HealTest(unittest.TestCase):
         no_sccache = mock.patch("stile.heal.heal_sccache", lambda *a, **k: [])
         no_sccache.start()
         self.addCleanup(no_sccache.stop)
+        # nor the real machine's temp folder, caches or worktrees, whatever its disks hold
+        no_reclaim = mock.patch("stile.heal.heal_disk_reclaim", lambda *a, **k: [])
+        no_reclaim.start()
+        self.addCleanup(no_reclaim.stop)
         # nor the test user's bridges
         no_bridge = mock.patch("stile.heal.heal_bridge", lambda *a, **k: [])
         no_bridge.start()
