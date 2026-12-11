@@ -43,6 +43,8 @@ class ReclaimScriptTest(unittest.TestCase):
         with open(self.defaults, "w", newline="\n") as f:
             f.write(f"FLOOR_MB={floor_mb}\n" + ("" if min_excess_mb is None else f"MIN_EXCESS_MB={min_excess_mb}\n"))
         open(self.reclaim, "w").close()
+        if os.path.exists(f"{fwd(self.tmp.name)}/skip"):
+            os.remove(f"{fwd(self.tmp.name)}/skip")
         env = dict(os.environ, MEMINFO=self.meminfo, RECLAIM=self.reclaim, DEFAULTS=self.defaults, STATE=f"{fwd(self.tmp.name)}/skip")
         r = subprocess.run([SH, self.script], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
