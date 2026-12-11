@@ -52,13 +52,31 @@ A miss is a normal outcome: one line, cold worktree.
   tip is always the one built. Not applied to `--now` or a deferred (`pending_tip`) retry. Meanwhile status state is `quiet` and the tip is held as `pending_tip` (`last_tip` stays), so a restart builds it at once instead of losing it.
 - `seed_priority` and admit deferral are unchanged: see README "Following main".
 
+## No-op check
+A seed that restores but still rebuilds is worse than none, and nothing used to measure it (2026-12-11: seeded worktrees
+re-restored 13-16 projects on every build and a 5-file change recompiled 35 of 37). After each successful producer round,
+follow-main runs the check, in state `checking`:
+1. Wait for `stile admit` (unless the repo's `producer_admits` says its script admits; it polls like the producer: 30 s doubling to 10 min, gives up after 2 h and logs "not run"). The build runs under nice and ionice.
+2. Create a scratch worktree `<repo>.worktrees/seed-check-<sha12>` detached at the seed's commit with the ordinary `stile worktree new` path, so `.stile/on-worktree-new` restores the seed exactly as an agent's worktree does.
+3. Run the declared build there and count work. The build is `[build.incremental] command`, else the `build` mode in `[build.modes]`; a repo with neither has no check and logs nothing. It must be the ordinary build, never the seed producer's lean mode (the check sets no `STILE_SEED_PRODUCER`).
+4. Remove the scratch worktree with `stile worktree remove --force`, the one remover. Ignored files that are not build output still block it; that is logged and the worktree stays until a person clears it.
+
+Work, by `counter`:
+- `files` (default): files under `[build] outputs` and the built-in output directories (`bin`, `obj`, `target`, `dist`, `build`, `.gradle`, at any depth) whose mtime or size changed, plus files that appeared or vanished, between the end of the restore and the end of the build.
+- `msbuild-corecompile`: executions of the CoreCompile target in a detailed log (`-v:d`) on the build's output, or in the file `log` names (a `.binlog` is replayed with `dotnet msbuild x.binlog -noconlog -flp:logfile=...;verbosity=detailed`). A project built for two target frameworks counts twice.
+- `cargo-fresh`: `compiler-artifact` lines with `"fresh": false` (the command must pass `--message-format=json`).
+
+Pass means zero work. A failing build command, an unreadable counter or a failed scratch checkout also fail the check. A failing seed is held back: its sha goes to `<state>/builds/held/<repo>` (the last 20), and `stile worktree new` sets `STILE_SEED_HELD=<sha>,<sha>` for `.stile/on-worktree-new`. **A repo's restore script must skip those shas**, so an exact or ancestor restore falls back to the previous passing seed (the producer's own save is unchanged; the held seed stays on disk until the store's cap drops it). A later passing check of the same sha releases it. A check that cannot run (admit timeout, an internal error) is logged with `pass: null`, holds nothing and never fails the round. `last_seeded_sha` still advances, so a held seed is not rebuilt until main moves; the status file carries `seed_check`.
+
+One log, no alerts: every result is a line in `<state>/builds/checks.jsonl` (`time`, `repo`, `seed`, `check`, `pass`, `work`, `duration`, `reason`), rotated at 1 MiB and kept to 3 files. No issue, toast, notice or pane message is sent. `stile builds [--json]` prints per repo the last result, the pass/fail streak, the last 7 days and the seed in use (the newest passing one) against main; doctor D-F6 warns when a repo's latest judged check failed. The CoW/stile lead reads it at check-ins and takes real regressions to the owning lead.
+
 ## Onboarding a new repo
 1. Write the producer script honouring the contract above; make it print timings and fail loudly.
 2. Write save and restore (exact, then ancestor within 50 commits, refusing structural diffs); call restore from `.stile/on-worktree-new`.
 3. Add `[build.modes]`, `[seed]` and `[[tools]]` to the repo's `.stile/manifest.toml` (docs/adr/0007) and land it; run `stile manifest refresh <repo>`, then `stile install --user`, then `stile follow-main <repo> --now`.
 4. Set `ignore_paths` only after confirming by grep that nothing in the build, test compile or `include_*` reads those paths and that
    restore from an ancestor with only those files changed recompiles nothing. Otherwise leave it empty.
-5. Choose `quiet_seconds`/`max_stale_seconds` from the repo's merge rate; `stile doctor` D-F1..D-F5 must be green.
+5. Choose `quiet_seconds`/`max_stale_seconds` from the repo's merge rate; `stile doctor` D-F1..D-F6 must be green. Declare `[build.incremental]` (or a `build` mode) so the no-op check runs, and make the restore script skip `STILE_SEED_HELD` shas.
 
 ## Measured (2026-12-08)
 - example-app: 37 rounds, median 270 s `dotnet build` of a ~4.6 min round, 760-1180 CPU-s; 34 of 36 bumps touch Commands/Contract and rebuild
