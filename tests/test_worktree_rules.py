@@ -5,6 +5,7 @@ import itertools
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from stile import manifest, worktree_state as ws, worktrees
@@ -146,6 +147,45 @@ class RulesTest(unittest.TestCase):
         self.assertTrue(repo.manifest_error)
         self.m = dataclasses.replace(self.m, repos=(repo,))
         self.assertEqual(self.codes(self.wt("", [])), [])
+
+    def test_a_keep_file_five_levels_deep_inside_a_disposable_dir_blocks(self):
+        path = self.wt("bin/\n", ["bin/a/b/c/d/e/keepme.txt", "bin/a/other.dll"])
+        self.assertEqual(self.codes(path), [])
+        self.rules(keep=["keepme.txt"])
+        self.assertEqual(self.codes(path), ["manifest-keep", "ignored-files"])
+        self.rules(keep=["bin/a/b/c/d/e/keepme.txt"], clean=["bin/"])
+        self.assertIn("manifest-keep", self.codes(path))
+
+    def test_a_keep_scan_that_cannot_run_blocks(self):
+        path = self.wt("bin/\n", ["bin/a.txt"])
+        self.rules(keep=["nothing-here.txt"])
+        real = ws._git
+
+        def broken(m, p, cwd, *args, **kw):
+            return None if "--" in args and "--others" in args and "--directory" not in args else real(m, p, cwd, *args, **kw)
+        with unittest.mock.patch.object(ws, "_git", broken):
+            st = self.state(path)
+        self.assertIn("manifest-keep", [b.code for b in ws.verdict(st).blockers])
+
+    def test_keep_ignores_case_on_windows_and_clean_does_not(self):
+        path = self.wt("out/\n", ["out/a.txt"])
+        self.rules(keep=["Out/A.TXT"])
+        self.assertIn("manifest-keep", self.codes(path))
+        self.rules(clean=["OUT/"])
+        self.assertEqual(self.codes(path), ["ignored-files"])
+
+    def test_an_unconfirmed_manifest_with_no_cache_blocks_removal(self):
+        repo = dataclasses.replace(self.m.repos[0], manifest=None, manifest_unconfirmed=True)
+        self.m = dataclasses.replace(self.m, repos=(repo,))
+        b = ws.verdict(self.state(self.wt("", []))).blockers
+        self.assertEqual([x.code for x in b], ["manifest-error"])
+        self.assertIn("could not be confirmed", b[0].detail)
+
+    def test_globs_that_can_never_match_fail_the_manifest(self):
+        repo = self.m.repos[0]
+        for bad in ("'./x'", "'a//b'", "'.'", "'a/.'", "' x'", "'x '"):
+            with self.assertRaises(MachineError, msg=bad):
+                manifest.parse(f"schema = 1\n[worktree]\nkeep = [{bad}]\n", repo)
 
     def test_malformed_globs_fail_the_manifest(self):
         repo = self.m.repos[0]

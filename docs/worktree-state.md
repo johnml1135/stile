@@ -46,6 +46,9 @@ clean = ["**/.tsc/**", "out/"]
   any depth, one with a `/` is anchored at the repo root, a trailing `/` means a directory, and a path matches when the pattern matches it or a folder above it.
   No `[..]`, `{..}`, backslash, leading `/` or `!`, and no `..` component. A malformed glob fails the whole manifest (doctor D-M1), and a repo whose invalid manifest
   declares `[worktree]` (or is not readable TOML) blocks every removal with `manifest-error` (a dropped keep rule must not read as "keep nothing"); fix the file on origin/main, then `stile manifest refresh <repo>`.
+- A manifest that is unconfirmed with no cached copy (origin/main unreadable) also blocks with `manifest-error`: the keep rules are unknown, not absent. Patterns that could never match
+  (`./x`, `a//b`, `.`, surrounding spaces) are refused like any malformed glob. `keep` ignores case on Windows; `clean` is always exact, so a case slip fails closed.
+  Both rules look only at ignored and untracked paths; a `keep` glob naming a tracked file does nothing (tracked changes already block as `dirty`). If a keep scan inside a disposable folder cannot run, the folder blocks.
 - Precedence: `keep`, then `clean`, then the built-in lists; a path matching none still blocks as before. `.gitignore` is never read as a clean list.
 - `keep` makes a matched path the blocker `manifest-keep` (also counted under `ignored-files` or `dirty`). Only `--rescue --force` overrides it, and saves the path first. Hits show in `rules` as
   `{"rule": "keep", "effect": "blocks"}`.
