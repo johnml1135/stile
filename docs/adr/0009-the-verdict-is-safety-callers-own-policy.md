@@ -62,7 +62,7 @@ scan, a list of lock files. "One owner" was a convention (epic #1, issues #9 to 
 - A repo may declare `[worktree] keep` and `clean` globs in its manifest (`docs/worktree-state.md`). Precedence: keep, then clean, then the built-in lists; a path matching none still blocks.
 - `keep` is a blocker of its own (`manifest-keep`), overridable only by `--rescue --force`, which saves the path. `clean` makes an ignored or untracked path disposable.
 - The data deny-list still wins over `clean`: a data-named or secret file matched only by `clean` stays a blocker, and the state names the rule. Data loss beats convenience.
-- `.gitignore` is never a clean list (ignored files include `.env` and local notes). An invalid manifest blocks every removal (`manifest-error`) rather than dropping its keep rules.
+- `.gitignore` is never a clean list (ignored files include `.env` and local notes). A refused manifest that declares `[worktree]` (or cannot be read) blocks every removal (`manifest-error`) rather than dropping its keep rules.
 
 ## Merged and stale (epic #21)
 - `merged` (`ancestor` | `patch-id` | `squash` | `no` | `unknown`) is a fact in every state, so a sweeper need not keep its

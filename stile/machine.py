@@ -158,6 +158,7 @@ class RepoFacts(_Json):
     follow_main: FollowMain | None = None  # the manifest's seed table; None when the repo declares none
     manifest: Manifest | None = None
     manifest_error: str = ""  # why the cached manifest was refused; the repo then has no seed and no declared tools
+    worktree_rules_unknown: bool = False  # the refused manifest names [worktree] rules (or is not readable TOML): keep rules are unknown
     manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its seed is unknown, not absent
 
     def clone(self, m: Machine, p: Placement) -> str:

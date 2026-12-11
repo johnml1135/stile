@@ -766,7 +766,8 @@ def build_rules(m: Machine, repo: str | None) -> tuple[frozenset[str], tuple[str
 
 
 def path_rules(m: Machine, repo: str | None) -> tuple[pathglob.Matcher, pathglob.Matcher, str]:
-    """(keep, clean, manifest error) from the repo's manifest `[worktree]` table. Precedence is keep, then clean, then the
+    """(keep, clean, manifest error) from the repo's manifest `[worktree]` table. The error is set only when an invalid
+    manifest declares `[worktree]` (or cannot be read), so an unrelated manifest error blocks nothing extra. Precedence is keep, then clean, then the
     built-in lists; the data deny-list beats clean. An invalid manifest is reported, never read as "no rules"."""
     try:
         r = m.repo(repo) if repo else None
@@ -776,7 +777,7 @@ def path_rules(m: Machine, repo: str | None) -> tuple[pathglob.Matcher, pathglob
         return pathglob.Matcher(()), pathglob.Matcher(()), ""
     mf = r.manifest
     return (pathglob.Matcher(mf.worktree_keep if mf else ()), pathglob.Matcher(mf.worktree_clean if mf else ()),
-            r.manifest_error)
+            r.manifest_error if r.worktree_rules_unknown else "")
 
 
 def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = ()
@@ -1879,7 +1880,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         note = "" if state.locked == "locked" else f": {state.locked}"
         add("locked", f"{path} is locked by git{note}; run git worktree unlock first", False)
     if state.manifest_error:
-        add("manifest-error", f"{path}: the manifest of {state.repo} is invalid, so its [worktree] keep rules are unknown and "
+        add("manifest-error", f"{path}: the manifest of {state.repo} is invalid and holds [worktree] rules, so its keep rules are unknown and "
             f"nothing may be removed: {state.manifest_error}. Fix .stile/manifest.toml on origin/main, then run "
             f"`stile manifest refresh {state.repo}`", False)
     if state.keep:

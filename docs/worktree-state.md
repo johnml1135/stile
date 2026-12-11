@@ -44,8 +44,8 @@ clean = ["**/.tsc/**", "out/"]
 
 - Globs are repo-relative, "/" separated and gitignore style: `*` and `?` stay inside a folder, `**` crosses folders; a pattern with no `/` matches a name at
   any depth, one with a `/` is anchored at the repo root, a trailing `/` means a directory, and a path matches when the pattern matches it or a folder above it.
-  No `[..]`, `{..}`, backslash, leading `/` or `!`, and no `..` component. A malformed glob fails the whole manifest (doctor D-M1), and a repo whose manifest
-  is invalid blocks every removal with `manifest-error` (a dropped keep rule must not read as "keep nothing"); fix the file on origin/main, then `stile manifest refresh <repo>`.
+  No `[..]`, `{..}`, backslash, leading `/` or `!`, and no `..` component. A malformed glob fails the whole manifest (doctor D-M1), and a repo whose invalid manifest
+  declares `[worktree]` (or is not readable TOML) blocks every removal with `manifest-error` (a dropped keep rule must not read as "keep nothing"); fix the file on origin/main, then `stile manifest refresh <repo>`.
 - Precedence: `keep`, then `clean`, then the built-in lists; a path matching none still blocks as before. `.gitignore` is never read as a clean list.
 - `keep` makes a matched path the blocker `manifest-keep` (also counted under `ignored-files` or `dirty`). Only `--rescue --force` overrides it, and saves the path first. Hits show in `rules` as
   `{"rule": "keep", "effect": "blocks"}`.
