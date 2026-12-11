@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from stile import admit, cli
+from stile import admit, cli, ticket
 from stile.admit import AdmitReaders, AdmitReading
 from stile.machine import AdmitFacts, DiskFact
 from tests.fixtures import machine_from_raw, min_raw
@@ -430,7 +430,8 @@ class ReleaseBlockerTest(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def lease_files(self):
-        return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE and not n.startswith(admit.PENDING_PREFIX)]
+        return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE and not n.startswith(admit.PENDING_PREFIX)
+                and not n.startswith((ticket.TICKET_PREFIX, ticket.GRANTS_FILE))]  # the queue's files are not leases
 
     def log(self):
         with open(os.path.join(self.state.name, "release-blocker.jsonl"), encoding="utf-8") as f:
@@ -473,9 +474,9 @@ class ReleaseBlockerTest(unittest.TestCase):
     def test_relaxed_check_refusal_reports_its_own_reason(self):
         code, payload = self.run_main("--release-blocker", "r", load1=41.0)
         self.assertEqual(code, 10)
-        self.assertIn("> 2.5 x 8", payload["reason"])  # the decision's own reason is the plain verdict, unchanged
+        self.assertIn("needs load <= 19", payload["reason"])  # the decision's own reason is the plain verdict, unchanged
         self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
-        self.assertIn("> 5 x 8 cores = 40", payload["release_blocker_reason_detail"])
+        self.assertIn("needs load <= 39", payload["release_blocker_reason_detail"])  # the doubled ceiling, 40, less the 1 job asked
         self.assertEqual(payload["release_blocker_repo"], "example-app")
 
     def test_release_blocker_over_the_jobs_cap_is_granted(self):
@@ -718,7 +719,7 @@ class LeaseTest(unittest.TestCase):
         return mock.patch("stile.admit.default_ppid", return_value=lambda pid: parents.get(pid))
 
     def test_unleased_busy_jobs_add_to_a_big_lease(self):
-        self.assertEqual(self.run_main("--jobs", "24", "--lease", "--hold-pid", "4242")[0], 0)
+        self.assertEqual(self.run_main("--jobs", "24", "--lease", "--hold-pid", "4242", cores=24)[0], 0)
         self.clock[0] += 60
         parents = {pid: 1 for pid in range(100, 120)}  # 20 busy jobs under no holder
         with self.tree(parents):
@@ -780,7 +781,7 @@ class LeaseTest(unittest.TestCase):
 
     def test_asking_again_replaces_the_holders_own_lease(self):
         for _ in range(3):
-            self.assertEqual(self.run_main("--jobs", "20", "--lease", "--hold-pid", "4242")[0], 0)
+            self.assertEqual(self.run_main("--jobs", "20", "--lease", "--hold-pid", "4242", cores=24)[0], 0)  # 20 jobs need room under the ceiling
             self.clock[0] += 1  # inside the grant interval, yet not blocked by its own grant
         self.assertEqual(self.leases(), ["lease.4242.json"])
 
@@ -796,7 +797,7 @@ class LeaseTest(unittest.TestCase):
         self.run_main("--jobs", "28", "--lease", "--hold-pid", "4242")
         self.alive[4242] = "other-process"  # same pid, a different process
         self.clock[0] += 60
-        self.assertEqual(self.run_main("--jobs", "5")[0], 0)
+        self.assertEqual(self.run_main("--jobs", "5", cores=24)[0], 0)
         self.assertEqual(self.leases(), [])
 
     def test_burst_interval_refuses_a_second_admit_on_the_same_snapshot(self):
