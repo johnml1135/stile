@@ -14,6 +14,7 @@ that replaces an old one is a new file that names it.
 | [0007](0007-repo-manifest.md) | Repos may declare build modes, seed producer and tools in `.stile/manifest.toml`, read from origin/main; `merge` stays in machine.toml |
 | [0008](0008-one-declared-list-of-machine-units.md) | One declared list of machine units drives install, doctor and heal |
 | [0009](0009-the-verdict-is-safety-callers-own-policy.md) | The verdict is safety, callers own policy, and a test keeps one owner |
+| [0010](0010-disk-reclaim-no-vhdx-compaction.md) | Disk reclaim frees space by deleting, only below `warn_gb`; stile never compacts the WSL disk image |
 
 Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [build-seeds](../build-seeds.md),
 [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).
