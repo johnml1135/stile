@@ -141,6 +141,12 @@ class RulesTest(unittest.TestCase):
         self.assertEqual([x.code for x in b], ["manifest-error"])
         self.assertIn("manifest refresh", b[0].detail)
 
+    def test_an_unrelated_manifest_error_without_worktree_rules_blocks_nothing_extra(self):
+        repo = manifest.with_manifest(self.m.repos[0], "schema = 2\n")
+        self.assertTrue(repo.manifest_error)
+        self.m = dataclasses.replace(self.m, repos=(repo,))
+        self.assertEqual(self.codes(self.wt("", [])), [])
+
     def test_malformed_globs_fail_the_manifest(self):
         repo = self.m.repos[0]
         for bad in ("'/abs'", "'!x'", "''", "'a/../b'", "'{a,b}'", "'**'", "5"):

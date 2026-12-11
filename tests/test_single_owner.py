@@ -55,6 +55,8 @@ ALLOWED = {
     ("stile/machine.py", "_jsonable", "dynamic getattr"): (1, "reads dataclass fields for JSON"),
     ("stile/install.py", "_retire", "os.remove"): (1, "removes the unit files stile itself wrote for a unit no list declares any more"),
     ("stile/manifest.py", "seed", "worktree dynamic subcommand"): (1, "a key name and its default in the manifest validator"),
+    ("stile/manifest.py", "manifest", "worktree dynamic subcommand"): (1, "a key name and its default in the manifest validator"),
+    ("stile/manifest.py", "worktree_rules", "worktree dynamic subcommand"): (1, "a key name and its default in the manifest validator"),
     ("stile/notice.py", "clear", "os.remove"): (1, "removes stile's own notice file"),
     ("stile/twin.py", "_remove_local", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref, a stile ref and no branch; the twin's worktree goes through worktrees.remove_worktree"),
     ("stile/twin.py", "new_twin", "update-ref delete"): (1, "update-ref -d of a twin's own refs/stile/twin/<sha> ref on rollback, a stile ref and no branch"),

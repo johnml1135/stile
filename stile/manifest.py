@@ -136,13 +136,18 @@ def parse(text: str, repo: RepoFacts) -> Manifest:
 
 def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
     """`repo` carrying the facts its manifest text declares; blank or None text clears them."""
-    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="", manifest_unconfirmed=False)
+    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="", manifest_unconfirmed=False,
+                               worktree_rules_unknown=False)
     if not text or not text.strip():
         return base
     try:
         mf = parse(text, repo)
     except MachineError as e:
-        return dataclasses.replace(base, manifest_error=str(e))
+        try:
+            declared = "worktree" in tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            declared = True  # unreadable: it may hold keep rules
+        return dataclasses.replace(base, manifest_error=str(e), worktree_rules_unknown=declared)
     return dataclasses.replace(base, follow_main=mf.seed, manifest=mf)
 
 
