@@ -765,7 +765,7 @@ def build_rules(m: Machine, repo: str | None) -> tuple[frozenset[str], tuple[str
     return (frozenset(mf.build_outputs), tuple(mf.build_data)) if mf else (frozenset(), ())
 
 
-def path_rules(m: Machine, repo: str | None) -> tuple[pathglob.Matcher, pathglob.Matcher, str]:
+def path_rules(m: Machine, repo: str | None, p: Placement | None = None) -> tuple[pathglob.Matcher, pathglob.Matcher, str]:
     """(keep, clean, manifest error) from the repo's manifest `[worktree]` table. The error is set only when an invalid
     manifest declares `[worktree]` (or cannot be read), so an unrelated manifest error blocks nothing extra. Precedence is keep, then clean, then the
     built-in lists; the data deny-list beats clean. An invalid manifest is reported, never read as "no rules"."""
@@ -776,15 +776,19 @@ def path_rules(m: Machine, repo: str | None) -> tuple[pathglob.Matcher, pathglob
     if r is None:
         return pathglob.Matcher(()), pathglob.Matcher(()), ""
     mf = r.manifest
-    return (pathglob.Matcher(mf.worktree_keep if mf else ()), pathglob.Matcher(mf.worktree_clean if mf else ()),
-            r.manifest_error if r.worktree_rules_unknown else "")
+    err = r.manifest_error if r.worktree_rules_unknown else ""
+    if r.manifest_unconfirmed and mf is None:  # nothing cached and origin/main unreadable: keep rules are unknown, not absent
+        err = "its manifest could not be confirmed (no cached copy, and origin/main could not be read)"
+    # keep ignores case on Windows (git paths keep the case they were created with); clean stays exact, so it fails closed
+    return (pathglob.Matcher(mf.worktree_keep if mf else (), ignore_case=p == "windows"),
+            pathglob.Matcher(mf.worktree_clean if mf else ()), err)
 
 
 def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = ()
                     ) -> tuple[frozenset[str], tuple[RuleHit, ...]] | None:
     """(untracked files the manifest's `clean` rules make disposable, keep and data-name hits) among the untracked,
     not ignored files; None when git could not say. Tracked changes are never touched by a rule."""
-    keep, clean, _err = path_rules(m, repo)
+    keep, clean, _err = path_rules(m, repo, p)
     if not (keep or clean):
         return frozenset(), ()
     try:
@@ -1164,8 +1168,13 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
         if _skip_tree(os.path.dirname(full), name):  # fetched packages: their file names say nothing about the person's secrets
             return
         if covered or cpat or _build_dir_here(path, x, outputs, pcache):
-            if keep and depth < 4 and (inside := _git(m, p, path, *_LS_IGNORED, "-z", "--", x, raw=True)) is not None:
-                for f in os.fsdecode(inside.raw).split("\0"):  # a disposable directory can still hold one path the repo keeps
+            if keep:  # a disposable directory can still hold one path the repo keeps; a scan that cannot run is a "no"
+                inside = _git(m, p, path, *_LS_IGNORED, "-z", "--", x, raw=True)
+                if inside is None:
+                    work.append(x)
+                    hits.append(RuleHit(rel, "keep", "(its content could not be listed to check the keep rules)", "blocks"))
+                    return
+                for f in os.fsdecode(inside.raw).split("\0"):
                     if f and (kpat := keep.match(f.rstrip("/"))):
                         work.append(f)
                         hits.append(RuleHit(f.rstrip("/"), "keep", kpat, "blocks"))
@@ -1599,12 +1608,12 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name)[2])
+            merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name, p)[2])
 
     def _ignored_of(self, repo: str | None, path: str):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
         if path not in self._got:
-            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo), path_rules(self.m, repo)[:2])
+            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo), path_rules(self.m, repo, self.p)[:2])
         return self._got[path]
 
     def at_risk(self, repo: str | None, path: str, got=None):
@@ -1880,8 +1889,8 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         note = "" if state.locked == "locked" else f": {state.locked}"
         add("locked", f"{path} is locked by git{note}; run git worktree unlock first", False)
     if state.manifest_error:
-        add("manifest-error", f"{path}: the manifest of {state.repo} is invalid and holds [worktree] rules, so its keep rules are unknown and "
-            f"nothing may be removed: {state.manifest_error}. Fix .stile/manifest.toml on origin/main, then run "
+        add("manifest-error", f"{path}: the [worktree] keep rules of {state.repo} are unknown, so nothing may be removed: "
+            f"{state.manifest_error}. Fix .stile/manifest.toml on origin/main (or fetch it), then run "
             f"`stile manifest refresh {state.repo}`", False)
     if state.keep:
         add("keep", f"{path} is kept: {state.keep} (its build output is meant to stay); delete the marker or the "
@@ -2225,7 +2234,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
                     raise Refused(f"{path}: could not save {name} at {copy}; nothing was removed")
             rescued = rescued or base_ref
         if (rescue or rescue_work) and os.path.isdir(path):
-            got = _ignored(m, p, path, build_rules(m, again.repo), path_rules(m, again.repo)[:2])
+            got = _ignored(m, p, path, build_rules(m, again.repo), path_rules(m, again.repo, p)[:2])
             found = rescue_files.files_at_risk(m, p, path, None if got is None else got[0])
             if found is None:
                 raise Refused(f"{path}: could not list the files to rescue; nothing was removed")

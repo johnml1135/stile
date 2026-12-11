@@ -34,12 +34,19 @@ def problem(pat: str) -> str | None:
         return "must name a path, not be empty or only `*` and `/`"
     if re.search(r"[\[\]{}\\]", pat):
         return "may use only `*`, `?` and `**` as wildcards (no `[..]`, `{..}` or backslash)"
+    if pat != pat.strip():
+        return "has leading or trailing whitespace, so it would never match"
     if pat.startswith("/"):
         return "must be relative to the repo root (no leading `/`; a pattern with no `/` matches at any depth)"
     if pat.startswith("!"):
         return "cannot negate (no leading `!`); list what to match"
-    if ".." in pat.split("/"):
+    parts = pat.rstrip("/").split("/")
+    if ".." in parts:
         return "cannot contain a `..` component"
+    if "." in parts:
+        return "cannot contain a `.` component (write `x`, not `./x`)"
+    if "" in parts:
+        return "cannot contain an empty component (`//`)"
     return None
 
 
@@ -48,13 +55,15 @@ class Matcher:
     with a `/` is anchored at the repo root; a trailing `/` means a directory. A path matches when the pattern matches
     it or any directory above it."""
 
-    def __init__(self, patterns: tuple[str, ...]):
+    def __init__(self, patterns: tuple[str, ...], ignore_case: bool = False):
         self.patterns = patterns
+        flags = re.IGNORECASE if ignore_case else 0
         self._rx = []
         for pat in patterns:
             body = pat.rstrip("/")
             anchored = "/" in body
-            self._rx.append((pat, glob_re(body.lstrip("/") if anchored else "**/" + body), pat.endswith("/")))
+            rx = glob_re(body.lstrip("/") if anchored else "**/" + body)
+            self._rx.append((pat, re.compile(rx.pattern, flags), pat.endswith("/")))
 
     def __bool__(self) -> bool:
         return bool(self._rx)
