@@ -1,6 +1,6 @@
 ---
 name: operating-stile
-description: Use when operating stile as the machine lead of a Windows and WSL machine. Triggers: add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F, D-A), pause or resume follow-main, stile admit, --release-blocker, build leases, reap a stuck process, a stile refusal or machine drift.
+description: Use when operating stile as the machine lead of a Windows and WSL machine, for example to add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F, D-A), pause or resume follow-main, stile admit, --release-blocker, build leases, reap a stuck process, a stile refusal or machine drift.
 allowed-tools: Read Bash Glob Grep Edit
 ---
 

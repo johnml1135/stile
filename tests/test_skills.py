@@ -33,6 +33,18 @@ class SkillsTest(unittest.TestCase):
             self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "), name)
             self.assertLessEqual(text.count("\n"), 150, name)
 
+    def test_frontmatter_is_strict_yaml_so_every_agent_skills_loader_accepts_it(self):
+        # Claude Code is lenient; pi and other Agent Skills loaders parse YAML strictly and drop a skill whose plain
+        # scalar holds ": " or " #" (a mapping or a comment there is a YAML error).
+        for name, files in skills.shipped().items():
+            head = files["SKILL.md"].decode().split("\n---\n", 1)[0].splitlines()[1:]
+            for line in head:
+                key, _, value = line.partition(": ")
+                self.assertTrue(key and value, (name, line))
+                if value[:1] not in ("'", '"'):
+                    self.assertNotIn(": ", value, (name, key))
+                    self.assertNotIn(" #", value, (name, key))
+
     def test_install_copies_every_skill_into_every_claude_folder_with_a_marker(self):
         res = self.run_step()
         self.assertTrue(res["changed"])
