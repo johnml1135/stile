@@ -12,6 +12,8 @@ builds, warm build seeds, a git bridge between the placements, and worktree comm
 
 **Who it's for.** The person who owns such a machine and the agents they run on it. A lane runner such as herdr (the
 agent-session, pane and worktree orchestrator) is optional: any agent CLI that honours the hooks stile installs works.
+That includes pi with a package that runs Claude Code's hooks from Claude's `settings.json` (such as
+`one-code-extension`); the git shim treats pi's commands as an agent's through `PI_CODING_AGENT` in `guardrails.agent_env`.
 stile names no such tool in code; the few places it meets one are machine-file settings and contributed units (below).
 It is a tool, not a skill; agents learn it from the profile it renders.
 

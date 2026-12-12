@@ -889,7 +889,7 @@ class _Validator:
             rules.append(rule)
         return GuardFacts(
             agent_env=self.get(t, "agent_env", k, self.strlist,
-                               ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX")),
+                               ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT")),
             warn_hours=self.get(t, "warn_hours", k, lambda v, key: self.num(v, key, 0, lo_open=True), 1.0),
             idle_gap_s=self.get(t, "idle_gap_s", k, lambda v, key: self.int_(v, key, 0), 300),
             rules=tuple(rules))

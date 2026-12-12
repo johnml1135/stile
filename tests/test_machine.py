@@ -229,7 +229,7 @@ class SchemaTest(unittest.TestCase):
             (("repos", 0, "worktrees"), lambda m: dict(m.repos[0].worktrees),
              {"windows": "D:\\repos\\r.worktrees", "wsl": "/home/you/work/r.worktrees"}, []),
             (("guardrails", "agent_env"), lambda m: m.guardrails.agent_env,
-             ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"), "x"),
+             ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"), "x"),
             (("guardrails", "warn_hours"), lambda m: m.guardrails.warn_hours, 1.0, "x"),
             (("guardrails", "idle_gap_s"), lambda m: m.guardrails.idle_gap_s, 300, "x"),
         ]

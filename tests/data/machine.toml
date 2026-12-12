@@ -127,7 +127,7 @@ origin = "https://github.com/example-org/example-core.git"
 main = "master"
 
 [guardrails]
-agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"]
+agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"]
 warn_hours = 1.0
 idle_gap_s = 300
 

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ..machine import Placement, Rule
     from .state import GuardState
 
-DEFAULT_AGENT_ENV = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX")
+DEFAULT_AGENT_ENV = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT")
 OWNER_ONLY = "STILE_ALLOW is owner-only."
 WARN_SUFFIX = "(this will be blocked after the warn period)"
 # STILE_ALLOW=1 set in the command text: sh (`STILE_ALLOW=1 cmd`, `export STILE_ALLOW=1`) or PowerShell ($env:).

@@ -105,7 +105,7 @@ placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
 
 [guardrails]
-agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"]
+agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"]
 warn_hours = 1.0
 idle_gap_s = 300
 

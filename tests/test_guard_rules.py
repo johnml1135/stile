@@ -73,6 +73,16 @@ class RuleTest(unittest.TestCase):
             self.assertEqual(fired(enforcer="codex", argv=["git", "worktree", "prune"], p=p), "G-PRUNE")
             self.assertIsNone(fired(enforcer="codex", argv=["git", "status"], p=p))
 
+    def test_each_default_agent_env_name_marks_a_shim_call_as_an_agents(self):
+        from stile.guard.decide import DEFAULT_AGENT_ENV, is_agent
+        self.assertEqual(M.guardrails.agent_env, DEFAULT_AGENT_ENV)
+        for name in ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"):  # pi sets PI_CODING_AGENT=true
+            call = Call(enforcer="shim", placement="wsl", argv=("git", "status"), command=None, cwd=HOME_L,
+                        env={name: "1"}, session=None)
+            self.assertTrue(is_agent(call), name)
+        self.assertFalse(is_agent(Call(enforcer="shim", placement="wsl", argv=("git", "status"), command=None,
+                                       cwd=HOME_L, env={}, session=None)))
+
     def test_g_wt_add_positive_and_negative_per_enforcer(self):
         # dest on the other filesystem, or the repo (-C or cwd) on it
         self.assertEqual(fired("git worktree add -b feat /mnt/d/repos/wt"), "G-WT-ADD")
