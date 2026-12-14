@@ -134,10 +134,19 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(d["cgroups"][0]["bytes"], 2 ** 30)
         self.assertIn("stile-run-a.scope 1.0 GiB", c.report_text(build(store, 86400)))
 
+    def test_admit_waits_report_count_median_and_max_by_reason(self):
+        f = Fake(("stile_admit_wait_seconds_count", scalar(4.0)), ("histogram_quantile", scalar(12.0)), ("max_over_time", scalar(788.0)),
+                 ("stile_admit_decisions_total", [({"reason": "cpu_pressure"}, 3.0), ({"reason": "build_jobs"}, 1.0)]))
+        out = c.det_refusals(f, "3600s")
+        self.assertEqual(out["waits"], {"count": 4.0, "median_s": 12.0, "max_s": 788.0})
+        r = build(f, 3600)
+        text = c.report_text(r)
+        self.assertIn("(e) 4 asks waited (median 12 s, max 788 s) by reason: cpu_pressure 3, build_jobs 1", text)
+
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
         every = [c.q_cores(), c.q_span(w), c.q_groups(w), c.q_units(w), c.q_classes(w), c.q_runs(w), c.q_background_while_stalled(w),
-                 c.q_noop_work(), c.q_refusals(w), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
+                 c.q_noop_work(), c.q_refusals(w), *c.q_waits(w).values(), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
                  *c.q_class_psi(w).values(), *c.q_mem(w).values(), *c.q_disk(w).values(), *c.q_overhead(w).values(),
                  *c.q_coverage(w).values(), *c.q_over_groups(w).values(), *c.q_psi_over(w).values(), *c.q_asked_used(w).values()]
         for q in every:

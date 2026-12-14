@@ -67,6 +67,41 @@ class AdmitCounters(Base):
         promfiles.record_admit(self.admit_dir, entry())
         self.assertIn("stile_admit_decisions_total", self.prom("stile_admit"))
 
+    def test_a_waiting_ask_counts_once_at_its_first_refusal_and_once_at_its_start(self):
+        ask = dict(cwd="/w", caller_cmd="make", jobs=13)
+        for t in (100.0, 110.0, 120.0, 130.0):
+            promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some avg10 50%", waited_s=None, time=t, **ask))
+        out = self.prom("stile_admit")
+        self.assertIn('stile_admit_decisions_total{kind="plain",reason="cpu_pressure",result="refused"} 1', out)
+        self.assertIn('stile_admit_waiting{reason="cpu_pressure"} 1', out)
+        promfiles.record_admit(self.admit_dir, entry(time=140.0, waited_s=40.0, **ask))
+        out = self.prom("stile_admit")
+        self.assertIn('stile_admit_decisions_total{kind="plain",reason="cpu_pressure",result="refused"} 1', out)
+        self.assertIn('stile_admit_decisions_total{kind="plain",reason="none",result="granted"} 1', out)
+        self.assertNotIn("stile_admit_waiting", out)
+        self.assertIn('stile_admit_wait_seconds_count{outcome="start"} 1', out)
+        self.assertIn('stile_admit_wait_seconds_sum{outcome="start"} 40', out)
+        self.assertIn('stile_admit_wait_seconds_bucket{le="60",outcome="start"} 1', out)
+        self.assertIn("stile_admit_wait_max_seconds 40", out)
+
+    def test_the_waiting_gauge_follows_the_current_reason_by_ask(self):
+        a, b = dict(cwd="/a", caller_cmd="x", jobs=1), dict(cwd="/b", caller_cmd="y", jobs=2)
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some", waited_s=None, time=1.0, **a))
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="build jobs 9/8", waited_s=None, time=2.0, **b))
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="build jobs 9/8", waited_s=None, time=3.0, **a))  # a's reason changed
+        out = self.prom("stile_admit")
+        self.assertIn('stile_admit_waiting{reason="build_jobs"} 2', out)
+        self.assertNotIn('stile_admit_waiting{reason="cpu_pressure"}', out)
+
+    def test_an_ask_that_stops_polling_gave_up_and_is_counted_once(self):
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some", waited_s=None, time=100.0, cwd="/a", caller_cmd="x", jobs=1))
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some", waited_s=None, time=160.0, cwd="/a", caller_cmd="x", jobs=1))
+        promfiles.record_admit(self.admit_dir, entry(time=1000.0, cwd="/other", caller_cmd="z", jobs=1))  # any later answer sweeps it
+        out = self.prom("stile_admit")
+        self.assertIn('stile_admit_decisions_total{kind="plain",reason="cpu_pressure",result="gave_up"} 1', out)
+        self.assertIn('stile_admit_wait_seconds_sum{outcome="gave_up"} 60', out)
+        self.assertNotIn("stile_admit_waiting", out)
+
     def test_record_decision_feeds_the_counters(self):
         admit.record_decision(self.admit_dir, {"time": 1.0, "cwd": "/w", "caller_cmd": "x", "jobs": 1, "kind": "lease", "start": True,
                                                "reason": "ok", "waited_s": 2.0})

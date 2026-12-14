@@ -39,7 +39,9 @@ DIGEST_RE = re.compile(r"^cpu-digest-(\d{4}-\d{2}-\d{2})\.(txt|json)$")
 
 # What #101 and #102 write (node_exporter textfile; stile/promfiles.py and stile/runclass.py). A section whose series do not
 # exist yet reports "no data yet" and the report goes on.
-M_ADMIT = "stile_admit_decisions_total"        # {kind, result="granted|refused", reason}
+M_ADMIT = "stile_admit_decisions_total"        # {kind, result="granted|refused|gave_up", reason}: once per ask, not per poll
+M_WAIT = "stile_admit_wait_seconds"            # histogram {outcome="start|gave_up"}: first refusal to outcome
+M_WAIT_MAX = "stile_admit_wait_max_seconds"    # gauge: the longest wait of any finished ask
 M_DECLARED = "stile_lease_declared_jobs"       # gauge {repo, worktree}: jobs a live lease asked for
 M_USED = "stile_lease_used_cpu_cores"          # gauge {repo, worktree}: cores the leaseholder's tree actually used
 M_CHECK = "stile_build_check_last_work"        # gauge {repo, check}: work a no-op check saw (0 = nothing rebuilt)
@@ -194,6 +196,13 @@ def q_noop_work() -> str:
 
 def q_refusals(w: str) -> str:
     return f'sum by (reason)(increase({M_ADMIT}{{result="refused"}}[{w}]))'
+
+
+def q_waits(w: str) -> dict[str, str]:
+    """Asks that waited (a first refusal each): how many finished waiting, their median and longest wait."""
+    return {"count": f"sum(increase({M_WAIT}_count[{w}]))",
+            "median": f"histogram_quantile(0.5, sum by (le)(increase({M_WAIT}_bucket[{w}])))",
+            "max": f"max(max_over_time({M_WAIT_MAX}[{w}]))"}
 
 
 # ---------------------------------------------------------------- store access
@@ -528,7 +537,13 @@ def det_refusals(q: Query, w: str) -> dict:
     if not _exists(q, M_ADMIT):
         return {"status": "pending", "note": NEEDS_101}
     rows = [{"name": l.get("reason", "?"), "count": v} for l, v in q(q_refusals(w)) if v > 0]
-    return {"status": "ok", "rows": sorted(rows, key=lambda r: -r["count"])}
+    waits = None
+    if _exists(q, f"{M_WAIT}_count"):
+        qs = q_waits(w)
+        n = _one(q, qs["count"])
+        if n:
+            waits = {"count": n, "median_s": _one(q, qs["median"]), "max_s": _one(q, qs["max"])}
+    return {"status": "ok", "rows": sorted(rows, key=lambda r: -r["count"]), "waits": waits}
 
 
 def det_background_stalling(q: Query, w: str) -> dict:
@@ -759,8 +774,14 @@ def report_text(r: dict) -> str:
     if _note(rf):
         L.append(f"  (e) admit refusals by reason: {_note(rf)}")
     else:
-        L.append("  (e) admit refusals by reason: " + (", ".join(f"{x['name']} {x['count']:.0f}" for x in rf["rows"][:5])
-                                                       or "none"))
+        wt = rf.get("waits")
+        by = ", ".join(f"{x['name']} {x['count']:.0f}" for x in rf["rows"][:5]) or "none"
+        if wt:
+            def sec(v):
+                return "?" if v is None or v != v else f"{v:.0f}"
+            L.append(f"  (e) {wt['count']:.0f} asks waited (median {sec(wt['median_s'])} s, max {sec(wt['max_s'])} s) by reason: {by}")
+        else:
+            L.append(f"  (e) asks that waited by reason: {by}")
     L.append("  pending data: " + "; ".join(w["pending"]))
     pb = r["pull_back"]
     stall, load2 = pb["cpu_stall_over_50_pct_of_time"], pb["load1_over_2x_pct_of_time"]

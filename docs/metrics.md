@@ -100,6 +100,8 @@ is written when the folder does not exist (the stack is not installed).
 |---|---|---|
 | `stile_admit.prom`, every admit answer | `stile_admit_decisions_total` | counter: `kind` (plain, lease, seed, release-blocker, lease-shrink), `result` (granted, refused), `reason` (none, cpu_pressure, load, build_jobs, memory, disk, grant_interval, lock_busy, readonly, other) |
 | | `stile_admit_queue_wait_seconds` | histogram of granted waits (buckets 1, 5, 15, 60, 300, 900, 3600 s) |
+| | `stile_admit_waiting` | gauge `reason`: asks waiting now. A waiting ask counts once in `stile_admit_decisions_total` at its first refusal and once at its outcome (granted, or `gave_up` after 10 min quiet), never once per poll |
+| | `stile_admit_wait_seconds`, `stile_admit_wait_max_seconds` | histogram `outcome` (start, gave_up) of first refusal to outcome (same buckets); gauge of the longest finished wait |
 | `stile_leases.prom`, the load sampler (each run, from its own two process snapshots) | `stile_leases`, `stile_lease_jobs` | gauges by `repo`: live leases and their jobs |
 | | `stile_lease_declared_jobs`, `stile_lease_used_cpu_cores` | gauges by `repo`, `worktree`, summed over every holder in that worktree: declared jobs against measured cores. Cores = growth of the holder trees' cumulative CPU (utime+stime+cutime+cstime of the holder and its live descendants) since the previous sampler run, over the wall time between runs; the totals are kept in `<state>/load/lease-cpu.json` keyed by holder pid and start. A holder's first run has no reading. |
 | `stile_builds.prom`, each recorded build check | `stile_build_check_result` (value 1, `result` label), `stile_build_check_last_duration_seconds`, `stile_build_check_last_work`, `stile_build_check_last_timestamp_seconds` | gauges by `repo`, `check`: the last result per repo |
@@ -131,7 +133,7 @@ CPU the two attribution sources see, so a pile that runs outside both shows up a
 
 Waste detectors: (a) a command kind at or above 5% of the machine during the minutes the machine was over 100%; (b) jobs a lease
 asked for against cores its tree used (flagged outside 0.5 to 1.5); (c) minutes the background class burned over half a core
-while urgent or normal work stalled; (d) no-op checks that still did work; (e) admit refusals by reason. A section whose stile_*
+while urgent or normal work stalled; (d) no-op checks that still did work; (e) asks that waited (count, median and longest wait) by reason. A section whose stile_*
 series do not exist yet (they come from the textfile writers of #101 and #102) prints `no data yet (needs #101)` and the rest
 still prints. Detectors that need data nobody records yet (repeat runs on an unchanged tree, cold dependency compiles,
 re-admit loops per caller) are listed as pending. A store that holds less than the window says so and uses what it has.
