@@ -1,0 +1,254 @@
+"""stile agents adopt (agentscope.py): the /proc scan, the plan, the move through a fake bus, stragglers, idempotence,
+the D-S2 doctor row, and the busctl argument encoding. No real process or cgroup is touched."""
+import argparse
+import subprocess
+import unittest
+
+from stile import agentscope, cli
+from stile.errors import Refused, Usage
+from stile.agentscope import Bus, ProcReader, apply, plan, scan
+from tests.test_doctor_hosts import M, L_BUS, Host
+from tests.test_doctor_repo import Fake
+
+SOCK = "/home/u/.config/herdr/herdr.sock"
+
+
+class FakeProcs:
+    """A fake process table with the ProcReader methods. add(pid, ppid, argv, env) ; cgroup defaults to /non-systemd."""
+
+    def __init__(self):
+        self.p = {}
+
+    def add(self, pid, ppid, argv=("bash",), env=None, cg=agentscope.NON_SYSTEMD):
+        self.p[pid] = {"ppid": ppid, "argv": list(argv), "env": dict(env or {}), "cg": cg}
+        return self
+
+    def pids(self): return sorted(self.p)
+    def ppid(self, pid): return self.p[pid]["ppid"] if pid in self.p else None
+    def comm(self, pid): return self.p[pid]["argv"][0] if pid in self.p else None
+    def argv(self, pid): return self.p[pid]["argv"] if pid in self.p else None
+    def environ(self, pid): return self.p[pid]["env"] if pid in self.p else None
+    def cgroup(self, pid): return self.p[pid]["cg"] if pid in self.p else None
+
+
+def pane_env(pane, sock=SOCK):
+    return {"HERDR_PANE_ID": pane, "HERDR_SOCKET_PATH": sock}
+
+
+def table():
+    """A server (100) with pane w1:p1 (shell 101 -> sleep 102) and pane w1:p2 (shell 103 -> claude 104 -> node 105), an
+    orphan of pane 1 reparented to init (106), a herdr client (90), and a SECOND server (200) with its own pane."""
+    t = FakeProcs()
+    t.add(90, 1, ["herdr"])
+    t.add(100, 90, ["/home/u/.local/bin/herdr", "server"])
+    t.add(101, 100, ["bash"], pane_env("w1:p1")).add(102, 101, ["sleep", "100"], pane_env("w1:p1"))
+    t.add(103, 100, ["bash"], pane_env("w1:p2")).add(104, 103, ["claude"], pane_env("w1:p2")).add(105, 104, ["node"], pane_env("w1:p2"))
+    t.add(106, 1, ["sleep", "5"], pane_env("w1:p1"))  # orphan: pane id and socket kept
+    t.add(107, 1, ["sleep", "5"], pane_env("w1:p1", "/other/herdr.sock"))  # a different server's pane that reuses the id
+    t.add(200, 1, ["herdr", "--session", "t", "server"])
+    t.add(201, 200, ["bash"], pane_env("w1:p1", "/other/herdr.sock"))
+    return t
+
+
+class FakeBus:
+    """Moves pids by editing the fake table, like the user manager would. `fork_after` names a pid forked into the old cgroup
+    during the first move (a straggler); `refuse` lists pids whose attach fails."""
+
+    def __init__(self, procs, fork_after=None, refuse=()):
+        self.p, self.units, self.calls, self.refuse = procs, set(), [], set(refuse)
+        self.fork_after = fork_after
+
+    def unit_exists(self, unit): return unit in self.units
+
+    def _put(self, unit, pids):
+        for pid in pids:
+            if pid in self.refuse or pid not in self.p.p:
+                raise Refused(f"no permission for {pid}")
+        for pid in pids:
+            self.p.p[pid]["cg"] = f"/user.slice/stile.slice/stile-agents.slice/{unit}"
+
+    def start_transient(self, unit, slice_, pids, description):
+        self.calls.append(("start", unit, slice_, list(pids)))
+        if unit in self.units:
+            raise Refused("already exists")
+        self._put(unit, pids)
+        self.units.add(unit)
+        if self.fork_after and unit == "pane-w1-p2.scope":
+            fork_pid, parent = self.fork_after
+            self.p.add(fork_pid, parent, ["make"], pane_env("w1:p2"))  # forked from 104 into the OLD cgroup, mid-walk
+
+    def attach(self, unit, pids):
+        self.calls.append(("attach", unit, list(pids)))
+        self._put(unit, pids)
+
+
+class ScanTest(unittest.TestCase):
+    def test_servers_are_found_and_the_client_is_not_one(self):
+        self.assertEqual(agentscope.find_servers(table()), [100, 200])
+
+    def test_scan_groups_by_pane_and_keeps_to_the_named_server(self):
+        got = {t.unit: t.pids for t in scan(table(), 100)}
+        self.assertEqual(got, {"herdr-server.scope": [100],
+                               "pane-w1-p1.scope": [101, 102, 106],  # the orphan kept id + socket; 107 (other socket) is not ours
+                               "pane-w1-p2.scope": [103, 104, 105]})
+
+    def test_the_other_servers_pane_is_never_in_the_plan(self):
+        pids = {pid for t in scan(table(), 100) for pid in t.pids}
+        self.assertNotIn(201, pids)
+        self.assertNotIn(107, pids)
+        self.assertNotIn(200, pids)
+
+    def test_pane_unit_names(self):
+        self.assertEqual(agentscope.pane_unit("w4:p3"), "pane-w4-p3.scope")
+        self.assertEqual(agentscope.pane_unit("1-2"), "pane-1-2.scope")
+
+    def test_server_scope_holds_non_pane_children(self):
+        t = table().add(108, 100, ["herdr-helper"])
+        self.assertEqual(scan(t, 100)[0].pids, [100, 108])
+
+
+class PlanApplyTest(unittest.TestCase):
+    def test_dry_run_plans_and_moves_nothing(self):
+        t = table()
+        rows = plan(t, 100)
+        self.assertEqual([r["unit"] for r in rows], ["herdr-server.scope", "pane-w1-p1.scope", "pane-w1-p2.scope"])
+        self.assertTrue(all(r["todo"] == r["pids"] for r in rows))
+        self.assertTrue(all(c == agentscope.NON_SYSTEMD for c in (t.cgroup(p) for p in (100, 101, 103))))
+
+    def test_apply_moves_every_pid_and_reports_none_left(self):
+        t = table()
+        bus = FakeBus(t)
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        by = {r["unit"]: r for r in rows}
+        self.assertEqual(by["pane-w1-p1.scope"]["moved"], [101, 102, 106])
+        self.assertEqual(by["pane-w1-p1.scope"]["left_behind"], [])
+        self.assertEqual(bus.calls[0], ("start", "herdr-server.scope", "stile-agents.slice", [100]))
+        self.assertTrue(t.cgroup(105).endswith("/stile-agents.slice/pane-w1-p2.scope"))
+        self.assertEqual(t.cgroup(201), agentscope.NON_SYSTEMD)  # the other server is untouched
+        self.assertEqual(t.cgroup(107), agentscope.NON_SYSTEMD)
+
+    def test_apply_is_idempotent(self):
+        t = table()
+        bus = FakeBus(t)
+        apply(t, bus, 100, sleep=lambda s: None)
+        n = len(bus.calls)
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        self.assertEqual(len(bus.calls), n)
+        self.assertTrue(all(r["result"] == "already in place" and not r["moved"] for r in rows))
+        self.assertTrue(all(not r["todo"] for r in plan(t, 100)))
+
+    def test_a_straggler_forked_during_the_move_is_attached_on_the_next_pass(self):
+        t = table()
+        bus = FakeBus(t, fork_after=(150, 104))
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        row = next(r for r in rows if r["unit"] == "pane-w1-p2.scope")
+        self.assertIn(150, row["moved"])
+        self.assertEqual(row["left_behind"], [])
+        self.assertIn(("attach", "pane-w1-p2.scope", [150]), bus.calls)
+        self.assertEqual(row["passes"], 2)
+
+    def test_a_pid_that_cannot_be_moved_is_reported_left_behind_and_the_rest_move(self):
+        t = table()
+        rows = apply(t, FakeBus(t, refuse=[102]), 100, sleep=lambda s: None)
+        row = next(r for r in rows if r["unit"] == "pane-w1-p1.scope")
+        self.assertEqual(row["left_behind"], [102])
+        self.assertEqual(sorted(row["moved"]), [101, 106])
+
+    def test_a_vanished_pid_is_not_left_behind(self):
+        t = table()
+        bus = FakeBus(t)
+        scanned = scan(t, 100)  # 102 exits before the move
+        del t.p[102]
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        self.assertEqual(next(r for r in rows if r["unit"] == "pane-w1-p1.scope")["left_behind"], [])
+        self.assertTrue(scanned)
+
+
+class CmdTest(unittest.TestCase):
+    def args(self, **kw):
+        return argparse.Namespace(**{"apply": False, "herdr_pid": None, **kw})
+
+    def test_default_is_a_dry_run_and_one_server_is_found(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=FakeBus(t))
+        self.assertFalse(out["adopt"]["applied"])
+        self.assertIn("pane-w1-p1.scope: move 1 pid", out["text"])
+        self.assertEqual(t.cgroup(101), agentscope.NON_SYSTEMD)
+
+    def test_two_servers_need_an_explicit_pid(self):
+        with self.assertRaises(Usage):
+            agentscope.cmd_adopt(M, "wsl", self.args(), rd=table(), bus=FakeBus(table()))
+
+    def test_a_pid_that_is_not_a_herdr_server_is_refused(self):
+        with self.assertRaises(Usage):
+            agentscope.cmd_adopt(M, "wsl", self.args(herdr_pid=101, apply=True), rd=table(), bus=FakeBus(table()))
+
+    def test_apply_with_a_named_server(self):
+        t = table()
+        out = agentscope.cmd_adopt(M, "wsl", self.args(herdr_pid=100, apply=True), rd=t, bus=FakeBus(t))
+        self.assertTrue(out["adopt"]["applied"])
+        self.assertTrue(out.get("ok", True))
+        self.assertIn("herdr-server.scope: started", out["text"])
+
+    def test_windows_is_refused(self):
+        with self.assertRaises(Usage):
+            agentscope.cmd_adopt(M, "windows", self.args())
+
+    def test_the_cli_parses_agents_adopt(self):
+        ns = cli.build_parser().parse_args(["agents", "adopt", "--apply", "--herdr-pid", "7"])
+        self.assertEqual((ns.action, ns.apply, ns.herdr_pid, ns._cmd), ("adopt", True, 7, "agents"))
+        ns = cli.build_parser().parse_args(["agents", "--notify"])
+        self.assertIsNone(ns.action)
+
+
+class BusctlTest(unittest.TestCase):
+    def test_start_transient_encoding(self):
+        seen = []
+
+        def run(argv, **kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        Bus(run).start_transient("pane-w1-p1.scope", "stile-agents.slice", [11, 12], "stile agents: w1:p1")
+        a = seen[0]
+        self.assertEqual(a[:8], ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                                 "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"])
+        self.assertEqual(a[8:], ["pane-w1-p1.scope", "fail", "5", "PIDs", "au", "2", "11", "12", "Slice", "s", "stile-agents.slice",
+                                 "Description", "s", "stile agents: w1:p1", "KillMode", "s", "none", "OOMPolicy", "s", "continue", "0"])
+
+    def test_attach_encoding_and_failure(self):
+        def run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", "Access denied")
+        with self.assertRaises(Refused):
+            Bus(run).attach("pane-w1-p1.scope", [5])
+        seen = []
+        Bus(lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")).attach("u.scope", [5, 6])
+        self.assertEqual(seen[0][6:], ["AttachProcessesToUnit", "ssau", "u.scope", "", "2", "5", "6"])
+
+
+class DoctorTest(unittest.TestCase):
+    def row(self, rd):
+        from stile import doctor
+        h = Host(L_BUS)
+        ctx = h.f.ctx(env=h.env, proc_reader=rd, systemctl=h.systemctl)
+        return doctor.run_checks(M, "wsl", ctx, {"D-S2"})[0]
+
+    def test_warns_and_names_the_panes_still_in_non_systemd(self):
+        r = self.row(table())
+        self.assertEqual(r.status, "warn")
+        self.assertIn("pane w1:p1, w1:p2", r.summary)
+        self.assertIn("herdr server 100, 200", r.summary)
+
+    def test_ok_when_everything_is_in_a_scope(self):
+        t = table()
+        for pid in t.p:
+            t.p[pid]["cg"] = "/user.slice/stile.slice/stile-agents.slice/pane-x.scope"
+        self.assertEqual(self.row(t).status, "ok")
+
+    def test_not_asked_without_a_reader(self):
+        from stile import doctor
+        h = Host(L_BUS)
+        self.assertEqual(doctor.run_checks(M, "wsl", h.f.ctx(env=h.env), {"D-S2"}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

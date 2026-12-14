@@ -1,0 +1,372 @@
+"""`stile agents adopt`: move a live herdr server and every pane's process tree out of the root-level /non-systemd cgroup
+into transient scopes under stile-agents.slice (ADR 0012, issue 99).
+
+Why: CPUWeight orders siblings inside one parent only. herdr and its panes started from a WSL interop shell sit in
+`/non-systemd`, a sibling of user.slice at equal weight, so no stile slice can protect them from background work until
+they live inside the user manager. `/non-systemd` is root-owned, so the move goes through the user manager's D-Bus: it
+may attach same-uid processes to a transient unit without root (tested 2026-12-14 on a harmless sleep).
+
+The call sequence per target (the server, then each pane):
+  1. scan /proc: the server's descendants, grouped by the HERDR_PANE_ID in their environment, plus any orphan that kept
+     the pane's id and the pane's HERDR_SOCKET_PATH (so another server's panes are never touched);
+  2. StartTransientUnit(<unit>.scope, "fail", [PIDs, Slice, Description, KillMode, OOMPolicy]) with the target's pids,
+     parent first; when the scope already exists, AttachProcessesToUnit for the pids not yet in it;
+  3. rescan and attach stragglers (a fork that raced the walk) until a pass finds nothing, at most MAX_PASSES.
+It reports per target the pids moved and the pids left behind, and is idempotent: a pid already in its scope is skipped.
+
+Safety of the scopes. They are the pane's only cgroup, so stopping one must not kill the pane. Properties set at creation:
+KillMode=none (stopping the scope sends no signal, the processes outlive it) and OOMPolicy=continue (a memory kill in the
+scope is not escalated to the whole scope). Remaining risks, also in docs/agent-slices.md: stopping the USER MANAGER
+(`systemctl stop user@<uid>`, a logout without linger, a WSL shutdown) kills every scope's processes; and
+`systemctl --user kill pane-*.scope` still signals. stile install and heal never stop, restart or reset a scope (they
+manage unit FILES only; install does `daemon-reload`, which leaves running scopes alone).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from . import spawn
+from .errors import Refused, Usage
+from .machine import Machine, Placement
+from .slices import AGENTS_SLICE
+
+MAX_PASSES = 5
+SERVER_UNIT = "herdr-server.scope"
+NON_SYSTEMD = "/non-systemd"
+_PANE_SCOPE = re.compile(r"(^|/)pane-[^/]+\.scope(/|$)")
+_UNIT_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def pane_unit(pane_id: str) -> str:
+    """`w4:p3` -> `pane-w4-p3.scope` (a colon is legal in a unit name but awkward in cgroup paths and metric labels)."""
+    return f"pane-{_UNIT_CHARS.sub('-', pane_id)}.scope"
+
+
+# ---- /proc ---------------------------------------------------------------------------------------------------
+
+class ProcReader:
+    """Plain /proc reads. The tests substitute a fake with the same methods; every method answers None for a process
+    that is gone or unreadable (another uid, a kernel thread)."""
+
+    def __init__(self, root: str = "/proc") -> None:
+        self.root = root
+
+    def pids(self) -> list[int]:
+        return sorted(int(n) for n in os.listdir(self.root) if n.isdigit())
+
+    def _read(self, pid: int, name: str) -> bytes | None:
+        try:
+            with open(f"{self.root}/{pid}/{name}", "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def ppid(self, pid: int) -> int | None:
+        raw = self._read(pid, "stat")
+        if raw is None:
+            return None
+        try:
+            return int(raw.decode("utf-8", "replace").rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            return None
+
+    def comm(self, pid: int) -> str | None:
+        raw = self._read(pid, "comm")
+        return raw.decode("utf-8", "replace").strip() if raw is not None else None
+
+    def argv(self, pid: int) -> list[str] | None:
+        raw = self._read(pid, "cmdline")
+        return raw.decode("utf-8", "replace").rstrip("\0").split("\0") if raw is not None else None
+
+    def environ(self, pid: int) -> dict[str, str] | None:
+        raw = self._read(pid, "environ")
+        if raw is None:
+            return None
+        return dict(kv.split("=", 1) for kv in raw.decode("utf-8", "replace").split("\0") if "=" in kv)
+
+    def cgroup(self, pid: int) -> str | None:
+        """The unified-hierarchy path ("/non-systemd", "/user.slice/.../pane-w4-p3.scope")."""
+        raw = self._read(pid, "cgroup")
+        if raw is None:
+            return None
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if line.startswith("0::"):
+                return line[3:]
+        return None
+
+
+def is_server(argv: list[str] | None) -> bool:
+    """`herdr server` (also `herdr --session x server`): argv[0] is herdr and a bare `server` word follows."""
+    return bool(argv) and os.path.basename(argv[0]) == "herdr" and "server" in argv[1:]
+
+
+def find_servers(rd) -> list[int]:
+    return [pid for pid in rd.pids() if is_server(rd.argv(pid))]
+
+
+# ---- the scan ------------------------------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class Target:
+    unit: str  # herdr-server.scope or pane-<id>.scope
+    label: str  # "server" or the pane id
+    pids: list[int] = field(default_factory=list)  # parent first
+    pane_id: str | None = None
+
+
+def _descendants(children: dict[int, list[int]], root: int) -> list[int]:
+    out, todo = [], [root]
+    while todo:
+        pid = todo.pop(0)
+        out.append(pid)
+        todo.extend(children.get(pid, ()))
+    return out
+
+
+def scan(rd, server_pid: int) -> list[Target]:
+    """The server and one target per pane, from a single pass over /proc. Pids are ordered parents first (breadth first),
+    so the first pid moved is the one whose later forks inherit the new scope."""
+    children: dict[int, list[int]] = defaultdict(list)
+    env: dict[int, dict[str, str]] = {}
+    for pid in rd.pids():
+        pp = rd.ppid(pid)
+        if pp is not None:
+            children[pp].append(pid)
+        e = rd.environ(pid)
+        if e is not None:
+            env[pid] = e
+    tree = _descendants(children, server_pid)
+    in_tree = set(tree)
+    panes: dict[str, list[int]] = {}
+    sockets: dict[str, str] = {}
+    for pid in tree[1:]:
+        e = env.get(pid, {})
+        pane = e.get("HERDR_PANE_ID")
+        if pane and pane not in panes:  # the first process carrying an id is the pane's root (breadth first)
+            panes[pane] = []
+            sockets[pane] = e.get("HERDR_SOCKET_PATH", "")
+    owned: set[int] = set()
+    for pane, _ in list(panes.items()):
+        roots = [pid for pid in tree[1:] if env.get(pid, {}).get("HERDR_PANE_ID") == pane
+                 and env.get(rd.ppid(pid) or -1, {}).get("HERDR_PANE_ID") != pane]
+        members: list[int] = []
+        for root in roots:
+            members += [x for x in _descendants(children, root) if x not in members]
+        # an orphan re-parented away from the server keeps its pane id and the pane's own socket path
+        for pid, e in env.items():
+            if (pid not in in_tree and pid not in members and e.get("HERDR_PANE_ID") == pane
+                    and sockets[pane] and e.get("HERDR_SOCKET_PATH") == sockets[pane]):
+                members += [x for x in _descendants(children, pid) if x not in members]
+        panes[pane] = members
+        owned.update(members)
+    targets = [Target(SERVER_UNIT, "server", [server_pid] + [x for x in tree[1:] if x not in owned])]
+    targets += [Target(pane_unit(pane), pane, pids, pane) for pane, pids in sorted(panes.items())]
+    return targets
+
+
+# ---- the D-Bus calls -----------------------------------------------------------------------------------------
+
+class Bus:
+    """The two Manager calls, through `busctl --user` (no Python D-Bus binding is needed or assumed). A fake with the
+    same three methods stands in for it in the tests. Raises Refused with busctl's own message on a failed call."""
+
+    def __init__(self, run: Callable = subprocess.run) -> None:
+        self.run = run
+
+    def _call(self, member: str, sig: str, *args: str) -> None:
+        argv = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager", member, sig, *args]
+        r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        if r.returncode != 0:
+            raise Refused(f"{member} failed: {(r.stderr or r.stdout or '').strip()[:300]}")
+
+    def start_transient(self, unit: str, slice_: str, pids: list[int], description: str) -> None:
+        props = [("PIDs", "au", [str(len(pids)), *map(str, pids)]), ("Slice", "s", [slice_]),
+                 ("Description", "s", [description]), ("KillMode", "s", ["none"]), ("OOMPolicy", "s", ["continue"])]
+        flat = [x for name, typ, vals in props for x in (name, typ, *vals)]
+        self._call("StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(props)), *flat, "0")
+
+    def attach(self, unit: str, pids: list[int]) -> None:
+        self._call("AttachProcessesToUnit", "ssau", unit, "", str(len(pids)), *map(str, pids))
+
+    def unit_exists(self, unit: str) -> bool:
+        argv = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager", "GetUnit", "s", unit]
+        r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        return r.returncode == 0
+
+
+# ---- plan and apply ------------------------------------------------------------------------------------------
+
+def in_scope(rd, pid: int, unit: str) -> bool:
+    cg = rd.cgroup(pid)
+    return bool(cg) and (cg.endswith("/" + unit) or ("/" + unit + "/") in cg)
+
+
+def plan(rd, server_pid: int) -> list[dict]:
+    rows = []
+    for t in scan(rd, server_pid):
+        todo = [pid for pid in t.pids if not in_scope(rd, pid, t.unit)]
+        rows.append({"unit": t.unit, "target": t.label, "slice": AGENTS_SLICE, "pids": t.pids, "todo": todo,
+                     "already": [pid for pid in t.pids if pid not in todo],
+                     "from": sorted({rd.cgroup(pid) or "?" for pid in todo})})
+    return rows
+
+
+def _move(bus, rd, t: Target, todo: list[int]) -> str:
+    """Move `todo` into t.unit; returns "started" or "attached". A StartTransientUnit that fails because the scope exists
+    (or because one pid vanished during the call) falls back to attaching pid by pid, so one dead pid loses only itself."""
+    if not bus.unit_exists(t.unit):
+        try:
+            bus.start_transient(t.unit, AGENTS_SLICE, todo, f"stile agents: {t.label}")
+            return "started"
+        except Refused:
+            if not bus.unit_exists(t.unit):  # not created at all: start with the first pid that still works
+                for i, pid in enumerate(todo):
+                    try:
+                        bus.start_transient(t.unit, AGENTS_SLICE, [pid], f"stile agents: {t.label}")
+                    except Refused:
+                        continue
+                    for rest in todo[i + 1:]:
+                        try:
+                            bus.attach(t.unit, [rest])
+                        except Refused:
+                            pass
+                    return "started"
+                return "failed"
+    try:
+        bus.attach(t.unit, todo)
+    except Refused:
+        for pid in todo:
+            try:
+                bus.attach(t.unit, [pid])
+            except Refused:
+                pass
+    return "attached"
+
+
+def apply(rd, bus, server_pid: int, *, passes: int = MAX_PASSES, sleep: Callable[[float], None] = time.sleep) -> list[dict]:
+    """Adopt the server and its panes. Per target: pids moved, pids left behind (still alive and outside the scope after
+    the last pass), and how many passes it took."""
+    report: dict[str, dict] = {}
+    for n in range(passes):
+        progress = False
+        for t in scan(rd, server_pid):
+            row = report.setdefault(t.unit, {"unit": t.unit, "target": t.label, "moved": [], "left_behind": [], "passes": 0,
+                                             "result": "already in place"})
+            todo = [pid for pid in t.pids if not in_scope(rd, pid, t.unit)]
+            if not todo:
+                continue
+            progress = True
+            row["passes"] = n + 1
+            how = _move(bus, rd, t, todo)
+            moved = [pid for pid in todo if in_scope(rd, pid, t.unit)]
+            row["moved"] += [pid for pid in moved if pid not in row["moved"]]
+            row["result"] = how
+            row["left_behind"] = [pid for pid in todo if pid not in moved and rd.cgroup(pid) is not None]
+        if not progress:
+            break
+        sleep(0.2)  # a short pause, then rescan: a fork that raced the walk is in the old cgroup by now
+    for t in scan(rd, server_pid):  # the final judgement from a fresh scan
+        row = report.setdefault(t.unit, {"unit": t.unit, "target": t.label, "moved": [], "left_behind": [], "passes": 0,
+                                         "result": "already in place"})
+        row["left_behind"] = [pid for pid in t.pids if not in_scope(rd, pid, t.unit)]
+    return list(report.values())
+
+
+# ---- the doctor row ------------------------------------------------------------------------------------------
+
+def outside(rd) -> dict:
+    """Every herdr server and pane process still in /non-systemd: {"servers": [pid], "panes": {id: [pid]}}. The herdr
+    client (a human's attached terminal) is not counted: it belongs to the terminal that runs it."""
+    servers = find_servers(rd)
+    panes: dict[str, list[int]] = defaultdict(list)
+    srv_out = [pid for pid in servers if rd.cgroup(pid) == NON_SYSTEMD]
+    for pid in rd.pids():
+        if rd.cgroup(pid) != NON_SYSTEMD:
+            continue
+        pane = (rd.environ(pid) or {}).get("HERDR_PANE_ID")
+        if pane:
+            panes[pane].append(pid)
+    return {"servers": srv_out, "panes": dict(sorted(panes.items()))}
+
+
+def check_ds2(m, p, ctx):
+    """D-S2: WARN while herdr or a pane process is still in /non-systemd (root-level, equal weight with all of user.slice,
+    so stile's priority classes cannot order agents against builds). It becomes a FAIL after the owner-approved move."""
+    from .doctor import _res
+    rd = ctx.proc_reader
+    if rd is None:
+        return None
+    found = outside(rd)
+    if not found["servers"] and not found["panes"]:
+        return _res("D-S2", p, "ok", "no herdr server or pane process is in /non-systemd", servers=[], panes={})
+    bits = []
+    if found["servers"]:
+        bits.append("herdr server " + ", ".join(map(str, found["servers"])))
+    if found["panes"]:
+        bits.append("pane " + ", ".join(found["panes"]))
+    return _res("D-S2", p, DS2_STATUS, "still in /non-systemd: " + "; ".join(bits),
+                "stile agents adopt --apply (owner-scheduled; see docs/agent-slices.md)",
+                servers=found["servers"], panes={k: v for k, v in found["panes"].items()})
+
+
+DS2_STATUS = "warn"  # becomes "fail" once the owner-approved move is done
+CHECKS = [("D-S2", "wsl", check_ds2)]
+
+
+# ---- the command ---------------------------------------------------------------------------------------------
+
+def render_plan(rows: list[dict], server_pid: int) -> str:
+    lines = [f"herdr server pid {server_pid}"]
+    for r in rows:
+        if r["todo"]:
+            lines.append(f"  {r['unit']}: move {len(r['todo'])} pid(s) {r['todo']} from {', '.join(r['from'])} to {AGENTS_SLICE}")
+        else:
+            lines.append(f"  {r['unit']}: already in place ({len(r['already'])} pid(s))")
+    return "\n".join(lines) + "\n"
+
+
+def render_apply(rows: list[dict]) -> str:
+    lines = []
+    for r in rows:
+        left = f", left behind {r['left_behind']}" if r["left_behind"] else ""
+        lines.append(f"  {r['unit']}: {r['result']}, moved {r['moved']}{left}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bus=None) -> dict:
+    if p != "wsl":
+        raise Usage("stile agents adopt works on WSL only (it moves processes between cgroups)")
+    rd = rd or ProcReader()
+    server = args.herdr_pid
+    if server is None:
+        found = find_servers(rd)
+        if len(found) != 1:
+            raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
+        server = found[0]
+    elif not is_server(rd.argv(server)):
+        raise Usage(f"pid {server} is not a `herdr server` process")
+    rows = plan(rd, server)
+    if not args.apply:
+        return {"adopt": {"server": server, "applied": False, "plan": rows},
+                "text": "dry run (use --apply to move):\n" + render_plan(rows, server)}
+    done = apply(rd, bus or Bus(), server)
+    left = sum(len(r["left_behind"]) for r in done)
+    return {"adopt": {"server": server, "applied": True, "targets": done}, "ok": left == 0,
+            **({"error": {"message": f"{left} pid(s) were left behind"}} if left else {}),
+            "text": f"adopted herdr server {server}:\n" + render_apply(done)}
+
+
+def configure_adopt(sub: argparse.ArgumentParser) -> None:
+    """The adopt options, added to the `agents` leaf (`stile agents adopt`): `--dry-run` is the leaf's own."""
+    sub.add_argument("action", nargs="?", choices=["adopt"], help="adopt: move the herdr server and panes into stile-agents.slice")
+    sub.add_argument("--apply", action="store_true", help="with adopt: move the processes (the default is a dry run that prints the plan)")
+    sub.add_argument("--herdr-pid", type=int, metavar="P", help="with adopt: the herdr server to adopt (required when more than one runs)")
