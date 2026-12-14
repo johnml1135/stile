@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -80,7 +81,7 @@ def systemd_available(which: Callable[[str], str | None] = shutil.which, environ
     if is_windows() or not which("systemd-run"):
         return False
     rt = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return exists(os.path.join(rt, "bus")) or bool(environ.get("DBUS_SESSION_BUS_ADDRESS"))
+    return exists(posixpath.join(rt, "bus")) or bool(environ.get("DBUS_SESSION_BUS_ADDRESS"))
 
 
 # ---------------------------------------------------------------- admission
@@ -286,6 +287,14 @@ def exit_code_of(rc: int) -> int:
 
 # ---------------------------------------------------------------- the wrapper (runs inside the scope)
 
+def forward_signals() -> list[int]:
+    """The signals the forwarder handles. SIGHUP and SIGQUIT do not exist on Windows."""
+    sigs = [signal.SIGTERM, signal.SIGINT]
+    if os.name == "posix":
+        sigs += [signal.SIGHUP, signal.SIGQUIT]
+    return sigs
+
+
 class Forwarder:
     """Signal handlers that exist before the child does: a signal that arrives while the child is being spawned is kept and
     sent as soon as it exists. TERM, HUP and QUIT always go on; INT goes on only when stdin is not a terminal (a terminal's
@@ -296,10 +305,7 @@ class Forwarder:
         self.pending: list[int] = []
         self._isatty = isatty or (lambda: os.isatty(0))
         self.old: dict[int, object] = {}
-        sigs = [signal.SIGTERM, signal.SIGINT]
-        if not is_windows():  # SIGHUP and SIGQUIT do not exist on Windows
-            sigs += [signal.SIGHUP, signal.SIGQUIT]
-        for sig in sigs:
+        for sig in forward_signals():
             self.old[sig] = signal.signal(sig, self._on)
 
     def _on(self, n, frame) -> None:

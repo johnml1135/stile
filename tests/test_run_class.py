@@ -398,19 +398,11 @@ class WindowsPathTests(unittest.TestCase):
             self.assertEqual(code, 4)
             self.assertFalse(info["scoped"])
 
-    def test_forwarder_builds_without_sighup_or_sigquit(self):
-        names = ("SIGHUP", "SIGQUIT")
-        saved = {n: getattr(signal, n) for n in names if hasattr(signal, n)}
-        for n in saved:
-            delattr(signal, n)
-        try:
-            with mock.patch.object(runclass, "is_windows", return_value=True):
-                f = runclass.Forwarder(isatty=lambda: True)
-            self.assertEqual(sorted(f.old), sorted([signal.SIGTERM, signal.SIGINT]))
-            f.restore()
-        finally:
-            for n, v in saved.items():
-                setattr(signal, n, v)
+    def test_forwarder_signals_omit_sighup_and_sigquit_off_posix(self):
+        with mock.patch.object(os, "name", "nt"):
+            self.assertEqual(runclass.forward_signals(), [signal.SIGTERM, signal.SIGINT])
+        if POSIX:
+            self.assertIn(signal.SIGHUP, runclass.forward_signals())
 
 
 if __name__ == "__main__":
