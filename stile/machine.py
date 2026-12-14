@@ -144,7 +144,7 @@ class MetricsFacts(_Json):
     reason: str | None = None
     vm_port: int = 18428
     node_port: int = 9100
-    cadvisor_port: int = 8080
+    cadvisor_port: int = 18480
     process_port: int = 9256
     vmalert_port: int = 18880
     retention: str = "1y"

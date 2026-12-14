@@ -2,8 +2,10 @@
 [Unit]
 Description=stile metrics: cAdvisor (per-cgroup CPU, memory, pressure)
 ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/cadvisor-0.61.1/cadvisor
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
-ExecStart=/home/you/.local/share/stile/metrics-bin/cadvisor-0.61.1/cadvisor -port=8080 \
+ExecStart=/home/you/.local/share/stile/metrics-bin/cadvisor-0.61.1/cadvisor -port=18480 \
   -listen_ip=127.0.0.1 \
   -docker_only=false \
   -housekeeping_interval=15s \

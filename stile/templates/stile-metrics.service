@@ -2,6 +2,8 @@
 [Unit]
 Description=@@DESC@@
 ConditionFileIsExecutable=@@EXE@@
+StartLimitIntervalSec=300
+StartLimitBurst=5
 @@AFTER@@
 [Service]
 @@PRE@@ExecStart=@@EXE@@ @@ARGS@@

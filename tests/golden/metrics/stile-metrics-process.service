@@ -2,6 +2,8 @@
 [Unit]
 Description=stile metrics: process-exporter
 ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/process-exporter-0.8.7/process-exporter
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
 ExecStart=/home/you/.local/share/stile/metrics-bin/process-exporter-0.8.7/process-exporter -config.path=/home/you/.local/state/stile/metrics/process-exporter.yml \
   -recheck \
