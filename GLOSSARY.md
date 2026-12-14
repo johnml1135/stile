@@ -94,3 +94,23 @@ The tool's own whole entry in a cache (a package version, a crate, a browser bui
 **No-op check**:
 The test `stile follow-main` runs on each seed it produces: restore the seed into a fresh scratch worktree as an agent gets it, run the repo's declared build, and count the work done (build-output files changed, or the repo's own counter in `[build.incremental]`). Zero work with evidence passes. A failing seed gets a hold request (a real hold only where the repo's restore honours `STILE_SEED_HELD`); infrastructure failures are errors and request nothing. The result goes to the check log (`stile builds`, doctor D-F6); it raises no alert.
 _Avoid_: Smoke test, seed validation
+
+**Priority class**:
+One of `urgent`, `normal` or `background`: the CPU weight a unit of heavy work runs at, set by the systemd slice it lives in
+(`stile-urgent.slice`, `stile-normal.slice`, `stile-background.slice`). A class orders work under contention; it never caps it.
+_Avoid_: Priority level, nice level, quota
+
+**Stile scope**:
+The transient systemd user scope `stile run --class <c> -- cmd` starts for one piece of heavy work. Its unit name carries the class,
+repo, worktree and pane, and its cgroup counts every process the work spawned, including ones that exited.
+_Avoid_: Job, sandbox
+
+**Burning pile**:
+A named amount of CPU (or memory or disk write) the digest attributes to one thing: a command kind, pane, repo or class. The
+digest lists the biggest piles so unneeded work can be found and removed.
+_Avoid_: Hog, offender
+
+**Digest**:
+The report `stile cpu report [--since 24h]` prints and a daily timer writes under stile's state dir: utilisation against cores, stall
+of urgent and normal work, the biggest piles, memory peaks, disk writes and waste detectors.
+_Avoid_: Dashboard, summary

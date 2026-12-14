@@ -16,6 +16,7 @@ that replaces an old one is a new file that names it.
 | [0009](0009-the-verdict-is-safety-callers-own-policy.md) | The verdict is safety, callers own policy, and a test keeps one owner |
 | [0010](0010-disk-reclaim-no-vhdx-compaction.md) | Disk reclaim frees space by deleting, only below `warn_gb`; stile never compacts the WSL disk image |
 | [0011](0011-no-op-check-hold-is-a-request.md) | A failing no-op check requests a hold; only a restore script that honours it makes it a hold |
+| [0012](0012-required-metrics-and-priority-classes.md) | A required metrics stack and three CPU priority classes (slices, no caps) show and order the machine's CPU use |
 
 Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [build-seeds](../build-seeds.md),
 [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).
