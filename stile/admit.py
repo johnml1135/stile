@@ -38,7 +38,8 @@ class AdmitReading:
     leased_jobs: int = 0  # jobs held by live leases (other holders)
     busy_pids: tuple[int, ...] = ()  # every counted busy job (holders is only the top few), for attributing them to leases
     committed_jobs: int | None = None  # jobs counted against max_jobs once leases are known; None: no lease data, build_jobs
-    since_grant_s: float | None = None  # seconds since the newest live lease was granted; None when there is none
+    since_grant_s: float | None = None  # seconds since the newest grant (lease or plain); None when there is none
+    last_grant_jobs: int | None = None  # jobs of that grant, for scaling the grant interval
     recent_grant_jobs: int = 0  # jobs of other holders' leases granted within LOAD_LAG_S, which load1 may not show yet (logged, not gated on)
     load5: float | None = None  # the 5- and 15-minute load averages (Linux only), for the decision log
     load15: float | None = None
@@ -380,6 +381,20 @@ PSI_URGENT = {"cpu10": 80.0, "cpu60": 90.0, "mem10": 25.0}
 LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
 
 
+PSI_CALM = (15.0, 20.0)  # cpu some avg10 / avg60 below both: far under the gate, so a new grant cannot push it over before avg10 shows it
+
+
+def grant_wait(r: AdmitReading, f: AdmitFacts) -> float:
+    """How long after a grant the next one waits for pressure to show it (issue 106). With PSI: none while the machine is
+    calm (avg10 < 15 and avg60 < 20); otherwise one second per job of the last grant, at most the configured grant interval
+    (a 1-job grant holds the next ask 1 s, a 14-job grant 14 s). Without PSI the full interval."""
+    if r.cpu_some10 is None:
+        return f.grant_interval_s
+    if r.cpu_some10 < PSI_CALM[0] and (r.cpu_some60 is None or r.cpu_some60 < PSI_CALM[1]):
+        return 0.0
+    return min(f.grant_interval_s, float(max(r.last_grant_jobs or 1, 1)))
+
+
 def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int,
            urgent: bool = False, *, burst: bool = True, ignore_jobs_cap: bool = False) -> AdmitVerdict:
     def no(reason: str) -> AdmitVerdict:
@@ -417,9 +432,10 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
         ceiling = f.load_per_core * (RELEASE_LOAD_FACTOR if urgent else 1.0) * r.cores
         if r.load1 is not None and r.load1 > ceiling:
             return no(f"load {r.load1:g} > {ceiling / r.cores:g} x {r.cores} cores = {ceiling:g}")
-    if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < f.grant_interval_s:
-        return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {f.grant_interval_s - r.since_grant_s:.0f} s "
-                  f"for its load to show up (grant interval {f.grant_interval_s:g} s)")
+    wait_s = grant_wait(r, f)
+    if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < wait_s:
+        return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {wait_s - r.since_grant_s:.0f} s "
+                  f"for its load to show up (grant interval {wait_s:g} s)")
     return AdmitVerdict(True, "; ".join(warnings) or "ok", r)
 
 
@@ -449,8 +465,8 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             head = ticket.head_of([t for t in tickets if t.key != key], mine)
             waited = now - mine.time if mine else 0.0
             lg = _last_grant(d, key)
-            if lg is not None and 0 <= now - lg and (r.since_grant_s is None or now - lg < r.since_grant_s):
-                r = dataclasses.replace(r, since_grant_s=now - lg)
+            if lg is not None and 0 <= now - lg[0] and (r.since_grant_s is None or now - lg[0] < r.since_grant_s):
+                r = dataclasses.replace(r, since_grant_s=now - lg[0], last_grant_jobs=lg[1])
             v = decide(r, f, disks, jobs)
             if v.start and head is not None and head.why == ticket.WHY_CPU and kind not in ("seed", "release-blocker"):
                 v = AdmitVerdict(False, f"cpu pressure queue: an older ask ({head.jobs} jobs, waiting {now - head.time:.0f} s) "
@@ -471,17 +487,17 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
 LAST_GRANT_FILE = "last-grant.json"
 
 
-def _last_grant(d: str, key: str) -> float | None:
-    """When the newest grant to anyone else (lease or plain) was made, for the grant interval."""
+def _last_grant(d: str, key: str) -> tuple[float, int] | None:
+    """(when, jobs) of the newest grant to anyone else (lease or plain), for the grant interval."""
     try:
         with open(os.path.join(d, LAST_GRANT_FILE), encoding="utf-8") as f:
-            t, k = json.load(f)
-        return None if k == key else float(t)
+            t, k, j = json.load(f)
+        return None if k == key else (float(t), int(j))
     except (OSError, ValueError, TypeError):
         return None
 
 
-def settle_grant(d: str, key: str, now: float) -> None:
+def settle_grant(d: str, key: str, now: float, jobs: int = 1) -> None:
     """A grant is final: drop the asker's ticket and note the grant time, so the grant interval spaces plain grants (which
     hold no lease) as well as leases: avg10 needs a few seconds to show a started build."""
     with contextlib.suppress(Exception):
@@ -489,7 +505,7 @@ def settle_grant(d: str, key: str, now: float) -> None:
             ticket.drop_ticket(d, key)
             tmp = os.path.join(d, f"{LAST_GRANT_FILE}.{os.getpid()}.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump([now, key], f)
+                json.dump([now, key, jobs], f)
             os.replace(tmp, os.path.join(d, LAST_GRANT_FILE))
 
 
@@ -805,7 +821,8 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
         u = used.get(promfiles.lease_key(x))
         return x.jobs if u is None else min(x.jobs, math.ceil(u[0]))
     leased = sum(charge(x) for x in others)
-    since = (now - max(x.time for x in others)) if others else None
+    newest = max(others, key=lambda x: x.time) if others else None
+    since = (now - newest.time) if newest else None
     recent = sum(x.jobs for x in others if 0 <= now - x.time < LOAD_LAG_S)
     if not leases:
         return dataclasses.replace(r, leased_jobs=0, since_grant_s=None)
@@ -825,7 +842,7 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
                 under[h] = under.get(h, 0) + 1
         committed = free + sum(charge(x) if promfiles.lease_key(x) in used else max(x.jobs, under.get(x.pid, 0)) for x in others)
     return dataclasses.replace(r, leased_jobs=leased, since_grant_s=since, committed_jobs=committed,
-                               recent_grant_jobs=recent)
+                               recent_grant_jobs=recent, last_grant_jobs=newest.jobs if newest else None)
 
 
 def write_lease(d: str, lease: Lease) -> None:
@@ -895,7 +912,7 @@ def admit_decision(m: Machine, p: Placement, jobs: int, *, holder: int | None = 
     key = key or f"pid{holder or os.getpid()}"
     v, _ = ticketed_decide(r, facts.admit, facts.disks, jobs, d=d, key=key, pid=holder or os.getpid(), now=now)
     if v.start:
-        settle_grant(d, key, now)
+        settle_grant(d, key, now, jobs)
     return v
 
 
@@ -972,14 +989,14 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
     key = f"seed:{repo}"
     v, _ = ticketed_decide(reading, facts.admit, facts.disks, jobs, d=d, key=key, pid=holder, now=now, kind="seed")
     if v.start:
-        settle_grant(d, key, now)
+        settle_grant(d, key, now, jobs)
         return True, v.reason, False
     reading = v.reading
     # seeds keep the grant interval; the job-count cap is skipped (every other check stays), and the seed's own lease still
     # counts in other admits' totals
     relaxed = decide(reading, facts.admit, facts.disks, jobs, ignore_jobs_cap=True)  # a seed does not queue behind waiters
     if relaxed.start and claim_release_lease(p, repo, holder, reason, now, state_dir=d, kind=SEED_LEASE_KIND):
-        settle_grant(d, key, now)
+        settle_grant(d, key, now, jobs)
         counted = (reading.build_jobs if reading.committed_jobs is None else reading.committed_jobs) + jobs
         over = counted > facts.admit.max_jobs
         log_release_admission(p, {"time": now, "pid": holder, "repo": repo, "reason": reason, "load1": reading.load1,
@@ -1320,7 +1337,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
         payload["reason"] = f"release-blocker: urgent pressure limits, job cap skipped ({blocker.strip()})"
         v = AdmitVerdict(True, payload["reason"], v.reading)
     if v.start:
-        settle_grant(d, key, now)
+        settle_grant(d, key, now, args.jobs)
     if v.start and holder is not None:
         payload["lease"] = grant_lease(p, holder, args.jobs, now, cwd).to_json()
     if not args.json:
