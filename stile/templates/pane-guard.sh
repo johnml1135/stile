@@ -8,6 +8,7 @@
 # get per-pane CPU numbers. Everything else is a no-op: another shell, a non-interactive one, a pane already scoped, a
 # second source, a machine with no systemd user manager. It never leaves the pane without a shell: the real call is made
 # only after the same call has worked once on a throwaway command, and any failure falls through to the plain shell.
+# The scope gets the same KillMode=none and OOMPolicy=continue as an adopted pane's, so stopping it kills nothing.
 # STILE_PANE_GUARD=0 turns it off for one shell. STILE_CGROUP_FILE exists for the tests.
 case $- in
   *i*)
@@ -22,7 +23,7 @@ case $- in
             if systemd-run --user --scope --quiet --collect --slice=stile-agents.slice \
                  --unit="pane-${_stile_id}-$$-probe" true >/dev/null 2>&1; then
               exec systemd-run --user --scope --quiet --collect --slice=stile-agents.slice \
-                   --unit="pane-${_stile_id}-$$" "${BASH:-bash}" -l
+                   -p KillMode=none -p OOMPolicy=continue --unit="pane-${_stile_id}-$$" "${BASH:-bash}" -l
             fi
             unset STILE_PANE_SCOPED  # the probe failed or the exec did: carry on in the plain shell
           fi ;;
