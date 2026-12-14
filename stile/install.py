@@ -852,7 +852,24 @@ def restartable(u: Unit) -> bool:
             and not u.name.startswith("pane-"))
 
 
-def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str]) -> bool:
+def loadable(run: Run, u: Unit, path: str, dry: bool, lines: list[str]) -> bool:
+    """The one gate before any `enable`: the unit's file is on disk (this run wrote it) and the manager this command talks to
+    loaded it. A runner whose user manager reads another home (the install smoke), or a manager that has not seen the file,
+    answers LoadState=not-found; enabling then fails with "Unit ... does not exist". Skip with a line instead, and doctor
+    D-U still reports a unit that is really missing."""
+    if dry:
+        return True
+    if not os.path.exists(path):
+        lines.append(f"not enabling {u.name}: {path} was not written")
+        return False
+    got = _command(run, [*_sc(u), "show", "-p", "LoadState", "--value", u.name], check=False)
+    if str(got.stdout or "").strip() == "not-found":
+        lines.append(f"not enabling {u.name}: the {'user ' if u.placement == 'wsl-user' else ''}manager did not load {path}")
+        return False
+    return True
+
+
+def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str], path: str | None = None) -> bool:
     """Make a systemd unit live; the caller has already written every unit file and run `daemon-reload` once (a timer
     must not be enabled before the service it triggers is loaded). For an enabled unit `enable --now` when the file
     changed or it is not enabled and active (so a run after a failed enable tries again), a restart of a timer that was
@@ -860,6 +877,8 @@ def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str])
     file changed (so new flags take effect). Returns True when it did anything."""
     sc = _sc(u)
     if not u.enabled:
+        return changed
+    if path is not None and not loadable(run, u, path, dry, lines):
         return changed
     down = any(_command(run, [*sc, q, u.name], check=False).returncode != 0 for q in ("is-enabled", "is-active"))
     if not (changed or down):
@@ -994,7 +1013,7 @@ def step_units(scope: str) -> Callable[..., Step]:
             if u.is_task:
                 needed = register_task(run, u, outs[0].path, changed, dry, lines)
             else:
-                needed = converge_unit(run, u, changed, dry, lines)
+                needed = converge_unit(run, u, changed, dry, lines, outs[0].path)
             any_changed = any_changed or changed or needed
         for name in sorted(set(held) - set(owned)):
             if problems:  # the list is incomplete: keep what the manifest holds
