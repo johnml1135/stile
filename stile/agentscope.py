@@ -423,15 +423,19 @@ def render_apply(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bus=None) -> dict:
+def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bus=None, state_dir: str | None = None,
+              now: float | None = None) -> dict:
     if p != "wsl":
         raise Usage("stile agents adopt works on WSL only (it moves processes between cgroups)")
     rd = rd or ProcReader()
     server = args.herdr_pid
     if server is None:
         found = find_servers(rd)
-        if getattr(args, "auto", False) and len(found) != 1:  # the timer: nothing to do is not an error
-            return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": ""}
+        if getattr(args, "auto", False):  # the timer: only the root servers count, and nothing to do is not an error
+            nested = {n for s in found for n in nested_servers(rd, s)}
+            found = [s for s in found if s not in nested]
+            if len(found) != 1:
+                return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": ""}
         if len(found) != 1:
             raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
         server = found[0]
@@ -446,16 +450,52 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
                 "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + note}
     done = apply(rd, bus, server)
     left = sum(len(r["left_behind"]) for r in done)
+    if getattr(args, "auto", False):
+        return _auto_result(server, done, nested, state_dir, time.time() if now is None else now)
     return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested}, "ok": left == 0,
             **({"error": {"message": f"{left} pid(s) were left behind"}} if left else {}),
             "text": f"adopted herdr server {server}:\n" + render_apply(done) + note}
+
+
+WARN_EVERY_S = 3600
+
+
+def _auto_result(server: int, done: list[dict], nested: list[int], state_dir: str | None, now: float) -> dict:
+    """The timer's answer: silent when nothing moved, one summary line when pids moved, and never a failure. A pid that
+    cannot be moved is warned about at most once an hour (a small state file), so a chronic one does not fill the journal."""
+    import json
+    from .paths import paths_for
+    moved = sum(len(r["moved"]) for r in done)
+    left = sorted({pid for r in done for pid in r["left_behind"]})
+    lines = [f"adopted {moved} pid(s) into {AGENTS_SLICE} (herdr server {server})"] if moved else []
+    if left:
+        path = os.path.join(state_dir or paths_for("wsl", os.environ).state, "agents-adopt-warned.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                seen = {int(k): float(v) for k, v in json.load(f).items()}
+        except (OSError, ValueError, AttributeError):
+            seen = {}
+        seen = {k: v for k, v in seen.items() if now - v < WARN_EVERY_S and k in left}  # a gone pid is forgotten
+        fresh = [pid for pid in left if pid not in seen]
+        for pid in fresh:
+            seen[pid] = now
+        if fresh:
+            lines.append(f"warning: {len(fresh)} pid(s) could not be moved: {fresh}")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({str(k): v for k, v in seen.items()}, f)
+        except OSError:
+            pass
+    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested, "left_behind": left},
+            "text": "\n".join(lines) + ("\n" if lines else "")}
 
 
 def configure_adopt(sub: argparse.ArgumentParser) -> None:
     """The adopt options, added to the `agents` leaf (`stile agents adopt`): `--dry-run` is the leaf's own."""
     sub.add_argument("action", nargs="?", choices=["adopt"], help="adopt: move the herdr server and panes into stile-agents.slice")
     sub.add_argument("--apply", action="store_true", help="with adopt: move the processes (the default is a dry run that prints the plan)")
-    sub.add_argument("--auto", action="store_true", help="with adopt: for the timer; no herdr server, or more than one, is a quiet no-op")
+    sub.add_argument("--auto", action="store_true", help="with adopt: for the timer; one root herdr server is adopted; none or several is a quiet no-op, output only when pids move, always exit 0")
     sub.add_argument("--herdr-pid", type=int, metavar="P", help="with adopt: the herdr server to adopt (required when more than one runs)")
 
 

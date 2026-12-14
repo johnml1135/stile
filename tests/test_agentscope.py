@@ -219,9 +219,10 @@ class AdoptTimerTest(unittest.TestCase):
         from tests.test_cpureport import LPATHS
         got = {u.name: u for u in install.builtin_units(M, "wsl", LPATHS)}
         svc, tmr = got["stile-agents-adopt.service"], got["stile-agents-adopt.timer"]
-        for line in ("Nice=19", "IOSchedulingClass=idle", "Slice=stile-background.slice", "Type=oneshot",
+        for line in ("Nice=10", "IOSchedulingClass=best-effort", "Slice=app.slice", "Type=oneshot",
                      f"ExecStart={LPATHS.bin}/stile agents adopt --apply --auto"):
             self.assertIn(line, svc.text)
+        self.assertNotIn("stile-background", svc.text)
         self.assertNotIn("@@", svc.text)
         self.assertFalse(svc.enabled)
         self.assertTrue(tmr.enabled)
@@ -237,6 +238,42 @@ class AdoptTimerTest(unittest.TestCase):
             self.assertEqual(out["text"], "")
             self.assertFalse(out["adopt"]["applied"])
             self.assertEqual(t.cgroup(5 if 5 in t.p else 101), agentscope.NON_SYSTEMD)
+
+    def test_auto_picks_the_single_root_server_and_ignores_a_nested_one(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        t.add(120, 101, ["herdr", "--session", "n", "server"]).add(121, 120, ["bash"], pane_env("w1:p1", "/inner/h.sock"))
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=FakeBus(t), state_dir=self.tmp())
+        self.assertEqual(out["adopt"]["server"], 100)
+        self.assertEqual(t.cgroup(121), agentscope.NON_SYSTEMD)  # the nested session's pane is left alone
+        t.add(200, 1, ["herdr", "--session", "o", "server"])  # a second ROOT server: skip
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=FakeBus(t), state_dir=self.tmp())
+        self.assertIsNone(out["adopt"]["server"])
+
+    def tmp(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return d.name
+
+    def test_auto_is_silent_when_nothing_changes_and_one_line_when_pids_move(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        d, bus = self.tmp(), FakeBus(t)
+        first = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d)
+        self.assertEqual(first["text"].count("\n"), 1)
+        self.assertIn("adopted 2 pid(s)", first["text"])
+        again = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d)
+        self.assertEqual(again["text"], "")
+
+    def test_a_chronic_left_behind_pid_warns_once_an_hour_and_never_fails(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        d, bus = self.tmp(), FakeBus(t, refuse=[101])
+        run = lambda now: agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d, now=now)
+        a = run(1000.0)
+        self.assertIn("warning: 1 pid(s) could not be moved: [101]", a["text"])
+        self.assertNotIn("error", a)
+        self.assertTrue(a.get("ok", True))
+        self.assertEqual(run(1000.0 + 120)["text"], "")
+        self.assertIn("warning", run(1000.0 + 3700)["text"])
 
     def test_auto_adopts_the_one_server_and_a_rerun_is_a_no_op(self):
         t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
