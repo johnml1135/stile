@@ -214,12 +214,20 @@ class Bus:
 
     def start_transient(self, unit: str, slice_: str, pids: list[int], description: str) -> None:
         props = [("PIDs", "au", [str(len(pids)), *map(str, pids)]), ("Slice", "s", [slice_]),
-                 ("Description", "s", [description]), ("KillMode", "s", ["none"]), ("OOMPolicy", "s", ["continue"])]
+                 ("Description", "s", [description]), ("KillMode", "s", ["none"]), ("OOMPolicy", "s", ["continue"]),
+                 ("Delegate", "b", ["true"])]
         flat = [x for name, typ, vals in props for x in (name, typ, *vals)]
         self._call("StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(props)), *flat, "0")
 
     def attach(self, unit: str, pids: list[int]) -> None:
         self._call("AttachProcessesToUnit", "ssau", unit, "", str(len(pids)), *map(str, pids))
+
+    def is_delegated(self, unit: str) -> bool:
+        """Delegate=yes on a live unit. systemd refuses to attach processes into a non-delegated scope that was created
+        without it ("Process migration not available on non-delegated units"); an unreadable answer counts as not delegated."""
+        argv = ["systemctl", "--user", "show", "-p", "Delegate", "--value", unit]
+        r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        return r.returncode == 0 and r.stdout.strip() == "yes"
 
     def unit_exists(self, unit: str) -> bool:
         argv = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
@@ -235,46 +243,81 @@ def in_scope(rd, pid: int, unit: str) -> bool:
     return bool(cg) and (cg.endswith("/" + unit) or ("/" + unit + "/") in cg)
 
 
-def plan(rd, server_pid: int) -> list[dict]:
+def landing_unit(bus, unit: str) -> tuple[str, bool]:
+    """Where pids for `unit` can go: (scope name, scope exists). The unit itself when it does not exist or is delegated;
+    otherwise the first sibling `<base>-<n>.scope` that does not exist (to be started with Delegate=yes) or exists and is
+    delegated. An existing scope is never stopped or restarted: a pane's shell lives in it."""
+    if not bus.unit_exists(unit):
+        return unit, False
+    if bus.is_delegated(unit):
+        return unit, True
+    base, n = unit[: -len(".scope")], 1
+    while True:
+        cand = f"{base}-{n}.scope"
+        if not bus.unit_exists(cand):
+            return cand, False
+        if bus.is_delegated(cand):
+            return cand, True
+        n += 1
+
+
+def plan(rd, server_pid: int, bus=None) -> list[dict]:
     rows = []
     for t in scan(rd, server_pid):
         todo = [pid for pid in t.pids if not in_scope(rd, pid, t.unit)]
-        rows.append({"unit": t.unit, "target": t.label, "slice": AGENTS_SLICE, "pids": t.pids, "todo": todo,
+        into = landing_unit(bus, t.unit)[0] if bus is not None and todo else t.unit
+        rows.append({"unit": t.unit, "into": into, "target": t.label, "slice": AGENTS_SLICE, "pids": t.pids, "todo": todo,
                      "already": [pid for pid in t.pids if pid not in todo],
                      "from": sorted({rd.cgroup(pid) or "?" for pid in todo})})
     return rows
 
 
-def _move(bus, rd, t: Target, todo: list[int]) -> str:
-    """Move `todo` into t.unit; returns "started" or "attached". A StartTransientUnit that fails because the scope exists
+def _move(bus, rd, t: Target, todo: list[int]) -> tuple[str, str]:
+    """Move `todo` into t.unit (or, when that scope exists without Delegate=yes, into a sibling scope); returns
+    (how, unit) with how "started", "attached" or "failed". A StartTransientUnit that fails because the scope exists
     (or because one pid vanished during the call) falls back to attaching pid by pid, so one dead pid loses only itself."""
-    if not bus.unit_exists(t.unit):
+    unit, exists = landing_unit(bus, t.unit)
+    if not exists:
         try:
-            bus.start_transient(t.unit, AGENTS_SLICE, todo, f"stile agents: {t.label}")
-            return "started"
+            bus.start_transient(unit, AGENTS_SLICE, todo, f"stile agents: {t.label}")
+            return "started", unit
         except Refused:
-            if not bus.unit_exists(t.unit):  # not created at all: start with the first pid that still works
+            if not bus.unit_exists(unit):  # not created at all: start with the first pid that still works
                 for i, pid in enumerate(todo):
                     try:
-                        bus.start_transient(t.unit, AGENTS_SLICE, [pid], f"stile agents: {t.label}")
+                        bus.start_transient(unit, AGENTS_SLICE, [pid], f"stile agents: {t.label}")
                     except Refused:
                         continue
                     for rest in todo[i + 1:]:
                         try:
-                            bus.attach(t.unit, [rest])
+                            bus.attach(unit, [rest])
                         except Refused:
                             pass
-                    return "started"
-                return "failed"
+                    return "started", unit
+                return "failed", unit
     try:
-        bus.attach(t.unit, todo)
-    except Refused:
+        bus.attach(unit, todo)
+    except Refused as e:
+        if "non-delegated" in str(e) and unit == t.unit:  # delegation unreadable above: go sibling now
+            return _move_sibling(bus, t, todo)
         for pid in todo:
             try:
-                bus.attach(t.unit, [pid])
+                bus.attach(unit, [pid])
             except Refused:
                 pass
-    return "attached"
+    return "attached", unit
+
+
+def _move_sibling(bus, t: Target, todo: list[int]) -> tuple[str, str]:
+    base, n = t.unit[: -len(".scope")], 1
+    while bus.unit_exists(f"{base}-{n}.scope"):
+        n += 1
+    unit = f"{base}-{n}.scope"
+    try:
+        bus.start_transient(unit, AGENTS_SLICE, todo, f"stile agents: {t.label}")
+    except Refused:
+        return "failed", unit
+    return "started", unit
 
 
 def _settled(rd, unit: str, pids: list[int], sleep: Callable[[float], None], tries: int = 20) -> list[int]:
@@ -302,10 +345,10 @@ def apply(rd, bus, server_pid: int, *, passes: int = MAX_PASSES, sleep: Callable
                 continue
             progress = True
             row["passes"] = n + 1
-            how = _move(bus, rd, t, todo)
-            moved = _settled(rd, t.unit, todo, sleep)
+            how, into = _move(bus, rd, t, todo)
+            moved = _settled(rd, into, todo, sleep)
             row["moved"] += [pid for pid in moved if pid not in row["moved"]]
-            row["result"] = how
+            row["result"] = how if into == t.unit else f"{how} sibling {into}"
             row["left_behind"] = [pid for pid in todo if pid not in moved and rd.cgroup(pid) is not None]
         if not progress:
             break
@@ -364,7 +407,9 @@ def render_plan(rows: list[dict], server_pid: int) -> str:
     lines = [f"herdr server pid {server_pid}"]
     for r in rows:
         if r["todo"]:
-            lines.append(f"  {r['unit']}: move {len(r['todo'])} pid(s) {r['todo']} from {', '.join(r['from'])} to {AGENTS_SLICE}")
+            into = r.get("into", r["unit"])
+            sib = f" as sibling scope {into} (Delegate=yes; {r['unit']} exists without delegation)" if into != r["unit"] else ""
+            lines.append(f"  {r['unit']}: move {len(r['todo'])} pid(s) {r['todo']} from {', '.join(r['from'])} to {AGENTS_SLICE}{sib}")
         else:
             lines.append(f"  {r['unit']}: already in place ({len(r['already'])} pid(s))")
     return "\n".join(lines) + "\n"
@@ -390,13 +435,14 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
         server = found[0]
     elif not is_server(rd.argv(server)):
         raise Usage(f"pid {server} is not a `herdr server` process")
-    rows = plan(rd, server)
+    bus = bus or Bus()
+    rows = plan(rd, server, bus)
     nested = nested_servers(rd, server)
     note = f"nested herdr server(s) {nested} and their panes are not adopted (name one with --herdr-pid)\n" if nested else ""
     if not args.apply:
         return {"adopt": {"server": server, "applied": False, "plan": rows, "nested": nested},
                 "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + note}
-    done = apply(rd, bus or Bus(), server)
+    done = apply(rd, bus, server)
     left = sum(len(r["left_behind"]) for r in done)
     return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested}, "ok": left == 0,
             **({"error": {"message": f"{left} pid(s) were left behind"}} if left else {}),

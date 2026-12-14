@@ -47,7 +47,7 @@ target scope. A descendant in any other scope (a `stile run` job, a background-c
 `pane-<id>-<pid>.scope`) keeps its cgroup and class. A herdr server started inside a pane (a nested session) and its panes
 are left alone and listed apart as `nested`, never as left behind.
 
-1. `StartTransientUnit` (busctl, user bus) with `PIDs` (parent first), `Slice`, `KillMode=none`, `OOMPolicy=continue`;
+1. `StartTransientUnit` (busctl, user bus) with `PIDs` (parent first), `Slice`, `KillMode=none`, `OOMPolicy=continue`, `Delegate=yes` (without it systemd refuses later attaches: "Process migration not available on non-delegated units");
 2. wait for the pids to show up in the scope (the call returns when the job is queued);
 3. rescan and `AttachProcessesToUnit` for stragglers, up to 5 passes; a rejected pid is retried alone, so one dead pid
    loses only itself.
@@ -80,7 +80,9 @@ skipped; a second run does nothing). New panes the moved server starts inherit `
 [ -f "$HOME/.local/share/stile/bin/pane-guard.sh" ] && . "$HOME/.local/share/stile/bin/pane-guard.sh"
 ```
 
-The guard's scope gets the same `KillMode=none` and `OOMPolicy=continue` as an adopted one.
+The guard's scope gets the same `KillMode=none`, `OOMPolicy=continue` and `Delegate=yes` as an adopted one. It re-executes only a real terminal session (no command string, a tty on stdin) and keeps the shell's own arguments and login-ness.
+
+An existing pane scope created without `Delegate=yes` is never stopped or restarted. Its left-behind pids go to a sibling scope `pane-<id>-<n>.scope` (Delegate=yes, same slice); the dry run shows it, D-S2 counts it as adopted and the CPU report maps it to the pane.
 
 In an interactive shell with `HERDR_PANE_ID` set that is not already in a `pane-*.scope`, it runs a throwaway
 `systemd-run --user --scope` first and only if that works does it `exec systemd-run --user --scope --slice=stile-agents.slice

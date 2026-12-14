@@ -1,5 +1,6 @@
 """templates/pane-guard.sh run in a real interactive bash with a fake systemd-run on PATH and a fake cgroup file."""
 import os
+import pty
 import shutil
 import stat
 import subprocess
@@ -40,12 +41,26 @@ class GuardTest(unittest.TestCase):
         with open(self.cg, "w") as f:
             f.write(f"0::{path}\n")
 
-    def run_shell(self, env=None, body='. "$GUARD"; echo REACHED'):
+    def run_shell(self, env=None, body='. "$GUARD"; echo REACHED', mode="tty"):
+        """mode "tty": `bash -i` reading the body from a pty (a real interactive session); "c": `bash -ic body`;
+        "pipe": `bash -i` reading the body from a pipe (no tty on stdin)."""
         e = {"PATH": os.path.join(self.d, "bin") + ":/usr/bin:/bin", "GUARD": GUARD, "FAKE_LOG": self.log,
              "STILE_CGROUP_FILE": self.cg, "HERDR_PANE_ID": "w4:p3", "HOME": self.d}
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
-        r = subprocess.run([BASH, "--norc", "--noprofile", "-i", "-c", body], env=e, capture_output=True, text=True, timeout=30)
+        argv = [BASH, "--norc", "--noprofile", "-i"]
+        if mode == "c":
+            r = subprocess.run(argv + ["-c", body], env=e, capture_output=True, text=True, timeout=30)
+        elif mode == "pipe":
+            r = subprocess.run(argv, env=e, input=body + "\nexit\n", capture_output=True, text=True, timeout=30)
+        else:
+            master, slave = pty.openpty()
+            try:
+                os.write(master, (body + "\nexit\n").encode())
+                r = subprocess.run(argv, env=e, stdin=slave, capture_output=True, text=True, timeout=30)
+            finally:
+                os.close(master)
+                os.close(slave)
         calls = []
         if os.path.exists(self.log):
             with open(self.log) as f:
@@ -59,10 +74,36 @@ class GuardTest(unittest.TestCase):
         self.assertIn("--user --scope", calls[1])
         self.assertIn("--slice=stile-agents.slice", calls[1])
         self.assertRegex(calls[1], r"--unit=pane-w4-p3-\d+ ")
-        self.assertIn("-p KillMode=none -p OOMPolicy=continue", calls[1])  # like an adopted scope: a stop kills nothing
-        self.assertRegex(calls[1], r"bash -l$")
+        self.assertIn("-p KillMode=none -p OOMPolicy=continue -p Delegate=yes", calls[1])  # like an adopted scope
+        self.assertRegex(calls[1], r"bash --norc --noprofile -i$")  # the shell's own arguments, not a forced -l
         self.assertIn("EXEC", r.stdout)
         self.assertNotIn("REACHED", r.stdout)  # exec replaced the shell
+
+    def test_a_command_string_is_never_dropped(self):
+        """bash -ic 'cmd' used to be re-exec'd as `bash -l`, which lost the command."""
+        r, calls = self.run_shell(None, '. "$GUARD"; echo REACHED', mode="c")
+        self.assertEqual(calls, [])
+        self.assertIn("REACHED", r.stdout)
+
+    def test_an_interactive_shell_without_a_tty_on_stdin_stays_plain(self):
+        r, calls = self.run_shell(None, '. "$GUARD"; echo REACHED', mode="pipe")
+        self.assertEqual(calls, [])
+        self.assertIn("REACHED", r.stdout)
+
+    def test_a_login_shell_stays_a_login_shell(self):
+        e = {"PATH": os.path.join(self.d, "bin") + ":/usr/bin:/bin", "GUARD": GUARD, "FAKE_LOG": self.log,
+             "STILE_CGROUP_FILE": self.cg, "HERDR_PANE_ID": "w4:p3", "HOME": self.d}
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b'. "$GUARD"\nexit\n')
+            subprocess.run([BASH, "-c", 'exec -l "$0" --norc --noprofile -i', BASH], env=e, stdin=slave,
+                           capture_output=True, text=True, timeout=30)
+        finally:
+            os.close(master)
+            os.close(slave)
+        with open(self.log) as f:
+            calls = f.read().splitlines()
+        self.assertRegex(calls[-1], r"bash -l --norc --noprofile -i$")
 
     def test_without_a_pane_id_it_does_nothing(self):
         r, calls = self.run_shell({"HERDR_PANE_ID": None})

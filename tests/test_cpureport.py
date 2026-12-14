@@ -18,6 +18,13 @@ UNIT = "/user.slice/user-1000.slice/user@1000.service/stile.slice/stile-normal.s
 AGENT = "/user.slice/user-1000.slice/user@1000.service/stile.slice/stile-agents.slice/pane-w1-p2.scope"
 
 
+class PaneOfTest(unittest.TestCase):
+    def test_sibling_and_guard_scopes_map_to_the_pane(self):
+        for unit in ("pane-w4-p3.scope", "pane-w4-p3-1.scope", "pane-w4-p3-1234.scope"):
+            self.assertEqual(c.pane_of("/x/stile-agents.slice/" + unit), "w4:p3", unit)
+        self.assertIsNone(c.pane_of("/x/stile-agents.slice/herdr-server.scope"))
+
+
 class Fake:
     """A store: (substring of the query, rows) in order; the first match answers, anything else is empty."""
     def __init__(self, *rules, fail=()):

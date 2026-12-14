@@ -232,6 +232,16 @@ def unit_of(id_: str) -> str:
     return id_.rstrip("/").rsplit("/", 1)[-1].replace("\\x2d", "-")
 
 
+_PANE_UNIT = re.compile(r"^pane-(w\d+-p\d+|.+?)(?:-\d+)*\.scope$")
+
+
+def pane_of(id_: str) -> str | None:
+    """The herdr pane a unit belongs to: `pane-w4-p3.scope`, its sibling `pane-w4-p3-1.scope` and a guard scope
+    `pane-w4-p3-1234.scope` all answer `w4:p3`. None for any other unit."""
+    m = _PANE_UNIT.match(unit_of(id_))
+    return re.sub(r"^(w\d+)-(p\d+)$", r"\1:\2", m.group(1)) if m else None
+
+
 def class_of(id_: str) -> str:
     m = re.search(CLASS_SLICE, id_)
     if m:
@@ -317,7 +327,7 @@ def sec_piles(q: Query, w: str, cores: int, since_s: float) -> dict:
             age = _age_of(ages[key], l.get(key, ""), since_s)
             out.append({"name": name(l.get(key, "?")), "core_hours": v / 3600,
                         "share_pct": 100 * _share(v, cores, age or since_s),
-                        **({"since_s": int(age)} if age else {}), **({"id": l["id"]} if key == "id" else {})})
+                        **({"since_s": int(age)} if age else {}), **({"id": l["id"], **({"pane": pane_of(l["id"])} if pane_of(l["id"]) else {})} if key == "id" else {})})
         return sorted(out, key=lambda r: -r["core_hours"])
 
     groups = rows(q(q_groups(w)), "groupname")
