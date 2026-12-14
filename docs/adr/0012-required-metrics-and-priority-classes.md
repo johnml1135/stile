@@ -53,7 +53,7 @@ These are priorities, not enforced caps.
   re-admit loops, asked against used jobs, and stile's own overhead. A daily timer writes it under stile's state dir; the
   copy-on-write lead routes per-lead items.
 - **Admission changes later** (decided as a direction; the timing is the lead's choice). Normal and urgent work is gated on RAM and on PSI stall of the urgent and normal slices instead of
-  load average; background needs no CPU grant; the age ramp and the projection are removed after a week of data. The seed
+  load average; background needs no CPU grant; the age ramp and the projection are removed (done in #106, on a day of measurements, since the PSI gate made them redundant). The seed
   ceiling fix is separate and in flight (branch `background-idle-seed-ceiling`).
 
 ## Alternatives rejected
