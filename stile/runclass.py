@@ -34,6 +34,11 @@ PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
 
 
+def is_windows() -> bool:
+    """The platform switch, a function so a test can run either path anywhere."""
+    return os.name == "nt"
+
+
 def part(s: str) -> str:
     """One unit-name component: letters, digits and underscore only, at most PART_MAX characters. Everything else (dash,
     colon, dot, space, backslash, anything a repo or pane id or label may hold) becomes `_`, so a component never holds a
@@ -72,7 +77,7 @@ def scope_argv(unit: str, klass: str, inner: list[str]) -> list[str]:
 def systemd_available(which: Callable[[str], str | None] = shutil.which, environ: Mapping[str, str] = os.environ,
                       exists: Callable[[str], bool] = os.path.exists) -> bool:
     """systemd-run is on PATH and the user manager's bus is reachable (its runtime dir holds the socket)."""
-    if os.name == "nt" or not which("systemd-run"):
+    if is_windows() or not which("systemd-run"):
         return False
     rt = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return exists(os.path.join(rt, "bus")) or bool(environ.get("DBUS_SESSION_BUS_ADDRESS"))
@@ -291,8 +296,10 @@ class Forwarder:
         self.pending: list[int] = []
         self._isatty = isatty or (lambda: os.isatty(0))
         self.old: dict[int, object] = {}
-        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
-            self.old[sig] = signal.signal(sig, self._on)
+        for name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGINT"):  # SIGHUP and SIGQUIT do not exist on Windows
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                self.old[sig] = signal.signal(sig, self._on)
 
     def _on(self, n, frame) -> None:
         if n == signal.SIGINT and self._isatty():
@@ -388,7 +395,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix or secrets.token_hex(3))
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
     release = release_fn or admit.release_lease
-    if os.name == "nt":  # no cgroups or slices: run directly; background gets BELOW_NORMAL priority
+    if is_windows():  # no cgroups or slices: run directly; background gets BELOW_NORMAL priority
         (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
         flags = 0x4000 if klass == "background" else 0  # BELOW_NORMAL_PRIORITY_CLASS
         info["scoped"] = False
