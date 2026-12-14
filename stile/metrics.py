@@ -246,7 +246,8 @@ def write_held(lay: Layout, names: set[str]) -> None:
 def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     """The five user units, with their rendered configs as companion files. Empty when the stack is opted out. A component
     install found a port conflict for (`port-held.json`) is written but not enabled, so nothing starts it and it never burns
-    its start limit; `stile heal` starts it once the port is free."""
+    its start limit; `stile heal` starts it once the port is free. The same for a component whose binary is not installed
+    (`--skip-online`, a failed download): nothing is enabled or started until `stile install --user` places it."""
     f = active(m, p)
     if f is None:
         return []
@@ -257,8 +258,9 @@ def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     held = read_held(lay)
     for c in COMPONENTS:
         extra = ((*extras[c.name], 0o644),) if c.name in extras else ()
-        out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay), enabled=c.name not in held,
-                        extra=extra))
+        placed = os.access(lay.exe(c), os.X_OK)  # no binary (offline, download failed): written, never enabled or started
+        out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay),
+                        enabled=placed and c.name not in held, extra=extra))
     return out
 
 
@@ -353,17 +355,24 @@ def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run=subproce
     if not missing:
         return _step("metrics", False, lines)
     if not online:
-        return _step("metrics", False, lines + [f"skipped (--skip-online): {c.name} {c.version} is not installed; doctor D-L14 "
-                                        "fails until `stile install` runs online" for c in missing])
+        return _step("metrics", False, lines + [f"skipped (--skip-online): {c.name} {c.version} is not installed, its unit is written "
+                                        "but not enabled or started; doctor D-L14 fails until `stile install` runs online" for c in missing])
     if paths.root != "/" and fetch is None:
         return _step("metrics", False, lines)
     if dry:
         return _step("metrics", True, lines + [f"download {c.name} {c.version} from {c.url} and verify sha256 {c.sha256[:12]}"
                                        for c in missing])
+    changed = False
     for c in missing:
-        dest = install_component(c, lay, fetch or http_fetch)
+        try:
+            dest = install_component(c, lay, fetch or http_fetch)
+        except (urllib.error.URLError, OSError) as e:  # no network: report it, install the rest; a checksum mismatch still raises
+            lines.append(f"DOWNLOAD FAILED: {c.name} {c.version} from {c.url}: {e}; its unit is written but not enabled or "
+                         "started; doctor D-L14 fails until `stile install --user` runs online")
+            continue
+        changed = True
         lines.append(f"installed {c.name} {c.version} to {dest} (sha256 {c.sha256[:12]} verified)")
-    return _step("metrics", True, lines)
+    return _step("metrics", changed, lines)
 
 
 # ---------------------------------------------------------------- HTTP queries

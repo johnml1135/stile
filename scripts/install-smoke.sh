@@ -21,6 +21,9 @@ log=$(mktemp)
 # user systemd instance, so smoke-test with a copy of the example that has no follow_main line.
 machine=$HOME/machine.toml
 grep -v '^follow_main' "$repo/examples/machine.example.toml" >"$machine"
+# The metrics stack downloads about 150 MB of pinned binaries; a smoke test skips them (its units are written but not
+# enabled while a binary is absent). It also could not enable them: the runner's user manager reads the real home, not this one.
+export STILE_SKIP_ONLINE=1
 # A CI runner has no wsl.exe, so install.sh ends with its wsl.exe error after the user part; anything else is a failure.
 if ! "$repo/install.sh" --machine "$machine" >"$log" 2>&1; then
   grep -q 'wsl.exe not found' "$log" || { cat "$log"; echo "install-smoke: install.sh failed" >&2; exit 1; }
