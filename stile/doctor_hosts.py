@@ -881,10 +881,11 @@ def check_dl10(m, p, ctx):
 def check_dl11(m, p, ctx):
     """Linger: without it the systemd user manager, and every declared wsl-user unit, stops when the last session ends.
     Required only when some enabled user unit is declared; which units those are is the declared list's business."""
-    from . import install, units
+    from . import agentscope, install, units
     user = m.placements["wsl"].user
     try:
-        mine = [u for u in install.declared_units(m, p, paths_mod.paths_for("wsl", ctx.env), "user") if u.enabled]
+        mine = [u for u in install.declared_units(m, p, paths_mod.paths_for("wsl", ctx.env), "user")
+                if u.enabled and u.name != agentscope.TIMER]  # the re-adopt timer only matters while herdr runs: no linger need
     except units.UnitError as e:
         return _res("D-L11", p, "unknown", f"the declared units could not be read ({e})")
     if not mine:

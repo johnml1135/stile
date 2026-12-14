@@ -430,6 +430,8 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
     server = args.herdr_pid
     if server is None:
         found = find_servers(rd)
+        if getattr(args, "auto", False) and len(found) != 1:  # the timer: nothing to do is not an error
+            return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": ""}
         if len(found) != 1:
             raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
         server = found[0]
@@ -453,4 +455,19 @@ def configure_adopt(sub: argparse.ArgumentParser) -> None:
     """The adopt options, added to the `agents` leaf (`stile agents adopt`): `--dry-run` is the leaf's own."""
     sub.add_argument("action", nargs="?", choices=["adopt"], help="adopt: move the herdr server and panes into stile-agents.slice")
     sub.add_argument("--apply", action="store_true", help="with adopt: move the processes (the default is a dry run that prints the plan)")
+    sub.add_argument("--auto", action="store_true", help="with adopt: for the timer; no herdr server, or more than one, is a quiet no-op")
     sub.add_argument("--herdr-pid", type=int, metavar="P", help="with adopt: the herdr server to adopt (required when more than one runs)")
+
+
+# ---- the timer -----------------------------------------------------------------------------------------------
+
+TIMER_SERVICE, TIMER = "stile-agents-adopt.service", "stile-agents-adopt.timer"
+
+
+def units(stile_bin: str) -> list:
+    """The re-adopt timer as declared user units, next to the slices it needs (enabled with them; the service is started
+    by the timer, never enabled)."""
+    from .guard import gen_shim
+    from .units import BUILTIN_OWNER, Unit
+    return [Unit(TIMER_SERVICE, BUILTIN_OWNER, "wsl-user", gen_shim.template(TIMER_SERVICE).replace("@@STILE@@", stile_bin), enabled=False),
+            Unit(TIMER, BUILTIN_OWNER, "wsl-user", gen_shim.template(TIMER))]

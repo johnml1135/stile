@@ -1,0 +1,11 @@
+# managed by stile
+[Unit]
+Description=Adopt stray herdr pane processes into the agents slice every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

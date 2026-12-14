@@ -1,0 +1,11 @@
+# managed by stile: `stile agents adopt --apply --auto` (ADR 0012). Re-adopts herdr panes that started in /non-systemd
+# (Windows or wsl.exe launches carry HERDR_PANE_ID but no pane guard). Idempotent; it never stops or restarts a scope.
+[Unit]
+Description=stile agents: move herdr pane processes that started outside the agents slice into it
+
+[Service]
+Type=oneshot
+Slice=stile-background.slice
+ExecStart=@@STILE@@ agents adopt --apply --auto
+Nice=19
+IOSchedulingClass=idle
