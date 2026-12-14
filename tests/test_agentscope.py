@@ -164,6 +164,25 @@ class PlanApplyTest(unittest.TestCase):
         self.assertTrue(scanned)
 
 
+class AsyncAttachTest(unittest.TestCase):
+    def test_pids_that_arrive_in_the_scope_after_the_call_returns_are_waited_for(self):
+        """StartTransientUnit returns when the job is queued; the pids show up in the scope a moment later."""
+        t = table()
+        bus = FakeBus(t)
+        pending = []
+        real_put = bus._put
+        bus._put = lambda unit, pids: pending.append((unit, list(pids)))  # the move happens on the next sleep
+
+        def sleep(_):
+            while pending:
+                real_put(*pending.pop(0))
+        rows = apply(t, bus, 100, sleep=sleep)
+        by = {r["unit"]: r for r in rows}
+        self.assertEqual(by["herdr-server.scope"]["moved"], [100])
+        self.assertTrue(all(not r["left_behind"] for r in rows))
+        self.assertEqual([c for c in bus.calls if c[0] == "attach"], [])  # nothing was attached twice
+
+
 class CmdTest(unittest.TestCase):
     def args(self, **kw):
         return argparse.Namespace(**{"apply": False, "herdr_pid": None, **kw})

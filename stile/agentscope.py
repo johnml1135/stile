@@ -252,6 +252,17 @@ def _move(bus, rd, t: Target, todo: list[int]) -> str:
     return "attached"
 
 
+def _settled(rd, unit: str, pids: list[int], sleep: Callable[[float], None], tries: int = 20) -> list[int]:
+    """The pids now in `unit`. StartTransientUnit returns when the job is queued, before systemd has attached the pids, so
+    wait (up to tries x 0.1 s) for every live pid to show up in the scope; a pid that never does is reported by the caller."""
+    for _ in range(tries):
+        pending = [pid for pid in pids if rd.cgroup(pid) is not None and not in_scope(rd, pid, unit)]
+        if not pending:
+            break
+        sleep(0.1)
+    return [pid for pid in pids if in_scope(rd, pid, unit)]
+
+
 def apply(rd, bus, server_pid: int, *, passes: int = MAX_PASSES, sleep: Callable[[float], None] = time.sleep) -> list[dict]:
     """Adopt the server and its panes. Per target: pids moved, pids left behind (still alive and outside the scope after
     the last pass), and how many passes it took."""
@@ -267,7 +278,7 @@ def apply(rd, bus, server_pid: int, *, passes: int = MAX_PASSES, sleep: Callable
             progress = True
             row["passes"] = n + 1
             how = _move(bus, rd, t, todo)
-            moved = [pid for pid in todo if in_scope(rd, pid, t.unit)]
+            moved = _settled(rd, t.unit, todo, sleep)
             row["moved"] += [pid for pid in moved if pid not in row["moved"]]
             row["result"] = how
             row["left_behind"] = [pid for pid in todo if pid not in moved and rd.cgroup(pid) is not None]
