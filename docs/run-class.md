@@ -52,7 +52,11 @@ most 200 keys; more fold into kind `other`):
 `stile_run_total`, `stile_run_failed_total`, `stile_run_unscoped_total`, `stile_run_cpu_seconds_total` (counters),
 `stile_run_memory_peak_max_bytes`, `stile_run_last_exit_code`, `stile_run_last_cpu_seconds`,
 `stile_run_last_memory_peak_bytes`, `stile_run_last_end_timestamp_seconds` (gauges). CPU is the scope's `cpu.stat usage_usec`
-(children that already exited included); memory is `memory.peak`. A wrapper killed with SIGKILL writes nothing. The `last_*`
+(children that already exited included); memory is `memory.peak`. The run's own block io is
+`stile_run_write_bytes_total` and `stile_run_read_bytes_total`: the scope's `io.stat` (`rbytes`/`wbytes` summed over devices)
+when readable, else `getrusage(RUSAGE_CHILDREN)` `ru_inblock`/`ru_oublock` x 512, an estimate (writeback done later by a
+flusher thread is not charged to the job). `stile_run_io_estimated_total` counts the runs that used the estimate; it is
+every run where the user manager has no io controller (WSL). `stile cpu report` lists the top writers by kind. A wrapper killed with SIGKILL writes nothing. The `last_*`
 series stay per key forever: alert on the age of `stile_run_last_end_timestamp_seconds` (for example
 `time() - stile_run_last_end_timestamp_seconds > 3600` for a job expected hourly) and read `stile_run_last_exit_code` only
 together with it. Keys past 200 fold into kind `other` (up to 20 such keys), then into one `other|other|other` key.
