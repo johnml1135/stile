@@ -34,6 +34,14 @@ class Fake:
         return []
 
 
+def fake_owner(id_):
+    return {"state": "live", "where": "repo/wt", "cmd": "run-tests"}
+
+
+def build(q, since_s, **kw):
+    return c.build_report(q, since_s, owner=kw.pop("owner", fake_owner), **kw)
+
+
 def scalar(v):
     return [({}, v)]
 
@@ -48,15 +56,17 @@ def full_store(span=86400, **kw):
         ("avg_over_time(node_load1", scalar(30.0)),
         ("quantile_over_time(0.95, node_load1", scalar(50.0)),
         ("max_over_time(node_load1", scalar(70.0)),
-        ("(node_load1 > bool 20)", scalar(0.9)),
+        ("(node_load1 > bool 20)", scalar(1.0)),
         ("(node_load1 > bool 40)", scalar(0.25)),
+        ("> bool 0.1)", scalar(0.9)),
+        ("> bool 0.5)", scalar(0.3)),
         ("avg_over_time(rate(node_pressure_cpu_waiting", scalar(0.2)),
         ("max_over_time(rate(node_pressure_cpu_waiting", scalar(0.5)),
         ("avg_over_time(rate(container_pressure_cpu_waiting", [({"id": UNIT.rstrip("/")}, 0.01)]),
         ("max_over_time(rate(container_pressure_cpu_waiting", [({"id": UNIT.rstrip("/")}, 0.05)]),
         ("topk(8, sum by (groupname)(increase(namedprocess", [({"groupname": "rustfmt"}, 7200.0), ({"groupname": "claude"}, 3600.0),
                                                               ({"groupname": "rustc"}, 1800.0)]),
-        ("topk(30, sum by (id)", [({"id": UNIT + "stile-run-a.scope"}, 36000.0), ({"id": AGENT}, 20000.0),
+        ('{id=~".*[.](scope|service)"}', [({"id": UNIT + "stile-run-a.scope"}, 36000.0), ({"id": AGENT}, 20000.0),
                                   ({"id": UNIT + "stile-metrics-vm.service"}, 100.0)]),
         ('{id=~".*/stile-(agents', [({"id": UNIT.rstrip("/")}, 36000.0)]),
         ("sum(increase(node_cpu_seconds_total", scalar(100000.0)),
@@ -67,7 +77,7 @@ def full_store(span=86400, **kw):
         ("node_disk_written_bytes_total", [({"device": "sdd"}, 9 * 2 ** 30)]),
         ("stile-(metrics-", [({"id": UNIT + "stile-metrics-vm.service"}, 100.0)]),
         ('groupname="stile"', scalar(50.0)),
-        ("count_over_time((node_load1 > 20)", scalar(60.0)),
+        ("count_over_time((rate(node_pressure_cpu", scalar(60.0)),
         ("sum by (groupname)(sum_over_time", [({"groupname": "rustfmt"}, 18000.0), ({"groupname": "rustc"}, 60.0)]),
     ]
     rules += list(kw.pop("extra", ()))
@@ -85,15 +95,15 @@ class QueryTest(unittest.TestCase):
 
     def test_load_thresholds_use_the_core_count(self):
         qs = c.q_load("3600s", 20)
-        self.assertIn("> bool 20", qs["over100"])
-        self.assertIn("> bool 40", qs["over200"])
+        self.assertIn("> bool 20", qs["over1x"])
+        self.assertIn("> bool 40", qs["over2x"])
 
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
         every = [c.q_cores(), c.q_span(w), c.q_groups(w), c.q_units(w), c.q_classes(w), c.q_runs(w), c.q_background_while_stalled(w),
                  c.q_noop_work(), c.q_refusals(w), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
                  *c.q_class_psi(w).values(), *c.q_mem(w).values(), *c.q_disk(w).values(), *c.q_overhead(w).values(),
-                 *c.q_coverage(w).values(), *c.q_over100_groups(w, 20).values(), *c.q_asked_used(w).values()]
+                 *c.q_coverage(w).values(), *c.q_over_groups(w).values(), *c.q_psi_over(w).values(), *c.q_asked_used(w).values()]
         for q in every:
             self.assertNotIn("\\", q)
             self.assertEqual(q.count("("), q.count(")"), q)
@@ -111,15 +121,25 @@ class QueryTest(unittest.TestCase):
 
 class ReportTest(unittest.TestCase):
     def setUp(self):
-        self.r = c.build_report(full_store(), 86400, now=1_800_000_000)
+        self.r = build(full_store(), 86400, now=1_800_000_000)
         self.text = c.report_text(self.r)
 
     def test_utilisation(self):
         u = self.r["utilisation"]
         self.assertEqual(u["busy_cores"], {"mean": 18.0, "p95": 19.0, "max": 19.5})
-        self.assertAlmostEqual(u["runnable_pct"]["p95"], 250.0)
-        self.assertAlmostEqual(u["time_over_100_pct"], 90.0)
-        self.assertAlmostEqual(u["time_over_200_pct"], 25.0)
+        self.assertAlmostEqual(u["load1_pct_of_cores"]["p95"], 250.0)
+        self.assertAlmostEqual(u["load1_over_1x_cores_pct"], 100.0)
+        self.assertAlmostEqual(u["load1_over_2x_cores_pct"], 25.0)
+        self.assertEqual(u["cpu_stall_time_pct"], {"over10": 90.0, "over50": 30.0})
+
+    def test_psi_is_the_primary_oversubscription_line_and_load_says_what_it_counts(self):
+        lines = self.text.splitlines()
+        i = next(n for n, x in enumerate(lines) if x.startswith("UTILISATION"))
+        self.assertIn("busy cores", lines[i + 1])
+        self.assertIn("cpu PSI some", lines[i + 2])
+        self.assertIn("above 10% for 90%", lines[i + 2])
+        self.assertIn("load1 (also counts IO wait, lags)", lines[i + 3])
+        self.assertNotIn("over 200%", self.text)
 
     def test_piles_have_a_share_of_the_machine_and_the_lower_bound_mark(self):
         rows = self.r["piles"]["process_groups"]["rows"]
@@ -140,7 +160,7 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(self.r["psi"]["host"]["cpu_mean"], 0.2)
 
     def test_detector_a_flags_a_kind_with_a_large_share_while_over_100(self):
-        a = self.r["waste"]["over_100_command_kinds"]
+        a = self.r["waste"]["over_subscribed_command_kinds"]
         self.assertEqual([x["name"] for x in a["flagged"]], ["rustfmt"])
         self.assertAlmostEqual(a["flagged"][0]["share_pct"], 100 * 18000 / (20 * 60 * 60))
         self.assertIn("rustfmt", self.text)
@@ -156,7 +176,8 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(names[0], "stile-run-a.scope [normal]")
         self.assertFalse(any("pane-" in n or "metrics" in n for n in names))
         self.assertIn("rustfmt", " ".join(names))  # topped up from process groups (lower bound)
-        self.assertEqual(self.r["pull_back"]["over_200_pct_of_time"], 25.0)
+        self.assertEqual(self.r["pull_back"]["cpu_stall_over_50_pct_of_time"], 30.0)
+        self.assertEqual(self.r["pull_back"]["load1_over_2x_pct_of_time"], 25.0)
 
     def test_text_is_about_a_page(self):
         self.assertLess(len(self.text.splitlines()), 50)
@@ -165,7 +186,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(self.r)), self.r)
 
     def test_short_store_shrinks_the_window(self):
-        r = c.build_report(full_store(span=600), 86400, now=0)
+        r = build(full_store(span=600), 86400, now=0)
         self.assertEqual(r["window_s"], 600)
         self.assertIn("holds only 10 min", c.report_text(r))
 
@@ -176,7 +197,7 @@ class ReportTest(unittest.TestCase):
                  ("count(" + c.M_CHECK, scalar(1)), (c.M_CHECK + " > 0", [({"repo": "a", "check": "noop"}, 12.0)]),
                  ("count(" + c.M_RUN, scalar(1)),
                  ("sum by (class, repo, kind)", [({"class": "background", "repo": "a", "kind": "rustfmt"}, 3600.0)])]
-        r = c.build_report(full_store(extra=extra), 86400)
+        r = build(full_store(extra=extra), 86400)
         rows = {x["name"]: x for x in r["waste"]["asked_vs_used"]["rows"]}
         self.assertTrue(rows["a/w"]["flag"])
         self.assertFalse(rows["b/w"]["flag"])
@@ -187,9 +208,108 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("needs #102", text)
 
 
+class ParentGuardTest(unittest.TestCase):
+    def test_a_cgroup_that_holds_another_is_dropped(self):
+        rows = [({"id": "/a/b.service"}, 10.0), ({"id": "/a/b.service/c.scope"}, 4.0), ({"id": "/a/d.scope"}, 5.0),
+                ({"id": "/a/b.servicex"}, 1.0)]
+        self.assertEqual([l["id"] for l, _ in c.drop_parents(rows)], ["/a/b.service/c.scope", "/a/d.scope", "/a/b.servicex"])
+
+    def test_the_unit_pile_never_counts_a_parent_with_its_child(self):
+        parent = UNIT + "p.service"
+        store = full_store(extra=[('{id=~".*[.](scope|service)"}', [({"id": parent}, 1000.0), ({"id": parent + "/k.scope"}, 400.0)])])
+        # the extra rule is after the stock one, so put it first
+        store.rules.insert(0, store.rules.pop())
+        r = build(store, 86400)
+        self.assertEqual([u["name"] for u in r["piles"]["units"]["rows"]], ["k.scope [normal]"])
+
+
+class OwnerTest(unittest.TestCase):
+    def test_work_name(self):
+        self.assertEqual(c.work_name("/home/johnm/work/stile.worktrees/cpu-report-103/stile", "/home/johnm/work"),
+                         "stile/cpu-report-103")
+        self.assertEqual(c.work_name("/home/johnm/work/motif", "/home/johnm/work"), "motif")
+        self.assertEqual(c.work_name("/tmp/x", "/home/johnm/work"), "/tmp/x")
+
+    def test_live_unit_gets_description_cwd_and_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            id_ = "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p1-i2.scope"
+            cg = Path(d, "cg" + id_)
+            cg.mkdir(parents=True)
+            (cg / "cgroup.procs").write_text("4242\n")
+            pr = Path(d, "proc", "4242")
+            pr.mkdir(parents=True)
+            os.symlink("/home/johnm/work/stile.worktrees/w1/sub", pr / "cwd")
+            (pr / "cmdline").write_bytes(b"/bin/bash\0chain.sh\0")
+            calls = []
+
+            def run(argv, **kw):
+                calls.append(argv)
+                return SimpleNamespace(stdout="Description=run chain\nMainPID=0\n")
+            o = c.resolve_owner(id_, run=run, cgroot=str(Path(d, "cg")), proc=str(Path(d, "proc")))
+        self.assertEqual(calls[0][:3], ["systemctl", "--user", "show"])
+        self.assertEqual((o["state"], o["where"], o["cmd"], o["description"]), ("live", "stile/w1", "/bin/bash chain.sh", "run chain"))
+        self.assertEqual(c.owner_text(o), "in stile/w1: /bin/bash chain.sh")
+
+    def test_a_gone_unit_is_ended_and_never_a_pull_back_candidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(c.resolve_owner(UNIT + "x.scope", cgroot=d), {"state": "ended"})
+        gone = lambda id_: {"state": "ended"} if id_.endswith("stile-run-a.scope") else fake_owner(id_)  # noqa: E731
+        r = build(full_store(), 86400, owner=gone)
+        names = [x["name"] for x in r["pull_back"]["rows"]]
+        self.assertNotIn("stile-run-a.scope [normal]", names)
+        self.assertIn("ended", c.report_text(r))
+
+    def test_an_unreadable_unit_is_unknown_not_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "cg" + UNIT + "x.scope").mkdir(parents=True)
+
+            def run(*a, **k):
+                raise OSError("no systemctl")
+            o = c.resolve_owner(UNIT + "x.scope", run=run, cgroot=str(Path(d, "cg")), proc=d)
+        self.assertEqual(o["state"], "unknown")
+
+
+class SplitAndLabelsTest(unittest.TestCase):
+    def test_the_unattributed_cpu_is_split_by_top_level_cgroup(self):
+        extra = [('{id=~"/non-systemd|/system.slice"}', [({"id": "/non-systemd"}, 50000.0), ({"id": "/system.slice"}, 1000.0)])]
+        r = build(full_store(extra=extra), 86400)
+        parts = {x["name"]: x["pct"] for x in r["piles"]["cgroup_split"]}
+        self.assertAlmostEqual(parts["/non-systemd"], 50.0)
+        self.assertAlmostEqual(parts["/system.slice"], 1.0)
+        self.assertIn("/non-systemd 50%", c.report_text(r))
+
+    def test_a_top_cgroup_cadvisor_does_not_expose_yet_says_so(self):
+        text = c.report_text(build(full_store(), 86400))
+        self.assertIn("/non-systemd n/a, not exposed yet", text)
+
+    def test_a_missing_class_stat_is_na_not_zero(self):
+        extra = [("avg_over_time(rate(container_pressure_cpu_waiting", [])]
+        text = c.report_text(build(full_store(extra=extra), 86400))
+        self.assertIn("normal mean 1.0% max 5.0%", text)
+        r = build(full_store(), 86400)
+        r["psi"]["classes"]["normal"].pop("mean")
+        self.assertIn("normal mean n/a", c.report_text(r))
+
+    def test_memory_and_io_full_are_printed(self):
+        extra = [("avg_over_time(rate(node_pressure_memory_stalled", scalar(0.02)), ("avg_over_time(rate(node_pressure_io_stalled", scalar(0.03))]
+        self.assertIn("host full (stalled) mean: memory 2.0%, io 3.0%", c.report_text(build(full_store(extra=extra), 86400)))
+
+    def test_long_group_names_are_truncated(self):
+        extra = [("namedprocess_namegroup_write_bytes", [({"groupname": "pwsh:" + "x" * 80}, 2 ** 30)])]
+        text = c.report_text(build(full_store(extra=[extra[0]]), 86400))
+        self.assertNotIn("x" * 40, text)
+
+    def test_importing_metrics_first_does_not_hit_a_circular_import(self):
+        import subprocess
+        import sys
+        got = subprocess.run([sys.executable, "-c", "import stile.metrics"], capture_output=True, text=True,
+                             cwd=str(Path(__file__).resolve().parent.parent))
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+
 class MissingDataTest(unittest.TestCase):
     def test_an_empty_store_gives_a_report_not_an_error(self):
-        r = c.build_report(Fake(), 3600)
+        r = build(Fake(), 3600)
         text = c.report_text(r)
         self.assertEqual(r["cores"], 20)
         self.assertEqual(r["utilisation"]["status"], "no-data")
@@ -199,7 +319,7 @@ class MissingDataTest(unittest.TestCase):
         json.dumps(r)
 
     def test_one_failing_query_hides_only_its_section(self):
-        r = c.build_report(full_store(fail=("node_memory_MemTotal_bytes - node",)), 3600)
+        r = build(full_store(fail=("node_memory_MemTotal_bytes - node",)), 3600)
         self.assertEqual(r["memory"]["status"], "error")
         self.assertEqual(r["utilisation"]["status"], "ok")
         self.assertIn("unavailable (boom on", c.report_text(r))
