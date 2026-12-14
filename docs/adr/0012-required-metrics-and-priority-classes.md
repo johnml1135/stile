@@ -36,10 +36,15 @@ These are priorities, not enforced caps.
   `stile-background.slice` (`CPUWeight=idle` set on the slice). Background is seed builds, follow-main, cache trim, heal, scans,
   flake and fuzz loops and long lane runs. Idle starves completely under contention, so a background loop makes no progress
   while normal work saturates the cores; stile pairs it with a hold or timeout policy.
-- **Adoption is the way in.** herdr and every agent pane run in the root-level `/non-systemd` cgroup, a sibling of `user.slice` at
-  equal weight, so classes order only work that runs inside stile scopes. Leads move their heavy work into scopes through their
-  entry scripts (`pg.ps1`, `build.ps1`). Later, herdr moves under the user manager (a herdr user service with per-pane scopes)
-  for exact per-pane accounting of stray work.
+- **Moving herdr under the user manager is step 1 of the rollout, a prerequisite for classes** (coordinator correction,
+  2026-12-14). `CPUWeight` (idle included) only orders siblings inside one parent. herdr, every agent pane and every build an
+  agent runs outside a stile scope live in the root-level `/non-systemd` cgroup, a sibling of `user.slice` at weight 100. So
+  `stile-background.slice` work, however idle inside `user@1000.service`, still gets up to about 50% of the CPU against agent
+  work in `/non-systemd` under contention. herdr therefore runs as a user service (or its server moves into a
+  `stile-interactive` or agents slice) so that all agent work lives inside the user manager, with per-pane scopes for exact
+  per-pane CPU. `/non-systemd` is root-owned, so migrating a live herdr through `cgroup.procs` needs root or a herdr restart:
+  an owner-scheduled step. After that, leads move their heavy work into stile scopes through their entry scripts (`pg.ps1`,
+  `build.ps1`).
 - **The digest** is `stile cpu report [--since 24h]`. It runs the spike's PromQL/MetricsQL queries and reports utilisation against
   cores, overcommit and PSI stall of urgent and normal work, the top piles by command kind, pane, repo and class, memory peaks,
   disk writes, and waste detectors: repeat runs on unchanged trees, no-op builds that did work, cold dependency compiles,
@@ -69,6 +74,9 @@ These are priorities, not enforced caps.
 - doctor gains checks for the stack's units, versions and freshness; install and heal manage them (ADR 0008).
 - The stack costs about 0.35 GB RSS and 4% of one core, and the store grows an estimated 15-100 MB a day (not yet measured over
   24 h; re-measure with `vm_data_size_bytes`).
+- Rollout order: (1) herdr and the panes under the user manager, (2) the metrics stack, (3) `stile run` and slices, (4) the digest,
+  then lead adoption, windows_exporter, admission changes. Until step 1 is done, classes do not protect agent work from
+  background work at all, because the two sit in different top-level cgroups at equal weight.
 - Until leads adopt `stile run`, unscoped work stays at equal weight with everything else and the digest can only see it by process.
 - No cap is ever added by this decision. A class orders work; it does not refuse it.
 - Related: stile#35 (admit gate design), stile#82 (cache-trim CPU), stile#93 (admit leases undercount dotnet).
