@@ -244,6 +244,51 @@ class ScopeMainTests(unittest.TestCase):
             self.assertIn('stile_run_unscoped_total{class="normal",repo="r",kind="k"} 0', body)
 
 
+class RunIoTests(unittest.TestCase):
+    def test_io_stat_is_summed_over_devices(self):
+        with tempfile.TemporaryDirectory() as cg:
+            open(cg + "/io.stat", "w").write("8:0 rbytes=10 wbytes=100 rios=1 wios=2\n8:16 rbytes=5 wbytes=50 rios=1 wios=1\n")
+            self.assertEqual(runclass.read_scope_io(cg), (15, 150))
+            self.assertIsNone(runclass.read_scope_io(cg + "/missing"))
+            self.assertIsNone(runclass.read_scope_io(None))
+
+    def test_an_empty_io_stat_is_not_a_zero_reading(self):
+        with tempfile.TemporaryDirectory() as cg:
+            open(cg + "/io.stat", "w").write("")
+            self.assertIsNone(runclass.read_scope_io(cg))
+
+    def test_exit_record_carries_exact_io_from_the_scope(self):
+        with tempfile.TemporaryDirectory() as cg, tempfile.TemporaryDirectory() as d:
+            open(cg + "/io.stat", "w").write("8:0 rbytes=7 wbytes=4096 rios=1 wios=2\n")
+            runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
+                                 "--", sys.executable, "-c", "pass"], cgroup=lambda: cg)
+            body = open(d + "/t/stile_run.prom").read()
+            self.assertIn('stile_run_write_bytes_total{class="normal",repo="r",kind="k"} 4096', body)
+            self.assertIn('stile_run_read_bytes_total{class="normal",repo="r",kind="k"} 7', body)
+            self.assertIn('stile_run_io_estimated_total{class="normal",repo="r",kind="k"} 0', body)
+
+    def test_without_io_stat_the_record_falls_back_to_rusage_and_says_estimated(self):
+        with tempfile.TemporaryDirectory() as cg, tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(runclass, "rusage_io", return_value=(512, 2048)):
+                runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
+                                     "--", sys.executable, "-c", "pass"], cgroup=lambda: cg)
+            body = open(d + "/t/stile_run.prom").read()
+            self.assertIn('stile_run_write_bytes_total{class="normal",repo="r",kind="k"} 2048', body)
+            self.assertIn('stile_run_io_estimated_total{class="normal",repo="r",kind="k"} 1', body)
+
+    def test_io_accumulates_per_key(self):
+        agg: dict = {}
+        for _ in range(2):
+            runclass.update_aggregate(agg, "normal", "r", "k", exit_code=0, cpu_usec=1, mem_peak=1, scoped=True, end=1.0,
+                                      io=(1, 10, True))
+        self.assertEqual((agg["normal|r|k"]["read_bytes"], agg["normal|r|k"]["write_bytes"]), (2, 20))
+
+    @unittest.skipUnless(LINUX, "getrusage blocks")
+    def test_rusage_io_is_block_multiples_of_512(self):
+        r, w = runclass.rusage_io()
+        self.assertEqual((r % 512, w % 512), (0, 0))
+
+
 class CgroupParseTests(unittest.TestCase):
     def test_cgroup_dir_reads_the_v2_line(self):
         with tempfile.TemporaryDirectory() as d:

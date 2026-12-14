@@ -156,6 +156,9 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
     spec = (("stile_run_total", "counter", "runs", 1), ("stile_run_failed_total", "counter", "failed", 1),
             ("stile_run_unscoped_total", "counter", "unscoped", 1),
             ("stile_run_cpu_seconds_total", "counter", "cpu_usec", 1e-6),
+            ("stile_run_write_bytes_total", "counter", "write_bytes", 1),
+            ("stile_run_read_bytes_total", "counter", "read_bytes", 1),
+            ("stile_run_io_estimated_total", "counter", "io_estimated", 1),
             ("stile_run_memory_peak_max_bytes", "gauge", "mem_peak_max", 1),
             ("stile_run_last_exit_code", "gauge", "last_exit", 1),
             ("stile_run_last_cpu_seconds", "gauge", "last_cpu_usec", 1e-6),
@@ -174,7 +177,9 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
 
 
 def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
-                     mem_peak: int | None, scoped: bool, end: float) -> None:
+                     mem_peak: int | None, scoped: bool, end: float,
+                     io: tuple[int, int, bool] | None = None) -> None:
+    """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage blocks x 512."""
     key = f"{klass}|{repo}|{kind}"
     if key not in agg and len(agg) >= MAX_KEYS:
         key = f"{klass}|{repo}|other"
@@ -188,6 +193,10 @@ def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: 
     if cpu_usec is not None:
         a["cpu_usec"] += cpu_usec
         a["last_cpu_usec"] = cpu_usec
+    if io is not None:
+        a["read_bytes"] = a.get("read_bytes", 0) + io[0]
+        a["write_bytes"] = a.get("write_bytes", 0) + io[1]
+        a["io_estimated"] = a.get("io_estimated", 0) + (1 if io[2] else 0)
     if mem_peak is not None:
         a["mem_peak_max"] = max(a["mem_peak_max"], mem_peak)
         a["last_mem_peak"] = mem_peak
@@ -272,6 +281,37 @@ def read_scope(d: str | None) -> tuple[int | None, int | None]:
         except (OSError, ValueError):
             pass
     return cpu, peak
+
+
+def read_scope_io(d: str | None) -> tuple[int, int] | None:
+    """(read bytes, write bytes) summed over the devices of the scope's io.stat, or None when it is unreadable. On a
+    user manager without the io controller (WSL) the file does not exist, so the caller falls back to an estimate."""
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, "io.stat"), encoding="utf-8") as f:
+            r = w = 0
+            seen = False
+            for line in f:
+                for field in line.split()[1:]:
+                    k, _, v = field.partition("=")
+                    if k in ("rbytes", "wbytes"):
+                        seen = True
+                        if k == "rbytes":
+                            r += int(v)
+                        else:
+                            w += int(v)
+            return (r, w) if seen else None
+    except (OSError, ValueError):
+        return None
+
+
+def rusage_io() -> tuple[int, int]:
+    """(read bytes, write bytes) of the waited-for children, as ru_inblock/ru_oublock x 512. An estimate: it counts block
+    io the kernel charged to those tasks, so buffered writes written back later by a flusher thread are not in it."""
+    import resource
+    u = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return int(u.ru_inblock) * 512, int(u.ru_oublock) * 512
 
 
 def rusage_children() -> tuple[int, int]:
@@ -360,9 +400,11 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         cpu, peak = rusage_children()
     else:
         cpu, peak = read_scope(cgroup())
+    exact = None if unscoped else read_scope_io(cgroup())
+    io = (*exact, False) if exact else (*rusage_io(), True)
     try:
         record_exit(opts["state"], opts["textfile"], opts["class"], opts["repo"], opts["kind"], exit_code=code,
-                    cpu_usec=cpu, mem_peak=peak, scoped=not unscoped, end=time.time())
+                    cpu_usec=cpu, mem_peak=peak, scoped=not unscoped, end=time.time(), io=io)
     except Exception as e:  # a record is never a reason to change the command's exit code
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     return code
