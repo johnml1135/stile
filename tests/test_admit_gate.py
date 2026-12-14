@@ -269,18 +269,19 @@ class CgroupPressureTest(Base):
         with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]):
             self.assertNotIn("background", " ".join(admit.cgroup_roots()))
 
-    def test_the_default_roots_include_app_slice_and_exclude_background(self):
-        roots = admit.cgroup_roots(1000)
-        self.assertIn("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice", roots)
-        self.assertFalse([r for r in roots if "background" in r])
-
-    def test_app_slice_pressure_counts_in_the_max(self):
-        root = tempfile.mkdtemp(dir=self.tmp)
-        for n, v in (("app.slice", 55.0), ("stile-normal.slice", 10.0)):
-            os.makedirs(os.path.join(root, n))
-            with open(os.path.join(root, n, "cpu.pressure"), "w") as f:
+    def test_app_slice_children_count_except_follow_main_and_background_is_left_out(self):
+        base = tempfile.mkdtemp(dir=self.tmp)
+        vals = {"run-p1.scope": 55.0, "app-stile\\x2dfollow\\x2dmain.slice": 99.0, "herdr-x-pump.service": 7.0}
+        for n, v in vals.items():
+            os.makedirs(os.path.join(base, "app.slice", n))
+            with open(os.path.join(base, "app.slice", n, "cpu.pressure"), "w") as f:
                 f.write(f"some avg10={v} avg60=20 avg300=0 total=1\n")
-        self.assertEqual(admit.read_cgroup_cpu_pressure([os.path.join(root, n) for n in ("app.slice", "stile-normal.slice", "gone.slice")]), (55.0, 20.0))
+        with open(os.path.join(base, "app.slice", "cpu.pressure"), "w") as f:  # the whole slice is not read
+            f.write("some avg10=98 avg60=98 avg300=0 total=1\n")
+        roots = admit.cgroup_roots(1000, base)
+        self.assertEqual(sorted(os.path.basename(r) for r in roots if "app.slice" in r), ["herdr-x-pump.service", "run-p1.scope"])
+        self.assertFalse([r for r in roots if "background" in r])
+        self.assertEqual(admit.read_cgroup_cpu_pressure(roots), (55.0, 20.0))
 
     def test_read_pressure_uses_the_slices_not_the_system_figure_when_they_exist(self):
         root, paths = self.files(**{"stile-normal.slice": (12.0, 9.0)})
