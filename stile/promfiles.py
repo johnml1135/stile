@@ -173,10 +173,10 @@ def read_lease_state(state: str) -> dict[str, list[float]]:
         return {}
 
 
-def read_lease_used(state: str, now: float, max_age: float = 300.0) -> dict[str, float]:
-    """Holder key (pid:start) -> cores its tree used over the sampler's last interval, for readings no older than `max_age`
-    seconds (a stopped sampler must not freeze a lease at an old figure: it then counts as declared)."""
-    return {k: float(v[2]) for k, v in read_lease_state(state).items() if len(v) == 3 and 0 <= now - v[1] <= max_age}
+def read_lease_used(state: str, now: float, max_age: float = 300.0) -> dict[str, tuple[float, float]]:
+    """Holder key (pid:start) -> (cores its tree used over the sampler's last interval, when it was read), for readings no
+    older than `max_age` seconds (a stopped sampler must not freeze a lease at an old figure: it then counts as declared)."""
+    return {k: (float(v[2]), float(v[1])) for k, v in read_lease_state(state).items() if len(v) == 3 and 0 <= now - v[1] <= max_age}
 
 
 def save_lease_state(state: str, data: Mapping[str, Sequence[float]]) -> None:

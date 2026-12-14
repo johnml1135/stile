@@ -34,7 +34,7 @@ class Gate:
             v, waited = admit.ticketed_decide(psi(self.c10, self.c60), FACTS, DISKS, jobs, d=self.d, key=key, pid=pid,
                                               now=self.now, kind=kind)
         if v.start:
-            admit.settle_grant(self.d, key)
+            admit.settle_grant(self.d, key, self.now)
         return v, waited
 
     def tickets(self):
@@ -98,7 +98,7 @@ class PressureTest(Base):
     def test_read_pressure_combines_cpu_some_and_memory_full(self):
         files = {"/proc/pressure/cpu": "some avg10=31.0 avg60=22.0 avg300=1 total=1\n",
                  "/proc/pressure/memory": "some avg10=9 avg60=9 avg300=9 total=1\nfull avg10=2.5 avg60=1 avg300=1 total=1\n"}
-        with mock.patch.object(admit, "_read", side_effect=lambda p: files[p]):
+        with mock.patch.object(admit, "cgroup_roots", return_value=[]), mock.patch.object(admit, "_read", side_effect=lambda p: files[p]):
             self.assertEqual(admit.read_pressure(), (31.0, 22.0, 2.5))
         with mock.patch.object(admit, "_read", side_effect=OSError):
             self.assertIsNone(admit.read_pressure())
@@ -236,6 +236,55 @@ class FailureTest(Base):
         self.assertNotEqual(admit.ask_key("/w", "build.sh", 4), admit.ask_key("/w", "build.sh", 5))
 
 
+class GrantIntervalTest(Base):
+    def test_plain_grants_are_spaced_by_the_grant_interval(self):
+        f = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=999, load_per_core=2.5, grant_interval_s=15)
+        d = tempfile.mkdtemp(dir=self.tmp)
+        v, _ = admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="a", pid=1, now=1000.0)
+        self.assertTrue(v.start)
+        admit.settle_grant(d, "a", 1000.0)  # a plain grant: no lease
+        v, _ = admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="b", pid=2, now=1005.0)
+        self.assertFalse(v.start)
+        self.assertTrue(v.reason.startswith("a run was admitted 5 s ago"), v.reason)
+        self.assertTrue(admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="b", pid=2, now=1016.0)[0].start)
+        self.assertTrue(admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="a", pid=1, now=1001.0)[0].start)  # own re-ask: not behind itself
+
+
+class CgroupPressureTest(Base):
+    def files(self, **groups):
+        root = tempfile.mkdtemp(dir=self.tmp)
+        paths = []
+        for name, (a10, a60) in groups.items():
+            os.makedirs(os.path.join(root, name))
+            with open(os.path.join(root, name, "cpu.pressure"), "w") as f:
+                f.write(f"some avg10={a10} avg60={a60} avg300=0 total=1\nfull avg10=0 avg60=0 avg300=0 total=1\n")
+        for n in ("stile-urgent.slice", "stile-normal.slice", "stile-agents.slice", "non-systemd", "stile-background.slice"):
+            paths.append(os.path.join(root, n))
+        return root, paths
+
+    def test_max_over_the_competing_slices_and_background_is_left_out(self):
+        root, paths = self.files(**{"stile-normal.slice": (12.0, 9.0), "stile-agents.slice": (30.0, 5.0),
+                                    "stile-background.slice": (99.0, 99.0)})
+        self.assertEqual(admit.read_cgroup_cpu_pressure(paths[:4]), (30.0, 9.0))
+        with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]):
+            self.assertNotIn("background", " ".join(admit.cgroup_roots()))
+
+    def test_read_pressure_uses_the_slices_not_the_system_figure_when_they_exist(self):
+        root, paths = self.files(**{"stile-normal.slice": (12.0, 9.0)})
+        sysfiles = {"/proc/pressure/cpu": "some avg10=90.0 avg60=90.0 avg300=1 total=1\n",
+                    "/proc/pressure/memory": "some avg10=0 avg60=0 avg300=0 total=1\nfull avg10=1.5 avg60=1 avg300=1 total=1\n"}
+        with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]), \
+                mock.patch.object(admit, "_read", side_effect=lambda p: sysfiles[p] if p in sysfiles else open(p).read()):
+            self.assertEqual(admit.read_pressure(), (12.0, 9.0, 1.5))
+
+    def test_unreadable_slices_fall_back_to_the_system_figure(self):
+        sysfiles = {"/proc/pressure/cpu": "some avg10=33.0 avg60=22.0 avg300=1 total=1\n",
+                    "/proc/pressure/memory": "full avg10=0.5 avg60=1 avg300=1 total=1\n"}
+        with mock.patch.object(admit, "cgroup_roots", return_value=["/nonexistent/a", "/nonexistent/b"]), \
+                mock.patch.object(admit, "_read", side_effect=lambda p: sysfiles[p] if p in sysfiles else open(p).read()):
+            self.assertEqual(admit.read_pressure(), (33.0, 22.0, 0.5))
+
+
 class UsedCoresTest(Base):
     """with_leases charges a lease its measured cores once the sampler has a reading (issue 106)."""
 
@@ -245,7 +294,16 @@ class UsedCoresTest(Base):
     def committed(self, used):
         r = reading(build_jobs=0)
         leases = [self.lease(10, 14), self.lease(11, 10), self.lease(12, 6)]
+        used = {k: (v, 150.0) for k, v in used.items()}  # read at t=150, after the grant at t=100
         return admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=used).committed_jobs
+
+    def test_a_reading_from_before_the_grant_is_not_this_leases(self):
+        r = reading(build_jobs=0)
+        leases = [admit.Lease(pid=10, start="s", jobs=14, repo="r", cwd="/w", time=100.0, asked=150.0)]  # re-asked at t=150, key kept
+        old = {"10:s": (0.2, 140.0)}
+        self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=old).committed_jobs, 14)
+        new = {"10:s": (0.2, 151.0)}
+        self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=new).committed_jobs, 1)
 
     def test_declared_jobs_count_before_a_first_reading(self):
         self.assertEqual(self.committed({}), 30)

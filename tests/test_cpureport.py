@@ -98,6 +98,12 @@ class QueryTest(unittest.TestCase):
         self.assertIn("> bool 20", qs["over1x"])
         self.assertIn("> bool 40", qs["over2x"])
 
+    def test_admit_refusals_list_cpu_pressure(self):
+        f = Fake(("stile_admit_decisions_total", [({"reason": "cpu_pressure"}, 7.0), ({"reason": "memory"}, 2.0)]))
+        out = c.det_refusals(f, "3600s")
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["rows"][0], {"name": "cpu_pressure", "count": 7.0})
+
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
         every = [c.q_cores(), c.q_span(w), c.q_groups(w), c.q_units(w), c.q_classes(w), c.q_runs(w), c.q_background_while_stalled(w),

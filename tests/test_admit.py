@@ -431,7 +431,7 @@ class ReleaseBlockerTest(unittest.TestCase):
 
     def lease_files(self):
         return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE and not n.startswith(admit.PENDING_PREFIX)
-                and not n.startswith(ticket.TICKET_PREFIX)]  # the queue's files are not leases
+                and not n.startswith(ticket.TICKET_PREFIX) and n != admit.LAST_GRANT_FILE]  # the queue's files are not leases
 
     def log(self):
         with open(os.path.join(self.state.name, "release-blocker.jsonl"), encoding="utf-8") as f:
