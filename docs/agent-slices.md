@@ -24,6 +24,12 @@ a system drop-in on `user.slice` (root): `MemoryLow=6G`. D-S1 checks the declare
 `stile install --user` the weights apply to running slices at the `daemon-reload` install already runs (tested: a live slice
 changes cpu.weight and cpu.idle on reload).
 
+### What the slices do not reach
+
+`stile-load`, `stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager. The
+`CPUWeight=idle` of `stile-background.slice` does not apply to them; they rely on their own `Nice=19`, idle IO scheduling and
+`CPUWeight=idle` inside `system.slice`.
+
 ## `stile agents adopt`
 
 ```
@@ -35,6 +41,11 @@ It finds the `herdr server` process (or takes `--herdr-pid`; with two servers ru
 and groups the server's descendants by the `HERDR_PANE_ID` in their environment. An orphan that was re-parented away
 joins its pane only when it also carries the same `HERDR_SOCKET_PATH`, so another server's panes are never touched. Then,
 per target (`herdr-server.scope`, `pane-<id>.scope` with `:` written as `-`, all under `stile-agents.slice`):
+
+Only pids still where herdr put them are moved: those in `/non-systemd`, in the server's own cgroup, or already in their
+target scope. A descendant in any other scope (a `stile run` job, a background-class job, a guarded shell in its own
+`pane-<id>-<pid>.scope`) keeps its cgroup and class. A herdr server started inside a pane (a nested session) and its panes
+are left alone and listed apart as `nested`, never as left behind.
 
 1. `StartTransientUnit` (busctl, user bus) with `PIDs` (parent first), `Slice`, `KillMode=none`, `OOMPolicy=continue`;
 2. wait for the pids to show up in the scope (the call returns when the job is queued);
@@ -51,7 +62,7 @@ skipped; a second run does nothing). New panes the moved server starts inherit `
   processes keep running in the same cgroup, the unit reads `inactive (dead)`, `stile agents adopt` still sees them in place
   (it goes by cgroup path), and `systemctl --user daemon-reload` clears the dead unit. `systemctl --user kill` and
   `kill-scope` style calls still signal.
-- Stopping the user manager (`systemctl stop user@<uid>`, losing linger and logging out, a WSL shutdown) ends every scope's
+- Lifecycle change: adopted scopes live under `user@1000.service`, `/non-systemd` panes were outside it. Stopping the user manager (`systemctl stop user@<uid>`, losing linger and logging out, a WSL shutdown) ends every scope's
   processes. The machine has `Linger=yes`; `/non-systemd` panes would not have been affected by a manager stop, these are.
 - `stile install`, `heal` and `doctor` never stop, restart or reset a scope: they write unit files and `daemon-reload`.
 - A scope belongs to the herdr that created it. Pane ids restart at `w1:p1` in a new server, so a stale `pane-w1-p1.scope`
@@ -68,6 +79,8 @@ skipped; a second run does nothing). New panes the moved server starts inherit `
 ```bash
 [ -f "$HOME/.local/share/stile/bin/pane-guard.sh" ] && . "$HOME/.local/share/stile/bin/pane-guard.sh"
 ```
+
+The guard's scope gets the same `KillMode=none` and `OOMPolicy=continue` as an adopted one.
 
 In an interactive shell with `HERDR_PANE_ID` set that is not already in a `pane-*.scope`, it runs a throwaway
 `systemd-run --user --scope` first and only if that works does it `exec systemd-run --user --scope --slice=stile-agents.slice
