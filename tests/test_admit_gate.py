@@ -111,12 +111,65 @@ class QueueTest(Base):
         g.c10 = 60.0
         self.assertFalse(g.ask("big", 12)[0].start)
         g.now += 1
-        g.c10 = 5.0  # a dip: the small newcomer would fit, but the older ask goes first
+        g.c10 = 30.0  # a dip under the gate but not clearly: the small newcomer would fit, but the older ask goes first
         v, _ = g.ask("small", 2)
         self.assertFalse(v.start)
         self.assertTrue(v.reason.startswith("cpu pressure queue"), v.reason)
         self.assertTrue(g.ask("big", 12)[0].start)
         self.assertTrue(g.ask("small", 2)[0].start)
+
+    def waiting_head(self, jobs=13):
+        g = Gate(self)
+        g.c10 = 60.0
+        self.assertFalse(g.ask("big", jobs)[0].start)
+        return g
+
+    def test_a_small_ask_backfills_past_a_waiting_head_while_pressure_is_clearly_under_the_gate(self):
+        g = self.waiting_head()
+        g.now += 10
+        g.c10, g.c60 = 24.9, 34.9
+        self.assertTrue(g.ask("small", 2)[0].start)  # 2 jobs
+        g.now += 10
+        self.assertTrue(g.ask("two", 1)[0].start)
+        self.assertEqual([t.key for t in g.tickets()], ["big"])  # the head keeps its place
+
+    def test_a_share_of_the_head_counts_as_small(self):
+        g = self.waiting_head(jobs=16)
+        g.c10 = 5.0
+        self.assertTrue(g.ask("four", 4)[0].start)  # 25% of 16
+        self.assertFalse(g.ask("five", 5)[0].start)
+
+    def test_backfill_needs_a_small_ask_and_a_margin_on_both_averages(self):
+        g = self.waiting_head()
+        g.c10 = 5.0
+        v, _ = g.ask("mid", 4)  # more than 2 jobs and more than 25% of 13
+        self.assertTrue(v.reason.startswith("cpu pressure queue"), v.reason)
+        for c10, c60 in ((25.0, 5.0), (5.0, 35.0)):  # either average inside the margin keeps the queue
+            g.c10, g.c60 = c10, c60
+            self.assertFalse(g.ask("small", 1)[0].start, (c10, c60))
+        g.c10, g.c60 = 24.9, 34.9
+        self.assertTrue(g.ask("small", 1)[0].start)
+
+    def test_the_head_is_not_passed_after_it_has_waited_five_minutes(self):
+        g = self.waiting_head()
+        g.c10 = 5.0
+        g.now += admit.BACKFILL_HEAD_MAX_S - 1
+        self.assertTrue(g.ask("early", 1)[0].start)
+        g.now += 2
+        v, _ = g.ask("late", 1)
+        self.assertFalse(v.start)
+        self.assertTrue(v.reason.startswith("cpu pressure queue"), v.reason)
+        self.assertTrue(g.ask("big", 13)[0].start)  # the head goes as soon as the gate allows
+        self.assertTrue(g.ask("late", 1)[0].start)
+
+    def test_a_backfilled_ask_still_meets_the_gate_and_the_grant_interval(self):
+        g = self.waiting_head()
+        g.c10 = 45.0
+        self.assertFalse(g.ask("small", 1)[0].start)  # over the gate: refused for pressure, not backfilled
+        v, _ = admit.ticketed_decide(psi(24.0, 5.0, since_grant_s=1.0, last_grant_jobs=14), AdmitFacts(6.0, 500, 999, 2.5, 15.0), DISKS, 1,
+                                     d=g.d, key="small2", pid=1, now=g.now)
+        self.assertFalse(v.start)
+        self.assertTrue(v.reason.startswith("a run was admitted"), v.reason)
 
     def test_an_old_ticket_is_first_in_line_with_no_ramp(self):
         g = Gate(self)
