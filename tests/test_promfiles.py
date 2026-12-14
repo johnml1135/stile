@@ -74,11 +74,29 @@ class AdmitCounters(Base):
 
 
 class LeaseGauges(Base):
-    def test_tree_cpu_counts_live_descendants_only(self):
-        before = {10: Proc("sh", 1, 0), 11: Proc("cargo", 10, 0), 20: Proc("other", 1, 0)}
-        after = {10: Proc("sh", 1, 10), 11: Proc("cargo", 10, 150), 12: Proc("new", 11, 99), 20: Proc("other", 1, 500)}
-        self.assertEqual(promfiles.tree_cpu_cores(10, before, after, 1.0, 100), 1.6)
-        self.assertIsNone(promfiles.tree_cpu_cores(99, before, after, 1.0, 100))
+    def test_total_ticks_include_waited_children_of_live_tree_members(self):
+        snap = {10: Proc("sh", 1, 10, 100), 11: Proc("cargo", 10, 50, 5), 20: Proc("other", 1, 500, 0)}
+        self.assertEqual(promfiles.tree_total_ticks(10, snap), 165)
+        self.assertIsNone(promfiles.tree_total_ticks(99, snap))
+
+    def test_used_cores_is_the_growth_between_runs_over_wall_time(self):
+        ls = admit.Lease(pid=10, start="s1", jobs=2, repo="r", cwd="/w/r.worktrees/a", time=1.0)
+        rows, st = promfiles.lease_use([ls], {10: Proc("sh", 1, 0, 0)}, {}, 100.0, 100)
+        self.assertIsNone(rows[0]["used_cores"])  # first sighting
+        self.assertEqual(st, {"10:s1": [0, 100.0]})
+        # a short-lived child ran 30 s of CPU and was waited for: it shows in cticks, not as a live process
+        rows, st = promfiles.lease_use([ls], {10: Proc("sh", 1, 100, 3000)}, st, 160.0, 100)
+        self.assertAlmostEqual(rows[0]["used_cores"], 31 / 60)
+        self.assertEqual(st["10:s1"], [3100, 160.0])
+        # holder gone: no reading, no state kept
+        rows, st = promfiles.lease_use([ls], {}, st, 220.0, 100)
+        self.assertIsNone(rows[0]["used_cores"])
+        self.assertEqual(st, {})
+
+    def test_a_reused_pid_with_another_start_is_a_new_holder(self):
+        ls = admit.Lease(pid=10, start="s2", jobs=1, repo="r", cwd="/w/r", time=1.0)
+        rows, _ = promfiles.lease_use([ls], {10: Proc("sh", 1, 9999, 0)}, {"10:s1": [0, 1.0]}, 50.0, 100)
+        self.assertIsNone(rows[0]["used_cores"])
 
     def test_worktree_label(self):
         self.assertEqual(promfiles.worktree_of("/h/work/app.worktrees/feat-x/src/sub"), "feat-x")
@@ -89,9 +107,9 @@ class LeaseGauges(Base):
         leases = [admit.Lease(pid=10, start=None, jobs=4, repo="app", cwd="/w/app.worktrees/a", time=1.0),
                   admit.Lease(pid=30, start=None, jobs=2, repo="app", cwd="/w/app.worktrees/b", time=1.0),
                   admit.Lease(pid=40, start=None, jobs=1, repo='we"ird', cwd="/w/x", time=1.0)]
-        before = {10: Proc("sh", 1, 0), 30: Proc("sh", 1, 0)}
-        after = {10: Proc("sh", 1, 200), 30: Proc("sh", 1, 0)}
-        rows = promfiles.lease_use(leases, before, after, 1.0, 100)
+        snap = {10: Proc("sh", 1, 200, 0), 30: Proc("sh", 1, 0, 0)}
+        prev = {"10:": [0, 99.0], "30:": [0, 99.0]}
+        rows, _ = promfiles.lease_use(leases, snap, prev, 100.0, 100)
         self.assertTrue(promfiles.write_leases(self.state, rows))
         out = self.prom("stile_leases")
         self.assertIn('stile_leases{repo="app"} 2', out)
@@ -102,20 +120,45 @@ class LeaseGauges(Base):
         self.assertIn('repo="we\\"ird"', out)
         self.assertNotIn('worktree="x"} ', out.split("stile_lease_used_cpu_cores")[1])  # holder 40 is gone: no usage sample
 
+    def test_two_holders_in_one_worktree_give_one_series(self):
+        rows = [{"repo": "app", "worktree": "a", "jobs": 4, "used_cores": 1.5},
+                {"repo": "app", "worktree": "a", "jobs": 2, "used_cores": 0.5},
+                {"repo": "app", "worktree": "a", "jobs": 1, "used_cores": None}]
+        lines = promfiles.render_leases(rows)
+        series = [x.split(" ")[0] for x in lines if not x.startswith("#")]
+        self.assertEqual(len(series), len(set(series)), series)
+        out = "\n".join(lines)
+        self.assertIn('stile_leases{repo="app"} 3', out)
+        self.assertIn('stile_lease_declared_jobs{repo="app",worktree="a"} 7', out)
+        self.assertIn('stile_lease_used_cpu_cores{repo="app",worktree="a"} 2', out)
+
+    def test_every_file_carries_its_write_time(self):
+        promfiles.write_leases(self.state, [])
+        self.assertRegex(self.prom("stile_leases"), r'stile_textfile_last_write_timestamp_seconds\{file="stile_leases"\} \d+')
+        promfiles.record_admit(self.admit_dir, entry())
+        self.assertIn('stile_textfile_last_write_timestamp_seconds{file="stile_admit"}', self.prom("stile_admit"))
+        builds.record(self.state, repo="a", seed="s", check="noop", result="pass", work=0, duration=1, reason="")
+        self.assertIn('stile_textfile_last_write_timestamp_seconds{file="stile_builds"}', self.prom("stile_builds"))
+
     def test_sampler_writes_the_file_and_keeps_it_out_of_the_log(self):
         fake = {"time": 1.0, "load1": 1.0, "load5": 1.0, "load15": 1.0, "lease_jobs": 0, "uncounted": [],
-                "lease_use": [{"repo": "r", "worktree": "w", "jobs": 3, "used_cores": 1.5}]}
+                "lease_use": [{"repo": "r", "worktree": "w", "jobs": 3, "used_cores": 1.5}], "lease_state": {"1:s": [5, 2.0]}}
         with mock.patch.dict(os.environ, {"HOME": self.state}), mock.patch("stile.load.take_sample", return_value=fake):
             os.makedirs(textfile.dir_for(load.paths_for("wsl", os.environ).state))
             out = load.cmd_sample(None, "wsl", None)
             tdir = textfile.dir_for(load.paths_for("wsl", os.environ).state)
         self.assertNotIn("lease_use", out["sample"])
+        self.assertNotIn("lease_state", out["sample"])
         with open(os.path.join(tdir, "stile_leases.prom")) as f:
             self.assertIn('stile_lease_used_cpu_cores{repo="r",worktree="w"} 1.5', f.read())
 
-    def test_no_leases_leaves_an_empty_file(self):
+    def test_no_leases_leaves_only_the_timestamp(self):
         promfiles.write_leases(self.state, [])
-        self.assertEqual(self.prom("stile_leases"), "")
+        self.assertNotIn("stile_lease_jobs", self.prom("stile_leases"))
+
+    def test_lease_state_round_trips_and_needs_the_folder(self):
+        promfiles.save_lease_state(self.state, {"1:s": [5, 2.0]})
+        self.assertEqual(promfiles.read_lease_state(self.state), {"1:s": [5, 2.0]})
 
 
 class BuildGauges(Base):

@@ -29,6 +29,7 @@ class Proc:
     name: str
     ppid: int
     ticks: int  # utime + stime
+    cticks: int = 0  # cutime + cstime: children it already waited for
 
 
 def snapshot() -> dict[int, Proc]:
@@ -40,10 +41,11 @@ def snapshot() -> dict[int, Proc]:
         try:
             text = admit._read(f"/proc/{entry}/stat")
             name, ticks = admit.parse_stat(text)
-            ppid = int(text.rpartition(")")[2].split()[1])
+            f = text.rpartition(")")[2].split()
+            ppid, cticks = int(f[1]), int(f[13]) + int(f[14])
         except (OSError, ValueError, IndexError):
             continue
-        procs[int(entry)] = Proc(name, ppid, ticks)
+        procs[int(entry)] = Proc(name, ppid, ticks, cticks)
     return procs
 
 
@@ -76,7 +78,8 @@ def uncounted_top(before: Mapping[int, Proc], after: Mapping[int, Proc], seconds
 
 def take_sample(p: Placement, *, now: float | None = None, state_dir: str | None = None,
                 avgs: tuple[float, float, float] | None = None, snap: Callable[[], dict[int, Proc]] = snapshot,
-                sleep: Callable[[float], None] = time.sleep, clk_tck: int | None = None) -> dict | None:
+                sleep: Callable[[float], None] = time.sleep, clk_tck: int | None = None,
+                lease_prev: Mapping[str, list[float]] | None = None) -> dict | None:
     """One reading; None where the load average cannot be read (nothing to say)."""
     avgs = avgs or admit.load_averages()
     if avgs is None:
@@ -88,19 +91,24 @@ def take_sample(p: Placement, *, now: float | None = None, state_dir: str | None
     top = uncounted_top(before, after, SAMPLE_SECONDS, clk_tck or os.sysconf("SC_CLK_TCK"),
                         {x.pid for x in leases}, skip={os.getpid()})
     tck = clk_tck or os.sysconf("SC_CLK_TCK")
-    return {"time": round(time.time() if now is None else now, 3), "placement": p, "load1": avgs[0], "load5": avgs[1],
+    t = time.time() if now is None else now
+    use, lease_state = promfiles.lease_use(leases, after, lease_prev or {}, t, tck)
+    return {"time": round(t, 3), "placement": p, "load1": avgs[0], "load5": avgs[1],
             "load15": avgs[2], "cores": os.cpu_count() or 1, "lease_jobs": sum(x.jobs for x in leases),
-            "uncounted": top, "lease_use": promfiles.lease_use(leases, before, after, SAMPLE_SECONDS, tck)}
+            "uncounted": top, "lease_use": use, "lease_state": lease_state}
 
 
 def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if p != "wsl":
         return {"placement": p, "sampled": False, "text": "no load average here; nothing sampled"}
-    s = take_sample(p)
+    state = paths_for(p, os.environ).state
+    prev = promfiles.read_lease_state(state)
+    s = take_sample(p, lease_prev=prev)
     if s is None:
         return {"placement": p, "sampled": False, "text": "load average not readable; nothing sampled"}
     path = samples_path(p)
-    promfiles.write_leases(paths_for(p, os.environ).state, s.pop("lease_use", []))
+    promfiles.write_leases(state, s.pop("lease_use", []))
+    promfiles.save_lease_state(state, s.pop("lease_state", {}))
     jsonlog.append(path, s)
     return {"placement": p, "sampled": True, "sample": s,
             "text": f"load {s['load1']:g} {s['load5']:g} {s['load15']:g}, {s['lease_jobs']} leased jobs, "

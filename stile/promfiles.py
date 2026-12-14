@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 
 from . import textfile
 
 COUNTERS_FILE = "metrics-counters.json"
 COUNTERS_LOCK = "metrics.lock"
+LEASE_STATE_FILE = "lease-cpu.json"  # <state>/load/: per holder (pid:start) cumulative tree ticks and time of the last run
 WAIT_BUCKETS = (1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0)
 
 # refusal text prefix -> bounded label value; anything else is "other"
@@ -96,7 +98,7 @@ def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
             os.replace(tmp, path)
-            textfile.write_metrics("stile_admit", render_admit(data), directory=tdir)
+            textfile.write_metrics("stile_admit", stamped("stile_admit", render_admit(data)), directory=tdir)
     except Exception:  # noqa: BLE001 - a metric is never a reason to fail an admit
         pass
 
@@ -113,57 +115,125 @@ def worktree_of(cwd: str) -> str:
     return parts[-1] if parts else ""
 
 
-def tree_cpu_cores(root: int, before: Mapping, after: Mapping, seconds: float, clk_tck: int) -> float | None:
-    """CPU cores used by `root` and its live descendants over the window: ticks (utime+stime) in `after` less `before`, for
-    processes in both snapshots. A process that started or exited inside the window is not counted. None when the root is
-    not in `after`. `before` and `after` map pid -> something with `.ppid` and `.ticks` (stile.load.Proc)."""
-    if root not in after:
+def tree_total_ticks(root: int, snap: Mapping) -> int | None:
+    """Cumulative CPU ticks of `root` and its live descendants: utime+stime plus cutime+cstime (children already waited
+    for, so a short-lived child that exited under a live parent still counts). `snap` maps pid -> something with `.ppid`,
+    `.ticks` and `.cticks` (stile.load.Proc). None when the root is not in the snapshot."""
+    if root not in snap:
         return None
     kids: dict[int, list[int]] = {}
-    for pid, pr in after.items():
+    for pid, pr in snap.items():
         kids.setdefault(pr.ppid, []).append(pid)
-    ticks, todo, seen = 0, [root], set()
+    total, todo, seen = 0, [root], set()
     while todo:
         x = todo.pop()
         if x in seen:
             continue
         seen.add(x)
-        if x in before:
-            ticks += max(0, after[x].ticks - before[x].ticks)
+        total += snap[x].ticks + snap[x].cticks
         todo.extend(kids.get(x, ()))
-    return ticks / (seconds * clk_tck)
+    return total
 
 
-def lease_use(leases: Sequence, before: Mapping, after: Mapping, seconds: float, clk_tck: int) -> list[dict]:
-    rows = []
+def lease_key(ls) -> str:
+    return f"{ls.pid}:{ls.start or ''}"
+
+
+def lease_use(leases: Sequence, snap: Mapping, prev: Mapping[str, Sequence[float]], now: float, clk_tck: int
+              ) -> tuple[list[dict], dict[str, list[float]]]:
+    """One row per lease and the state to keep for the next run. Used cores = the growth of the holder tree's cumulative
+    CPU since the previous run (`prev`: key -> [ticks, time]) over the wall time between the runs; None on a holder's first
+    sighting or when its tree is gone. Still missed: CPU of descendants reparented away from the tree (a daemonised
+    child), and a tree member that exits before its parent waits for it, then is reaped by an outside parent."""
+    rows, state = [], {}
     for ls in leases:
-        used = tree_cpu_cores(ls.pid, before, after, seconds, clk_tck)
+        total = tree_total_ticks(ls.pid, snap)
+        key = lease_key(ls)
+        used = None
+        if total is not None:
+            state[key] = [total, now]
+            old = prev.get(key)
+            if old is not None and now > old[1]:
+                used = max(0.0, total - old[0]) / clk_tck / (now - old[1])
         rows.append({"repo": ls.repo, "worktree": worktree_of(ls.cwd), "jobs": ls.jobs, "used_cores": used})
-    return rows
+    return rows, state
+
+
+def _lease_state_path(state: str) -> str:
+    return os.path.join(state, "load", LEASE_STATE_FILE)
+
+
+def read_lease_state(state: str) -> dict[str, list[float]]:
+    try:
+        with open(_lease_state_path(state), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 2} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_lease_state(state: str, data: Mapping[str, Sequence[float]]) -> None:
+    """Keep the cumulative totals for the next sampler run, only where the textfile folder exists. Never raises."""
+    try:
+        if not os.path.isdir(textfile.dir_for(state)):
+            return
+        path = _lease_state_path(state)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def aggregate_leases(rows: Sequence[Mapping]) -> list[dict]:
+    """One row per (repo, worktree): jobs and used cores summed (used is None only when no holder there has a reading)."""
+    out: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        a = out.setdefault((r["repo"], r["worktree"]), {"repo": r["repo"], "worktree": r["worktree"], "jobs": 0,
+                                                       "used_cores": None, "leases": 0})
+        a["jobs"] += r["jobs"]
+        a["leases"] += 1
+        if r["used_cores"] is not None:
+            a["used_cores"] = (a["used_cores"] or 0.0) + r["used_cores"]
+    return [out[k] for k in sorted(out)]
 
 
 def render_leases(rows: Sequence[Mapping]) -> list[str]:
+    rows = aggregate_leases(rows)
+
     def lab(r):
         return {"repo": r["repo"], "worktree": r["worktree"]}
     by_repo: dict[str, int] = {}
     n_repo: dict[str, int] = {}
     for r in rows:
         by_repo[r["repo"]] = by_repo.get(r["repo"], 0) + r["jobs"]
-        n_repo[r["repo"]] = n_repo.get(r["repo"], 0) + 1
+        n_repo[r["repo"]] = n_repo.get(r["repo"], 0) + r["leases"]
     return [*textfile.family("stile_leases", "gauge", "Live admit leases by repo.",
                              [({"repo": k}, n_repo[k]) for k in sorted(n_repo)]),
             *textfile.family("stile_lease_jobs", "gauge", "Jobs held by live admit leases, by repo.",
                              [({"repo": k}, by_repo[k]) for k in sorted(by_repo)]),
-            *textfile.family("stile_lease_declared_jobs", "gauge", "Jobs a live lease declared, by repo and worktree.",
+            *textfile.family("stile_lease_declared_jobs", "gauge",
+                             "Jobs live leases declared, by repo and worktree (summed over holders).",
                              [(lab(r), r["jobs"]) for r in rows]),
             *textfile.family("stile_lease_used_cpu_cores", "gauge",
-                             "CPU cores (utime+stime over the sampler window) used by the lease holder's process tree.",
+                             "CPU cores the holders' process trees used since the previous sampler run, by repo and worktree "
+                             "(growth of cumulative utime+stime+cutime+cstime over the wall interval).",
                              [(lab(r), r["used_cores"]) for r in rows if r["used_cores"] is not None])]
+
+
+def stamped(file: str, lines: Sequence[str], now: float | None = None) -> list[str]:
+    """`lines` plus the time this file was written, so a dead writer shows as a stale timestamp."""
+    return [*lines, *textfile.family("stile_textfile_last_write_timestamp_seconds", "gauge",
+                                     "Unix time stile last wrote this textfile.",
+                                     [({"file": file}, time.time() if now is None else now)])]
 
 
 def write_leases(state: str, rows: Sequence[Mapping]) -> bool:
     try:
-        return textfile.write_metrics("stile_leases", render_leases(rows), directory=textfile.dir_for(state))
+        return textfile.write_metrics("stile_leases", stamped("stile_leases", render_leases(rows)),
+                                      directory=textfile.dir_for(state))
     except Exception:  # noqa: BLE001
         return False
 
@@ -193,6 +263,7 @@ def render_builds(rows: Sequence[Mapping]) -> list[str]:
 
 def write_builds(state: str, rows: Sequence[Mapping]) -> bool:
     try:
-        return textfile.write_metrics("stile_builds", render_builds(rows), directory=textfile.dir_for(state))
+        return textfile.write_metrics("stile_builds", stamped("stile_builds", render_builds(rows)),
+                                      directory=textfile.dir_for(state))
     except Exception:  # noqa: BLE001
         return False
