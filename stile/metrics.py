@@ -238,12 +238,6 @@ def read_held(lay: Layout) -> set[str]:
 
 
 def write_held(lay: Layout, names: set[str]) -> None:
-    if not names:
-        try:
-            os.remove(lay.held)
-        except OSError:
-            pass
-        return
     os.makedirs(lay.conf, exist_ok=True)
     with open(lay.held, "w", encoding="utf-8") as fh:
         json.dump(sorted(names), fh)
