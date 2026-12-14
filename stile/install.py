@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, cli, followunits, manifest, skills, slices, spawn, units
+from . import __version__, agentscope, cli, followunits, manifest, skills, slices, spawn, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -811,6 +811,7 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     out.append(Unit("stile-load.service", own, "wsl-system", load, enabled=False))  # `stile load sample`, run by the timer
     out.append(Unit("stile-load.timer", own, "wsl-system", _template("stile-load.timer")))
     out.extend(slices.units())  # the priority-class slices (ADR 0012)
+    out.extend(agentscope.units(posixpath.join(paths.bin, "stile")))  # the 2-minute re-adopt timer
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     from . import metrics

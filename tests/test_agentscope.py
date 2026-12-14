@@ -213,6 +213,42 @@ class OtherScopesTest(unittest.TestCase):
         self.assertEqual(t.cgroup(121), agentscope.NON_SYSTEMD)
 
 
+class AdoptTimerTest(unittest.TestCase):
+    def test_units_are_declared_and_idle_class(self):
+        from stile import install
+        from tests.test_cpureport import LPATHS
+        got = {u.name: u for u in install.builtin_units(M, "wsl", LPATHS)}
+        svc, tmr = got["stile-agents-adopt.service"], got["stile-agents-adopt.timer"]
+        for line in ("Nice=19", "IOSchedulingClass=idle", "Slice=stile-background.slice", "Type=oneshot",
+                     f"ExecStart={LPATHS.bin}/stile agents adopt --apply --auto"):
+            self.assertIn(line, svc.text)
+        self.assertNotIn("@@", svc.text)
+        self.assertFalse(svc.enabled)
+        self.assertTrue(tmr.enabled)
+        self.assertIn("OnUnitActiveSec=2min", tmr.text)
+        self.assertEqual((svc.placement, tmr.placement), ("wsl-user", "wsl-user"))
+
+    def args(self, **kw):
+        return argparse.Namespace(**{"apply": True, "herdr_pid": None, "auto": True, **kw})
+
+    def test_auto_skips_quietly_with_no_server_or_two(self):
+        for t in (FakeProcs().add(5, 1, ["bash"]), table()):
+            out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=FakeBus(t))
+            self.assertEqual(out["text"], "")
+            self.assertFalse(out["adopt"]["applied"])
+            self.assertEqual(t.cgroup(5 if 5 in t.p else 101), agentscope.NON_SYSTEMD)
+
+    def test_auto_adopts_the_one_server_and_a_rerun_is_a_no_op(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        bus = FakeBus(t)
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus)
+        self.assertTrue(out["adopt"]["applied"])
+        n = len(bus.calls)
+        agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus)
+        self.assertEqual(len(bus.calls), n)
+        self.assertNotIn("stop", [c[0] for c in bus.calls])
+
+
 class SiblingScopeTest(unittest.TestCase):
     """A pane scope created without Delegate=yes refuses attaches; the left-behind pids go to pane-<id>-<n>.scope."""
 

@@ -152,7 +152,8 @@ class DryRunTest(TmpCase):
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service",
             "home/.config/systemd/user/stile-agents.slice", "home/.config/systemd/user/stile-urgent.slice",
-            "home/.config/systemd/user/stile-normal.slice", "home/.config/systemd/user/stile-background.slice",
+            "home/.config/systemd/user/stile-agents-adopt.service", "home/.config/systemd/user/stile-agents-adopt.timer",
+        "home/.config/systemd/user/stile-normal.slice", "home/.config/systemd/user/stile-background.slice",
             "home/.local/state/stile/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])
 

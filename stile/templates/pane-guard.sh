@@ -37,9 +37,9 @@ case $- in
                    -p KillMode=none -p OOMPolicy=continue -p Delegate=yes --unit="pane-${_stile_id}-$$" \
                    "${BASH:-bash}" ${_stile_login:+"$_stile_login"} "${_stile_args[@]}"
             fi
-            unset STILE_PANE_SCOPED  # the probe failed or the exec did: carry on in the plain shell
+            unset STILE_PANE_SCOPED _stile_args _stile_login  # the probe failed or the exec did: carry on in the plain shell
           fi ;;
       esac
-      unset _stile_cg _stile_id
+      unset _stile_cg _stile_id _stile_args _stile_login
     fi ;;
 esac

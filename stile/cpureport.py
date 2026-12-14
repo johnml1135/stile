@@ -232,14 +232,14 @@ def unit_of(id_: str) -> str:
     return id_.rstrip("/").rsplit("/", 1)[-1].replace("\\x2d", "-")
 
 
-_PANE_UNIT = re.compile(r"^pane-(w\d+-p\d+|.+?)(?:-\d+)*\.scope$")
+_PANE_UNIT = re.compile(r"^pane-(w\d+-p[0-9A-Za-z]+?|.+?)(?:-\d+)*\.scope$")
 
 
 def pane_of(id_: str) -> str | None:
     """The herdr pane a unit belongs to: `pane-w4-p3.scope`, its sibling `pane-w4-p3-1.scope` and a guard scope
     `pane-w4-p3-1234.scope` all answer `w4:p3`. None for any other unit."""
     m = _PANE_UNIT.match(unit_of(id_))
-    return re.sub(r"^(w\d+)-(p\d+)$", r"\1:\2", m.group(1)) if m else None
+    return re.sub(r"^(w\d+)-(p[0-9A-Za-z]+)$", r"\1:\2", m.group(1)) if m else None
 
 
 def class_of(id_: str) -> str:
