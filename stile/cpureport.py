@@ -55,9 +55,9 @@ PENDING_DETECTORS = ("repeat runs on an unchanged tree (needs a tree hash on the
 CLASS_SLICE = "stile-(agents|urgent|normal|background)[.]slice"
 LEAF = ".*[.](scope|service)"
 NOISE = ("stile-metrics-", "stile-follow-main", "stile-digest", "stile-heal", "stile-load")  # stile's own units
-PROTECTED = ("stile-agents", "herdr", "pane-")
+PROTECTED = ("stile-agents", "herdr", "pane-")  # interactive work: never suggested for pull back
 WORK_ROOT = "/home/johnm/work"
-TOP_CGROUPS = ("/non-systemd", "/system.slice")  # whitelisted in cAdvisor beside the stile and app slices  # interactive work: never suggested for pull back
+TOP_CGROUPS = ("/non-systemd", "/system.slice")  # whitelisted in cAdvisor beside the stile and app slices
 
 
 # ---------------------------------------------------------------- query construction (pure)
