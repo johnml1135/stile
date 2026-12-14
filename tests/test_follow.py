@@ -564,7 +564,7 @@ class RoundTest(unittest.TestCase):
         res, seen, _ = self.lease_round(load1=1.0, seed_priority=False, busy=40)
         self.assertEqual((res["result"], seen), ("deferred", []))
 
-    def test_seed_priority_still_refuses_above_2x_load(self):
+    def test_seed_priority_refuses_above_the_load_ceiling(self):
         res, seen, _ = self.lease_round(load1=41.0, seed_priority=True)
         self.assertEqual((res["result"], seen), ("deferred", []))
 

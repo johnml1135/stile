@@ -542,9 +542,11 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
     if sum(map(bool, (args.paths, args.repo, args.all))) != 1:
         raise Usage("give paths, or --repo R, or --all (one of them)")
     _die_cleanly_on_signal()
+    from . import admit
+    deferred = admit.scan_deferral(m, p) if args.deep else None  # the gh look-ups wait for a quieter machine; verdicts stay fail-closed
     procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
     sv = worktree_state.Survey(m, p, procs, landing=args.base is not None or args.action == "remove-branch",
-                               base=args.base, deep=bool(args.deep), merged=True, budget_s=worktree_state.STATE_BUDGET_S,
+                               base=args.base, deep=bool(args.deep) and not deferred, merged=True, budget_s=worktree_state.STATE_BUDGET_S,
                                cache_path=os.path.join(paths_for(p, os.environ).state, "landed.json"))
     if args.paths:
         paths = [resolve_user_path(p, x) for x in args.paths]
@@ -573,11 +575,15 @@ def cmd_worktree_state(m: Machine, p: Placement, args: argparse.Namespace) -> di
     else:
         rows = [one(path) for path in paths]
     payload: dict = {"schema": 1, "worktrees": rows}
+    if deferred:
+        payload["deep_deferred"] = deferred
     if not args.json:
         payload["text"] = "".join(
             f"{r['path']}\t{'may-remove' if r['verdict']['may_remove'] else 'blocked'}\t"
             f"{','.join(b['code'] for b in r['verdict']['blockers'])}"
             + "".join(f"\t{x['path']}: {x['rule']} {x['pattern']!r} ({x['effect']})" for x in r["rules"]) + "\n" for r in rows)
+        if deferred:
+            payload["text"] += f"stile: --deep skipped (pull-request look-ups deferred): {deferred}\n"
     return payload
 
 

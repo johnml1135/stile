@@ -546,11 +546,27 @@ class ReleaseBlockerTest(unittest.TestCase):
         self.assertIn("job cap exempt: 33/30", why)
         self.assertTrue(self.log()[-1]["jobs_cap_exempt"])
 
-    def test_seed_over_the_cap_and_over_the_load_ceiling_names_both(self):
-        ceiling = FACTS.load_per_core * 8
+    def test_seed_above_the_normal_load_ceiling_is_refused_with_a_load_reason(self):
+        ceiling = FACTS.load_per_core * 8  # the seed gets the normal ceiling, not the release blocker's 2x
         ok, why, elevated = self.seed(build_jobs=29, load1=ceiling * 1.4)
-        self.assertEqual((ok, elevated), (True, True))
-        self.assertIn("job cap exempt: 33/30; load 1.4x ceiling", why)
+        self.assertEqual((ok, elevated), (False, False))
+        self.assertIn("load ", why)
+        self.assertNotIn("build jobs", why)
+        ok, why, _ = self.seed(build_jobs=29, load1=ceiling - 4 - 1)  # room for its 4 jobs: granted though the count is full
+        self.assertTrue(ok)
+        self.assertIn("job cap exempt: 33/30", why)
+
+    def test_scan_deferral_is_a_load_above_the_admit_limit(self):
+        limit = FACTS.load_per_core * (os.cpu_count() or 1)
+        self.assertIsNone(admit.scan_deferral(self.m, "wsl", load1=limit))
+        self.assertIn("above the admit load limit", admit.scan_deferral(self.m, "wsl", load1=limit + 0.5))
+        with mock.patch("stile.admit.default_readers", return_value=mock.Mock(loadavg=lambda: None)):
+            self.assertIsNone(admit.scan_deferral(self.m, "wsl"))  # load unknown: not a reason to wait
+
+    def test_seed_rows_log_the_projected_load(self):
+        admit.settle_grant(self.state.name, "other", time.time() - 1, 6)  # a grant not yet in load1
+        self.assertTrue(self.seed(load1=10.0)[0])
+        self.assertAlmostEqual(self.log()[-1]["projected_load"], 10.0 + 6 * (1 - 1 / ticket.LOAD_LAG_S), delta=0.2)
 
     def test_plain_admit_over_the_cap_waits_a_release_blocker_does_not(self):
         code, payload = self.run_main("--jobs", "4", build_jobs=29)

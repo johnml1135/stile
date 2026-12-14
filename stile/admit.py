@@ -265,6 +265,18 @@ def default_readers(p: Placement) -> AdmitReaders:
                         mounts=cwd_readonly, holders=_linux_holders, loadavgs=load_averages)
 
 
+def scan_deferral(m: Machine, p: Placement, *, load1: float | None = None) -> str | None:
+    """Why a deep scan (`worktree state --deep`, the heal worktree survey) should wait: the one-minute load is above the admit
+    load ceiling (load_per_core x cores), so the scan would only add to it. None when it may run (or load is unknown)."""
+    if load1 is None:
+        load1 = default_readers(p).loadavg()
+    facts = m.placements[p].admit
+    ceiling = facts.load_per_core * (os.cpu_count() or 1)
+    if load1 is not None and load1 > ceiling:
+        return f"load {load1:g} is above the admit load limit {ceiling:g} ({facts.load_per_core:g} x {os.cpu_count() or 1} cores)"
+    return None
+
+
 def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> AdmitReading:
     readers = readers or default_readers(p)
     avail, total = readers.meminfo()
@@ -378,6 +390,15 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
         with contextlib.suppress(Exception):
             jsonlog.append(os.path.join(d, QUEUE_ERRORS_FILE), {"time": round(now, 3), "key": key, "error": f"{type(e).__name__}: {e}"[:300]})
         return decide(r, f, disks, jobs), 0.0
+
+
+def with_projection(r: AdmitReading, d: str, key: str, now: float) -> AdmitReading:
+    """`r` with the projected load the gate compared (load1 plus grants not yet in it, `key`'s own grant left out), for the log."""
+    try:
+        unshown = ticket.unshown_jobs([(t, j) for t, j, _ in ticket.read_grants(d, now, exclude_key=key)], now)
+    except Exception:  # noqa: BLE001 - a log column, never a reason to fail an admit
+        return r
+    return dataclasses.replace(r, projected_load=None if r.load1 is None else r.load1 + unshown, unshown_jobs=unshown)
 
 
 def settle_grant(d: str, key: str, now: float, jobs: int) -> None:
@@ -839,8 +860,8 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
                         now: float | None = None, state_dir: str | None = None,
                         grant: bool = True) -> tuple[bool, str, bool]:
     """Admission for a follow-main seed build with `seed_priority`: the normal rules first; when only the load ceiling
-    says wait, the release-blocker ceiling (2x load; the grant interval still applies) through the repo's own seed slot. The build-jobs cap is skipped (the reason says so); memory, disk,
-    the load ceiling and the one seed slot per repo are unchanged. Returns (start, reason, elevated). Caller holds the state lock."""
+    says wait, the same checks without the build-jobs count (the reason says so) through the repo's own seed slot; the grant
+    interval still applies. Memory, disk, the load ceiling (the normal one, not the release blocker's 2x) and the one seed slot per repo are unchanged. Returns (start, reason, elevated). Caller holds the state lock."""
     d = state_dir or _admit_dir(p)
     facts, now = m.placements[p], time.time() if now is None else now
     leases, _ = read_leases(d)
@@ -853,22 +874,20 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
     reading = v.reading  # carries the projected load
     # seeds keep the grant interval; the job-count cap is skipped (every other check stays), and the seed's own lease still
     # counts in other admits' totals
-    relaxed = decide(reading, facts.admit, facts.disks, jobs, RELEASE_LOAD_FACTOR, ignore_jobs_cap=True,
+    relaxed = decide(reading, facts.admit, facts.disks, jobs, 1.0, ignore_jobs_cap=True,
                      load_room=jobs, room_note="this seed's jobs")  # a seed does not queue behind waiters, but its grant counts
     if relaxed.start and claim_release_lease(p, repo, holder, reason, now, state_dir=d, kind=SEED_LEASE_KIND):
         settle_grant(d, key, now, jobs)
         counted = (reading.build_jobs if reading.committed_jobs is None else reading.committed_jobs) + jobs
         over = counted > facts.admit.max_jobs
         log_release_admission(p, {"time": now, "pid": holder, "repo": repo, "reason": reason, "load1": reading.load1,
-                                  "jobs": jobs, "kind": "seed", "jobs_cap_exempt": over}, state_dir=d)
+                                  "jobs": jobs, "kind": "seed", "jobs_cap_exempt": over,
+                                  "projected_load": reading.projected_load}, state_dir=d)
         if grant:
             grant_lease(p, holder, jobs, now, safe_cwd(), state_dir=d)
-        ceiling = facts.admit.load_per_core * reading.cores
-        high = reading.load1 is not None and reading.load1 > ceiling
         if over:
-            load = f"; load {reading.load1 / ceiling:.1f}x ceiling {ceiling:g}" if high else ""
-            return True, f"elevated: seed (job cap exempt: {counted}/{facts.admit.max_jobs}{load}; {reason})", True
-        return True, f"elevated: load ceiling doubled ({reason})", True
+            return True, f"elevated: seed (job cap exempt: {counted}/{facts.admit.max_jobs}; {reason})", True
+        return True, f"elevated: seed ({reason})", True
     if not relaxed.start:
         return False, relaxed.reason, False  # the relaxed check's own blocker, not the strict check's job-cap reason
     return False, f"the seed slot for {repo} is held by another seed build; waiting for it to finish", False
@@ -1130,7 +1149,8 @@ def _decide_seed(m: Machine, p: Placement, args: argparse.Namespace, repo: str, 
     admit_seed_priority. Memory, disk and load floors still apply; the reason and the payload say it was a seed."""
     why = f"seed producer {repo} (follow_main)"
     ok, reason, elevated = admit_seed_priority(m, p, repo, args.jobs, holder, why, state_dir=d, grant=bool(args.lease))
-    reading = with_leases(gather(m, p), read_leases(d)[0], time.time(), exclude_pid=holder)
+    now = time.time()
+    reading = with_projection(with_leases(gather(m, p), read_leases(d)[0], now, exclude_pid=holder), d, f"seed:{repo}", now)
     payload: dict = {"start": ok, "reason": reason, "reading": reading.to_json(), "_exit": 0 if ok else 10,
                      "seed_producer": repo, "seed_elevated": elevated}
     if ok and not elevated:

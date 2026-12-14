@@ -22,7 +22,7 @@ none) in the environment (the value is exactly `1`; example-app reads unset/empt
 `producer_admits = true` is for scripts that admit each heavy step themselves; exit 30 then means "admission timed out, retry".
 
 Admission: a `stile admit` run by the producer gets the seed treatment follow-main gives `seed_priority` repos: exempt from the
-30-job count, the 2x load ceiling through the repo's one seed slot (grant interval kept); memory, disk and load floors still
+30-job count only, through the repo's one seed slot (grant interval kept); memory, disk and the normal load ceiling still
 apply. It applies only when `STILE_SEED_PRODUCER` is `1` (unset/empty/`0` off, anything else an error), the repo's `follow_main`
 has `producer_admits` (a `seed_priority`-only repo is admitted by follow-main itself, which holds the seed slot), and the cwd is inside that repo's follow_main worktree; the variable set anywhere else
 changes nothing. The reason names it (`seed producer <repo>`, `job cap exempt: n/30`) and the `--json` payload carries

@@ -857,6 +857,13 @@ class FollowMainStepTest(TmpCase):
         self.assertEqual(set(), {r.name for r in followunits.wanted(bare, "wsl")})
         self.assertNotIn("stile-follow-main@.service", {u.name for u in install.builtin_units(bare, "wsl", paths)})
 
+    def test_every_background_unit_runs_at_idle_priority(self):
+        by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", wsl_paths(self.tmp))}
+        for name in ("stile-follow-main@.service", "stile-heal.service", "stile-load.service", "wsl-cache-trim.service"):
+            for line in ("Nice=19", "IOSchedulingClass=idle", "CPUWeight=idle"):
+                self.assertIn(line + "\n", by_name[name], (name, line))
+        self.assertNotIn("CPUWeight", install.render_bridge_unit(M))  # the bridge serves callers: not background
+
     def test_enables_and_starts_the_instance_and_writes_the_template(self):
         step = self.user()
         self.assertTrue(step["changed"])

@@ -58,6 +58,7 @@ class ReclaimCase(unittest.TestCase):
             kw["holders"].blind = []
         kw.setdefault("now", time.time() + 10 * 86400)  # ctime is real, so the tests move the clock instead
         kw.setdefault("detail_dir", os.path.join(self.base, "state"))
+        kw.setdefault("load1", 0.0)  # a quiet machine: the survey is not deferred
         return heal.heal_disk_reclaim(self.m, "wsl", dry, free_of=free_of or self.low, root=self.tmproot,
                                       env={"HOME": os.path.join(self.base, "home")}, **kw)
 
@@ -106,6 +107,19 @@ class GateTest(ReclaimCase):
         near = lambda path: 100.0 - 2000 / disk_reclaim.GIB  # 2000 bytes under warn: the largest deletion lifts it
         self.reclaim(free_of=near)
         self.assertEqual((False, True), (os.path.exists(c), os.path.exists(d)))
+
+
+class SurveyDeferralTest(ReclaimCase):
+    def test_the_worktree_survey_waits_while_load_is_above_the_admit_limit_and_says_why(self):
+        ceiling = self.m.placements["wsl"].admit.load_per_core * (os.cpu_count() or 1)
+        with mock.patch.object(heal, "_reclaim_worktrees") as survey:
+            acts = self.reclaim(load1=ceiling + 1)
+            survey.assert_not_called()
+            self.assertTrue(any(a["action"] == "skipped" and "worktree survey deferred" in a["detail"] and "admit load limit" in a["detail"]
+                                for a in acts), acts)
+            survey.return_value = []
+            self.reclaim(load1=ceiling - 1)
+            survey.assert_called_once()
 
 
 @posix_only

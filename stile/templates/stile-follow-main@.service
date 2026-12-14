@@ -12,8 +12,9 @@ Environment=DOTNET_ROOT=%h/.dotnet
 ExecStart=@@STILE@@ follow-main %i
 Restart=always
 RestartSec=300
-Nice=10
+Nice=19
 IOSchedulingClass=idle
+CPUWeight=idle
 
 [Install]
 WantedBy=default.target
