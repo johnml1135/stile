@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -41,8 +42,9 @@ class AdmitReading:
     recent_grant_jobs: int = 0  # jobs of other holders' leases granted within LOAD_LAG_S, which load1 may not show yet (logged, not gated on)
     load5: float | None = None  # the 5- and 15-minute load averages (Linux only), for the decision log
     load15: float | None = None
-    projected_load: float | None = None  # load1 plus the grants not yet in it (ticket.unshown_jobs); what the load gate compares
-    unshown_jobs: float = 0.0
+    cpu_some10: float | None = None  # CPU pressure (PSI "some" avg10 / avg60) and memory "full" avg10, in percent; the gate's
+    cpu_some60: float | None = None  # signals (Linux). None where /proc/pressure is absent: then the load average gates.
+    mem_full10: float | None = None
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -64,6 +66,7 @@ class AdmitReaders:
     mounts: Callable[[], bool]  # is the filesystem the build writes to (the working directory) read-only (L only)
     holders: Callable[[], list[tuple[int, str]]] | None = None  # (pid, name) of busy jobs, busiest first; wins over process_names
     loadavgs: Callable[[], tuple[float, float, float] | None] | None = None  # (1, 5, 15 min); None where there is no load average
+    pressure: Callable[[], tuple[float, float, float] | None] | None = None  # (cpu some avg10, cpu some avg60, memory full avg10) in percent
 
 
 def parse_meminfo(text: str) -> tuple[float, float]:
@@ -250,6 +253,29 @@ def load_averages() -> tuple[float, float, float] | None:
         return None
 
 
+def parse_pressure(text: str, kind: str) -> tuple[float, float] | None:
+    """(avg10, avg60) of the `kind` ("some" or "full") line of a /proc/pressure file, in percent; None when absent."""
+    for line in text.splitlines():
+        parts = line.split()
+        if parts and parts[0] == kind:
+            try:
+                kv = dict(x.split("=", 1) for x in parts[1:])
+                return float(kv["avg10"]), float(kv["avg60"])
+            except (ValueError, KeyError):
+                return None
+    return None
+
+
+def read_pressure() -> tuple[float, float, float] | None:
+    """(cpu some avg10, cpu some avg60, memory full avg10) from /proc/pressure, or None where it cannot be read."""
+    try:
+        cpu = parse_pressure(_read("/proc/pressure/cpu"), "some")
+        mem = parse_pressure(_read("/proc/pressure/memory"), "full")
+    except OSError:
+        return None
+    return None if cpu is None else (cpu[0], cpu[1], mem[0] if mem else 0.0)
+
+
 def _load1() -> float | None:
     a = load_averages()
     return a[0] if a else None
@@ -262,7 +288,8 @@ def default_readers(p: Placement) -> AdmitReaders:
                             holders=_windows_holders)
     return AdmitReaders(meminfo=lambda: parse_meminfo(_read("/proc/meminfo")), loadavg=_load1,
                         disk_usage=_disk_free, process_names=_linux_processes,
-                        mounts=cwd_readonly, holders=_linux_holders, loadavgs=load_averages)
+                        mounts=cwd_readonly, holders=_linux_holders, loadavgs=load_averages,
+                        pressure=read_pressure)
 
 
 def scan_deferral(m: Machine, p: Placement, *, load1: float | None = None) -> str | None:
@@ -285,22 +312,31 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
     counted = [(pid, n) for pid, n in procs if n.lower() in names]
     jobs = len(counted)
     avgs = readers.loadavgs() if readers.loadavgs else None
+    psi = readers.pressure() if readers.pressure else None
     return AdmitReading(
         mem_available_gb=avail, mem_total_gb=total, load1=readers.loadavg(), cores=os.cpu_count() or 1,
         load5=avgs[1] if avgs else None, load15=avgs[2] if avgs else None,
+        cpu_some10=psi[0] if psi else None, cpu_some60=psi[1] if psi else None, mem_full10=psi[2] if psi else None,
         disks_free_gb={d.name: readers.disk_usage(d.path) for d in m.placements[p].disks},
         build_jobs=jobs, readonly_root=readers.mounts() if p == "wsl" else False,
         holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
 
 
-LOAD_LAG_S = 120.0  # recent_grant_jobs (a log column) counts grants this young; the gate's projection is ticket.LOAD_LAG_S
-RELEASE_LOAD_FACTOR = 2.0  # --release-blocker doubles the load ceiling and skips the build-jobs cap (like a seed); memory and disk floors stay
+LOAD_LAG_S = 120.0  # recent_grant_jobs (a log column, not gated on) counts grants this young
+RELEASE_LOAD_FACTOR = 2.0  # without PSI (no /proc/pressure) the load ceiling is the gate; --release-blocker doubles it
+# Issue 106: admission gates on pressure (PSI), a measured stall, not on the load average, which counts IO wait and lags
+# (a 3 h sample: load1 222% of cores while cpu "some" averaged 37%). Percent of time some task waited for a core (cpu
+# "some" avg10 and avg60) and all tasks stalled on memory (memory "full" avg10). 40 admits a normal ask while at most four
+# tenths of the last 10 s had anyone waiting: the machine is busy but not queueing, so a new ask still gets a core within
+# a scheduler slice; avg60 < 50 keeps one quiet 10 s window inside a long stall from letting a burst in. An urgent
+# (release-blocker) ask waits only for a hard stall (80 / 90): it never queues behind background-grade load.
+PSI_NORMAL = {"cpu10": 40.0, "cpu60": 50.0, "mem10": 10.0}
+PSI_URGENT = {"cpu10": 80.0, "cpu60": 90.0, "mem10": 25.0}
 LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
 
 
 def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int,
-           load_factor: float = 1.0, *, burst: bool = True, ignore_jobs_cap: bool = False,
-           load_room: float | None = None, room_note: str = "") -> AdmitVerdict:
+           urgent: bool = False, *, burst: bool = True, ignore_jobs_cap: bool = False) -> AdmitVerdict:
     def no(reason: str) -> AdmitVerdict:
         return AdmitVerdict(False, reason, r)
     if r.readonly_root:
@@ -325,24 +361,24 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
         what = f"{r.build_jobs} busy" if not r.leased_jobs else f"{r.build_jobs} busy, {r.leased_jobs} leased"
         return no(f"build jobs {counted + jobs}/{f.max_jobs} ({what} + {jobs} new"
                   + (f"; top holders: {held}" if held else "") + ")")
-    per_core = f.load_per_core * load_factor
-    if load_room is None:  # no queue: today's rule, the load alone against the ceiling
-        if r.load1 is not None and r.load1 > per_core * r.cores:
-            return no(f"load {r.load1:g} > {per_core:g} x {r.cores} cores = {per_core * r.cores:g}")
-    else:
-        load = r.projected_load if r.projected_load is not None else r.load1
-        ceiling = per_core * r.cores
-        if load is not None and load + load_room > ceiling:
-            shown = f"{load:g}" + (f" ({r.load1:g} + {r.unshown_jobs:.0f} granted, not shown yet)" if r.unshown_jobs >= 0.5 and r.load1 is not None else "")
-            return no(f"load {shown} > {max(ceiling - load_room, 0):g}: needs load <= {max(ceiling - load_room, 0):g} "
-                      f"(limit {ceiling:g} less {load_room:g} for {room_note or 'this ask'})")
+    if r.cpu_some10 is not None:  # the gate: pressure now (avg10) and lately (avg60); load is only logged
+        lim = PSI_URGENT if urgent else PSI_NORMAL
+        if r.mem_full10 is not None and r.mem_full10 >= lim["mem10"]:
+            return no(f"memory stall {r.mem_full10:g}% (full avg10) >= {lim['mem10']:g}%")
+        if r.cpu_some10 >= lim["cpu10"] or (r.cpu_some60 is not None and r.cpu_some60 >= lim["cpu60"]):
+            return no(f"cpu pressure some avg10 {r.cpu_some10:g}% (limit {lim['cpu10']:g}%), avg60 "
+                      f"{'?' if r.cpu_some60 is None else format(r.cpu_some60, 'g')}% (limit {lim['cpu60']:g}%)")
+    else:  # no PSI here: the load average against the ceiling, as before
+        ceiling = f.load_per_core * (RELEASE_LOAD_FACTOR if urgent else 1.0) * r.cores
+        if r.load1 is not None and r.load1 > ceiling:
+            return no(f"load {r.load1:g} > {ceiling / r.cores:g} x {r.cores} cores = {ceiling:g}")
     if burst and r.since_grant_s is not None and 0 <= r.since_grant_s < f.grant_interval_s:
         return no(f"a run was admitted {r.since_grant_s:.0f} s ago; waiting {f.grant_interval_s - r.since_grant_s:.0f} s "
                   f"for its load to show up (grant interval {f.grant_interval_s:g} s)")
     return AdmitVerdict(True, "; ".join(warnings) or "ok", r)
 
 
-WAITING_REASONS = ("load ", "build jobs", "a run was admitted")  # refusals that are a wait for room: the asker takes a ticket
+WAITING_REASONS = ("cpu pressure", "load ", "build jobs", "a run was admitted")  # refusals that are a wait for room: the asker takes a ticket
 
 
 QUEUE_LOCK_S = 5.0  # the queue lock is held for a few small file operations; waiting longer means something is stuck
@@ -357,56 +393,38 @@ def ask_key(cwd: str, cmd: str, jobs: int) -> str:
 
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int, *, d: str, key: str, pid: int,
                     now: float, kind: str = "plain") -> tuple[AdmitVerdict, float]:
-    """The load gate with the queue (issue 35): the load is projected (grants not yet in load1 count), and an asker passes
-    only if its jobs fit with the oldest older waiter's jobs added; its own jobs count for less the longer it has waited.
-    A refusal for room writes this asker's ticket (its first refusal keeps its arrival time). Returns the verdict and how
+    """The gate with the queue (issues 35, 106): the pressure gate (`decide`), and while an older asker waits for CPU
+    pressure a newcomer is held behind it, so small asks cannot keep taking each dip. A refusal for pressure, the job cap or
+    the grant interval writes this asker's ticket (its first refusal keeps its arrival time). Returns the verdict and how
     long this asker has waited. A grant is settled by `settle_grant`, once the caller knows it is final."""
     try:
         with _flock(d, "wait.lock", QUEUE_LOCK_S):
             tickets = ticket.read_tickets(d, now, _pid_alive)
-            grants = ticket.read_grants(d, now, exclude_key=key)
             mine = next((t for t in tickets if t.key == key), None)
             head = ticket.head_of([t for t in tickets if t.key != key], mine)
-            unshown = ticket.unshown_jobs([(t, j) for t, j, _ in grants], now)
-            projected = None if r.load1 is None else r.load1 + unshown
-            r = dataclasses.replace(r, projected_load=projected, unshown_jobs=unshown)
-            room = ticket.load_room(jobs, mine, head, now)
             waited = now - mine.time if mine else 0.0
-            if head is not None:
-                note = f"this ask's {jobs} jobs and {head.jobs} held for an older waiter"
-            elif room <= 0:
-                note = f"nothing: waited {waited / 60:.0f} min"
-            elif room < jobs:
-                note = f"{room:.0f} of this ask's {jobs} jobs: waited {waited / 60:.0f} min"
-            else:
-                note = f"this ask's {jobs} jobs"
-            v = decide(r, f, disks, jobs, load_room=room, room_note=note)
+            v = decide(r, f, disks, jobs)
+            if v.start and head is not None and head.why == ticket.WHY_CPU and kind not in ("seed", "release-blocker"):
+                v = AdmitVerdict(False, f"cpu pressure queue: an older ask ({head.jobs} jobs, waiting {now - head.time:.0f} s) "
+                                        f"for CPU goes first", r)
             if not v.start and v.reason.startswith(WAITING_REASONS) and kind not in ("seed", "release-blocker"):
-                ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, jobs=jobs, time=mine.time if mine else now, seen=now, kind=kind))
+                why = ticket.WHY_CPU if v.reason.startswith("cpu pressure") else (mine.why if mine else "")
+                ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, jobs=jobs, time=mine.time if mine else now, seen=now,
+                                                     kind=kind, why=why))
             elif mine is not None:
                 ticket.drop_ticket(d, key)  # refused for memory or disk, or granted: not waiting for room any more
             return v, waited
-    except Exception as e:  # noqa: BLE001 - a queue that cannot be read, written or locked never stops an admit: today's rule, no ticket
+    except Exception as e:  # noqa: BLE001 - a queue that cannot be read, written or locked never stops an admit: the gate alone, no ticket
         with contextlib.suppress(Exception):
             jsonlog.append(os.path.join(d, QUEUE_ERRORS_FILE), {"time": round(now, 3), "key": key, "error": f"{type(e).__name__}: {e}"[:300]})
         return decide(r, f, disks, jobs), 0.0
 
 
-def with_projection(r: AdmitReading, d: str, key: str, now: float) -> AdmitReading:
-    """`r` with the projected load the gate compared (load1 plus grants not yet in it, `key`'s own grant left out), for the log."""
-    try:
-        unshown = ticket.unshown_jobs([(t, j) for t, j, _ in ticket.read_grants(d, now, exclude_key=key)], now)
-    except Exception:  # noqa: BLE001 - a log column, never a reason to fail an admit
-        return r
-    return dataclasses.replace(r, projected_load=None if r.load1 is None else r.load1 + unshown, unshown_jobs=unshown)
-
-
-def settle_grant(d: str, key: str, now: float, jobs: int) -> None:
-    """A grant is final: drop the asker's ticket and count the jobs toward the projected load until load1 shows them."""
+def settle_grant(d: str, key: str) -> None:
+    """A grant is final: drop the asker's ticket."""
     with contextlib.suppress(Exception):
         with _flock(d, "wait.lock", QUEUE_LOCK_S):
             ticket.drop_ticket(d, key)
-            ticket.record_grant(d, now, jobs, key)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -696,13 +714,28 @@ def _holder_of(pid: int, holders: set[int], ppid_of: Callable[[int], int | None]
     return None
 
 
+def lease_used(d: str, now: float) -> dict[str, float]:
+    """Measured cores per lease holder (`promfiles.lease_key`) from the load sampler, beside the admit folder `d`."""
+    with contextlib.suppress(Exception):
+        return promfiles.read_lease_used(os.path.dirname(os.path.normpath(d)), now)
+    return {}
+
+
 def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid: int | None = None,
-                ppid_of: Callable[[int], int | None] | None = None) -> AdmitReading:
+                ppid_of: Callable[[int], int | None] | None = None,
+                used: Mapping[str, float] | None = None) -> AdmitReading:
     """`r` plus the live leases. `exclude_pid`'s own lease is left out (a holder asking again replaces it) and so are
     its busy jobs. Jobs counted: per other holder max(lease jobs, busy jobs under that holder's process tree), plus busy
-    jobs under no live holder. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
+    jobs under no live holder. When `used` has a holder's measured cores (the sampler's lease-cpu.json, issue 106) the lease
+    counts ceil(cores) capped at its declared jobs instead of the declared jobs, so an idle lease stops holding slots; before
+    a first reading the declared jobs count. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
     others = [x for x in leases if x.pid != exclude_pid]
-    leased = sum(x.jobs for x in others)
+    used = used or {}
+
+    def charge(x: Lease) -> int:  # what a lease counts for: its measured cores once read, never more than declared
+        u = used.get(promfiles.lease_key(x))
+        return x.jobs if u is None else min(x.jobs, math.ceil(u))
+    leased = sum(charge(x) for x in others)
     since = (now - max(x.time for x in others)) if others else None
     recent = sum(x.jobs for x in others if 0 <= now - x.time < LOAD_LAG_S)
     if not leases:
@@ -721,7 +754,7 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
                 free += 1
             elif h in mine:
                 under[h] = under.get(h, 0) + 1
-        committed = free + sum(max(x.jobs, under.get(x.pid, 0)) for x in others)
+        committed = free + sum(charge(x) if promfiles.lease_key(x) in used else max(x.jobs, under.get(x.pid, 0)) for x in others)
     return dataclasses.replace(r, leased_jobs=leased, since_grant_s=since, committed_jobs=committed,
                                recent_grant_jobs=recent)
 
@@ -788,11 +821,11 @@ def admit_decision(m: Machine, p: Placement, jobs: int, *, holder: int | None = 
     now = time.time() if now is None else now
     d = state_dir or _admit_dir(p)
     leases, _ = read_leases(d)
-    r = with_leases(reading or gather(m, p), leases, now, exclude_pid=holder)
+    r = with_leases(reading or gather(m, p), leases, now, exclude_pid=holder, used=lease_used(d, now))
     key = key or f"pid{holder or os.getpid()}"
     v, _ = ticketed_decide(r, facts.admit, facts.disks, jobs, d=d, key=key, pid=holder or os.getpid(), now=now)
     if v.start:
-        settle_grant(d, key, now, jobs)
+        settle_grant(d, key)
     return v
 
 
@@ -865,24 +898,23 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
     d = state_dir or _admit_dir(p)
     facts, now = m.placements[p], time.time() if now is None else now
     leases, _ = read_leases(d)
-    reading = with_leases(gather(m, p), leases, now, exclude_pid=holder)
+    reading = with_leases(gather(m, p), leases, now, exclude_pid=holder, used=lease_used(d, now))
     key = f"seed:{repo}"
     v, _ = ticketed_decide(reading, facts.admit, facts.disks, jobs, d=d, key=key, pid=holder, now=now, kind="seed")
     if v.start:
-        settle_grant(d, key, now, jobs)
+        settle_grant(d, key)
         return True, v.reason, False
-    reading = v.reading  # carries the projected load
+    reading = v.reading
     # seeds keep the grant interval; the job-count cap is skipped (every other check stays), and the seed's own lease still
     # counts in other admits' totals
-    relaxed = decide(reading, facts.admit, facts.disks, jobs, 1.0, ignore_jobs_cap=True,
-                     load_room=jobs, room_note="this seed's jobs")  # a seed does not queue behind waiters, but its grant counts
+    relaxed = decide(reading, facts.admit, facts.disks, jobs, ignore_jobs_cap=True)  # a seed does not queue behind waiters
     if relaxed.start and claim_release_lease(p, repo, holder, reason, now, state_dir=d, kind=SEED_LEASE_KIND):
-        settle_grant(d, key, now, jobs)
+        settle_grant(d, key)
         counted = (reading.build_jobs if reading.committed_jobs is None else reading.committed_jobs) + jobs
         over = counted > facts.admit.max_jobs
         log_release_admission(p, {"time": now, "pid": holder, "repo": repo, "reason": reason, "load1": reading.load1,
                                   "jobs": jobs, "kind": "seed", "jobs_cap_exempt": over,
-                                  "projected_load": reading.projected_load}, state_dir=d)
+                                  "cpu_some10": reading.cpu_some10}, state_dir=d)
         if grant:
             grant_lease(p, holder, jobs, now, safe_cwd(), state_dir=d)
         if over:
@@ -898,7 +930,8 @@ def admit_floors(m: Machine, p: Placement, jobs: int = 1, *, reading: AdmitReadi
     jobs cap, no grant interval, no queue ticket and no lease, because an idle-weight job takes no CPU from anyone."""
     facts = m.placements[p]
     r = reading or gather(m, p)
-    return decide(dataclasses.replace(r, load1=None, since_grant_s=None), facts.admit, facts.disks, jobs, 1.0, burst=False,
+    return decide(dataclasses.replace(r, load1=None, cpu_some10=None, cpu_some60=None, mem_full10=None, since_grant_s=None),
+                  facts.admit, facts.disks, jobs, burst=False,
                   ignore_jobs_cap=True)
 
 
@@ -989,7 +1022,7 @@ def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: f
     return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "caller_cmd": cmd, "jobs": args.jobs, "kind": kind,
             "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
             "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"), "counted_jobs": counted, "recent_grant_jobs": r.get("recent_grant_jobs"),
-            "projected_load": r.get("projected_load"), "waited_s": payload.get("waited_s"),
+            "cpu_some10": r.get("cpu_some10"), "cpu_some60": r.get("cpu_some60"), "mem_full10": r.get("mem_full10"), "waited_s": payload.get("waited_s"),
             "mem_available_gb": r.get("mem_available_gb"), "disks_free_gb": r.get("disks_free_gb")}
 
 
@@ -1160,7 +1193,7 @@ def _decide_seed(m: Machine, p: Placement, args: argparse.Namespace, repo: str, 
     why = f"seed producer {repo} (follow_main)"
     ok, reason, elevated = admit_seed_priority(m, p, repo, args.jobs, holder, why, state_dir=d, grant=bool(args.lease))
     now = time.time()
-    reading = with_projection(with_leases(gather(m, p), read_leases(d)[0], now, exclude_pid=holder), d, f"seed:{repo}", now)
+    reading = with_leases(gather(m, p), read_leases(d)[0], now, exclude_pid=holder, used=lease_used(d, now))
     payload: dict = {"start": ok, "reason": reason, "reading": reading.to_json(), "_exit": 0 if ok else 10,
                      "seed_producer": repo, "seed_elevated": elevated}
     if ok and not elevated:
@@ -1178,7 +1211,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     now, cwd = time.time(), safe_cwd()
     reading = gather(m, p)
     leases, _ = read_leases(d)
-    reading = with_leases(reading, leases, now, exclude_pid=holder)
+    reading = with_leases(reading, leases, now, exclude_pid=holder, used=lease_used(d, now))
     key = ask_key(cwd, caller_cmd(), args.jobs)
     kind = "release-blocker" if blocker is not None else "lease" if holder is not None else "plain"
     v, waited = ticketed_decide(reading, facts.admit, facts.disks, args.jobs, d=d, key=key, pid=holder or os.getppid(), now=now, kind=kind)
@@ -1186,9 +1219,8 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     refused: str | None = None  # why a requested release blocker was not used: "relaxed-check" or "lease-held"
     detail, rb_repo = "", ""
     if not v.start and blocker is not None:
-        relaxed = decide(v.reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False,
-                         ignore_jobs_cap=True, load_room=args.jobs,
-                         room_note="this release blocker's jobs")  # exempt from the grant interval and the jobs cap; does not queue behind waiters
+        relaxed = decide(v.reading, facts.admit, facts.disks, args.jobs, True, burst=False,
+                         ignore_jobs_cap=True)  # exempt from the grant interval and the jobs cap; does not queue behind waiters
         rb_holder = holder if holder is not None else os.getppid()  # `stile run --class urgent` holds it for its own lifetime
         repo = repo_of(cwd)
         if relaxed.start and claim_release_lease(p, repo, rb_holder, blocker.strip(), now):
@@ -1215,10 +1247,10 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
             payload["reason"] = detail
             v = AdmitVerdict(False, detail, v.reading)
     if used:
-        payload["reason"] = f"release-blocker: load ceiling doubled, job cap skipped ({blocker.strip()})"
+        payload["reason"] = f"release-blocker: urgent pressure limits, job cap skipped ({blocker.strip()})"
         v = AdmitVerdict(True, payload["reason"], v.reading)
     if v.start:
-        settle_grant(d, key, now, args.jobs)
+        settle_grant(d, key)
     if v.start and holder is not None:
         payload["lease"] = grant_lease(p, holder, args.jobs, now, cwd).to_json()
     if not args.json:

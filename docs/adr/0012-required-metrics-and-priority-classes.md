@@ -79,6 +79,11 @@ These are priorities, not enforced caps.
 - The stack costs a few percent of one core and the store grows an estimated 15-100 MB a day (not measured over 24 h; check
   `vm_data_size_bytes`).
 - doctor gains checks for the stack's units, versions and freshness; install and heal manage them (ADR 0008).
+- Admission (#106) gates on PSI, not load: normal needs cpu some avg10 < 40% and avg60 < 50% and memory full avg10 < 10%;
+  urgent (release-blocker) 80% / 90% / 25%. Evidence: over 3 h load1 averaged 222% of cores while cpu "some" averaged 37%
+  (load counts IO wait and lags); leases sat idle while counted (14 declared jobs, 0.4 cores used), so the jobs count charges
+  measured cores once read. The age ramp and the grant projection are removed: they existed to forecast load, which a
+  measured stall makes unnecessary; fairness is a FIFO behind an older ticket that waits for CPU. New reason `cpu_pressure`.
 - Related: stile#35 (admit gate design), stile#82 (cache-trim CPU), stile#93 (admit leases undercount dotnet).
 - `stile-load`, `stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager, so
   `stile-background.slice`'s `CPUWeight=idle` does not reach them; they rely on their own `Nice=19`, idle IO and `CPUWeight=idle`

@@ -431,7 +431,7 @@ class ReleaseBlockerTest(unittest.TestCase):
 
     def lease_files(self):
         return [n for n in os.listdir(self.state.name) if n != admit.DECISIONS_FILE and not n.startswith(admit.PENDING_PREFIX)
-                and not n.startswith((ticket.TICKET_PREFIX, ticket.GRANTS_FILE))]  # the queue's files are not leases
+                and not n.startswith(ticket.TICKET_PREFIX)]  # the queue's files are not leases
 
     def log(self):
         with open(os.path.join(self.state.name, "release-blocker.jsonl"), encoding="utf-8") as f:
@@ -474,9 +474,9 @@ class ReleaseBlockerTest(unittest.TestCase):
     def test_relaxed_check_refusal_reports_its_own_reason(self):
         code, payload = self.run_main("--release-blocker", "r", load1=41.0)
         self.assertEqual(code, 10)
-        self.assertIn("needs load <= 19", payload["reason"])  # the decision's own reason is the plain verdict, unchanged
+        self.assertIn("load 41 > 2.5 x 8 cores = 20", payload["reason"])  # the decision's own reason is the plain verdict, unchanged (no PSI in this reading)
         self.assertEqual(payload["release_blocker_refused"], "relaxed-check")
-        self.assertIn("needs load <= 39", payload["release_blocker_reason_detail"])  # the doubled ceiling, 40, less the 1 job asked
+        self.assertIn("load 41 > 5 x 8 cores = 40", payload["release_blocker_reason_detail"])  # the doubled ceiling
         self.assertEqual(payload["release_blocker_repo"], "example-app")
 
     def test_release_blocker_over_the_jobs_cap_is_granted(self):
@@ -563,10 +563,9 @@ class ReleaseBlockerTest(unittest.TestCase):
         with mock.patch("stile.admit.default_readers", return_value=mock.Mock(loadavg=lambda: None)):
             self.assertIsNone(admit.scan_deferral(self.m, "wsl"))  # load unknown: not a reason to wait
 
-    def test_seed_rows_log_the_projected_load(self):
-        admit.settle_grant(self.state.name, "other", time.time() - 1, 6)  # a grant not yet in load1
-        self.assertTrue(self.seed(load1=10.0, build_jobs=29)[0])  # over the job count: the seed path's own grant, logged
-        self.assertAlmostEqual(self.log()[-1]["projected_load"], 10.0 + 6 * (1 - 1 / ticket.LOAD_LAG_S), delta=0.2)
+    def test_seed_rows_log_the_cpu_pressure(self):
+        self.assertTrue(self.seed(load1=10.0, build_jobs=29, cpu_some10=12.0, cpu_some60=8.0)[0])  # over the job count: the seed path's own grant, logged
+        self.assertEqual(self.log()[-1]["cpu_some10"], 12.0)
 
     def test_plain_admit_over_the_cap_waits_a_release_blocker_does_not(self):
         code, payload = self.run_main("--jobs", "4", build_jobs=29)
