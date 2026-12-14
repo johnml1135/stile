@@ -1,0 +1,198 @@
+"""The metrics stile publishes through node_exporter's textfile collector (issue 101, ADR 0012, docs/metrics.md).
+
+Three files in `<state>/metrics/textfile/`, each written by the code that produces the data and replaced atomically
+(`stile/textfile.py`):
+
+- `stile_admit.prom`: written by every admit answer. Counters live in `<state>/admit/metrics-counters.json` (updated under
+  its own lock), so a counter survives between runs.
+- `stile_leases.prom`: written by the load sampler from the process snapshots it already takes.
+- `stile_builds.prom`: written when a no-op/incrementality check result is recorded (`stile/builds.py`).
+
+When the textfile folder does not exist (the stack is not installed) every function here does nothing. None raises.
+"""
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable, Mapping, Sequence
+
+from . import textfile
+
+COUNTERS_FILE = "metrics-counters.json"
+COUNTERS_LOCK = "metrics.lock"
+WAIT_BUCKETS = (1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0)
+
+# refusal text prefix -> bounded label value; anything else is "other"
+_REASONS = (("the working directory is read-only", "readonly"), ("disk ", "disk"), ("memory ", "memory"),
+            ("build jobs", "build_jobs"), ("load ", "load"), ("a run was admitted", "grant_interval"),
+            ("another admit holds", "lock_busy"))
+
+
+def reason_class(reason: str, start: bool) -> str:
+    if start:
+        return "none"
+    r = reason.strip()
+    return next((v for k, v in _REASONS if r.startswith(k)), "other")
+
+
+def _read_counters(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("counts"), dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"counts": {}, "wait": {"buckets": [0] * len(WAIT_BUCKETS), "sum": 0.0, "count": 0}}
+
+
+def render_admit(data: Mapping) -> list[str]:
+    rows = []
+    for key, n in sorted(data["counts"].items()):
+        kind, result, reason = key.split("|")
+        rows.append(({"kind": kind, "result": result, "reason": reason}, n))
+    w = data["wait"]
+    hist: list[str] = []
+    cum = 0
+    for le, n in zip(WAIT_BUCKETS, w["buckets"]):
+        cum += n
+        hist.append(textfile.sample("stile_admit_queue_wait_seconds_bucket", cum, {"le": f"{le:g}"}))
+    hist.append(textfile.sample("stile_admit_queue_wait_seconds_bucket", w["count"], {"le": "+Inf"}))
+    hist.append(textfile.sample("stile_admit_queue_wait_seconds_sum", w["sum"]))
+    hist.append(textfile.sample("stile_admit_queue_wait_seconds_count", w["count"]))
+    return [*textfile.family("stile_admit_decisions_total", "counter",
+                             "Admit answers by kind, result (granted or refused) and refusal reason.", rows),
+            "# HELP stile_admit_queue_wait_seconds Seconds a granted admit waited in the queue.",
+            "# TYPE stile_admit_queue_wait_seconds histogram", *hist]
+
+
+def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None) -> None:
+    """Count one admit answer (a decision-log entry) and rewrite stile_admit.prom. Never raises."""
+    try:
+        state = os.path.dirname(admit_dir)
+        tdir = textfile.dir_for(state)
+        if not os.path.isdir(tdir):
+            return
+        if lock is None:
+            from . import admit
+            lock = admit._flock
+        path = os.path.join(admit_dir, COUNTERS_FILE)
+        with lock(admit_dir, COUNTERS_LOCK):
+            data = _read_counters(path)
+            start = bool(entry.get("start"))
+            key = "|".join((str(entry.get("kind", "plain")), "granted" if start else "refused",
+                            reason_class(str(entry.get("reason", "")), start)))
+            data["counts"][key] = data["counts"].get(key, 0) + 1
+            waited = entry.get("waited_s")
+            if start and isinstance(waited, (int, float)) and not isinstance(waited, bool):
+                w = data["wait"]
+                w["sum"] = round(w["sum"] + float(waited), 3)
+                w["count"] += 1
+                for i, le in enumerate(WAIT_BUCKETS):
+                    if waited <= le:
+                        w["buckets"][i] += 1
+                        break
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+            textfile.write_metrics("stile_admit", render_admit(data), directory=tdir)
+    except Exception:  # noqa: BLE001 - a metric is never a reason to fail an admit
+        pass
+
+
+# ---- leases: declared against used ----
+
+def worktree_of(cwd: str) -> str:
+    """The worktree folder name for a lease's cwd: the first path part under a `<repo>.worktrees` folder, else the
+    cwd's own base name."""
+    parts = [x for x in cwd.replace("\\", "/").split("/") if x]
+    for i, x in enumerate(parts[:-1]):
+        if x.endswith(".worktrees"):
+            return parts[i + 1]
+    return parts[-1] if parts else ""
+
+
+def tree_cpu_cores(root: int, before: Mapping, after: Mapping, seconds: float, clk_tck: int) -> float | None:
+    """CPU cores used by `root` and its live descendants over the window: ticks (utime+stime) in `after` less `before`, for
+    processes in both snapshots. A process that started or exited inside the window is not counted. None when the root is
+    not in `after`. `before` and `after` map pid -> something with `.ppid` and `.ticks` (stile.load.Proc)."""
+    if root not in after:
+        return None
+    kids: dict[int, list[int]] = {}
+    for pid, pr in after.items():
+        kids.setdefault(pr.ppid, []).append(pid)
+    ticks, todo, seen = 0, [root], set()
+    while todo:
+        x = todo.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        if x in before:
+            ticks += max(0, after[x].ticks - before[x].ticks)
+        todo.extend(kids.get(x, ()))
+    return ticks / (seconds * clk_tck)
+
+
+def lease_use(leases: Sequence, before: Mapping, after: Mapping, seconds: float, clk_tck: int) -> list[dict]:
+    rows = []
+    for ls in leases:
+        used = tree_cpu_cores(ls.pid, before, after, seconds, clk_tck)
+        rows.append({"repo": ls.repo, "worktree": worktree_of(ls.cwd), "jobs": ls.jobs, "used_cores": used})
+    return rows
+
+
+def render_leases(rows: Sequence[Mapping]) -> list[str]:
+    def lab(r):
+        return {"repo": r["repo"], "worktree": r["worktree"]}
+    by_repo: dict[str, int] = {}
+    n_repo: dict[str, int] = {}
+    for r in rows:
+        by_repo[r["repo"]] = by_repo.get(r["repo"], 0) + r["jobs"]
+        n_repo[r["repo"]] = n_repo.get(r["repo"], 0) + 1
+    return [*textfile.family("stile_leases", "gauge", "Live admit leases by repo.",
+                             [({"repo": k}, n_repo[k]) for k in sorted(n_repo)]),
+            *textfile.family("stile_lease_jobs", "gauge", "Jobs held by live admit leases, by repo.",
+                             [({"repo": k}, by_repo[k]) for k in sorted(by_repo)]),
+            *textfile.family("stile_lease_declared_jobs", "gauge", "Jobs a live lease declared, by repo and worktree.",
+                             [(lab(r), r["jobs"]) for r in rows]),
+            *textfile.family("stile_lease_used_cpu_cores", "gauge",
+                             "CPU cores (utime+stime over the sampler window) used by the lease holder's process tree.",
+                             [(lab(r), r["used_cores"]) for r in rows if r["used_cores"] is not None])]
+
+
+def write_leases(state: str, rows: Sequence[Mapping]) -> bool:
+    try:
+        return textfile.write_metrics("stile_leases", render_leases(rows), directory=textfile.dir_for(state))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---- build checks ----
+
+def render_builds(rows: Sequence[Mapping]) -> list[str]:
+    """Last check result per repo from the check log entries (oldest first)."""
+    last: dict[str, Mapping] = {}
+    for e in rows:
+        last[e["repo"]] = e
+    items = [(r, last[r]) for r in sorted(last)]
+
+    def lab(r, e):
+        return {"repo": r, "check": e.get("check", "")}
+    return [*textfile.family("stile_build_check_result", "gauge",
+                             "Last no-op check result per repo (the series carries result=pass, fail, error or not_run).",
+                             [({**lab(r, e), "result": e.get("result", "")}, 1) for r, e in items]),
+            *textfile.family("stile_build_check_last_duration_seconds", "gauge", "Duration of the last no-op check.",
+                             [(lab(r, e), e["duration"]) for r, e in items if isinstance(e.get("duration"), (int, float))]),
+            *textfile.family("stile_build_check_last_work", "gauge",
+                             "Work count the last no-op check saw (0 means nothing was rebuilt).",
+                             [(lab(r, e), e["work"]) for r, e in items if isinstance(e.get("work"), (int, float))]),
+            *textfile.family("stile_build_check_last_timestamp_seconds", "gauge", "Unix time of the last no-op check.",
+                             [(lab(r, e), e["time"]) for r, e in items if isinstance(e.get("time"), (int, float))])]
+
+
+def write_builds(state: str, rows: Sequence[Mapping]) -> bool:
+    try:
+        return textfile.write_metrics("stile_builds", render_builds(rows), directory=textfile.dir_for(state))
+    except Exception:  # noqa: BLE001
+        return False

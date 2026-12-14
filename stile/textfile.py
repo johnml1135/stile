@@ -30,7 +30,10 @@ def _num(v: float | int) -> str:
         return "1" if v else "0"
     if isinstance(v, int):
         return str(v)
-    return repr(round(float(v), 6)) if v == v else "NaN"
+    if v != v:
+        return "NaN"
+    f = round(float(v), 6)
+    return str(int(f)) if f == int(f) and abs(f) < 1e15 else repr(f)
 
 
 def sample(name: str, value: float | int, labels: Mapping[str, object] | None = None) -> str:

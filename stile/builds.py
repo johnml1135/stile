@@ -15,7 +15,7 @@ import json
 import os
 import time
 
-from . import cli, gitx, jsonlog
+from . import cli, gitx, jsonlog, promfiles
 from .machine import Machine, Placement
 from .paths import Paths, paths_for
 
@@ -51,6 +51,7 @@ def record(state: str, *, repo: str, seed: str, check: str, result: str, work: i
     if result == "fail":
         entry["hold"] = "honoured" if honours_hold else "requested"
     jsonlog.append(log_file(state), entry, max_bytes=max_bytes)
+    promfiles.write_builds(state, entries(state))  # the textfile gauges (issue 101); never raises
     return entry
 
 
