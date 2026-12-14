@@ -1,11 +1,15 @@
 """templates/pane-guard.sh run in a real interactive bash with a fake systemd-run on PATH and a fake cgroup file."""
 import os
-import pty
 import shutil
 import stat
 import subprocess
 import tempfile
 import unittest
+
+try:
+    import pty  # POSIX only: needs termios
+except ImportError:  # Windows
+    pty = None
 
 GUARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stile", "templates", "pane-guard.sh")
 BASH = shutil.which("bash")
@@ -22,7 +26,7 @@ exit 0
 """
 
 
-@unittest.skipUnless(BASH, "needs bash")
+@unittest.skipUnless(BASH and pty and os.name == "posix", "needs bash and a POSIX pty")
 class GuardTest(unittest.TestCase):
     def setUp(self):
         self._t = tempfile.TemporaryDirectory()

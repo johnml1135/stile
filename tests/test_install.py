@@ -54,6 +54,8 @@ class FakeRun:
         self.enabled = set()
         self.fail = []  # argv prefixes that fail once
         self.userenv = {}
+        self.not_found = set()  # units the manager reports LoadState=not-found for (it reads another home)
+        self.at_enable = []  # (unit, file existed when enable ran) for each `enable`
 
     def __call__(self, argv, **kw):
         argv = list(argv)
@@ -67,6 +69,8 @@ class FakeRun:
                 return subprocess.CompletedProcess(argv, 1, "", "boom")
         if argv[:1] == ["systemctl"] and argv[1] in ("is-enabled", "is-active"):
             rc = 0 if argv[2] in self.enabled else 1
+        if argv[:2] == ["systemctl", "show"] and argv[-1] in self.not_found:
+            return subprocess.CompletedProcess(argv, 0, "not-found\n", "")
         if argv[:2] == ["systemctl", "enable"]:
             self.enabled.add(argv[-1])
         if argv[:2] == ["systemctl", "disable"]:
@@ -88,8 +92,8 @@ class FakeRun:
         return subprocess.CompletedProcess(argv, rc, self.stdout, "")
 
     def mutating(self):
-        return [c for c in self.calls if (c[0] == "systemctl" and c[1] not in ("is-enabled", "is-active", "list-units", "list-unit-files")
-                                          and c[2:3] not in (["is-enabled"], ["is-active"], ["list-units"], ["list-unit-files"]))
+        return [c for c in self.calls if (c[0] == "systemctl" and c[1] not in ("is-enabled", "is-active", "list-units", "list-unit-files", "show")
+                                          and c[2:3] not in (["is-enabled"], ["is-active"], ["list-units"], ["list-unit-files"], ["show"]))
                 or c[:2] == ["schtasks", "/Create"]
                 or (c[:1] == ["powershell.exe"] and "SetEnvironmentVariable" in c[-1])]
 
@@ -123,6 +127,46 @@ class TmpCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = os.path.realpath(self._tmp.name)
         self.run_ = FakeRun()
+
+
+class EnableOnlyWhatWasWrittenTest(TmpCase):
+    """The class of bug behind #112, #115 and #123: `enable` on a unit the manager cannot find."""
+
+    def run_user(self, **kw):
+        paths = wsl_paths(self.tmp)
+        ready(paths)
+        install.step_units_user(M, "wsl", False, paths, self.run_)
+        return paths
+
+    def test_every_enable_targets_a_file_that_exists_on_disk(self):
+        paths = self.run_user()
+        enables = [c[-1] for c in self.run_.calls if "enable" in c[:3]]
+        self.assertIn("stile-agents-adopt.timer", enables)
+        for name in enables:
+            self.assertTrue(os.path.exists(os.path.join(paths.home, ".config", "systemd", "user", name)), name)
+
+    def test_a_declared_unit_the_manager_does_not_load_is_never_enabled(self):
+        declared = {u.name for u in install.builtin_units(M, "wsl", wsl_paths(self.tmp)) if u.placement == "wsl-user"}
+        self.run_.not_found = set(declared)
+        step = install.step_units_user(M, "wsl", False, (lambda p: (ready(p), p)[1])(wsl_paths(self.tmp)), self.run_)
+        self.assertEqual([c for c in self.run_.calls if "enable" in c[:3]], [])
+        self.assertIn("not enabling stile-agents-adopt.timer", step["detail"])
+
+    def test_an_unwritten_file_is_never_enabled(self):
+        paths = wsl_paths(self.tmp)
+        ready(paths)
+        real_put = install.put
+
+        def drop_timer(outs, dry):
+            outs = [o for o in outs if not o.path.endswith("stile-agents-adopt.timer")]
+            return real_put(outs, dry)
+        install.put = drop_timer
+        try:
+            step = install.step_units_user(M, "wsl", False, paths, self.run_)
+        finally:
+            install.put = real_put
+        self.assertNotIn(["systemctl", "--user", "enable", "--now", "stile-agents-adopt.timer"], self.run_.calls)
+        self.assertIn("not enabling stile-agents-adopt.timer", step["detail"])
 
 
 class DryRunTest(TmpCase):
