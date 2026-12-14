@@ -76,10 +76,12 @@ def q_span(w: str) -> str:
 
 
 def q_ages(w: str) -> dict[str, str]:
-    """Seconds since the first sample inside the window of each cgroup id / process group: a series younger than the window
-    must be divided by its own age, not by the whole window (issue 118)."""
-    return {"id": f"max by (id)(time() - min_over_time(timestamp(container_cpu_usage_seconds_total)[{w}:1m]))",
-            "groupname": f"max by (groupname)(time() - min_over_time(timestamp(namedprocess_namegroup_cpu_seconds_total)[{w}:1m]))"}
+    """Seconds between the first and last sample inside the window of each cgroup id / process group: a series younger than the window
+    must be divided by its own lifespan (first to last sample in the window), not by the whole window (issue 118)."""
+    def span(sel: str, by: str) -> str:
+        ts = f"timestamp({sel})[{w}:1m]"
+        return f"max by ({by})(max_over_time({ts}) - min_over_time({ts}))"
+    return {"id": span("container_cpu_usage_seconds_total", "id"), "groupname": span("namedprocess_namegroup_cpu_seconds_total", "groupname")}
 
 
 def q_busy_over(span_s: float) -> str:
@@ -340,24 +342,31 @@ def sec_piles(q: Query, w: str, cores: int, since_s: float) -> dict:
     coverage = {"busy_core_hours": None if cov["busy"] is None else cov["busy"] / 3600,
                 "process_groups_pct": _ratio_pct(cov["groups"], cov["busy"]),
                 "units_pct": _ratio_pct(units_s, cov["busy"]) if unit_samples else None}
-    split = None
+    split, split_span = None, None
     if cov["busy"]:
-        parts = [{"name": "units cAdvisor lists (user manager)", "pct": 100 * units_s / cov["busy"]}]
-        known = units_s
+        # One common span for the whole split, so its parts sum to ~100%: the youngest listed cgroup's lifespan.
+        young = [a for cg in TOP_CGROUPS if cg in top and (a := _age_of(ages["id"], cg, since_s))]
+        span = min(young) if young else None
+        busy_s, units_c, top_c = cov["busy"], units_s, top
+        if span:
+            own = _one(q, q_busy_over(span))
+            if own:
+                ws = window(span)
+                busy_s = own
+                units_c = sum(v for _, v in drop_parents(q(q_units(ws))))
+                top_c = {l.get("id", ""): v for l, v in q(q_coverage(ws)["top_cgroups"])}
+                split_span = int(span)
+        parts = [{"name": "units cAdvisor lists (user manager)", "pct": 100 * units_c / busy_s}]
+        known = units_c
         for cg in TOP_CGROUPS:
-            if cg in top:
-                age = _age_of(ages["id"], cg, since_s)
-                own = _one(q, q_busy_over(age)) if age else None
-                part = {"name": cg, "pct": 100 * top[cg] / (own or cov["busy"])}
-                if age and own:
-                    part["since_s"] = int(age)
-                parts.append(part)
-                known += top[cg]
+            if cg in top_c:
+                parts.append({"name": cg, "pct": 100 * top_c[cg] / busy_s})
+                known += top_c[cg]
             else:
                 parts.append({"name": cg, "pct": None, "note": "not exposed yet; `stile install --user` widens the cAdvisor whitelist"})
-        parts.append({"name": "rest of user.slice and kernel (unlisted)", "pct": max(0.0, 100 * (cov["busy"] - known) / cov["busy"])})
+        parts.append({"name": "rest of user.slice and kernel (unlisted)", "pct": max(0.0, 100 * (busy_s - known) / busy_s)})
         split = parts
-    return {"status": "ok" if groups or units_all else "no-data", "coverage": coverage, "cgroup_split": split,
+    return {"status": "ok" if groups or units_all else "no-data", "coverage": coverage, "cgroup_split": split, "cgroup_split_span_s": split_span,
             "process_groups": {"lower_bound": True, "rows": groups[:TOP]},
             "units": {"exact": True, "rows": units_all[:TOP]}, "classes": {"exact": True, "rows": class_rows},
             "stile_runs": run_sec, "_units_all": units_all}
@@ -655,11 +664,9 @@ def report_text(r: dict) -> str:
                  if c["busy_core_hours"] is not None else "  busy core-hours: n/a")
         if pl.get("cgroup_split"):
             L.append("  where the busy CPU runs (cAdvisor): " + "; ".join(
-                f"{x['name']} {_pct(x['pct'])}" + (f" (since {_span(x['since_s'])} ago, of the busy CPU then)" if x.get("since_s") else "")
-                if x["pct"] is not None else f"{x['name']} n/a, {x['note']}"
-                for x in pl["cgroup_split"]))
-        if any(x.get("since_s") for x in pl["cgroup_split"]):
-            L.append("  note: a cgroup marked 'since' started inside the window; its share is of the machine over its own span")
+                f"{x['name']} {_pct(x['pct'])}" if x["pct"] is not None else f"{x['name']} n/a, {x['note']}"
+                for x in pl["cgroup_split"]) + (f" (over the last {_span(pl['cgroup_split_span_s'])}, where every part exists)"
+                                                if pl.get("cgroup_split_span_s") else ""))
         L += _pile_lines("by process group (LOWER BOUND, short processes missed)", pl["process_groups"]["rows"])
         L += _pile_lines("by unit/scope (exact, cAdvisor; no parent cgroup counted with its children)", pl["units"]["rows"])
         L += _pile_lines("by stile class (exact)", pl["classes"]["rows"])

@@ -278,21 +278,36 @@ class SplitAndLabelsTest(unittest.TestCase):
         self.assertAlmostEqual(parts["/system.slice"], 1.0)
         self.assertIn("/non-systemd 50%", c.report_text(r))
 
-    def test_a_series_younger_than_the_window_is_divided_by_its_own_age(self):
-        extra = [('{id=~"/non-systemd|/system.slice"}', [({"id": "/non-systemd"}, 50000.0)]),
-                 ("min_over_time(timestamp(container_cpu", [({"id": "/non-systemd"}, 3600.0), ({"id": UNIT + "stile-run-a.scope"}, 3600.0)]),
-                 ("sum(increase(node_cpu_seconds_total{mode!=\"idle\"}[3600s]", scalar(80000.0))]
+    def aged_store(self, ages):
+        """A store whose whole-window figures differ from its 1 h figures, as a young cgroup makes them."""
+        extra = [('{id=~"/non-systemd|/system.slice"}', [({"id": "/non-systemd"}, 90000.0), ({"id": "/system.slice"}, 2000.0)]),
+                 ("min_over_time(timestamp(container_cpu", [({"id": k}, v) for k, v in ages.items()])]
         store = full_store(extra=extra)
-        store.rules.insert(0, extra[-1])  # the 1 h busy total must win over the whole-window one
-        r = build(store, 86400)
-        part = [x for x in r["piles"]["cgroup_split"] if x["name"] == "/non-systemd"][0]
-        self.assertAlmostEqual(part["pct"], 62.5)
-        self.assertEqual(part["since_s"], 3600)
+        store.rules[0:0] = [  # the 1 h figures win over the whole-window ones
+            ('mode!="idle"}[3600s]', scalar(80000.0)),
+            ('[.](scope|service)"}[3600s]', [({"id": UNIT + "stile-run-a.scope"}, 20000.0)]),
+            ('{id=~"/non-systemd|/system.slice"}[3600s]', [({"id": "/non-systemd"}, 50000.0), ({"id": "/system.slice"}, 1000.0)])]
+        return store
+
+    def test_a_series_younger_than_the_window_is_divided_by_its_own_age(self):
+        r = build(self.aged_store({"/non-systemd": 3600.0, UNIT + "stile-run-a.scope": 3600.0}), 86400)
         unit = [x for x in r["piles"]["units"]["rows"] if x["name"].startswith("stile-run-a")][0]
         self.assertAlmostEqual(unit["share_pct"], 100 * 36000 / (20 * 3600))  # not 36000 / (20 * 86400)
-        text = c.report_text(r)
-        self.assertIn("/non-systemd 62% (since 1 h ago", text)
-        self.assertIn("started inside the window", text)
+        self.assertEqual(unit["since_s"], 3600)
+
+    def test_the_cgroup_split_uses_one_common_span_and_sums_to_100(self):
+        r = build(self.aged_store({"/non-systemd": 3600.0, "/system.slice": 7200.0}), 86400)
+        parts = {x["name"]: x["pct"] for x in r["piles"]["cgroup_split"]}
+        self.assertAlmostEqual(sum(parts.values()), 100.0, delta=2)
+        self.assertAlmostEqual(parts["/non-systemd"], 62.5)  # of the busy CPU in the youngest series' span
+        self.assertEqual(r["piles"]["cgroup_split_span_s"], 3600)
+        self.assertIn("(over the last 1 h, where every part exists)", c.report_text(r))
+
+    def test_the_age_query_is_first_to_last_sample_so_an_ended_series_is_not_diluted_to_now(self):
+        q = c.q_ages("6h")["id"]
+        self.assertIn("max_over_time(timestamp(", q)
+        self.assertIn("min_over_time(timestamp(", q)
+        self.assertNotIn("time() -", q)
 
     def test_a_full_window_series_has_no_since_mark(self):
         r = build(full_store(extra=[("min_over_time(timestamp(container_cpu", [({"id": "/non-systemd"}, 86300.0)])]), 86400)
