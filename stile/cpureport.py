@@ -1,0 +1,617 @@
+"""`stile cpu report`: where the CPU went, from the local metrics store (ADR 0012, issue 103).
+
+Every number comes from a PromQL/MetricsQL query against the store (docs/metrics.md); nothing here reads /proc or logs. The
+queries are built by small functions of the window, so a test checks them as text; the report is built from a `Query`
+callable (promql -> list of (labels, value)), so a test runs it with a fake store. A section whose metrics do not exist yet
+says so and the report goes on: the stile_* series of #101 and #102 are probed, never assumed.
+
+Limits to keep in mind when reading it:
+- process-exporter sees only processes alive at a scrape, so its piles are a LOWER BOUND (short rustc/rustfmt/sh children are
+  missed). cAdvisor's per-cgroup CPU is exact, but only for what runs in its own unit or scope.
+- "machine share" is core-seconds against cores x window.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from . import cli, metrics
+from .errors import StileError, Usage
+from .load import parse_since
+from .machine import Machine, Placement
+from .paths import paths_for
+
+Sample = tuple[dict, float]
+Query = Callable[[str], list[Sample]]
+
+DEFAULT_CORES = 20
+TOP = 8
+KEEP_DAYS = 30
+SHARE_FLAG = 0.05  # detector (a): a command kind at or above this share of the machine while over 100%
+RATIO_LOW, RATIO_HIGH = 0.5, 1.5  # detector (b): used/asked CPU outside this band
+DIGEST_RE = re.compile(r"^cpu-digest-(\d{4}-\d{2}-\d{2})\.(txt|json)$")
+
+# What #101 and #102 write (node_exporter textfile; stile/promfiles.py and stile/runclass.py). A section whose series do not
+# exist yet reports "no data yet" and the report goes on.
+M_ADMIT = "stile_admit_decisions_total"        # {kind, result="granted|refused", reason}
+M_DECLARED = "stile_lease_declared_jobs"       # gauge {repo, worktree}: jobs a live lease asked for
+M_USED = "stile_lease_used_cpu_cores"          # gauge {repo, worktree}: cores the leaseholder's tree actually used
+M_CHECK = "stile_build_check_last_work"        # gauge {repo, check}: work a no-op check saw (0 = nothing rebuilt)
+M_RUN = "stile_run_cpu_seconds_total"          # counter {class, repo, kind}: CPU of finished `stile run` scopes
+NEEDS_101 = "no data yet (needs #101)"
+NEEDS_102 = "no data yet (needs #102)"
+NEEDS_BOTH = "no data yet (needs #101/#102)"
+
+PENDING_DETECTORS = ("repeat runs on an unchanged tree (needs a tree hash on the run line)",
+                     "cold dependency compiles (needs a cache-hit field on the run line)",
+                     "re-admit loops (needs admit decisions per caller)")
+
+CLASS_SLICE = "stile-(agents|urgent|normal|background)[.]slice"
+LEAF = ".*[.](scope|service)"
+NOISE = ("stile-metrics-", "stile-follow-main", "stile-digest", "stile-heal", "stile-load")  # stile's own units
+PROTECTED = ("stile-agents", "herdr", "pane-")  # interactive work: never suggested for pull back
+
+
+# ---------------------------------------------------------------- query construction (pure)
+
+def window(since_s: float) -> str:
+    return f"{max(int(since_s), 60)}s"
+
+
+def q_cores() -> str:
+    return 'count(count by (cpu)(node_cpu_seconds_total{mode="idle"}))'
+
+
+def q_span(w: str) -> str:
+    """Seconds of data the store really holds inside the window (it may have been up for less than asked)."""
+    return f"time() - min_over_time(timestamp(node_load1)[{w}:1m])"
+
+
+def q_coverage(w: str) -> dict[str, str]:
+    return {"busy": f'sum(increase(node_cpu_seconds_total{{mode!="idle"}}[{w}]))',
+            "groups": f"sum(increase(namedprocess_namegroup_cpu_seconds_total[{w}]))",
+            "units": f'sum(increase(container_cpu_usage_seconds_total{{id=~"{LEAF}"}}[{w}]))'}
+
+
+def q_busy(w: str) -> dict[str, str]:
+    busy = 'sum(rate(node_cpu_seconds_total{mode!="idle"}[1m]))'
+    return {"mean": f"avg_over_time({busy}[{w}:1m])", "p95": f"quantile_over_time(0.95, {busy}[{w}:1m])",
+            "max": f"max_over_time({busy}[{w}:1m])"}
+
+
+def q_load(w: str, cores: int) -> dict[str, str]:
+    return {"mean": f"avg_over_time(node_load1[{w}:1m])", "p95": f"quantile_over_time(0.95, node_load1[{w}:1m])",
+            "max": f"max_over_time(node_load1[{w}:1m])",
+            "over100": f"avg_over_time((node_load1 > bool {cores})[{w}:1m])",
+            "over200": f"avg_over_time((node_load1 > bool {2 * cores})[{w}:1m])"}
+
+
+def q_psi(w: str) -> dict[str, str]:
+    out = {}
+    for res in ("cpu", "memory", "io"):
+        r = f"rate(node_pressure_{res}_waiting_seconds_total[5m])"
+        out[f"{res}_mean"] = f"avg_over_time({r}[{w}:1m])"
+        out[f"{res}_max"] = f"max_over_time({r}[{w}:1m])"
+    out["memory_stalled_mean"] = f"avg_over_time(rate(node_pressure_memory_stalled_seconds_total[5m])[{w}:1m])"
+    out["io_stalled_mean"] = f"avg_over_time(rate(node_pressure_io_stalled_seconds_total[5m])[{w}:1m])"
+    return out
+
+
+def q_class_psi(w: str) -> dict[str, str]:
+    r = f'rate(container_pressure_cpu_waiting_seconds_total{{id=~".*/{CLASS_SLICE}"}}[5m])'
+    return {"mean": f"avg_over_time({r}[{w}:1m])", "max": f"max_over_time({r}[{w}:1m])"}
+
+
+def q_groups(w: str) -> str:
+    return f"topk({TOP}, sum by (groupname)(increase(namedprocess_namegroup_cpu_seconds_total[{w}])))"
+
+
+def q_units(w: str) -> str:
+    return f'topk(30, sum by (id)(increase(container_cpu_usage_seconds_total{{id=~"{LEAF}"}}[{w}])))'
+
+
+def q_classes(w: str) -> str:
+    return f'sum by (id)(increase(container_cpu_usage_seconds_total{{id=~".*/{CLASS_SLICE}"}}[{w}]))'
+
+
+def q_runs(w: str) -> str:
+    return f"topk({TOP}, sum by (class, repo, kind)(increase({M_RUN}[{w}])))"
+
+
+def q_mem(w: str) -> dict[str, str]:
+    return {"host_peak_bytes": f"max_over_time((node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)[{w}:1m])",
+            "host_total_bytes": "node_memory_MemTotal_bytes",
+            "groups": f'topk(5, max_over_time(namedprocess_namegroup_memory_bytes{{memtype="resident"}}[{w}]))',
+            "units": f'topk(5, max_over_time(container_memory_working_set_bytes{{id=~"{LEAF}"}}[{w}]))'}
+
+
+def q_disk(w: str) -> dict[str, str]:
+    return {"groups": f"topk(5, sum by (groupname)(increase(namedprocess_namegroup_write_bytes_total[{w}])))",
+            "devices": f'increase(node_disk_written_bytes_total{{device=~"sd[a-z]+|nvme.*"}}[{w}])'}
+
+
+def q_overhead(w: str) -> dict[str, str]:
+    units = ".*/stile-(metrics-.*|follow-main@.*|digest.*)[.](service|scope)"
+    return {"units_cpu": f'sum by (id)(increase(container_cpu_usage_seconds_total{{id=~"{units}"}}[{w}]))',
+            "units_mem": f'sum by (id)(max_over_time(container_memory_working_set_bytes{{id=~"{units}"}}[{w}]))',
+            "stile_procs": f'sum(increase(namedprocess_namegroup_cpu_seconds_total{{groupname="stile"}}[{w}]))'}
+
+
+def q_over100_groups(w: str, cores: int) -> dict[str, str]:
+    """CPU of each command kind counted only in the minutes the machine was over 100% (load1 above cores)."""
+    over = f"(node_load1 > {cores})"
+    rate = "sum by (groupname)(rate(namedprocess_namegroup_cpu_seconds_total[1m]))"
+    return {"groups": f"topk(10, sum by (groupname)(sum_over_time(({rate} and on() {over})[{w}:1m])) * 60)",
+            "minutes": f"count_over_time({over}[{w}:1m])"}
+
+
+def q_background_while_stalled(w: str) -> str:
+    bg = f'sum(rate(container_cpu_usage_seconds_total{{id=~".*/stile-background[.]slice"}}[1m])) > 0.5'
+    stall = 'max(rate(container_pressure_cpu_waiting_seconds_total{id=~".*/stile-(urgent|normal)[.]slice"}[1m])) > 0.1'
+    return f"count_over_time(({bg} and on() {stall})[{w}:1m])"
+
+
+def q_asked_used(w: str) -> dict[str, str]:
+    return {"asked": f"avg_over_time({M_DECLARED}[{w}])", "used": f"avg_over_time({M_USED}[{w}])"}
+
+
+def q_noop_work() -> str:
+    return f"{M_CHECK} > 0"
+
+
+def q_refusals(w: str) -> str:
+    return f'sum by (reason)(increase({M_ADMIT}{{result="refused"}}[{w}]))'
+
+
+# ---------------------------------------------------------------- store access
+
+def make_query(f, get=metrics.http_json) -> Query:
+    """The live store as a Query: one instant query, values as floats, NaN rows dropped."""
+    def q(promql: str) -> list[Sample]:
+        got = metrics.run_query(f, promql, None, get)
+        out: list[Sample] = []
+        for r in got["result"]:
+            try:
+                v = float(r["value"][1])
+            except (KeyError, IndexError, ValueError, TypeError):
+                continue
+            if v == v:
+                out.append((r.get("metric", {}), v))
+        return out
+    return q
+
+
+def _one(q: Query, promql: str) -> float | None:
+    rows = q(promql)
+    return rows[0][1] if rows else None
+
+
+def _safe(fn: Callable[[], dict]) -> dict:
+    """A section that cannot be built is reported, never fatal: one failed query must not hide the rest."""
+    try:
+        return fn()
+    except StileError as e:
+        return {"status": "error", "note": str(e)}
+
+
+def _exists(q: Query, metric: str) -> bool:
+    try:
+        return bool(q(f"count({metric})"))
+    except StileError:
+        return False
+
+
+def unit_of(id_: str) -> str:
+    return id_.rstrip("/").rsplit("/", 1)[-1].replace("\\x2d", "-")
+
+
+def class_of(id_: str) -> str:
+    m = re.search(CLASS_SLICE, id_)
+    if m:
+        return m.group(1)
+    return "app" if "/app.slice/" in id_ else "other"
+
+
+def _overhead_unit(id_: str) -> bool:
+    return any(unit_of(id_).startswith(n) for n in NOISE)
+
+
+# ---------------------------------------------------------------- sections
+
+def _share(cpu_s: float, cores: int, since_s: float) -> float:
+    return cpu_s / (cores * since_s) if cores and since_s else 0.0
+
+
+def sec_utilisation(q: Query, w: str, cores: int, since_s: float) -> dict:
+    busy = {k: _one(q, v) for k, v in q_busy(w).items()}
+    load = {k: _one(q, v) for k, v in q_load(w, cores).items()}
+    if busy["mean"] is None and load["mean"] is None:
+        return {"status": "no-data", "note": "no CPU or load samples in the window"}
+    return {"status": "ok", "cores": cores, "busy_cores": busy,
+            "busy_pct": {k: None if v is None else 100 * v / cores for k, v in busy.items()},
+            "load1": load, "runnable_pct": {k: None if load[k] is None else 100 * load[k] / cores
+                                            for k in ("mean", "p95", "max")},
+            "time_over_100_pct": None if load["over100"] is None else 100 * load["over100"],
+            "time_over_200_pct": None if load["over200"] is None else 100 * load["over200"]}
+
+
+def sec_psi(q: Query, w: str) -> dict:
+    host = {k: _one(q, v) for k, v in q_psi(w).items()}
+    classes: dict[str, dict] = {}
+    for stat, promql in q_class_psi(w).items():
+        for labels, v in q(f"max by (id)({promql})"):
+            classes.setdefault(class_of(labels.get("id", "")), {})[stat] = v
+    if all(v is None for v in host.values()):
+        return {"status": "no-data", "note": "no PSI samples in the window"}
+    return {"status": "ok", "host": host, "classes": classes,
+            "classes_note": None if classes else "no per-slice PSI (cAdvisor has no stile slice yet)"}
+
+
+def sec_piles(q: Query, w: str, cores: int, since_s: float) -> dict:
+    def rows(samples: list[Sample], key: str, name=lambda s: s) -> list[dict]:
+        out = [{"name": name(l.get(key, "?")), "core_hours": v / 3600, "share_pct": 100 * _share(v, cores, since_s)}
+               for l, v in samples if v > 0]
+        return sorted(out, key=lambda r: -r["core_hours"])
+
+    groups = rows(q(q_groups(w)), "groupname")
+    units_all = rows(q(q_units(w)), "id", lambda i: f"{unit_of(i)} [{class_of(i)}]")
+    classes: dict[str, float] = {}
+    for l, v in q(q_classes(w)):
+        classes[class_of(l.get("id", ""))] = classes.get(class_of(l.get("id", "")), 0.0) + v
+    class_rows = sorted(({"name": k, "core_hours": v / 3600, "share_pct": 100 * _share(v, cores, since_s)}
+                         for k, v in classes.items()), key=lambda r: -r["core_hours"])
+    if _exists(q, M_RUN):
+        runs = [{"name": "/".join(l.get(k, "?") for k in ("class", "repo", "kind")),
+                 "core_hours": v / 3600, "share_pct": 100 * _share(v, cores, since_s)}
+                for l, v in q(q_runs(w)) if v > 0]
+        runs.sort(key=lambda r: -r["core_hours"])
+        run_sec: dict = {"status": "ok", "rows": runs[:TOP]}
+    else:
+        run_sec = {"status": "pending", "note": NEEDS_102}
+    cov = {k: _one(q, v) for k, v in q_coverage(w).items()}
+    coverage = {"busy_core_hours": None if cov["busy"] is None else cov["busy"] / 3600,
+                "process_groups_pct": _ratio_pct(cov["groups"], cov["busy"]),
+                "units_pct": _ratio_pct(cov["units"], cov["busy"])}
+    return {"status": "ok" if groups or units_all else "no-data", "coverage": coverage,
+            "process_groups": {"lower_bound": True, "rows": groups[:TOP]},
+            "units": {"exact": True, "rows": units_all[:TOP]}, "classes": {"exact": True, "rows": class_rows},
+            "stile_runs": run_sec, "_units_all": units_all}
+
+
+def _ratio_pct(a: float | None, b: float | None) -> float | None:
+    return None if a is None or not b else 100 * a / b
+
+
+def _bytes_rows(samples: list[Sample], key: str, name=lambda s: s) -> list[dict]:
+    return sorted(({"name": name(l.get(key, "?")), "bytes": v} for l, v in samples if v > 0), key=lambda r: -r["bytes"])
+
+
+def sec_memory(q: Query, w: str) -> dict:
+    qs = q_mem(w)
+    peak, total = _one(q, qs["host_peak_bytes"]), _one(q, qs["host_total_bytes"])
+    if peak is None:
+        return {"status": "no-data", "note": "no memory samples in the window"}
+    return {"status": "ok", "host_peak_bytes": peak, "host_total_bytes": total,
+            "host_peak_pct": None if not total else 100 * peak / total,
+            "groups": _bytes_rows(q(qs["groups"]), "groupname"),
+            "units": _bytes_rows(q(qs["units"]), "id", unit_of)}
+
+
+def sec_disk(q: Query, w: str) -> dict:
+    qs = q_disk(w)
+    groups = _bytes_rows(q(qs["groups"]), "groupname")
+    devices = _bytes_rows(q(qs["devices"]), "device")
+    if not groups and not devices:
+        return {"status": "no-data", "note": "no disk write samples in the window"}
+    return {"status": "ok", "groups": groups, "devices": devices}
+
+
+def sec_overhead(q: Query, w: str, cores: int, since_s: float) -> dict:
+    qs = q_overhead(w)
+    cpu = {unit_of(l.get("id", "")): v for l, v in q(qs["units_cpu"])}
+    mem = {unit_of(l.get("id", "")): v for l, v in q(qs["units_mem"])}
+    procs = _one(q, qs["stile_procs"])
+    if not cpu and procs is None:
+        return {"status": "no-data", "note": "no stile units seen by cAdvisor"}
+    rows = [{"name": n, "core_hours": v / 3600, "share_pct": 100 * _share(v, cores, since_s), "mem_bytes": mem.get(n)}
+            for n, v in sorted(cpu.items(), key=lambda kv: -kv[1])]
+    total = sum(cpu.values())
+    return {"status": "ok", "units": rows, "units_core_hours": total / 3600,
+            "units_share_pct": 100 * _share(total, cores, since_s),
+            "stile_process_core_hours": None if procs is None else procs / 3600}
+
+
+def det_over100(q: Query, w: str, cores: int) -> dict:
+    qs = q_over100_groups(w, cores)
+    minutes = _one(q, qs["minutes"])
+    if not minutes:
+        return {"status": "ok", "over_minutes": 0, "flagged": [], "note": "the machine was not over 100% in the window"}
+    rows = []
+    for l, v in q(qs["groups"]):
+        share = v / (cores * minutes * 60)
+        rows.append({"name": l.get("groupname", "?"), "share_pct": 100 * share, "core_hours": v / 3600})
+    rows.sort(key=lambda r: -r["share_pct"])
+    flagged = [r for r in rows if r["share_pct"] >= 100 * SHARE_FLAG]
+    return {"status": "ok", "over_minutes": minutes, "threshold_pct": 100 * SHARE_FLAG, "flagged": flagged,
+            "top": rows[:5], "lower_bound": True}
+
+
+def det_asked_used(q: Query, w: str) -> dict:
+    """Declared jobs against cores really used, per live lease (averaged over the samples where it was alive)."""
+    if not (_exists(q, M_DECLARED) and _exists(q, M_USED)):
+        return {"status": "pending", "note": NEEDS_101}
+    qs = q_asked_used(w)
+    key = lambda l: (l.get("repo", "?"), l.get("worktree", "?"))  # noqa: E731
+    asked = {key(l): v for l, v in q(qs["asked"])}
+    used = {key(l): v for l, v in q(qs["used"])}
+    rows = []
+    for k in sorted(set(asked) & set(used)):
+        ratio = used[k] / asked[k] if asked[k] else None
+        rows.append({"name": "/".join(k), "asked_jobs": asked[k], "used_cores": used[k], "ratio": ratio,
+                     "flag": ratio is not None and (ratio < RATIO_LOW or ratio > RATIO_HIGH)})
+    rows.sort(key=lambda r: (not r["flag"], r["name"]))
+    return {"status": "ok", "rows": rows, "band": [RATIO_LOW, RATIO_HIGH]}
+
+
+def det_noop_work(q: Query) -> dict:
+    if not _exists(q, M_CHECK):
+        return {"status": "pending", "note": NEEDS_101}
+    rows = [{"name": f"{l.get('repo', '?')}/{l.get('check', '?')}", "work": v} for l, v in q(q_noop_work())]
+    return {"status": "ok", "rows": sorted(rows, key=lambda r: -r["work"])}
+
+
+def det_refusals(q: Query, w: str) -> dict:
+    if not _exists(q, M_ADMIT):
+        return {"status": "pending", "note": NEEDS_101}
+    rows = [{"name": l.get("reason", "?"), "count": v} for l, v in q(q_refusals(w)) if v > 0]
+    return {"status": "ok", "rows": sorted(rows, key=lambda r: -r["count"])}
+
+
+def det_background_stalling(q: Query, w: str) -> dict:
+    minutes = _one(q, q_background_while_stalled(w))
+    return {"status": "ok", "minutes": minutes or 0}
+
+
+def pull_back(piles: dict, util: dict, units_all: list[dict]) -> dict:
+    """The three biggest piles that are not interactive work and not stile's own metrics: what to pause or deprioritise."""
+    def ok(name: str) -> bool:
+        unit = name.split(" ")[0]
+        return not (unit.endswith(".slice") or unit.startswith(NOISE) or any(x in unit for x in PROTECTED))
+
+    cand = [u for u in units_all if ok(u["name"])]
+    rows = [{"name": c["name"], "core_hours": c["core_hours"], "share_pct": c["share_pct"], "source": "unit"}
+            for c in cand[:3]]
+    if len(rows) < 3:
+        skip = ("claude", "herdr", "stile", "bash", "2.1.")
+        rows += [{**g, "source": "process group (lower bound)"} for g in piles.get("process_groups", {}).get("rows", [])
+                 if not g["name"].startswith(skip)][: 3 - len(rows)]
+    over = (util.get("time_over_200_pct") or 0) if util.get("status") == "ok" else 0
+    return {"over_200_pct_of_time": over, "rows": rows}
+
+
+# ---------------------------------------------------------------- the report
+
+def build_report(q: Query, since_s: float, *, now: float | None = None) -> dict:
+    asked_s = since_s
+    span = _one(q, q_span(window(since_s)))
+    since_s = min(since_s, span) if span and span >= 60 else since_s
+    w = window(since_s)
+    cores_v = _one(q, q_cores())
+    cores = int(cores_v) if cores_v else DEFAULT_CORES
+    util = _safe(lambda: sec_utilisation(q, w, cores, since_s))
+    piles = _safe(lambda: sec_piles(q, w, cores, since_s))
+    units_all = piles.pop("_units_all", [])
+    over100 = _safe(lambda: det_over100(q, w, cores))
+    waste = {"over_100_command_kinds": over100,
+             "asked_vs_used": _safe(lambda: det_asked_used(q, w)),
+             "noop_did_work": _safe(lambda: det_noop_work(q)),
+             "admit_refusals": _safe(lambda: det_refusals(q, w)),
+             "background_while_stalled": _safe(lambda: det_background_stalling(q, w)),
+             "pending": list(PENDING_DETECTORS)}
+    return {"generated": round(time.time() if now is None else now), "window_s": int(since_s), "asked_window_s": int(asked_s), "cores": cores,
+            "utilisation": util, "psi": _safe(lambda: sec_psi(q, w)), "piles": piles,
+            "memory": _safe(lambda: sec_memory(q, w)), "disk": _safe(lambda: sec_disk(q, w)),
+            "overhead": _safe(lambda: sec_overhead(q, w, cores, since_s)), "waste": waste,
+            "pull_back": pull_back(piles, util, units_all)}
+
+
+# ---------------------------------------------------------------- text
+
+def _pct(v: float | None, nd: int = 0) -> str:
+    return "n/a" if v is None else f"{v:.{nd}f}%"
+
+
+def _gib(b: float | None) -> str:
+    return "n/a" if b is None else f"{b / 2 ** 30:.1f} GiB"
+
+
+def _mib(b: float | None) -> str:
+    return "n/a" if b is None else (f"{b / 2 ** 30:.1f} GiB" if b >= 2 ** 30 else f"{b / 2 ** 20:.0f} MiB")
+
+
+def _note(sec: dict) -> str | None:
+    if sec.get("status") == "error":
+        return f"unavailable ({sec['note']})"
+    if sec.get("status") in ("no-data", "pending"):
+        return sec.get("note", "no data")
+    return None
+
+
+def _pile_lines(title: str, rows: list[dict], n: int = 5) -> list[str]:
+    if not rows:
+        return [f"  {title}: none"]
+    out = [f"  {title}:"]
+    out += [f"    {r['name'][:46]:<46} {r['core_hours']:7.2f} core-h  {r['share_pct']:5.1f}%" for r in rows[:n]]
+    return out
+
+
+def _span(s: float) -> str:
+    return f"{s / 3600:.3g} h" if s >= 3600 else f"{s / 60:.3g} min"
+
+
+def report_text(r: dict) -> str:
+    L = [f"stile cpu report: last {_span(r['window_s'])}, {r['cores']} cores, "
+         f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r['generated']))}"]
+    if r["window_s"] < r["asked_window_s"]:
+        L.append(f"  note: the store holds only {_span(r['window_s'])} of the {_span(r['asked_window_s'])} asked; shares use that")
+    u = r["utilisation"]
+    L.append("UTILISATION")
+    if _note(u):
+        L.append(f"  {_note(u)}")
+    else:
+        b, rp = u["busy_cores"], u["runnable_pct"]
+        L.append(f"  busy cores: mean {b['mean']:.1f}, p95 {b['p95']:.1f}, max {b['max']:.1f} of {u['cores']}"
+                 if None not in b.values() else "  busy cores: n/a")
+        L.append(f"  runnable (load1) vs cores: mean {_pct(rp['mean'])}, p95 {_pct(rp['p95'])}, max {_pct(rp['max'])}; "
+                 f"time over 100%: {_pct(u['time_over_100_pct'])}, over 200%: {_pct(u['time_over_200_pct'])}")
+    p = r["psi"]
+    L.append("PSI (share of time some task stalled)")
+    if _note(p):
+        L.append(f"  {_note(p)}")
+    else:
+        h = p["host"]
+        L.append("  host: " + ", ".join(f"{res} mean {_pct(None if h[res + '_mean'] is None else 100 * h[res + '_mean'], 1)}"
+                                         f" max {_pct(None if h[res + '_max'] is None else 100 * h[res + '_max'], 1)}"
+                                         for res in ("cpu", "memory", "io")))
+        if p["classes"]:
+            L.append("  cpu stall by class: " + ", ".join(
+                f"{k} mean {_pct(100 * v.get('mean', 0), 1)} max {_pct(100 * v.get('max', 0), 1)}"
+                for k, v in sorted(p["classes"].items())))
+        else:
+            L.append(f"  {p['classes_note']}")
+    pl = r["piles"]
+    L.append("TOP CPU PILES (share = of the whole machine)")
+    if _note(pl):
+        L.append(f"  {_note(pl)}")
+    else:
+        c = pl["coverage"]
+        L.append(f"  busy {c['busy_core_hours']:.2f} core-h; process groups see {_pct(c['process_groups_pct'])}, "
+                 f"cAdvisor units see {_pct(c['units_pct'])} (the rest runs outside both)"
+                 if c["busy_core_hours"] is not None else "  busy core-hours: n/a")
+        L += _pile_lines("by process group (LOWER BOUND, short processes missed)", pl["process_groups"]["rows"])
+        L += _pile_lines("by unit/scope (exact, cAdvisor)", pl["units"]["rows"])
+        L += _pile_lines("by stile class (exact)", pl["classes"]["rows"])
+        if pl["stile_runs"]["status"] == "ok":
+            L += _pile_lines("by stile run class/repo/kind", pl["stile_runs"]["rows"])
+        else:
+            L.append(f"  by stile run class/repo/kind: {pl['stile_runs']['note']}")
+    m = r["memory"]
+    L.append("MEMORY AND DISK")
+    if _note(m):
+        L.append(f"  memory: {_note(m)}")
+    else:
+        L.append(f"  memory peak {_gib(m['host_peak_bytes'])} of {_gib(m['host_total_bytes'])} ({_pct(m['host_peak_pct'])}); "
+                 "largest resident: " + (", ".join(f"{g['name']} {_mib(g['bytes'])}" for g in m["groups"][:4]) or "n/a"))
+    d = r["disk"]
+    if _note(d):
+        L.append(f"  disk writes: {_note(d)}")
+    else:
+        L.append("  disk writes by group: " + (", ".join(f"{g['name']} {_mib(g['bytes'])}" for g in d["groups"][:4]) or "n/a")
+                 + "; by device: " + (", ".join(f"{g['name']} {_mib(g['bytes'])}" for g in d["devices"][:3]) or "n/a"))
+    o = r["overhead"]
+    L.append("STILE OVERHEAD")
+    if _note(o):
+        L.append(f"  {_note(o)}")
+    else:
+        L.append(f"  stile units {o['units_core_hours']:.2f} core-h ({_pct(o['units_share_pct'], 1)} of the machine)"
+                 + (f", stile processes {o['stile_process_core_hours']:.2f} core-h"
+                    if o["stile_process_core_hours"] is not None else "")
+                 + ": " + ", ".join(f"{x['name']} {x['core_hours']:.2f}" for x in o["units"][:4]))
+    L.append("WASTE DETECTORS")
+    w = r["waste"]
+    a = w["over_100_command_kinds"]
+    if _note(a):
+        L.append(f"  (a) command kinds while over 100%: {_note(a)}")
+    elif not a["over_minutes"]:
+        L.append("  (a) command kinds while over 100%: machine never over 100% in the window")
+    elif a["flagged"]:
+        L.append(f"  (a) over 100% for {a['over_minutes']:.0f} min; at or above {a['threshold_pct']:g}% of the machine then: "
+                 + ", ".join(f"{x['name']} {x['share_pct']:.0f}%" for x in a["flagged"]))
+    else:
+        L.append(f"  (a) over 100% for {a['over_minutes']:.0f} min; no command kind at or above {a['threshold_pct']:g}%")
+    b = w["asked_vs_used"]
+    if _note(b):
+        L.append(f"  (b) asked vs used jobs: {_note(b)}")
+    elif not b["rows"]:
+        L.append("  (b) asked vs used jobs: no lease with both numbers in the window")
+    else:
+        L.append(f"  (b) asked jobs vs cores used (flag outside {b['band'][0]:g}-{b['band'][1]:g}): " + ", ".join(
+            f"{x['name']} {x['asked_jobs']:.0f} vs {x['used_cores']:.1f}{' FLAG' if x['flag'] else ''}" for x in b["rows"][:5]))
+    c = w["background_while_stalled"]
+    L.append("  (c) background class running while urgent/normal stalled: " + (
+        f"unavailable ({c['note']})" if c["status"] == "error" else f"{c['minutes']:.0f} min"))
+    n = w["noop_did_work"]
+    if _note(n):
+        L.append(f"  (d) no-op builds that did work: {_note(n)}")
+    else:
+        L.append("  (d) no-op builds that did work: " + (", ".join(f"{x['name']} ({x['work']:g})" for x in n["rows"][:5])
+                                                         or "none"))
+    rf = w["admit_refusals"]
+    if _note(rf):
+        L.append(f"  (e) admit refusals by reason: {_note(rf)}")
+    else:
+        L.append("  (e) admit refusals by reason: " + (", ".join(f"{x['name']} {x['count']:.0f}" for x in rf["rows"][:5])
+                                                       or "none"))
+    L.append("  pending data: " + "; ".join(w["pending"]))
+    pb = r["pull_back"]
+    head = ("PULL BACK (over 200% for " + _pct(pb["over_200_pct_of_time"]) + " of the window)"
+            if pb["over_200_pct_of_time"] else "PULL BACK (not over 200% in this window; the biggest non-interactive piles)")
+    L.append(head)
+    L += [f"  {i}. {x['name']}  {x['core_hours']:.2f} core-h, {x['share_pct']:.1f}%  [{x['source']}]"
+          for i, x in enumerate(pb["rows"], 1)] or ["  nothing to suggest (no piles)"]
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------- files, command
+
+def digest_dir(p: Placement, env=None) -> str:
+    return os.path.join(paths_for(p, os.environ if env is None else env).state, "cpu-digest")
+
+
+def write_digest(directory: str, report: dict, text: str, *, today: str, keep_days: int = KEEP_DAYS) -> list[str]:
+    """`cpu-digest-<date>.txt` and `.json`, replacing the same day's pair, then dropping this report's own files whose date
+    is more than `keep_days` old (only names that match the pattern exactly: nothing else in the folder is touched)."""
+    import json
+    os.makedirs(directory, exist_ok=True)
+    written = []
+    for ext, body in (("txt", text), ("json", json.dumps(report, indent=2, sort_keys=True) + "\n")):
+        path = os.path.join(directory, f"cpu-digest-{today}.{ext}")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.replace(tmp, path)
+        written.append(path)
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.mktime(time.strptime(today, "%Y-%m-%d")) - keep_days * 86400))
+    for name in sorted(os.listdir(directory)):
+        m = DIGEST_RE.match(name)
+        if m and m.group(1) < cutoff:
+            os.remove(os.path.join(directory, name))
+    return written
+
+
+def _args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--since", default="24h", help="the window, a number and s, m, h or d (default 24h)")
+    sub.add_argument("--write", action="store_true",
+                     help=f"also write cpu-digest-<date>.txt and .json under the state dir, keeping {KEEP_DAYS} days")
+
+
+def cmd_report(m: Machine, p: Placement, args: argparse.Namespace, get=metrics.http_json) -> dict:
+    since_s = parse_since(args.since)
+    if since_s < 60:
+        raise Usage("--since must be at least 1m: the queries step by a minute")
+    f = metrics._need_facts(m, p)
+    q = make_query(f, get)
+    q("up")  # a store that does not answer is an error (the timer unit fails), not an empty report
+    r = build_report(q, since_s)
+    text = report_text(r)
+    out: dict = {**r, "text": text}
+    if args.write:
+        out["written"] = write_digest(digest_dir(p), r, text, today=time.strftime("%Y-%m-%d"))
+    return out
+
+
+cli.register("cpu report", _args, cmd_report, read_only=True)

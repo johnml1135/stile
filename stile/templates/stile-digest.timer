@@ -1,0 +1,12 @@
+# managed by stile
+[Unit]
+Description=Write the stile CPU digest once a day
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+Persistent=true
+RandomizedDelaySec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
