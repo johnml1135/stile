@@ -59,6 +59,7 @@ class GuardTest(unittest.TestCase):
         self.assertIn("--user --scope", calls[1])
         self.assertIn("--slice=stile-agents.slice", calls[1])
         self.assertRegex(calls[1], r"--unit=pane-w4-p3-\d+ ")
+        self.assertIn("-p KillMode=none -p OOMPolicy=continue", calls[1])  # like an adopted scope: a stop kills nothing
         self.assertRegex(calls[1], r"bash -l$")
         self.assertIn("EXEC", r.stdout)
         self.assertNotIn("REACHED", r.stdout)  # exec replaced the shell

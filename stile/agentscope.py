@@ -40,7 +40,6 @@ from .slices import AGENTS_SLICE
 MAX_PASSES = 5
 SERVER_UNIT = "herdr-server.scope"
 NON_SYSTEMD = "/non-systemd"
-_PANE_SCOPE = re.compile(r"(^|/)pane-[^/]+\.scope(/|$)")
 _UNIT_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
 
 
@@ -130,9 +129,24 @@ def _descendants(children: dict[int, list[int]], root: int) -> list[int]:
     return out
 
 
+def nested_servers(rd, server_pid: int) -> list[int]:
+    """herdr servers started inside the named server's panes (a nested session). Their trees are not this server's: scan
+    leaves them out, and the report lists them apart."""
+    children: dict[int, list[int]] = defaultdict(list)
+    for pid in rd.pids():
+        pp = rd.ppid(pid)
+        if pp is not None:
+            children[pp].append(pid)
+    return [pid for pid in _descendants(children, server_pid)[1:] if is_server(rd.argv(pid))]
+
+
 def scan(rd, server_pid: int) -> list[Target]:
     """The server and one target per pane, from a single pass over /proc. Pids are ordered parents first (breadth first),
-    so the first pid moved is the one whose later forks inherit the new scope."""
+    so the first pid moved is the one whose later forks inherit the new scope.
+
+    Only pids that are still where herdr put them are targets: in /non-systemd, in the server's own cgroup, or already in
+    their target scope. A descendant in any other scope (a `stile run` job, a background-class job, a guarded shell in its
+    own pane-<id>-<pid>.scope) keeps its cgroup and its priority class. A nested herdr server's tree is left out."""
     children: dict[int, list[int]] = defaultdict(list)
     env: dict[int, dict[str, str]] = {}
     for pid in rd.pids():
@@ -143,7 +157,16 @@ def scan(rd, server_pid: int) -> list[Target]:
         if e is not None:
             env[pid] = e
     tree = _descendants(children, server_pid)
+    skip: set[int] = set()
+    for inner in nested_servers(rd, server_pid):
+        skip.update(_descendants(children, inner))
+    tree = [x for x in tree if x not in skip]
     in_tree = set(tree)
+    home = {NON_SYSTEMD, rd.cgroup(server_pid)}
+
+    def mine(pid: int, unit: str) -> bool:
+        return rd.cgroup(pid) in home or in_scope(rd, pid, unit)
+
     panes: dict[str, list[int]] = {}
     sockets: dict[str, str] = {}
     for pid in tree[1:]:
@@ -164,10 +187,12 @@ def scan(rd, server_pid: int) -> list[Target]:
             if (pid not in in_tree and pid not in members and e.get("HERDR_PANE_ID") == pane
                     and sockets[pane] and e.get("HERDR_SOCKET_PATH") == sockets[pane]):
                 members += [x for x in _descendants(children, pid) if x not in members]
+        members = [x for x in members if x not in skip]
         panes[pane] = members
-        owned.update(members)
-    targets = [Target(SERVER_UNIT, "server", [server_pid] + [x for x in tree[1:] if x not in owned])]
-    targets += [Target(pane_unit(pane), pane, pids, pane) for pane, pids in sorted(panes.items())]
+        owned.update(members)  # claimed even when left where they are: they are not the server's
+    targets = [Target(SERVER_UNIT, "server", [server_pid] + [x for x in tree[1:] if x not in owned and mine(x, SERVER_UNIT)])]
+    targets += [Target(pane_unit(pane), pane, [x for x in pids if mine(x, pane_unit(pane))], pane)
+                for pane, pids in sorted(panes.items())]
     return targets
 
 
@@ -366,14 +391,16 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
     elif not is_server(rd.argv(server)):
         raise Usage(f"pid {server} is not a `herdr server` process")
     rows = plan(rd, server)
+    nested = nested_servers(rd, server)
+    note = f"nested herdr server(s) {nested} and their panes are not adopted (name one with --herdr-pid)\n" if nested else ""
     if not args.apply:
-        return {"adopt": {"server": server, "applied": False, "plan": rows},
-                "text": "dry run (use --apply to move):\n" + render_plan(rows, server)}
+        return {"adopt": {"server": server, "applied": False, "plan": rows, "nested": nested},
+                "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + note}
     done = apply(rd, bus or Bus(), server)
     left = sum(len(r["left_behind"]) for r in done)
-    return {"adopt": {"server": server, "applied": True, "targets": done}, "ok": left == 0,
+    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested}, "ok": left == 0,
             **({"error": {"message": f"{left} pid(s) were left behind"}} if left else {}),
-            "text": f"adopted herdr server {server}:\n" + render_apply(done)}
+            "text": f"adopted herdr server {server}:\n" + render_apply(done) + note}
 
 
 def configure_adopt(sub: argparse.ArgumentParser) -> None:

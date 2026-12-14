@@ -164,6 +164,50 @@ class PlanApplyTest(unittest.TestCase):
         self.assertTrue(scanned)
 
 
+class OtherScopesTest(unittest.TestCase):
+    SCOPE = "/user.slice/user-1000.slice/user@1000.service/stile.slice/"
+
+    def test_a_descendant_in_another_scope_keeps_its_cgroup_and_class(self):
+        t = table()
+        t.p[102]["cg"] = self.SCOPE + "stile-background.slice/run-p9.scope"  # a background-class job started from pane 1
+        t.p[105]["cg"] = self.SCOPE + "stile-urgent.slice/run-p10.scope"
+        got = {x.unit: x.pids for x in scan(t, 100)}
+        self.assertEqual(got["pane-w1-p1.scope"], [101, 106])
+        self.assertEqual(got["pane-w1-p2.scope"], [103, 104])
+        apply(t, FakeBus(t), 100, sleep=lambda s: None)
+        self.assertTrue(t.cgroup(102).endswith("stile-background.slice/run-p9.scope"))
+        self.assertTrue(t.cgroup(105).endswith("stile-urgent.slice/run-p10.scope"))
+        self.assertTrue(t.cgroup(104).endswith("pane-w1-p2.scope"))
+
+    def test_a_guarded_shell_in_its_own_pane_scope_is_not_moved_again(self):
+        t = table()
+        t.p[103]["cg"] = self.SCOPE + "stile-agents.slice/pane-w1-p2-103.scope"
+        t.p[104]["cg"] = self.SCOPE + "stile-agents.slice/pane-w1-p2-103.scope"
+        bus = FakeBus(t)
+        apply(t, bus, 100, sleep=lambda s: None)
+        self.assertTrue(t.cgroup(103).endswith("pane-w1-p2-103.scope"))
+        self.assertTrue(t.cgroup(105).endswith("/pane-w1-p2.scope"))  # the unguarded descendant still moves
+
+    def test_pids_in_the_servers_own_cgroup_are_still_adopted(self):
+        t = table()
+        for pid in (100, 101):
+            t.p[pid]["cg"] = self.SCOPE + "stile-agents.slice/herdr-server.scope"
+        self.assertIn(101, next(x for x in scan(t, 100) if x.unit == "pane-w1-p1.scope").pids)
+
+    def test_a_nested_herdr_session_is_reported_apart_and_never_left_behind(self):
+        t = table()
+        t.add(120, 101, ["herdr", "--session", "inner", "server"], pane_env("w1:p1"))
+        t.add(121, 120, ["bash"], pane_env("w1:p1", "/inner/herdr.sock"))
+        self.assertEqual(agentscope.nested_servers(t, 100), [120])
+        pids = {pid for x in scan(t, 100) for pid in x.pids}
+        self.assertFalse(pids & {120, 121})
+        out = agentscope.cmd_adopt(M, "wsl", argparse.Namespace(apply=True, herdr_pid=100), rd=t, bus=FakeBus(t))
+        self.assertEqual(out["adopt"]["nested"], [120])
+        self.assertTrue(out["ok"])
+        self.assertIn("nested herdr server(s) [120]", out["text"])
+        self.assertEqual(t.cgroup(121), agentscope.NON_SYSTEMD)
+
+
 class AsyncAttachTest(unittest.TestCase):
     def test_pids_that_arrive_in_the_scope_after_the_call_returns_are_waited_for(self):
         """StartTransientUnit returns when the job is queued; the pids show up in the scope a moment later."""
