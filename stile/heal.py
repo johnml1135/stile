@@ -726,6 +726,11 @@ def heal_units(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subpro
     return acts
 
 
+def heal_metrics(m: Machine, p: Placement, dry: bool, **kw) -> list[dict]:
+    from . import metrics
+    return metrics.heal_metrics(m, p, dry, **kw)
+
+
 def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
                      env: dict | None = None) -> list[dict]:
     """Bring each follow_main repo's systemd user unit back: re-enable one that is missing or disabled (stile install's step),
@@ -1168,6 +1173,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_sccache(m, p, dry)
         acts += heal_bridge(m, p, dry)
         acts += heal_units(m, p, dry)
+        acts += heal_metrics(m, p, dry)
         acts += heal_admit_leases(p, dry)
         acts += heal_release_leases(p, dry)
         acts += heal_agents(m, p, dry)

@@ -1,0 +1,8 @@
+# managed by stile (metrics stack): a placeholder for later rules.
+# Edit this text in stile/metrics.py; stile install writes it and restarts nothing (vmalert reloads on SIGHUP).
+groups:
+  - name: stile-placeholder
+    interval: 1m
+    rules:
+      - record: stile:cpu_busy:ratio_rate1m
+        expr: 1 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))

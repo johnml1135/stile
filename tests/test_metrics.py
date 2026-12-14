@@ -1,0 +1,393 @@
+"""The metrics stack (stile/metrics.py): the pinned manifest, unit and config goldens, the install step with a fake
+download, doctor D-L14..D-L17 against scripted hosts, heal, and `stile metrics query`. No network, no live systemd."""
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from stile import cli, doctor, heal, install, metrics, metrics_manifest, units
+from stile import paths as paths_mod
+from stile.doctor import Proc
+from stile.errors import Refused, StileError
+from stile.metrics_manifest import COMPONENTS, Component
+from tests.fixtures import min_raw, validate
+from tests.test_doctor_hosts import L_BUS, Host
+from tests.test_doctor_repo import ok
+
+GOLDEN = Path(__file__).parent / "golden" / "metrics"
+HOME = "/home/you"
+LPATHS = paths_mod.paths_for("wsl", {"HOME": HOME})
+LAY = metrics.layout(LPATHS)
+
+
+def machine(**metrics_keys):
+    raw = min_raw()
+    raw["placements"]["wsl"]["metrics"] = metrics_keys
+    return validate(raw, digest="a1b2c3d4" + "0" * 56)
+
+
+M = machine()
+F = M.placements["wsl"].metrics
+
+
+class ManifestTest(unittest.TestCase):
+    def test_pins_are_the_spiked_versions_with_full_sha256(self):
+        got = {c.name: c.version for c in COMPONENTS}
+        self.assertEqual(got, {"victoria-metrics": "1.158.0", "vmalert": "1.158.0", "node_exporter": "1.13.1",
+                               "process-exporter": "0.8.7", "cadvisor": "0.61.1"})
+        for c in COMPONENTS:
+            self.assertRegex(c.sha256, r"^[0-9a-f]{64}$", c.name)
+            self.assertTrue(c.url.startswith("https://"), c.name)
+            self.assertIn(c.version, c.url, c.name)
+
+    def test_every_component_has_a_unit_and_a_scrape_job(self):
+        self.assertEqual({c.name for c in COMPONENTS}, set(metrics.UNIT_OF))
+        self.assertEqual({c.name for c in COMPONENTS}, set(metrics.JOB_OF))
+
+
+class MachineFileTest(unittest.TestCase):
+    def test_absent_table_means_no_metrics(self):
+        self.assertIsNone(validate(min_raw()).placements["wsl"].metrics)
+        self.assertEqual(metrics.units(validate(min_raw()), "wsl", LPATHS), [])
+
+    def test_ports_are_configurable_and_must_differ_from_each_other_and_the_bridge(self):
+        self.assertEqual(machine(vm_port=19999).placements["wsl"].metrics.vm_port, 19999)
+        for bad in ({"vm_port": 9100}, {"vm_port": 9419}, {"node_port": 80}, {"retention": "forever"}, {"nope": 1}):
+            with self.subTest(bad=bad), self.assertRaises(StileError):
+                machine(**bad)
+
+    def test_windows_has_no_metrics_units(self):
+        self.assertEqual(metrics.units(M, "windows", LPATHS), [])
+
+
+class GoldenTest(unittest.TestCase):
+    def test_units_and_configs_match_the_goldens(self):
+        seen = set()
+        for u in metrics.units(M, "wsl", LPATHS):
+            seen.add(u.name)
+            self.assertEqual(u.text, (GOLDEN / u.name).read_text(), u.name)
+            for path, text, mode in u.extra:
+                seen.add(os.path.basename(path))
+                self.assertEqual(text, (GOLDEN / os.path.basename(path)).read_text(), path)
+        self.assertEqual(seen, {p.name for p in GOLDEN.iterdir()})
+
+    def test_every_unit_is_a_user_unit_niced_idle_and_local(self):
+        for u in metrics.units(M, "wsl", LPATHS):
+            self.assertEqual(u.placement, "wsl-user")
+            self.assertIn("Nice=10\n", u.text)
+            self.assertIn("IOSchedulingClass=idle\n", u.text)
+            self.assertIn("ConditionFileIsExecutable=", u.text)
+            self.assertNotIn("0.0.0.0", u.text)
+            listen = re.findall(r"(?:listen-address|httpListenAddr)=(\S+)|-listen_ip=(\S+)", u.text)
+            self.assertTrue(all(a.startswith("127.0.0.1") for a, b in listen if a), u.name)
+
+    def test_vm_flags_follow_the_spec_and_the_ports_follow_machine_toml(self):
+        m = machine(vm_port=19001, retention="2y", memory_percent=7)
+        text = {u.name: u.text for u in metrics.units(m, "wsl", LPATHS)}["stile-metrics-vm.service"]
+        for want in ("-retentionPeriod=2y", "-httpListenAddr=127.0.0.1:19001", "-memory.allowedPercent=7",
+                     f"-storageDataPath={HOME}/.local/share/stile/metrics"):
+            self.assertIn(want, text)
+
+    def test_scrape_config_has_15s_nodes_and_30s_process(self):
+        cfg = metrics.scrape_config(F)
+        self.assertRegex(cfg, r"job_name: process\n    scrape_interval: 30s")
+        self.assertRegex(cfg, r"job_name: node\n    scrape_interval: 15s")
+
+    def test_process_groups_cover_the_listed_programs(self):
+        for name in ("rustc", "rustfmt", "cargo", "dotnet-testhost", "dotnet-VBCSCompiler", "dotnet-msbuild", "pwsh:",
+                     "python:", "sh-loop", "motif", "pangloss", "stile", "claude"):
+            self.assertIn(f'name: "{name}', metrics.PROCESS_CONFIG)
+
+    def test_the_units_are_on_the_declared_list_and_retire_with_the_table(self):
+        got = {u.name for u in install.builtin_units(M, "wsl", LPATHS)}
+        self.assertTrue(set(metrics.UNIT_OF.values()) <= got)
+        self.assertFalse(set(metrics.UNIT_OF.values()) & {u.name for u in install.builtin_units(validate(min_raw()), "wsl", LPATHS)})
+        units.check_unique(install.builtin_units(M, "wsl", LPATHS))
+
+
+def fake_tgz(member: str, body: bytes = b"#!/bin/sh\necho ok\n") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        info = tarfile.TarInfo(member)
+        info.size = len(body)
+        t.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def fake_world():
+    """Pins that match fake archives, so install can run without a network."""
+    blobs, comps = {}, []
+    for c in COMPONENTS:
+        data = fake_tgz(c.member) if c.member else b"#!/bin/sh\necho ok\n"
+        comps.append(dataclasses.replace(c, sha256=hashlib.sha256(data).hexdigest()))
+        blobs[c.url] = data
+    return tuple(comps), blobs
+
+
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = paths_mod.paths_for("wsl", {"HOME": self.tmp.name}, root=self.tmp.name)
+        self.lay = metrics.layout(self.paths)
+        self.comps, self.blobs = fake_world()
+        p = mock.patch.object(metrics, "COMPONENTS", self.comps)
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_ = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout="inactive\n", stderr=""))
+
+    def step(self, **kw):
+        kw.setdefault("fetch", self.blobs.__getitem__)
+        kw.setdefault("probe", lambda port: False)
+        return metrics.step_metrics(M, "wsl", kw.pop("dry", False), self.paths, self.run_, **kw)
+
+    def test_downloads_verified_binaries_once(self):
+        s = self.step()
+        self.assertTrue(s["changed"])
+        for c in self.comps:
+            self.assertTrue(os.access(self.lay.exe(c), os.X_OK), c.name)
+        self.assertFalse(self.step()["changed"])
+
+    def test_a_sha256_mismatch_is_refused_and_writes_nothing(self):
+        bad = dict(self.blobs)
+        bad[self.comps[0].url] = b"tampered"
+        with self.assertRaises(StileError) as cm:
+            self.step(fetch=bad.__getitem__)
+        self.assertIn("checksum mismatch", str(cm.exception))
+        self.assertFalse(os.path.exists(self.lay.exe(self.comps[0])))
+        self.assertFalse(os.path.exists(os.path.dirname(self.lay.exe(self.comps[0])) + "/x"))
+
+    def test_a_mismatch_in_a_later_component_keeps_the_earlier_verified_ones(self):
+        bad = dict(self.blobs)
+        bad[self.comps[2].url] = b"tampered"
+        with self.assertRaises(StileError):
+            self.step(fetch=bad.__getitem__)
+        self.assertTrue(os.access(self.lay.exe(self.comps[0]), os.X_OK))
+        self.assertFalse(os.path.exists(self.lay.exe(self.comps[2])))
+
+    def test_skip_online_downloads_nothing_and_says_so(self):
+        fetch = mock.Mock()
+        s = self.step(online=False, fetch=fetch)
+        fetch.assert_not_called()
+        self.assertFalse(s["changed"])
+        self.assertIn("--skip-online", s["detail"])
+        self.assertIn("D-L14", s["detail"])
+        self.assertFalse(os.path.exists(self.lay.bin_root))
+
+    def test_dry_run_lists_downloads_and_writes_nothing(self):
+        s = self.step(dry=True)
+        self.assertTrue(s["changed"])
+        self.assertIn("download victoria-metrics 1.158.0", s["detail"])
+        self.assertFalse(os.path.exists(self.lay.bin_root))
+
+    def test_without_the_table_nothing_happens(self):
+        s = metrics.step_metrics(validate(min_raw()), "wsl", False, self.paths, self.run_, fetch=mock.Mock())
+        self.assertFalse(s["changed"])
+
+    def test_a_port_held_by_another_program_is_refused(self):
+        with self.assertRaises(Refused) as cm:
+            metrics.step_metrics(M, "wsl", False, dataclasses.replace(self.paths, root="/"), self.run_,
+                                 fetch=self.blobs.__getitem__, probe=lambda port: port == 9100)
+        self.assertIn("9100", str(cm.exception))
+        self.assertIn("node_exporter", str(cm.exception))
+
+    def test_our_own_active_unit_holding_its_port_is_no_conflict(self):
+        self.run_.return_value = SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+        self.assertEqual(metrics.port_conflicts(F, self.run_, lambda port: True), [])
+
+    def test_install_threads_skip_online_to_the_step(self):
+        with mock.patch.object(metrics, "step_metrics", return_value={"id": "metrics", "changed": False, "detail": ""}) as st:
+            install.install(M, "wsl", "user", dry=True, paths=self.paths, run=self.run_, online=False)
+        self.assertEqual(st.call_args.kwargs.get("online"), False)
+
+
+class DoctorTest(unittest.TestCase):
+    def host(self, *, installed=True, version_ok=True, active=True, up=None, samples=1, vm=True, du="1073741824\t/x",
+             store_gb=None):
+        files, sysd, said = {}, {}, {}
+        for c in COMPONENTS:
+            if installed:
+                files[LAY.exe(c)] = "bin"
+            said[LAY.exe(c)] = ok(f"{c.name} {c.version if version_ok else '9.9.9'}\n")
+            sysd[f"--user is-active {metrics.UNIT_OF[c.name]}"] = "active\n" if active else "failed\n"
+        h = Host(L_BUS, files=files, sysd=sysd)
+        up = up if up is not None else {j: "1" for j in metrics.JOB_OF.values()}
+        upj = {"status": "success", "data": {"result": [{"metric": {"job": j}, "value": [0, v]} for j, v in up.items()]}}
+        cnt = {"status": "success", "data": {"result": [{"metric": {}, "value": [0, str(samples)]}] if samples else []}}
+        if vm:
+            h.f.answers[f"-fsS -m 10 {metrics.query_url(F, 'up')}"] = ok(json.dumps(upj))
+            h.f.answers[f"-fsS -m 10 {metrics.query_url(F, 'count(count_over_time(up[120s]))')}"] = ok(json.dumps(cnt))
+        h.f.answers[f"-sb {LAY.store}"] = ok(du if store_gb is None else f"{int(store_gb * 2 ** 30)}\t{LAY.store}")
+        orig = h.f.run
+
+        def run_(argv, timeout_s=60.0, env=None):
+            if argv[0] in said:
+                return said[argv[0]]
+            return orig(argv, timeout_s, env)
+        h.f.run = run_
+        return h
+
+    def result(self, h, id, m=None):
+        ctx = h.ctx()
+        return doctor.run_checks(m or M, "wsl", ctx, {id})[0]
+
+    def test_not_configured_is_ok(self):
+        for id in ("D-L14", "D-L15", "D-L16", "D-L17"):
+            self.assertEqual(self.result(self.host(), id, validate(min_raw())).status, "ok", id)
+
+    def test_all_good(self):
+        h = self.host()
+        for id in ("D-L14", "D-L15", "D-L16", "D-L17"):
+            self.assertEqual(self.result(h, id).status, "ok", id)
+
+    def test_dl14_fails_on_missing_wrong_version_or_not_running(self):
+        for name, h in {"missing": self.host(installed=False), "version": self.host(version_ok=False),
+                        "down": self.host(active=False)}.items():
+            r = self.result(h, "D-L14")
+            self.assertEqual(r.status, "fail", name)
+        self.assertIn("is not installed", self.result(self.host(installed=False), "D-L14").summary)
+        self.assertIn("does not report 1.158.0", self.result(self.host(version_ok=False), "D-L14").summary)
+        self.assertIn("stile-metrics-vm.service is failed", self.result(self.host(active=False), "D-L14").summary)
+
+    def test_dl15_fails_when_a_target_is_down_missing_or_the_store_is_silent(self):
+        every = {j: "1" for j in metrics.JOB_OF.values()}
+        down = self.result(self.host(up={**every, "cadvisor": "0"}), "D-L15")
+        self.assertEqual(down.status, "fail")
+        self.assertIn("cadvisor is down", down.summary)
+        gone = {k: v for k, v in every.items() if k != "node"}
+        self.assertIn("node is missing", self.result(self.host(up=gone), "D-L15").summary)
+        self.assertEqual(self.result(self.host(vm=False), "D-L15").status, "fail")
+
+    def test_dl16_fails_without_a_recent_sample(self):
+        self.assertEqual(self.result(self.host(samples=0), "D-L16").status, "fail")
+        self.assertEqual(self.result(self.host(vm=False), "D-L16").status, "fail")
+
+    def test_dl17_warns_over_the_threshold_and_is_unknown_without_du(self):
+        m = machine(store_warn_gb=5)
+        self.assertEqual(self.result(self.host(store_gb=6), "D-L17", m).status, "warn")
+        self.assertEqual(self.result(self.host(store_gb=4), "D-L17", m).status, "ok")
+        h = self.host()
+        h.f.answers.pop(f"-sb {LAY.store}")
+        self.assertEqual(self.result(h, "D-L17").status, "unknown")
+
+
+class HealTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = {"HOME": self.tmp.name, "XDG_RUNTIME_DIR": "/run/user/1000"}
+        self.lay = metrics.layout(paths_mod.paths_for("wsl", self.env))
+        self.calls = []
+
+    def run_(self, state):
+        def run(argv, **kw):
+            self.calls.append(argv)
+            if argv[2] == "is-active":
+                return SimpleNamespace(returncode=0, stdout=state.get(argv[3], "active") + "\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return run
+
+    def place(self, *names):
+        for c in COMPONENTS:
+            if c.name in names:
+                os.makedirs(os.path.dirname(self.lay.exe(c)), exist_ok=True)
+                Path(self.lay.exe(c)).write_text("x")
+                os.chmod(self.lay.exe(c), 0o755)
+
+    def test_a_down_component_is_restarted_and_a_live_one_is_left(self):
+        self.place("victoria-metrics", "node_exporter", "cadvisor", "process-exporter", "vmalert")
+        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}), env=self.env)
+        self.assertEqual([(a["repo"], a["status"]) for a in acts], [("stile-metrics-node.service", "fixed")])
+        self.assertIn(["systemctl", "--user", "restart", "stile-metrics-node.service"], self.calls)
+
+    def test_dry_run_restarts_nothing(self):
+        self.place("vmalert")
+        acts = metrics.heal_metrics(M, "wsl", True, run=self.run_({"stile-metrics-vmalert.service": "inactive"}), env=self.env)
+        self.assertEqual(acts[-1]["status"], "would")
+        self.assertFalse([c for c in self.calls if c[2] == "restart"])
+
+    def test_a_missing_binary_is_reported_not_restarted(self):
+        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-vm.service": "inactive"}), env=self.env)
+        self.assertTrue(any(a["status"] == "failed" and "not installed" in a["detail"] for a in acts))
+        self.assertFalse([c for c in self.calls if c[2] == "restart"])
+
+    def test_nothing_without_the_table(self):
+        self.assertEqual(metrics.heal_metrics(validate(min_raw()), "wsl", False, run=self.run_({}), env=self.env), [])
+
+
+class QueryTest(unittest.TestCase):
+    def args(self, promql, time=None):
+        return SimpleNamespace(promql=promql, time=time)
+
+    def test_parser_takes_query_and_time_and_status(self):
+        parsed = cli.build_parser().parse_args(["metrics", "query", "up", "--time", "1700000000", "--json"])
+        self.assertEqual((parsed._cmd, parsed.promql, parsed.time, parsed.json), ("metrics query", "up", "1700000000", True))
+        self.assertEqual(cli.build_parser().parse_args(["metrics", "status"])._cmd, "metrics status")
+        with self.assertRaises(StileError):
+            cli.build_parser().parse_args(["metrics", "query"])
+
+    def test_query_url_is_local_and_encoded(self):
+        url = metrics.query_url(F, 'sum(rate(x{a="b"}[5m]))', "10")
+        self.assertTrue(url.startswith("http://127.0.0.1:18428/api/v1/query?"))
+        self.assertIn("query=sum%28rate%28x%7Ba%3D%22b%22%7D%5B5m%5D%29%29", url)
+        self.assertTrue(url.endswith("&time=10"))
+
+    def test_vector_table_and_json(self):
+        seen = []
+
+        def get(url):
+            seen.append(url)
+            return {"status": "success", "data": {"resultType": "vector", "result": [
+                {"metric": {"__name__": "up", "job": "node"}, "value": [1, "1"]},
+                {"metric": {"__name__": "up", "job": "cadvisor"}, "value": [1, "0"]}]}}
+        out = metrics.cmd_query(M, "wsl", self.args("up"), get)
+        self.assertEqual(out["result_type"], "vector")
+        self.assertEqual(len(out["result"]), 2)
+        self.assertEqual(out["text"].splitlines(), ['up{job="node"}      1', 'up{job="cadvisor"}  0'])
+        json.dumps(out)
+        self.assertIn("query=up", seen[0])
+
+    def test_scalar_empty_and_error(self):
+        sc = lambda url: {"status": "success", "data": {"resultType": "scalar", "result": [1, "42"]}}  # noqa: E731
+        self.assertEqual(metrics.cmd_query(M, "wsl", self.args("1+41"), sc)["text"], "42\n")
+        empty = lambda url: {"status": "success", "data": {"resultType": "vector", "result": []}}  # noqa: E731
+        self.assertEqual(metrics.cmd_query(M, "wsl", self.args("nothing"), empty)["text"], "(no data)\n")
+        err = lambda url: {"status": "error", "error": "bad expr"}  # noqa: E731
+        with self.assertRaises(StileError) as cm:
+            metrics.cmd_query(M, "wsl", self.args("(("), err)
+        self.assertIn("bad expr", str(cm.exception))
+
+    def test_unconfigured_and_empty_queries_are_refused(self):
+        with self.assertRaises(Refused):
+            metrics.cmd_query(validate(min_raw()), "wsl", self.args("up"), lambda u: {})
+        with self.assertRaises(StileError):
+            metrics.cmd_query(M, "wsl", self.args("  "), lambda u: {})
+
+    def test_status_summarises_targets_age_and_size(self):
+        def get(url):
+            q = url.split("query=")[1].split("&")[0]
+            res = {"up": [{"metric": {"job": "node"}, "value": [1, "1"]}, {"metric": {"job": "cadvisor"}, "value": [1, "0"]}],
+                   }.get(q)
+            if res is None and q.startswith("time"):
+                res = [{"metric": {}, "value": [1, "7"]}]
+            if res is None:
+                res = [{"metric": {"type": "storage/small"}, "value": [1, str(3 * 2 ** 20)]}]
+            return {"status": "success", "data": {"resultType": "vector", "result": res}}
+        out = metrics.cmd_status(M, "wsl", SimpleNamespace(), get)
+        self.assertEqual(out["targets"], {"node": True, "cadvisor": False})
+        self.assertIn("cadvisor: DOWN", out["text"])
+        self.assertIn("newest sample: 7 s ago", out["text"])
+        self.assertIn("3.0 MiB", out["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

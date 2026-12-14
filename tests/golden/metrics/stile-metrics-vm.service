@@ -1,0 +1,16 @@
+# managed by stile
+[Unit]
+Description=stile metrics: VictoriaMetrics store
+ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/victoria-metrics-1.158.0/victoria-metrics-prod
+[Service]
+ExecStart=/home/you/.local/share/stile/metrics-bin/victoria-metrics-1.158.0/victoria-metrics-prod -storageDataPath=/home/you/.local/share/stile/metrics \
+  -retentionPeriod=1y \
+  -httpListenAddr=127.0.0.1:18428 \
+  -promscrape.config=/home/you/.local/state/stile/metrics/scrape.yml \
+  -memory.allowedPercent=10
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+[Install]
+WantedBy=default.target

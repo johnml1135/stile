@@ -1,0 +1,52 @@
+# managed by stile (metrics stack)
+process_names:
+  - name: "rustc"
+    comm: [rustc]
+  - name: "rustfmt"
+    comm: [rustfmt]
+  - name: "cargo"
+    comm: [cargo]
+  - name: "sccache"
+    comm: [sccache]
+  - name: "dotnet-testhost"
+    comm: [dotnet, testhost]
+    cmdline: ['testhost']
+  - name: "dotnet-VBCSCompiler"
+    comm: [dotnet]
+    cmdline: ['VBCSCompiler']
+  - name: "dotnet-msbuild"
+    comm: [dotnet]
+    cmdline: ['MSBuild\.dll|msbuild|/nodeReuse']
+  - name: "dotnet-build"
+    comm: [dotnet]
+    cmdline: ['dotnet(\.dll)?\s+(build|test|publish|restore|run)']
+  - name: "dotnet-other"
+    comm: [dotnet]
+  - name: "csc"
+    comm: [csc]
+  - name: "pwsh:{{.Matches.s}}"
+    comm: [pwsh]
+    cmdline: ['(?:-File\s+|-f\s+)(?P<s>\S*?[^/\\\s]+\.ps1)']
+  - name: "pwsh-other"
+    comm: [pwsh]
+  - name: "python:{{.Matches.s}}"
+    comm: [python3, python]
+    cmdline: ['python3?\s+(?:-\S+\s+)*\S*?(?P<s>[^/\s]+\.py)']
+  - name: "python-other"
+    comm: [python3, python]
+  - name: "sh-loop"
+    comm: [sh, dash]
+  - name: "motif"
+    comm: [motif]
+  - name: "pangloss"
+    comm: [pangloss]
+  - name: "stile"
+    comm: [stile]
+  - name: "claude"
+    cmdline: ['^(\S*/)?claude(\s|$)|/claude/versions/']
+  - name: "herdr"
+    comm: [herdr]
+  - name: "bash"
+    comm: [bash]
+  - name: "{{.Comm}}"
+    cmdline: ['.+']
