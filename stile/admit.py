@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 
-from . import cli, jsonlog, spawn, ticket
+from . import cli, jsonlog, promfiles, spawn, ticket
 from .errors import Usage
 from .machine import AdmitFacts, DiskFact, Machine, Placement
 from .paths import paths_for
@@ -1044,6 +1044,7 @@ def record_decision(d: str, entry: dict) -> None:
             _record(d, entry)
     except Exception:  # noqa: BLE001 - see the docstring
         pass
+    promfiles.record_admit(d, entry)  # the textfile counters (issue 101); never raises
 
 
 def _record(d: str, entry: dict) -> None:

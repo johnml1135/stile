@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from . import admit, cli, jsonlog
+from . import admit, cli, jsonlog, promfiles
 from .errors import Usage
 from .machine import Machine, Placement
 from .paths import paths_for
@@ -87,9 +87,10 @@ def take_sample(p: Placement, *, now: float | None = None, state_dir: str | None
     after = snap()
     top = uncounted_top(before, after, SAMPLE_SECONDS, clk_tck or os.sysconf("SC_CLK_TCK"),
                         {x.pid for x in leases}, skip={os.getpid()})
+    tck = clk_tck or os.sysconf("SC_CLK_TCK")
     return {"time": round(time.time() if now is None else now, 3), "placement": p, "load1": avgs[0], "load5": avgs[1],
             "load15": avgs[2], "cores": os.cpu_count() or 1, "lease_jobs": sum(x.jobs for x in leases),
-            "uncounted": top}
+            "uncounted": top, "lease_use": promfiles.lease_use(leases, before, after, SAMPLE_SECONDS, tck)}
 
 
 def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
@@ -99,6 +100,7 @@ def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if s is None:
         return {"placement": p, "sampled": False, "text": "load average not readable; nothing sampled"}
     path = samples_path(p)
+    promfiles.write_leases(paths_for(p, os.environ).state, s.pop("lease_use", []))
     jsonlog.append(path, s)
     return {"placement": p, "sampled": True, "sample": s,
             "text": f"load {s['load1']:g} {s['load5']:g} {s['load15']:g}, {s['lease_jobs']} leased jobs, "
