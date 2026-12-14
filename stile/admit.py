@@ -439,6 +439,23 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
     return AdmitVerdict(True, "; ".join(warnings) or "ok", r)
 
 
+BACKFILL_MARGIN = 15.0  # a small ask passes a waiting head only while avg10 and avg60 are this far under the gate (issue 125)
+BACKFILL_JOBS = 2  # "small": at most this many jobs, or at most BACKFILL_SHARE of the head's
+BACKFILL_SHARE = 0.25
+BACKFILL_HEAD_MAX_S = 300.0  # once the head has waited this long nobody passes it until it is granted: it cannot starve
+
+
+def may_backfill(r: AdmitReading, jobs: int, head: ticket.Ticket, now: float) -> bool:
+    """Can this ask start ahead of the waiting `head`? Only when it is small, the machine is clearly under the gate (the
+    ask cannot push pressure over it before avg10 shows it, as with PSI_CALM) and the head has not yet waited too long."""
+    if r.cpu_some10 is None or now - head.time >= BACKFILL_HEAD_MAX_S:
+        return False
+    if not (jobs <= BACKFILL_JOBS or jobs <= BACKFILL_SHARE * head.jobs):
+        return False
+    return (r.cpu_some10 < PSI_NORMAL["cpu10"] - BACKFILL_MARGIN
+            and (r.cpu_some60 is None or r.cpu_some60 < PSI_NORMAL["cpu60"] - BACKFILL_MARGIN))
+
+
 WAITING_REASONS = ("cpu pressure", "load ", "build jobs", "a run was admitted")  # refusals that are a wait for room: the asker takes a ticket
 
 
@@ -455,7 +472,8 @@ def ask_key(cwd: str, cmd: str, jobs: int) -> str:
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int, *, d: str, key: str, pid: int,
                     now: float, kind: str = "plain") -> tuple[AdmitVerdict, float]:
     """The gate with the queue (issues 35, 106): the pressure gate (`decide`), and while an older asker waits for CPU
-    pressure a newcomer is held behind it, so small asks cannot keep taking each dip. A refusal for pressure, the job cap or
+    pressure a newcomer is held behind it, so small asks cannot keep taking each dip. A small ask still passes while pressure is clearly
+    under the gate (`may_backfill`), until the head has waited BACKFILL_HEAD_MAX_S. A refusal for pressure, the job cap or
     the grant interval writes this asker's ticket (its first refusal keeps its arrival time). Returns the verdict and how
     long this asker has waited. A grant is settled by `settle_grant`, once the caller knows it is final."""
     try:
@@ -468,7 +486,8 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             if lg is not None and 0 <= now - lg[0] and (r.since_grant_s is None or now - lg[0] < r.since_grant_s):
                 r = dataclasses.replace(r, since_grant_s=now - lg[0], last_grant_jobs=lg[1])
             v = decide(r, f, disks, jobs)
-            if v.start and head is not None and head.why == ticket.WHY_CPU and kind not in ("seed", "release-blocker"):
+            if (v.start and head is not None and head.why == ticket.WHY_CPU and kind not in ("seed", "release-blocker")
+                    and not may_backfill(r, jobs, head, now)):
                 v = AdmitVerdict(False, f"cpu pressure queue: an older ask ({head.jobs} jobs, waiting {now - head.time:.0f} s) "
                                         f"for CPU goes first", r)
             if not v.start and v.reason.startswith(WAITING_REASONS) and kind not in ("seed", "release-blocker"):
