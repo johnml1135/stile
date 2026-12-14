@@ -12,6 +12,7 @@ When the textfile folder does not exist (the stack is not installed) every funct
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -37,15 +38,46 @@ def reason_class(reason: str, start: bool) -> str:
     return next((v for k, v in _REASONS if r.startswith(k)), "other")
 
 
+WAIT_IDLE_S = 600.0  # a waiting ask not seen for this long gave up (the queue's ticket TTL)
+
+
+def _empty_hist() -> dict:
+    return {"buckets": [0] * len(WAIT_BUCKETS), "sum": 0.0, "count": 0}
+
+
 def _read_counters(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
         if isinstance(d, dict) and isinstance(d.get("counts"), dict):
+            d.setdefault("waiting", {})
+            d.setdefault("waits", {})
+            d.setdefault("wait_max", 0.0)
             return d
     except (OSError, ValueError):
         pass
-    return {"counts": {}, "wait": {"buckets": [0] * len(WAIT_BUCKETS), "sum": 0.0, "count": 0}}
+    return {"counts": {}, "wait": _empty_hist(), "waiting": {}, "waits": {}, "wait_max": 0.0}
+
+
+def _observe(h: dict, seconds: float) -> None:
+    h["sum"] = round(h["sum"] + seconds, 3)
+    h["count"] += 1
+    for i, le in enumerate(WAIT_BUCKETS):
+        if seconds <= le:
+            h["buckets"][i] += 1
+            break
+
+
+def _hist_lines(name: str, h: Mapping, labels: Mapping[str, object]) -> list[str]:
+    out = []
+    cum = 0
+    for le, n in zip(WAIT_BUCKETS, h["buckets"]):
+        cum += n
+        out.append(textfile.sample(f"{name}_bucket", cum, {**labels, "le": f"{le:g}"}))
+    out.append(textfile.sample(f"{name}_bucket", h["count"], {**labels, "le": "+Inf"}))
+    out.append(textfile.sample(f"{name}_sum", h["sum"], labels))
+    out.append(textfile.sample(f"{name}_count", h["count"], labels))
+    return out
 
 
 def render_admit(data: Mapping) -> list[str]:
@@ -53,23 +85,64 @@ def render_admit(data: Mapping) -> list[str]:
     for key, n in sorted(data["counts"].items()):
         kind, result, reason = key.split("|")
         rows.append(({"kind": kind, "result": result, "reason": reason}, n))
-    w = data["wait"]
-    hist: list[str] = []
-    cum = 0
-    for le, n in zip(WAIT_BUCKETS, w["buckets"]):
-        cum += n
-        hist.append(textfile.sample("stile_admit_queue_wait_seconds_bucket", cum, {"le": f"{le:g}"}))
-    hist.append(textfile.sample("stile_admit_queue_wait_seconds_bucket", w["count"], {"le": "+Inf"}))
-    hist.append(textfile.sample("stile_admit_queue_wait_seconds_sum", w["sum"]))
-    hist.append(textfile.sample("stile_admit_queue_wait_seconds_count", w["count"]))
-    return [*textfile.family("stile_admit_decisions_total", "counter",
-                             "Admit answers by kind, result (granted or refused) and refusal reason.", rows),
-            "# HELP stile_admit_queue_wait_seconds Seconds a granted admit waited in the queue.",
-            "# TYPE stile_admit_queue_wait_seconds histogram", *hist]
+    by_reason: dict[str, int] = {}
+    for w in data.get("waiting", {}).values():
+        by_reason[w["reason"]] = by_reason.get(w["reason"], 0) + 1
+    hist = _hist_lines("stile_admit_queue_wait_seconds", data["wait"], {})
+    per_ticket: list[str] = []
+    for outcome, h in sorted(data.get("waits", {}).items()):
+        per_ticket += _hist_lines("stile_admit_wait_seconds", h, {"outcome": outcome})
+    out = [*textfile.family("stile_admit_decisions_total", "counter",
+                            "Admit asks by kind, result (granted, refused or gave_up) and reason: a waiting ask counts once at its first "
+                            "refusal and once at its outcome, not once per poll.", rows),
+           "# HELP stile_admit_queue_wait_seconds Seconds a granted admit waited in the queue.",
+           "# TYPE stile_admit_queue_wait_seconds histogram", *hist,
+           *textfile.family("stile_admit_waiting", "gauge", "Asks waiting now, by their current refusal reason.",
+                            [({"reason": r}, n) for r, n in sorted(by_reason.items())])]
+    if per_ticket:
+        out += ["# HELP stile_admit_wait_seconds Seconds an ask waited from its first refusal to its outcome (start or gave_up).",
+                "# TYPE stile_admit_wait_seconds histogram", *per_ticket,
+                "# HELP stile_admit_wait_max_seconds The longest wait of any finished ask.",
+                "# TYPE stile_admit_wait_max_seconds gauge", textfile.sample("stile_admit_wait_max_seconds", data["wait_max"])]
+    return out
+
+
+def _finish_wait(data: dict, asker: str, outcome: str, end: float) -> None:
+    w = data["waiting"].pop(asker, None)
+    if w is None:
+        return
+    seconds = max(0.0, end - w["first"])
+    _observe(data["waits"].setdefault(outcome, _empty_hist()), seconds)
+    data["wait_max"] = max(data["wait_max"], round(seconds, 3))
+    if outcome == "gave_up":
+        key = "|".join((w["kind"], "gave_up", w["reason"]))
+        data["counts"][key] = data["counts"].get(key, 0) + 1
+
+
+def _count_ask(data: dict, entry: Mapping, asker: str, start: bool, reason: str) -> None:
+    """Count by ask, not by poll: a refusal counts at the ask's first refusal only; the outcome (start) counts once."""
+    now = float(entry.get("time") or time.time())
+    for k, w in list(data["waiting"].items()):  # asks that stopped polling gave up
+        if now - w["seen"] > WAIT_IDLE_S:
+            _finish_wait(data, k, "gave_up", w["seen"])
+    kind = str(entry.get("kind", "plain"))
+    cur = data["waiting"].get(asker)
+    if start:
+        key = "|".join((kind, "granted", "none"))
+        data["counts"][key] = data["counts"].get(key, 0) + 1
+        _finish_wait(data, asker, "start", now)
+        return
+    if cur is None:
+        key = "|".join((kind, "refused", reason))
+        data["counts"][key] = data["counts"].get(key, 0) + 1
+        data["waiting"][asker] = {"first": now, "seen": now, "reason": reason, "kind": kind}
+    else:
+        cur["seen"] = now
+        cur["reason"] = reason
 
 
 def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None) -> None:
-    """Count one admit answer (a decision-log entry) and rewrite stile_admit.prom. Never raises."""
+    """Count one admit answer (a decision-log entry) per ask and rewrite stile_admit.prom. Never raises."""
     try:
         state = os.path.dirname(admit_dir)
         tdir = textfile.dir_for(state)
@@ -79,21 +152,14 @@ def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None
             from . import admit
             lock = admit._flock
         path = os.path.join(admit_dir, COUNTERS_FILE)
+        asker = hashlib.sha1("\0".join(str(entry.get(k, "")) for k in ("kind", "cwd", "caller_cmd", "jobs")).encode("utf-8", "replace")).hexdigest()[:16]
         with lock(admit_dir, COUNTERS_LOCK):
             data = _read_counters(path)
             start = bool(entry.get("start"))
-            key = "|".join((str(entry.get("kind", "plain")), "granted" if start else "refused",
-                            reason_class(str(entry.get("reason", "")), start)))
-            data["counts"][key] = data["counts"].get(key, 0) + 1
+            _count_ask(data, entry, asker, start, reason_class(str(entry.get("reason", "")), start))
             waited = entry.get("waited_s")
             if start and isinstance(waited, (int, float)) and not isinstance(waited, bool):
-                w = data["wait"]
-                w["sum"] = round(w["sum"] + float(waited), 3)
-                w["count"] += 1
-                for i, le in enumerate(WAIT_BUCKETS):
-                    if waited <= le:
-                        w["buckets"][i] += 1
-                        break
+                _observe(data["wait"], float(waited))
             tmp = f"{path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
