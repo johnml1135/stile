@@ -98,7 +98,70 @@ class AdmitWaitTests(unittest.TestCase):
         self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(readonly_root=True)).start)
 
 
+class BackgroundSpacingTests(unittest.TestCase):
+    def test_second_start_inside_the_spacing_waits_then_reads_the_floors_afresh(self):
+        reads = []
+        floors = lambda m, p, j: (reads.append(j), N(start=True, reason="ok"))[1]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 100.0), (True, "ok"))
+            ok, why = runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 103.0)
+            self.assertFalse(ok)
+            self.assertIn("spacing", why)
+            self.assertEqual(len(reads), 1)  # no floor read while inside the spacing
+            self.assertTrue(runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 100.0 + runclass.BACKGROUND_SPACING_S)[0])
+            self.assertEqual(len(reads), 2)
+
+    def test_a_failed_floor_does_not_stamp_a_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            no = lambda m, p, j: N(start=False, reason="memory")
+            self.assertEqual(runclass.background_gate(M, "wsl", 1, floors_fn=no, state_dir=d, clock=lambda: 5000.0), (False, "memory"))
+            self.assertFalse(os.path.exists(d + "/background-start"))
+
+
+class TextfileWriterTests(unittest.TestCase):
+    def fake_module(self, fn):
+        mod = type(sys)("stile.textfile")
+        mod.write_metrics = fn
+        return mock.patch.dict(sys.modules, {"stile.textfile": mod})
+
+    def test_calls_issue_101_with_directory_keyword(self):
+        calls = []
+
+        def write_metrics(name, lines, *, directory):  # the signature on stile-textfile-101
+            calls.append((name, list(lines), directory))
+            return True
+        with self.fake_module(write_metrics), tempfile.TemporaryDirectory() as d:
+            runclass._write_textfile(d, ["a 1"])
+            self.assertEqual(calls, [("stile_run", ["a 1"], d)])
+            self.assertEqual(os.listdir(d), [])  # the shared writer did the work, no local file
+
+    def test_false_return_falls_back_to_the_local_writer_and_creates_the_folder(self):
+        with self.fake_module(lambda name, lines, *, directory: False), tempfile.TemporaryDirectory() as d:
+            tf = d + "/new/textfile"
+            runclass._write_textfile(tf, ["a 1"])
+            self.assertEqual(open(tf + "/stile_run.prom").read(), "a 1\n")
+
+    def test_a_type_error_is_logged_once_and_falls_back(self):
+        runclass._warned.clear()
+        with self.fake_module(lambda name, lines: True), tempfile.TemporaryDirectory() as d, mock.patch("sys.stderr") as err:
+            runclass._write_textfile(d, ["a 1"])
+            runclass._write_textfile(d, ["a 2"])
+            warned = [c for c in err.write.call_args_list if "write_metrics" in str(c)]
+            self.assertEqual(len(warned), 1)
+            self.assertEqual(open(d + "/stile_run.prom").read(), "a 2\n")
+
+
 class AggregateTests(unittest.TestCase):
+    def test_other_overflow_is_itself_bounded(self):
+        agg = {}
+        for i in range(runclass.MAX_KEYS):
+            runclass.update_aggregate(agg, "normal", "r", f"k{i}", exit_code=0, cpu_usec=1, mem_peak=1, scoped=True, end=1.0)
+        for i in range(100):
+            runclass.update_aggregate(agg, "normal", f"repo{i}", "z", exit_code=0, cpu_usec=1, mem_peak=1, scoped=True, end=1.0)
+        self.assertLessEqual(len(agg), runclass.MAX_KEYS + runclass.OTHER_KEYS + 1)
+        self.assertEqual(sum(a["runs"] for a in agg.values()), runclass.MAX_KEYS + 100)  # nothing is dropped
+
+
     def test_aggregate_is_bounded_by_class_repo_kind_not_by_run(self):
         agg = {}
         for i in range(50):
@@ -184,10 +247,19 @@ class ScopeMainTests(unittest.TestCase):
 class RunClassedTests(unittest.TestCase):
     def run_it(self, klass, rc, available=True, cmd=("echo", "hi"), **kw):
         popped, released, waits = [], [], []
+        self.granted = granted = []
+        self.signals = signals = []
 
         class P:
+            pid = 777
+
             def __init__(self, argv, **k):
                 popped.append((argv, k))
+                for s in kw.get("during_spawn", ()):
+                    os.kill(os.getpid(), s)
+
+            def send_signal(self, n):
+                signals.append(n)
 
             def wait(self):
                 return rc
@@ -195,7 +267,7 @@ class RunClassedTests(unittest.TestCase):
         code, info = runclass.run_classed(
             M, "wsl", klass, list(cmd), state_dir="/s", textfile_dir="/t", cwd="/tmp", environ={"HERDR_PANE_ID": "w1:p2", "PATH": "/usr/bin"},
             popen=P, available=available, suffix="abc123", label=kw.get("label"),
-            admit_wait_fn=lambda *a, **k: waits.append(a), release_fn=lambda p, pid: released.append(pid))
+            admit_wait_fn=lambda *a, **k: waits.append(a), grant_fn=lambda *a, **k: granted.append(a[1:3]), release_fn=lambda p, pid: released.append(pid))
         return code, info, popped, released, waits
 
     def test_scoped_run_builds_the_systemd_run_command_and_passes_the_exit_code(self):
@@ -208,8 +280,37 @@ class RunClassedTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-m") + 1], "stile.runclass")
         self.assertEqual(argv[-3:], ["--", "echo", "hi"][-3:])
         self.assertNotIn("--unscoped", argv)
-        self.assertEqual(released, [os.getpid()])  # the lease goes with the run
+        self.assertEqual(released, [os.getpid()])  # background holds no lease: only the caller's own (nothing) is dropped
+        self.assertEqual(self.granted, [])
         self.assertEqual(waits[0][2:4], ("background", 1))
+
+    def test_normal_hands_its_lease_to_the_wrapper_pid_then_drops_its_own(self):
+        code, info, popped, released, waits = self.run_it("normal", 0, cmd=("echo",))
+        self.assertEqual(self.granted, [(777, 1)])  # holder = the wrapper (systemd-run execs into it), jobs 1
+        self.assertIn(os.getpid(), released)
+        self.assertIn(777, released)
+
+    def test_a_signal_during_the_spawn_is_forwarded_once_the_child_exists(self):
+        old = signal.getsignal(signal.SIGTERM)
+        self.run_it("normal", 0, during_spawn=(signal.SIGTERM, signal.SIGQUIT))
+        self.assertEqual(self.signals, [signal.SIGTERM, signal.SIGQUIT])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), old)  # handlers restored
+
+    def test_sigint_is_forwarded_only_without_a_terminal(self):
+        f = runclass.Forwarder(isatty=lambda: True)
+        try:
+            f.attach(N(send_signal=lambda n: self.fail("forwarded")))
+            f._on(signal.SIGINT, None)
+        finally:
+            f.restore()
+        got = []
+        f = runclass.Forwarder(isatty=lambda: False)
+        try:
+            f.attach(N(send_signal=got.append))
+            f._on(signal.SIGINT, None)
+        finally:
+            f.restore()
+        self.assertEqual(got, [signal.SIGINT])
 
     def test_signal_death_of_the_child_is_128_plus_signal(self):
         code, *_ = self.run_it("normal", -signal.SIGTERM)
