@@ -47,6 +47,11 @@ class NameTests(unittest.TestCase):
         self.assertEqual(a[-3:], ["--", "echo", "hi"][-3:])
         self.assertFalse(any("CPUQuota" in x for x in a))
 
+    def test_dollars_are_doubled_because_systemd_run_expands_them(self):
+        d = chr(36)
+        a = runclass.scope_argv("u.scope", "normal", ["sh", "-c", f"echo {d}{d} {d}{{X}} 100%"])
+        self.assertEqual(a[-1], f"echo {d * 4} {d * 2}{{X}} 100%")
+
     def test_systemd_unavailable_cases(self):
         self.assertFalse(runclass.systemd_available(which=lambda n: None, environ={}))
         self.assertFalse(runclass.systemd_available(which=lambda n: "/x", environ={"XDG_RUNTIME_DIR": "/r"}, exists=lambda p: False))

@@ -60,8 +60,11 @@ def worktree_of(cwd: str) -> str:
 
 
 def scope_argv(unit: str, klass: str, inner: list[str]) -> list[str]:
+    # systemd-run expands dollar words in the command (found by the real check: a doubled dollar reached the command as one),
+    # so every dollar sign is doubled; percent signs and backslashes pass through untouched.
+    dollar = chr(36)
     return ["systemd-run", "--user", "--scope", f"--slice=stile-{klass}.slice", f"--unit={unit}", "--collect", "--quiet",
-            "--", *inner]
+            "--", *(a.replace(dollar, dollar * 2) for a in inner)]
 
 
 def systemd_available(which: Callable[[str], str | None] = shutil.which, environ: Mapping[str, str] = os.environ,
