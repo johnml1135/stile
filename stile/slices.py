@@ -29,6 +29,7 @@ class SliceSpec:
     cpu_weight: str  # a number or "idle", exactly as systemctl prints it
     memory_low: str | None  # as written in the unit; None = not set
     why: str
+    memory_high: str | None = None  # a throttle (reclaim pressure), never a kill and never a CPU cap; "75%" is of physical RAM
 
     @property
     def text(self) -> str:
@@ -36,6 +37,8 @@ class SliceSpec:
                  f"CPUWeight={self.cpu_weight}"]
         if self.memory_low:
             lines.append(f"MemoryLow={self.memory_low}")
+        if self.memory_high:
+            lines.append(f"MemoryHigh={self.memory_high}")
         return "\n".join(lines) + "\n"
 
 
@@ -43,7 +46,8 @@ SLICES = (
     SliceSpec("stile-agents.slice", "1000", "6G", "stile agents: herdr and every agent pane (interactive)"),
     SliceSpec("stile-urgent.slice", "1000", None, "stile urgent class"),
     SliceSpec("stile-normal.slice", "100", None, "stile normal class"),
-    SliceSpec("stile-background.slice", "idle", None, "stile background class (idle weight, set on the slice)"),
+    SliceSpec("stile-background.slice", "idle", None, "stile background class (idle weight, set on the slice)",
+              memory_high="75%"),
 )
 BY_NAME = {s.name: s for s in SLICES}
 AGENTS_SLICE = "stile-agents.slice"

@@ -27,6 +27,8 @@ CLASSES = ("urgent", "normal", "background")
 POLL_S = 5.0
 WARN_EVERY_S = 60.0
 MAX_KEYS = 200  # aggregate keys (class, repo, kind) kept; more fold into kind "other"
+OTHER_KEYS = 20  # room for those "other" keys (one per class and repo); past MAX_KEYS + OTHER_KEYS all fold into one key
+BACKGROUND_SPACING_S = 10.0  # one background start per this many seconds, so the next memory reading includes the last start
 TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -80,7 +82,8 @@ def systemd_available(which: Callable[[str], str | None] = shutil.which, environ
 
 def admit_wait(m, p, klass: str, jobs: int, reason: str, *, holder: int | None = None, admit_fn: Callable | None = None,
                floors_fn: Callable | None = None, sleep: Callable[[float], None] = time.sleep,
-               warn: Callable[[str], None] | None = None, now: Callable[[], float] = time.monotonic) -> str:
+               warn: Callable[[str], None] | None = None, now: Callable[[], float] = time.monotonic,
+               state_dir: str | None = None, clock: Callable[[], float] = time.time) -> str:
     """Block until the class is admitted; return the admit reason. normal: `stile admit --lease` for this process. urgent:
     the same, and when that waits, the release-blocker path (load ceiling doubled, jobs cap skipped; memory and disk floors
     and the repo's single release-blocker lease stay). background: only the memory and disk floors, no lease."""
@@ -89,8 +92,7 @@ def admit_wait(m, p, klass: str, jobs: int, reason: str, *, holder: int | None =
     last = -WARN_EVERY_S
     while True:
         if klass == "background":
-            v = (floors_fn or admit.admit_floors)(m, p, jobs)
-            ok, why = v.start, v.reason
+            ok, why = background_gate(m, p, jobs, floors_fn=floors_fn, state_dir=state_dir, clock=clock)
         else:
             args = _admit_args(jobs, holder, reason if klass == "urgent" else None)
             r = (admit_fn or admit.cmd_admit)(m, p, args)
@@ -102,6 +104,33 @@ def admit_wait(m, p, klass: str, jobs: int, reason: str, *, holder: int | None =
             warn(f"stile run: waiting for {klass} admission: {why}")
             last = t
         sleep(POLL_S)
+
+
+def background_gate(m, p, jobs: int, *, floors_fn: Callable | None = None, state_dir: str | None = None,
+                    clock: Callable[[], float] = time.time) -> tuple[bool, str]:
+    """One background start per BACKGROUND_SPACING_S. Under a small lock: if the last background start is younger than that,
+    wait; else read the floors afresh (MemAvailable now includes what the previous start has allocated) and, when they pass,
+    stamp the start. Several background runs that pass the floors on one reading would otherwise start together and starve
+    memory. Idle CPU weight takes no CPU, so this is the only gate: no lease, no load or jobs check."""
+    d = state_dir or admit._admit_dir(p)
+    try:
+        with admit._flock(d, "background-start.lock", 5.0):
+            stamp = os.path.join(d, "background-start")
+            try:
+                with open(stamp, encoding="utf-8") as f:
+                    last = float(f.read().strip())
+            except (OSError, ValueError):
+                last = 0.0
+            now = clock()
+            if 0 <= now - last < BACKGROUND_SPACING_S:
+                return False, f"another background run started {now - last:.0f} s ago; spacing starts {BACKGROUND_SPACING_S:g} s apart"
+            v = (floors_fn or admit.admit_floors)(m, p, jobs)
+            if v.start:
+                with open(stamp, "w", encoding="utf-8") as f:
+                    f.write(repr(now))
+            return v.start, v.reason
+    except admit.LockBusy:
+        return False, "another background start holds the spacing lock"
 
 
 def _admit_args(jobs: int, holder: int, blocker: str | None):
@@ -143,6 +172,8 @@ def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: 
     key = f"{klass}|{repo}|{kind}"
     if key not in agg and len(agg) >= MAX_KEYS:
         key = f"{klass}|{repo}|other"
+        if key not in agg and len(agg) >= MAX_KEYS + OTHER_KEYS:
+            key = "other|other|other"  # past both budgets everything lands in one key: the total stays bounded
     a = agg.setdefault(key, {"runs": 0, "failed": 0, "unscoped": 0, "cpu_usec": 0, "mem_peak_max": 0})
     a["runs"] += 1
     a["failed"] += 1 if exit_code != 0 else 0
@@ -156,17 +187,32 @@ def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: 
         a["last_mem_peak"] = mem_peak
 
 
+_warned: set[str] = set()
+
+
+def _warn_once(key: str, msg: str) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        print(f"stile run: {msg}", file=sys.stderr)
+
+
 def _write_textfile(textfile_dir: str, lines: list[str]) -> None:
+    """Issue 101's atomic writer when it exists (`write_metrics(name, lines, *, directory) -> bool`), else, or when it
+    returns False (folder missing), our own atomic write that also creates the folder. A TypeError (a changed signature) is
+    reported once on stderr and also falls back, so metrics never vanish silently."""
     try:
-        from .textfile import write_metrics  # issue 101: the shared atomic writer
+        from .textfile import write_metrics  # issue 101
     except ImportError:
         write_metrics = None
     if write_metrics is not None:
-        write_metrics(TEXTFILE_NAME, lines)
-        return
+        try:
+            if write_metrics(TEXTFILE_NAME, lines, directory=textfile_dir):
+                return
+        except TypeError as e:
+            _warn_once("textfile-api", f"stile.textfile.write_metrics does not take (name, lines, directory=): {e}; using the local writer")
     os.makedirs(textfile_dir, exist_ok=True)
     path = os.path.join(textfile_dir, TEXTFILE_NAME + ".prom")
-    tmp = f"{path}.{os.getpid()}.tmp"
+    tmp = os.path.join(textfile_dir, f".{TEXTFILE_NAME}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
@@ -235,6 +281,44 @@ def exit_code_of(rc: int) -> int:
 
 # ---------------------------------------------------------------- the wrapper (runs inside the scope)
 
+class Forwarder:
+    """Signal handlers that exist before the child does: a signal that arrives while the child is being spawned is kept and
+    sent as soon as it exists. TERM, HUP and QUIT always go on; INT goes on only when stdin is not a terminal (a terminal's
+    Ctrl-C already reaches the whole foreground group, so forwarding it too would send it twice)."""
+
+    def __init__(self, isatty: Callable[[], bool] | None = None) -> None:
+        self.child = None
+        self.pending: list[int] = []
+        self._isatty = isatty or (lambda: os.isatty(0))
+        self.old: dict[int, object] = {}
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
+            self.old[sig] = signal.signal(sig, self._on)
+
+    def _on(self, n, frame) -> None:
+        if n == signal.SIGINT and self._isatty():
+            return
+        if self.child is None:
+            self.pending.append(n)
+        else:
+            self._send(n)
+
+    def _send(self, n: int) -> None:
+        try:
+            self.child.send_signal(n)
+        except (OSError, ProcessLookupError):
+            pass
+
+    def attach(self, child) -> None:
+        self.child = child
+        for n in self.pending:
+            self._send(n)
+        self.pending.clear()
+
+    def restore(self) -> None:
+        for sig, h in self.old.items():
+            signal.signal(sig, h)
+
+
 def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], str | None] = cgroup_dir) -> int:
     """argv: --class C --repo R --kind K --state DIR --textfile DIR [--unscoped] -- cmd...
     Start the command, pass signals on, return its exit code, write the exit record."""
@@ -249,14 +333,13 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
             opts[argv[i][2:]] = argv[i + 1]
             i += 2
     cmd = argv[i + 1:]
+    fwd = Forwarder()
     try:
         child = popen(cmd)
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         return 127
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sig, lambda n, f, _c=child: _c.send_signal(n))
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a terminal sends it to the whole group, the command included
+    fwd.attach(child)
     rc = child.wait()
     code = exit_code_of(rc)
     if unscoped:
@@ -273,11 +356,26 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
 
 # ---------------------------------------------------------------- the caller
 
+def hand_over_lease(p, klass: str, jobs: int, wrapper_pid: int, *, grant_fn: Callable | None = None,
+                    release_fn: Callable | None = None, cwd: str | None = None) -> None:
+    """normal and urgent hold their admission lease as the caller until the wrapper exists, then as the wrapper: systemd-run
+    execs into it, so its pid is the child's pid, and a lease on it lives exactly as long as the command's scope does even if
+    the caller is killed. The caller's own lease is then dropped. (background holds none.)"""
+    if klass == "background":
+        return
+    (grant_fn or admit.grant_lease)(p, wrapper_pid, jobs, time.time(), cwd or admit.safe_cwd())
+    (release_fn or admit.release_lease)(p, os.getpid())
+
+
 def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str | None = None, state_dir: str,
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
-                release_fn: Callable | None = None, suffix: str | None = None) -> tuple[int, dict]:
-    """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason."""
+                release_fn: Callable | None = None, grant_fn: Callable | None = None,
+                suffix: str | None = None) -> tuple[int, dict]:
+    """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
+    If the caller dies mid-run the command keeps running: it still has its scope, its exit record, and (normal, urgent) a
+    lease held by the wrapper's pid, so it is never unaccounted. Only the urgent release-blocker slot stays with the caller
+    and ends with it."""
     if klass not in CLASSES:
         raise Usage(f"--class must be one of {', '.join(CLASSES)}")
     if not cmd:
@@ -289,8 +387,9 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     kind = kind_of(label, cmd)
     unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix or secrets.token_hex(3))
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
+    release = release_fn or admit.release_lease
     if os.name == "nt":  # no cgroups or slices: run directly; background gets BELOW_NORMAL priority
-        (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run {kind}")
+        (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
         flags = 0x4000 if klass == "background" else 0  # BELOW_NORMAL_PRIORITY_CLASS
         info["scoped"] = False
         info["fallback"] = "windows: run directly" + (" at below-normal priority" if flags else "")
@@ -300,7 +399,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
             print(f"stile run: {e}", file=sys.stderr)
             return 127, info
         finally:
-            (release_fn or admit.release_lease)(p, os.getpid())
+            release(p, os.getpid())
     (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
     scoped = systemd_available(environ=environ) if available is None else available
     env = dict(environ)
@@ -313,22 +412,25 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     if not scoped:
         info["fallback"] = "systemd-run or the user manager is unavailable: ran without a scope"
         print(f"stile run: warning: {info['fallback']}; the {klass} class does not apply (recorded as unscoped)", file=sys.stderr)
+    fwd = Forwarder()  # before the spawn: a TERM in the spawn window is forwarded once the child exists
+    child = None
     try:
-        child = popen(argv, env=env)
-    except OSError as e:
-        print(f"stile run: {e}", file=sys.stderr)
-        (release_fn or admit.release_lease)(p, os.getpid())
-        return 127, info
-    old = {}
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        old[sig] = signal.signal(sig, lambda n, f, _c=child: _c.send_signal(n))
-    old[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the terminal already sent it to the child
-    try:
+        try:
+            child = popen(argv, env=env)
+        except OSError as e:
+            print(f"stile run: {e}", file=sys.stderr)
+            return 127, info
+        fwd.attach(child)
+        try:
+            hand_over_lease(p, klass, jobs, child.pid, grant_fn=grant_fn, release_fn=release, cwd=cwd)
+        except Exception as e:  # keep the caller's own lease: still accounted, just not past the caller's death
+            print(f"stile run: lease not handed to the scope: {e}", file=sys.stderr)
         rc = child.wait()
     finally:
-        for sig, h in old.items():
-            signal.signal(sig, h)
-        (release_fn or admit.release_lease)(p, os.getpid())
+        fwd.restore()
+        release(p, os.getpid())
+        if child is not None and klass != "background":
+            release(p, child.pid)
     return exit_code_of(rc), info
 
 
