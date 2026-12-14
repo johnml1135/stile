@@ -383,7 +383,8 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
 
 
 def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
-                      root: str | None = None, holders=None, windows_lines=None, remover=None, detail_dir: str | None = None) -> list[dict]:
+                      root: str | None = None, holders=None, windows_lines=None, remover=None, detail_dir: str | None = None,
+                      load1: float | None = None) -> list[dict]:
     """Free space on a disk that is below its `warn_gb` (ADR 0010); a disk at or above it is left alone. Only items on a low
     disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further
     (cache caps are enforced by `heal_caches` on every run, low disk or not):
@@ -391,6 +392,7 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
          this user's alone (see disk_reclaim.stale_temp);
       2. clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours`, through the worktree remover and its verdict,
          never forced.
+    The worktree survey (2) is deferred, with the reason in the result, while load1 is above the admit load limit.
     Every deletion is logged with its size, and the last line says how much was freed. stile never compacts a disk image."""
     from . import doctor, doctor_hosts as dh
     facts = m.placements[p]
@@ -427,7 +429,12 @@ def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=
 
     # 2. worktrees: clean, landed and idle, on the verdict
     if any(wanted(d.path) for d, _ in low):
-        acts += _reclaim_worktrees(m, p, dry, wanted, took, now, remover)
+        from . import admit
+        later = admit.scan_deferral(m, p, load1=load1)
+        if later:  # the survey is the heavy part; temp cleanup above already ran, and the next heal run tries again
+            acts.append(_act("*", "disk-reclaim", "skipped", f"worktree survey deferred to a later run: {later}"))
+        else:
+            acts += _reclaim_worktrees(m, p, dry, wanted, took, now, remover)
 
     total = sum(freed.values())
     names = ", ".join(f"{d.name} {f:.1f} GB free (warn {d.warn_gb:g})" for d, f in low)

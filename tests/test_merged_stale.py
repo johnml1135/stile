@@ -194,6 +194,23 @@ class MergedStaleTest(unittest.TestCase):
         w = self.state(r.path)
         self.assertEqual((w["merged"], w["verdict"]["may_remove"]), ("squash", True))
 
+    def test_state_deep_defers_its_pull_request_lookups_while_load_is_high_and_records_why(self):
+        self.with_lanes(stale_days=14.0)
+        r = self.new("a")
+        self.commit(r.path, "w.txt", "w\n")
+        self.age(r.path, 30)
+        self.reage()
+        with mock.patch.object(ws, "_pr_merged", return_value=True) as pr, \
+                mock.patch("stile.admit.scan_deferral", return_value="load 99 is above the admit load limit 50"):
+            code, out = self.cli("worktree", "state", r.path, "--json", "--deep")
+            self.assertEqual(code, 0)
+            pr.assert_not_called()
+            self.assertIn("above the admit load limit", json.loads(out)["deep_deferred"])
+        with mock.patch.object(ws, "_pr_merged", return_value=True) as pr, mock.patch("stile.admit.scan_deferral", return_value=None):
+            code, out = self.cli("worktree", "state", r.path, "--json", "--deep")
+            self.assertNotIn("deep_deferred", json.loads(out))
+            pr.assert_called()
+
     def test_remove_with_deep_sees_a_merged_pull_request_so_a_stale_worktree_needs_no_rescue(self):
         self.with_lanes(stale_days=14.0)
         r = self.new("a")

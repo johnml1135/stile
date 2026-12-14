@@ -7,3 +7,4 @@ Type=oneshot
 ExecStart=/usr/local/sbin/wsl-cache-trim
 Nice=19
 IOSchedulingClass=idle
+CPUWeight=idle

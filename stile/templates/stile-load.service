@@ -6,5 +6,6 @@ Description=stile load sample: record the machine load and who is not asking adm
 Type=oneshot
 User=@@USER@@
 ExecStart=@@STILE@@ load sample --json
-Nice=10
+Nice=19
 IOSchedulingClass=idle
+CPUWeight=idle
