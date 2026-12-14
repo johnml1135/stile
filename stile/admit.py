@@ -269,6 +269,11 @@ def parse_pressure(text: str, kind: str) -> tuple[float, float] | None:
 IDLE_APP_CHILDREN = "app-stile-follow-main"  # follow-main seeds run at idle weight and wait by design, like background
 
 
+def idle_app_child(name: str) -> bool:
+    """Is this app.slice child name (systemd escapes dashes as `\\x2d`) the idle-weight follow-main group?"""
+    return name.replace("\\x2d", "-").startswith(IDLE_APP_CHILDREN)
+
+
 def app_slice_children(app: str) -> list[str]:
     """The direct children of app.slice (the systemd-run chains and gate runs, services) except idle-weight follow-main:
     systemd escapes its dashes in the directory name (`\\x2d`)."""
@@ -277,7 +282,7 @@ def app_slice_children(app: str) -> list[str]:
     except OSError:
         return []
     return [os.path.join(app, n) for n in names
-            if not n.replace("\\x2d", "-").startswith(IDLE_APP_CHILDREN) and os.path.isdir(os.path.join(app, n))]
+            if not idle_app_child(n) and os.path.isdir(os.path.join(app, n))]
 
 
 def cgroup_roots(uid: int | None = None, base: str | None = None) -> list[str]:

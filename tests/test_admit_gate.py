@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -269,6 +270,13 @@ class CgroupPressureTest(Base):
         with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]):
             self.assertNotIn("background", " ".join(admit.cgroup_roots()))
 
+    def test_idle_follow_main_child_names_are_recognised_after_unescaping(self):  # pure string: runs everywhere
+        self.assertTrue(admit.idle_app_child("app-stile\\x2dfollow\\x2dmain.slice"))
+        self.assertTrue(admit.idle_app_child("app-stile-follow-main.slice"))
+        self.assertFalse(admit.idle_app_child("run-p1.scope"))
+        self.assertFalse(admit.idle_app_child("stile-metrics-vm.service"))
+
+    @unittest.skipUnless(sys.platform == "linux", "cgroup trees are Linux only; the escaped name holds a backslash")
     def test_app_slice_children_count_except_follow_main_and_background_is_left_out(self):
         base = tempfile.mkdtemp(dir=self.tmp)
         vals = {"run-p1.scope": 55.0, "app-stile\\x2dfollow\\x2dmain.slice": 99.0, "herdr-x-pump.service": 7.0}
