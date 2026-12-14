@@ -238,17 +238,47 @@ class FailureTest(Base):
 
 
 class GrantIntervalTest(Base):
-    def test_plain_grants_are_spaced_by_the_grant_interval(self):
-        f = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=999, load_per_core=2.5, grant_interval_s=15)
+    F = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=999, load_per_core=2.5, grant_interval_s=15)
+
+    def second(self, c10, c60, first_jobs, gap):
         d = tempfile.mkdtemp(dir=self.tmp)
-        v, _ = admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="a", pid=1, now=1000.0)
-        self.assertTrue(v.start)
-        admit.settle_grant(d, "a", 1000.0)  # a plain grant: no lease
-        v, _ = admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="b", pid=2, now=1005.0)
+        r = psi(c10, c60)
+        self.assertTrue(admit.ticketed_decide(r, self.F, DISKS, first_jobs, d=d, key="a", pid=1, now=1000.0)[0].start)
+        admit.settle_grant(d, "a", 1000.0, first_jobs)  # a plain grant: no lease
+        return admit.ticketed_decide(r, self.F, DISKS, 8, d=d, key="b", pid=2, now=1000.0 + gap)[0]
+
+    def test_a_calm_machine_has_no_grant_interval(self):
+        self.assertTrue(self.second(14.9, 19.9, 14, 0.5).start)
+
+    def test_under_pressure_the_wait_is_one_second_per_granted_job_up_to_the_interval(self):
+        v = self.second(25.0, 25.0, 1, 0.4)
         self.assertFalse(v.start)
-        self.assertTrue(v.reason.startswith("a run was admitted 5 s ago"), v.reason)
-        self.assertTrue(admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="b", pid=2, now=1016.0)[0].start)
-        self.assertTrue(admit.ticketed_decide(psi(), f, DISKS, 8, d=d, key="a", pid=1, now=1001.0)[0].start)  # own re-ask: not behind itself
+        self.assertIn("waiting 1 s", v.reason)
+        self.assertTrue(self.second(25.0, 25.0, 1, 1.5).start)  # a 1-job grant holds the next ask for 1 s only
+        v = self.second(25.0, 25.0, 14, 5.0)
+        self.assertFalse(v.start)
+        self.assertTrue(v.reason.startswith("a run was admitted 5 s ago; waiting 9 s"), v.reason)
+        self.assertTrue(self.second(25.0, 25.0, 14, 15.0).start)
+        self.assertIn("waiting 15 s", self.second(25.0, 25.0, 40, 0.0).reason)  # capped at the configured interval
+
+    def test_avg60_alone_above_calm_keeps_the_interval(self):
+        self.assertFalse(self.second(5.0, 20.0, 4, 1.0).start)
+
+    def test_without_psi_the_full_interval_applies(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        admit.settle_grant(d, "a", 1000.0, 1)
+        r = reading(cores=CORES)
+        v, _ = admit.ticketed_decide(r, self.F, DISKS, 2, d=d, key="b", pid=2, now=1005.0)
+        self.assertFalse(v.start)
+        self.assertIn("waiting 10 s", v.reason)
+
+    def test_own_reask_and_old_format_files_are_ignored(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        admit.settle_grant(d, "a", 1000.0, 14)
+        self.assertTrue(admit.ticketed_decide(psi(25.0, 25.0), self.F, DISKS, 8, d=d, key="a", pid=1, now=1001.0)[0].start)
+        with open(os.path.join(d, admit.LAST_GRANT_FILE), "w") as f:
+            json.dump([1000.0, "a"], f)  # the two-element form of round 2
+        self.assertTrue(admit.ticketed_decide(psi(25.0, 25.0), self.F, DISKS, 8, d=d, key="b", pid=2, now=1001.0)[0].start)
 
 
 class CgroupPressureTest(Base):
