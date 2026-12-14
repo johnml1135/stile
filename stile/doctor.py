@@ -78,6 +78,7 @@ class DoctorCtx:
     probe: Callable[[str, int], bool] = lambda host, port: False
     powershell: Callable[[str], str] = lambda cmd: ""
     which: Callable[[str], str | None] = lambda name: None  # an executable on PATH (D-M2)
+    proc_reader: Any = None  # a ProcReader (agentscope.py); None = D-S2 is not asked (tests)
     late: frozenset = frozenset()  # check ids that wait on a background prefetch: run after the others, reported in place
     # One run's shared git reads: (kind, clone) -> Future of a Proc. Filled by the first reader or the prefetch pool.
     git_facts: dict = field(default_factory=dict)
@@ -1011,6 +1012,8 @@ CHECKS: list[tuple[str, str, Callable]] = [
 from . import doctor_hosts  # noqa: E402 - registered after CHECKS exists; doctor_hosts imports doctor lazily
 
 CHECKS.extend(doctor_hosts.CHECKS)
+from . import agentscope, slices  # noqa: E402
+CHECKS.extend(slices.CHECKS + agentscope.CHECKS)
 
 
 def run_checks(m: Machine, p: Placement, ctx: DoctorCtx, only: set[str] | None = None,
@@ -1178,7 +1181,7 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
                      powershell=powershell, which=shutil.which, late=late,
-                     agents_survey=lambda: _agents_survey(m, p), agents_notify_failures=lambda: _agents_failures(p))
+                     agents_survey=lambda: _agents_survey(m, p), proc_reader=_proc_reader(p), agents_notify_failures=lambda: _agents_failures(p))
 
 
 def _agents_failures(p: Placement) -> dict:
@@ -1187,6 +1190,11 @@ def _agents_failures(p: Placement) -> dict:
         return agents.notify_failures(p)
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _proc_reader(p):
+    from .agentscope import ProcReader
+    return ProcReader() if p == "wsl" else None
 
 
 def _agents_survey(m: Machine, p: Placement) -> dict | None:

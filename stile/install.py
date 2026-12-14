@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, cli, followunits, manifest, skills, spawn, units
+from . import __version__, cli, followunits, manifest, skills, slices, spawn, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -328,7 +328,8 @@ def step_launcher(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = 
         changed, lines = put(outs, dry)
         c2, l2 = remove_stale([ntpath.join(gb, "stile")], ("stile launcher",), dry)  # the old extensionless sh launcher
         return _step("launcher", changed or c2, lines + l2)
-    outs = [Out(posixpath.join(paths.bin, "stile"), render_sh_launcher(m, p, paths), mode=0o755)]
+    outs = [Out(posixpath.join(paths.bin, "stile"), render_sh_launcher(m, p, paths), mode=0o755),
+            Out(posixpath.join(paths.bin, "pane-guard.sh"), _template("pane-guard.sh"), mode=0o644)]  # sourced from .bashrc
     return _step("launcher", *put(outs, dry))
 
 
@@ -803,6 +804,7 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     load = (_template("stile-load.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))
     out.append(Unit("stile-load.service", own, "wsl-system", load, enabled=False))  # `stile load sample`, run by the timer
     out.append(Unit("stile-load.timer", own, "wsl-system", _template("stile-load.timer")))
+    out.extend(slices.units())  # the priority-class slices (ADR 0012)
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     return out

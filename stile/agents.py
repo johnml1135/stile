@@ -1108,6 +1108,9 @@ def _resolve_roots(args) -> list[str] | None:
 def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if p != "wsl":
         raise Usage("stile agents works on WSL only (it reads /proc)")
+    if getattr(args, "action", None) == "adopt":
+        from . import agentscope
+        return agentscope.cmd_adopt(m, p, args)
     now = time.time()
     result = survey(m, p, config_dirs=_resolve_roots(args), now=now)
     payload: dict = {"agents": result}
@@ -1131,6 +1134,8 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
 
 
 def _configure(sub: argparse.ArgumentParser) -> None:
+    from . import agentscope
+    agentscope.configure_adopt(sub)
     sub.add_argument("--config-dir", action="append", metavar="DIR",
                      help="read this Claude config root instead of the machine file's [agents] config_dirs (repeat for more)")
     sub.add_argument("--reap-orphans", action="store_true",

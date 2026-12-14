@@ -148,9 +148,11 @@ class DryRunTest(TmpCase):
         self.assertEqual(would_write(r, self.tmp), {
             "home/.local/state/stile/guard/state.json", "home/.local/state/stile/" + install.RECORD,
             "home/.local/share/stile/bin/stile",
-            "home/.local/share/stile/bin/git-guard", "home/.claude/settings.json",
+            "home/.local/share/stile/bin/git-guard", "home/.local/share/stile/bin/pane-guard.sh", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service",
+            "home/.config/systemd/user/stile-agents.slice", "home/.config/systemd/user/stile-urgent.slice",
+            "home/.config/systemd/user/stile-normal.slice", "home/.config/systemd/user/stile-background.slice",
             "home/.local/state/stile/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])
 
