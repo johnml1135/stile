@@ -34,7 +34,7 @@ function Install-Stile {
     # W2 version
     $sha = ((& git.exe -C $Repo rev-parse --short HEAD) | Out-String).Trim()
     if (-not $sha) { throw "stile: git rev-parse failed in $Repo" }
-    if (& git.exe -C $Repo status --porcelain -- stile bin) { $sha = "$sha-dirty" }
+    & git.exe -C $Repo diff --ignore-cr-at-eol --quiet HEAD -- stile bin; if ($LASTEXITCODE -or (& git.exe -C $Repo ls-files --others --exclude-standard -- stile bin)) { $sha = "$sha-dirty" }
 
     # W3 app copy: <app>\<sha>\stile (the package) and <app>\<sha>\bin (the launchers, which install reads) and <app>\<sha>\skills
     $root = Join-Path $env:LOCALAPPDATA 'stile'
