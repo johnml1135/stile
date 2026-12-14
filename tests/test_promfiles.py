@@ -28,7 +28,7 @@ def entry(**kw):
 
 class AdmitCounters(Base):
     def test_reason_classes(self):
-        for text, want in (("load 60 > 50", "load"), ("build jobs 9/8 (x)", "build_jobs"), ("memory 1.0 GB free < 2", "memory"),
+        for text, want in (("load 60 > 50", "load"), ("cpu pressure some avg10 45% (limit 40%)", "cpu_pressure"), ("memory stall 12% (full avg10) >= 10%", "memory"), ("build jobs 9/8 (x)", "build_jobs"), ("memory 1.0 GB free < 2", "memory"),
                            ("disk C has 1 GB free, at", "disk"), ("a run was admitted 3 s ago", "grant_interval"),
                            ("another admit holds the lease lock; wait", "lock_busy"), ("weird", "other"),
                            ("the working directory is read-only here", "readonly")):
@@ -87,7 +87,8 @@ class LeaseGauges(Base):
         # a short-lived child ran 30 s of CPU and was waited for: it shows in cticks, not as a live process
         rows, st = promfiles.lease_use([ls], {10: Proc("sh", 1, 100, 3000)}, st, 160.0, 100)
         self.assertAlmostEqual(rows[0]["used_cores"], 31 / 60)
-        self.assertEqual(st["10:s1"], [3100, 160.0])
+        self.assertEqual(st["10:s1"][:2], [3100, 160.0])
+        self.assertAlmostEqual(st["10:s1"][2], 31 / 60)  # the measured cores, for admit (issue 106)
         # holder gone: no reading, no state kept
         rows, st = promfiles.lease_use([ls], {}, st, 220.0, 100)
         self.assertIsNone(rows[0]["used_cores"])

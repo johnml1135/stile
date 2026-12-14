@@ -98,7 +98,7 @@ is written when the folder does not exist (the stack is not installed).
 
 | file, written by | metric | type and labels |
 |---|---|---|
-| `stile_admit.prom`, every admit answer | `stile_admit_decisions_total` | counter: `kind` (plain, lease, seed, release-blocker, lease-shrink), `result` (granted, refused), `reason` (none, load, build_jobs, memory, disk, grant_interval, lock_busy, readonly, other) |
+| `stile_admit.prom`, every admit answer | `stile_admit_decisions_total` | counter: `kind` (plain, lease, seed, release-blocker, lease-shrink), `result` (granted, refused), `reason` (none, cpu_pressure, load, build_jobs, memory, disk, grant_interval, lock_busy, readonly, other) |
 | | `stile_admit_queue_wait_seconds` | histogram of granted waits (buckets 1, 5, 15, 60, 300, 900, 3600 s) |
 | `stile_leases.prom`, the load sampler (each run, from its own two process snapshots) | `stile_leases`, `stile_lease_jobs` | gauges by `repo`: live leases and their jobs |
 | | `stile_lease_declared_jobs`, `stile_lease_used_cpu_cores` | gauges by `repo`, `worktree`, summed over every holder in that worktree: declared jobs against measured cores. Cores = growth of the holder trees' cumulative CPU (utime+stime+cutime+cstime of the holder and its live descendants) since the previous sampler run, over the wall time between runs; the totals are kept in `<state>/load/lease-cpu.json` keyed by holder pid and start. A holder's first run has no reading. |

@@ -26,7 +26,7 @@ WAIT_BUCKETS = (1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0)
 
 # refusal text prefix -> bounded label value; anything else is "other"
 _REASONS = (("the working directory is read-only", "readonly"), ("disk ", "disk"), ("memory ", "memory"),
-            ("build jobs", "build_jobs"), ("load ", "load"), ("a run was admitted", "grant_interval"),
+            ("build jobs", "build_jobs"), ("cpu pressure", "cpu_pressure"), ("load ", "load"), ("a run was admitted", "grant_interval"),
             ("another admit holds", "lock_busy"))
 
 
@@ -155,6 +155,7 @@ def lease_use(leases: Sequence, snap: Mapping, prev: Mapping[str, Sequence[float
             old = prev.get(key)
             if old is not None and now > old[1]:
                 used = max(0.0, total - old[0]) / clk_tck / (now - old[1])
+                state[key].append(used)  # admit (issue 106) charges a lease its measured cores once one exists
         rows.append({"repo": ls.repo, "worktree": worktree_of(ls.cwd), "jobs": ls.jobs, "used_cores": used})
     return rows, state
 
@@ -167,9 +168,15 @@ def read_lease_state(state: str) -> dict[str, list[float]]:
     try:
         with open(_lease_state_path(state), encoding="utf-8") as f:
             d = json.load(f)
-        return {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 2} if isinstance(d, dict) else {}
+        return {k: v for k, v in d.items() if isinstance(v, list) and len(v) in (2, 3)} if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def read_lease_used(state: str, now: float, max_age: float = 300.0) -> dict[str, float]:
+    """Holder key (pid:start) -> cores its tree used over the sampler's last interval, for readings no older than `max_age`
+    seconds (a stopped sampler must not freeze a lease at an old figure: it then counts as declared)."""
+    return {k: float(v[2]) for k, v in read_lease_state(state).items() if len(v) == 3 and 0 <= now - v[1] <= max_age}
 
 
 def save_lease_state(state: str, data: Mapping[str, Sequence[float]]) -> None:
