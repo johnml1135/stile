@@ -114,3 +114,28 @@ cache trim) are undercounted.
 
 For attribution by repo or worktree, run work in a `systemd-run --user --scope --unit=stile-<class>-<repo>-<id>`; cAdvisor
 reports the unit name in the `id` label.
+
+## The CPU report and the daily digest
+
+```
+stile cpu report [--since 24h] [--json] [--write]
+```
+
+One page from queries against the local store (no other source): utilisation (busy cores and runnable load against the core
+count, mean and p95, the share of time over 100% and 200%), PSI stall for cpu, memory and io and the cpu stall of each stile
+class slice, the top CPU piles with their share of the machine (process groups, marked a LOWER BOUND because process-exporter
+misses short processes; cAdvisor units and scopes, which are exact; stile classes; `stile run` records once #102 writes them),
+memory peaks, disk writes by group and device, stile's own overhead, waste detectors, and a "pull back" line naming the three
+biggest non-interactive piles (stile-agents scopes and stile's own units are never suggested). It also says how much of the busy
+CPU the two attribution sources see, so a pile that runs outside both shows up as the gap.
+
+Waste detectors: (a) a command kind at or above 5% of the machine during the minutes the machine was over 100%; (b) jobs a lease
+asked for against cores its tree used (flagged outside 0.5 to 1.5); (c) minutes the background class burned over half a core
+while urgent or normal work stalled; (d) no-op checks that still did work; (e) admit refusals by reason. A section whose stile_*
+series do not exist yet (they come from the textfile writers of #101 and #102) prints `no data yet (needs #101)` and the rest
+still prints. Detectors that need data nobody records yet (repeat runs on an unchanged tree, cold dependency compiles,
+re-admit loops per caller) are listed as pending. A store that holds less than the window says so and uses what it has.
+
+`--write` also writes `cpu-digest-<date>.txt` and `.json` under `<state>/cpu-digest/` and drops that report's own files older
+than 30 days. `stile-digest.timer` (user, daily 06:30, persistent) runs `stile-digest.service` for it: a oneshot in
+`stile-background.slice` at `Nice=19` with idle IO. A store that does not answer fails the run, so the unit shows failed.
