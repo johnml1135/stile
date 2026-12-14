@@ -1,0 +1,10 @@
+# managed by stile: `stile cpu report --write` (ADR 0012, issue 103). The idle class: it never takes CPU from real work.
+[Unit]
+Description=stile cpu report: write today's CPU digest under the state dir
+
+[Service]
+Type=oneshot
+Slice=stile-background.slice
+ExecStart=@@STILE@@ cpu report --since 24h --write --json
+Nice=19
+IOSchedulingClass=idle
