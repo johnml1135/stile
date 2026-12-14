@@ -115,7 +115,7 @@ class SurveyDeferralTest(ReclaimCase):
         with mock.patch.object(heal, "_reclaim_worktrees") as survey:
             acts = self.reclaim(load1=ceiling + 1)
             survey.assert_not_called()
-            self.assertTrue(any(a["action"] == "skipped" and "worktree survey deferred" in a["detail"] and "admit load limit" in a["detail"]
+            self.assertTrue(any(a["status"] == "skipped" and "worktree survey deferred" in a["detail"] and "admit load limit" in a["detail"]
                                 for a in acts), acts)
             survey.return_value = []
             self.reclaim(load1=ceiling - 1)

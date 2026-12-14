@@ -565,7 +565,7 @@ class ReleaseBlockerTest(unittest.TestCase):
 
     def test_seed_rows_log_the_projected_load(self):
         admit.settle_grant(self.state.name, "other", time.time() - 1, 6)  # a grant not yet in load1
-        self.assertTrue(self.seed(load1=10.0)[0])
+        self.assertTrue(self.seed(load1=10.0, build_jobs=29)[0])  # over the job count: the seed path's own grant, logged
         self.assertAlmostEqual(self.log()[-1]["projected_load"], 10.0 + 6 * (1 - 1 / ticket.LOAD_LAG_S), delta=0.2)
 
     def test_plain_admit_over_the_cap_waits_a_release_blocker_does_not(self):
