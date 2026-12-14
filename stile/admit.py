@@ -266,15 +266,29 @@ def parse_pressure(text: str, kind: str) -> tuple[float, float] | None:
     return None
 
 
-def cgroup_roots(uid: int | None = None) -> list[str]:
+IDLE_APP_CHILDREN = "app-stile-follow-main"  # follow-main seeds run at idle weight and wait by design, like background
+
+
+def app_slice_children(app: str) -> list[str]:
+    """The direct children of app.slice (the systemd-run chains and gate runs, services) except idle-weight follow-main:
+    systemd escapes its dashes in the directory name (`\\x2d`)."""
+    try:
+        names = sorted(os.listdir(app))
+    except OSError:
+        return []
+    return [os.path.join(app, n) for n in names
+            if not n.replace("\\x2d", "-").startswith(IDLE_APP_CHILDREN) and os.path.isdir(os.path.join(app, n))]
+
+
+def cgroup_roots(uid: int | None = None, base: str | None = None) -> list[str]:
     """Where the user manager's stile slices live: the groups a new job competes with (agents, urgent, normal and what
     runs outside systemd). Background (idle weight) is left out on purpose: it soaks spare CPU and yields to anyone."""
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
-    base = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    base = base or f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
     # app.slice holds the systemd-run chains and gate runs (run-*.scope, *.service) that are normal work, beside services and
-    # follow-main (whose own waiting is small); its pressure counts the whole subtree
+    # follow-main seeds; each child is read on its own so the idle-weight follow-main group is left out
     return [f"{base}/stile.slice/{n}" for n in ("stile-urgent.slice", "stile-normal.slice", "stile-agents.slice")] + [
-        f"{base}/app.slice", f"{base}/non-systemd", "/sys/fs/cgroup/non-systemd"]  # a group that does not exist is skipped
+        *app_slice_children(f"{base}/app.slice"), f"{base}/non-systemd", "/sys/fs/cgroup/non-systemd"]  # a group that does not exist is skipped
 
 
 def read_cgroup_cpu_pressure(roots: list[str] | None = None) -> tuple[float, float] | None:
