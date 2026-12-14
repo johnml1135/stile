@@ -546,8 +546,8 @@ class RoundTest(unittest.TestCase):
         res, seen, _ = self.lease_round(load1=30.0)  # cores 8: limit 20, release-blocker ceiling 40
         self.assertEqual((res["result"], seen), ("deferred", []))
 
-    def test_seed_priority_admits_through_the_elevated_path_under_high_load(self):
-        res, seen, leftover = self.lease_round(load1=30.0, seed_priority=True)
+    def test_seed_priority_admits_through_the_elevated_path_over_the_job_cap(self):
+        res, seen, leftover = self.lease_round(load1=1.0, seed_priority=True, busy=40)
         self.assertEqual(res["result"], "seeded")
         self.assertEqual(len(seen), 1)
         self.assertIn("seed-priority.r.lease", seen[0])
@@ -599,7 +599,7 @@ class RoundTest(unittest.TestCase):
             held["p"] = os.path.join(state, "release-blocker.r.lease")
             with open(held["p"], "w", encoding="utf-8") as f:
                 _json.dump({"pid": os.getpid(), "reason": "example-app#1", "start": time.time()}, f)
-        res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, pre=real_blocker)
+        res, seen, _ = self.lease_round(load1=1.0, seed_priority=True, busy=40, pre=real_blocker)
         self.assertEqual(res["result"], "seeded")  # the seed did not need that slot
         self.assertTrue(os.path.exists(held["p"]))  # and did not take or remove it
 
