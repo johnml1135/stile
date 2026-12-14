@@ -723,6 +723,26 @@ def release_lease(p: Placement, pid: int, *, state_dir: str | None = None) -> bo
         return False
 
 
+def shrink_lease(p: Placement, holder: int, jobs: int, *, state_dir: str | None = None,
+                 start_of: Callable[[int], str | None] | None = None) -> tuple[Lease | None, str]:
+    """Lower `holder`'s live lease to `jobs` in place (same start identity, grant time and ttl). No load check: it only
+    gives capacity back. (lease, reason); the lease is None when refused (no live lease, or `jobs` is more than it holds)."""
+    d = state_dir or _admit_dir(p)
+    try:
+        old = parse_lease(_read(_lease_path(d, holder)))
+    except OSError:
+        old = None
+    if old is None or not lease_alive(old, start_of=start_of):
+        return None, f"pid {holder} holds no live lease; nothing to shrink"
+    if jobs > old.jobs:
+        return None, f"cannot grow a lease with --shrink: pid {holder} holds {old.jobs} jobs, asked for {jobs}"
+    if jobs == old.jobs:
+        return old, f"lease unchanged: pid {holder} already holds {jobs} jobs"
+    new = dataclasses.replace(old, jobs=jobs)
+    write_lease(d, new)
+    return new, f"lease shrunk: pid {holder} {old.jobs} -> {jobs} jobs"
+
+
 def grant_lease(p: Placement, holder: int, jobs: int, now: float, cwd: str, *, state_dir: str | None = None,
                 start_of: Callable[[int], str | None] | None = None) -> Lease:
     d = state_dir or _admit_dir(p)
@@ -873,6 +893,10 @@ def _args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--hold-pid", dest="hold_pid", type=int, default=None, metavar="PID",
                      help="the long-lived process that holds the lease (the script or shell running the work); "
                           "default: the parent of this command")
+    sub.add_argument("--shrink", action="store_true",
+                     help="with --lease: lower the --hold-pid holder's own lease to --jobs, with no load check or ticket; "
+                          "refused (exit 2) when --jobs is more than the lease holds or the holder has no live lease. "
+                          "The lease keeps its start identity, grant time and expiry")
     sub.add_argument("--release", action="store_true",
                      help="drop the lease held by --hold-pid (default: the parent) and exit 0")
 
@@ -932,7 +956,7 @@ def decision_entry(p: Placement, args: argparse.Namespace, payload: dict, now: f
     counted = r.get("committed_jobs")
     if counted is None:
         counted = r.get("build_jobs")
-    kind = ("seed" if payload.get("seed_producer") else
+    kind = ("lease-shrink" if args.shrink else "seed" if payload.get("seed_producer") else
             "release-blocker" if args.release_blocker is not None else "lease" if args.lease else "plain")
     return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "caller_cmd": cmd, "jobs": args.jobs, "kind": kind,
             "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
@@ -1058,6 +1082,10 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if not args.json:
             payload["text"] = f"{payload['reason']}: pid {holder}\n"
         return payload
+    if args.shrink:
+        if not args.lease:
+            raise Usage("--shrink resizes a lease: pass it with --lease (and --hold-pid <pid>)")
+        return _shrink(p, args)
     seed_repo = seed_producer_repo(m, p, safe_cwd()) if seed_env_on() else None
     holder = _holder(args) if (args.lease or seed_repo) else None
     d = _admit_dir(p)
@@ -1072,6 +1100,27 @@ def cmd_admit(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if not args.json:
             payload["text"] = f"waiting: {payload['reason']}\n"
     with contextlib.suppress(Exception):  # the log is a record, never a reason to fail an admit
+        record_decision(d, decision_entry(p, args, payload, time.time(), safe_cwd(), caller_argv0(), caller_cmd()))
+    return payload
+
+
+def _shrink(p: Placement, args: argparse.Namespace) -> dict:
+    """`--lease --shrink`: the holder gives jobs back. Always allowed down to the jobs it holds; never a load check."""
+    holder = _holder(args)
+    d = _admit_dir(p)
+    try:
+        with _state_lock(d):
+            lease, reason = shrink_lease(p, holder, args.jobs, state_dir=d)
+    except LockBusy:
+        return {"start": False, "reason": "another admit holds the lease lock; wait", "_exit": 10,
+                **({} if args.json else {"text": "waiting: another admit holds the lease lock; wait\n"})}
+    ok = lease is not None
+    payload: dict = {"start": ok, "shrunk": ok, "reason": reason, "hold_pid": holder, "_exit": 0 if ok else 2}
+    if lease is not None:
+        payload["lease"] = lease.to_json()
+    if not args.json:
+        payload["text"] = f"{'ok' if ok else 'refused'}: {reason}\n"
+    with contextlib.suppress(Exception):
         record_decision(d, decision_entry(p, args, payload, time.time(), safe_cwd(), caller_argv0(), caller_cmd()))
     return payload
 

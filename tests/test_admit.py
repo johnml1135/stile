@@ -810,6 +810,61 @@ class LeaseTest(unittest.TestCase):
         self.clock[0] += 56  # 61 s after the first grant
         self.assertEqual(self.run_main("--jobs", "1", "--lease", "--hold-pid", "4343")[0], 0)
 
+    def decisions(self):
+        path = os.path.join(self.state.name, "decisions.jsonl")
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def read_lease(self, pid=4242):
+        with open(os.path.join(self.state.name, f"lease.{pid}.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_shrink_succeeds_under_over_limit_load_and_keeps_identity_and_expiry(self):
+        self.run_main("--jobs", "12", "--lease", "--hold-pid", "4242")
+        before = self.read_lease()
+        self.clock[0] += 500
+        code, payload = self.run_main("--jobs", "6", "--lease", "--shrink", "--hold-pid", "4242", load1=99.0)
+        self.assertEqual((code, payload["shrunk"]), (0, True))
+        after = self.read_lease()
+        self.assertEqual(after["jobs"], 6)
+        for k in ("pid", "start", "time", "ttl", "repo", "cwd"):
+            self.assertEqual(after[k], before[k])
+        self.assertEqual(self.leases(), ["lease.4242.json"])
+
+    def test_shrink_to_the_same_jobs_is_a_no_op_success(self):
+        self.run_main("--jobs", "12", "--lease", "--hold-pid", "4242")
+        before = self.read_lease()
+        code, payload = self.run_main("--jobs", "12", "--lease", "--shrink", "--hold-pid", "4242", load1=99.0)
+        self.assertEqual((code, payload["shrunk"]), (0, True))
+        self.assertEqual(self.read_lease(), before)
+
+    def test_shrink_cannot_grow_a_lease(self):
+        self.run_main("--jobs", "4", "--lease", "--hold-pid", "4242")
+        code, payload = self.run_main("--jobs", "5", "--lease", "--shrink", "--hold-pid", "4242")
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot grow", payload["reason"])
+        self.assertEqual(self.read_lease()["jobs"], 4)
+
+    def test_shrink_refuses_a_pid_with_no_lease_and_leaves_other_leases_alone(self):
+        self.run_main("--jobs", "4", "--lease", "--hold-pid", "4242")
+        for pid in ("4343", "9999"):  # a live pid without a lease, and an unknown pid
+            code, payload = self.run_main("--jobs", "1", "--lease", "--shrink", "--hold-pid", pid)
+            self.assertNotEqual(code, 0)
+            self.assertIn("no live lease", payload["reason"])
+        self.assertEqual(self.leases(), ["lease.4242.json"])
+        self.assertEqual(self.read_lease()["jobs"], 4)
+
+    def test_shrink_needs_the_lease_flag(self):
+        code, _ = self.run_main("--jobs", "1", "--shrink", "--hold-pid", "4242")
+        self.assertNotEqual(code, 0)
+
+    def test_shrink_frees_capacity_and_the_admit_log_records_the_resize(self):
+        self.run_main("--jobs", "12", "--lease", "--hold-pid", "4242")
+        self.run_main("--jobs", "5", "--lease", "--shrink", "--hold-pid", "4242")
+        row = [d for d in self.decisions() if d["kind"] == "lease-shrink"][-1]
+        self.assertEqual((row["jobs"], row["start"]), (5, True))
+        self.assertIn("12 -> 5", row["reason"])
+
     def test_release_drops_the_lease_and_is_idempotent(self):
         self.run_main("--jobs", "12", "--lease", "--hold-pid", "4242")
         code, payload = self.run_main("--release", "--hold-pid", "4242")
