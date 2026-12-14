@@ -1,0 +1,90 @@
+# The metrics stack
+
+A local time-series store for the WSL placement, so the daily digest and agents can ask "who used the CPU, memory and
+disk, and how long did the machine stall" with a query instead of a guess. It is off until the machine file asks for it.
+
+## Turn it on
+
+```toml
+[placements.wsl.metrics]          # the table's presence turns the stack on; every key is optional
+vm_port = 18428                   # VictoriaMetrics (the query port)
+node_port = 9100                  # node_exporter
+cadvisor_port = 8080              # cAdvisor
+process_port = 9256               # process-exporter
+vmalert_port = 18880              # vmalert
+retention = "1y"                  # VictoriaMetrics -retentionPeriod
+memory_percent = 10               # VictoriaMetrics -memory.allowedPercent (the default of 60 lets caches grow)
+scrape_interval_s = 15            # node, cAdvisor, VictoriaMetrics, vmalert
+process_interval_s = 30           # process-exporter (the dearest to scrape)
+store_warn_gb = 20                # doctor D-L17 warns above this
+```
+
+Then `stile install --user` (online). Everything listens on `127.0.0.1` only. The five ports must differ from each other,
+from `bridge_port` and from `build.sccache_port`; install also refuses when another program already listens on one.
+
+## What is installed
+
+| component | version | what it gives |
+|---|---|---|
+| VictoriaMetrics single node (`victoria-metrics-prod`) | v1.158.0 | the store; scrapes the others itself from `scrape.yml` (no vmagent) |
+| vmalert | v1.158.0 | evaluates `rules.yml` against the store (a placeholder recording rule today, no notifier) |
+| node_exporter | 1.13.1 | only the cpu, meminfo, diskstats, filesystem, pressure (PSI), loadavg and textfile collectors |
+| cAdvisor | v0.61.1 | CPU, memory and pressure per cgroup, so per `stile run` scope and per unit; whitelisted to `stile.slice` and `app.slice` of the user manager |
+| process-exporter | 0.8.7 | CPU, memory and I/O per process group (rustc, cargo, dotnet, testhost, VBCSCompiler, msbuild, pwsh and python by script, sh loops, motif, pangloss, stile, claude) |
+
+Versions, URLs and sha256 digests are one table, `stile/metrics_manifest.py`. The binaries go to
+`~/.local/share/stile/metrics-bin/<name>-<version>/`; the store to `~/.local/share/stile/metrics`; the rendered configs
+(`scrape.yml`, `process-exporter.yml`, `rules.yml`) and the node_exporter textfile folder to `~/.local/state/stile/metrics/`.
+The five units are `stile-metrics-{vm,node,cadvisor,process,vmalert}.service`, declared units (ADR 0008) running at
+`Nice=10` and `IOSchedulingClass=idle`. A unit does not start when its binary is missing (`ConditionFileIsExecutable`).
+
+**Downloads.** `stile install` fetches a missing binary, verifies the sha256 of the download against the table and
+refuses on a mismatch, writing nothing for that component. With `--skip-online` (or `STILE_SKIP_ONLINE=1`) nothing is
+downloaded: the units and configs are still written, the step lists the binaries it did not place, the units stay
+dormant, and doctor D-L14 fails until `stile install --user` runs online. `stile heal` never downloads.
+
+## Costs (measured in a 9 minute spike, 2026-12-14; the disk figure is an estimate, not a measurement)
+
+About 0.35 GB resident in all (VictoriaMetrics about 290 MB at `memory_percent = 10`) and about 4 % of one core at 15 s
+(process-exporter is 3 % of that, hence 30 s). About 4,500 series and 25 M samples a day; disk 15 to 100 MB a day, so
+1 year is roughly 5 to 35 GB. Re-measure with `vm_data_size_bytes` after a day; D-L17 warns above `store_warn_gb`.
+
+Known limits. process-exporter sees only processes alive at a scrape, so short-lived rustc, rustfmt and sh children are
+undercounted; use cAdvisor's per-cgroup CPU (a `stile run` scope keeps its exited children) for totals. cAdvisor loses
+the last scrape interval of a scope that ends. There is no per-cgroup I/O (the user manager delegates no io controller).
+
+## Checks and repair
+
+| id | status |
+|---|---|
+| D-L14 | FAIL when a component is not installed, reports another version than the pin, or its unit is not active |
+| D-L15 | FAIL when a scrape target (`up`) is down or missing, or VictoriaMetrics does not answer |
+| D-L16 | FAIL when no series has a sample in the last 2 minutes |
+| D-L17 | WARN when the store is larger than `store_warn_gb` |
+
+`stile heal` restarts a component whose unit is not active (a missing binary is reported). D-U1 also lists the five units.
+
+## Query it
+
+```
+stile metrics status                       # targets up/down, newest sample age, store size
+stile metrics query 'up'                   # a table, one row per series
+stile metrics query --json 'sum by (groupname)(increase(namedprocess_namegroup_cpu_seconds_total[24h]))'
+stile metrics query --time 2026-12-14T09:00:00Z 'node_load1'
+```
+
+`--json` prints `{query, result_type, result}` with the store's own series objects. The query is an instant query;
+MetricsQL and PromQL both work. Useful digest queries:
+
+```
+topk(10, sum by (groupname)(increase(namedprocess_namegroup_cpu_seconds_total[24h])))
+topk(10, sum by (id)(increase(container_cpu_usage_seconds_total{id=~".*stile.*(scope|slice)"}[24h])))
+1 - avg(rate(node_cpu_seconds_total{mode="idle"}[24h]))
+max_over_time(rate(node_pressure_cpu_waiting_seconds_total[5m])[24h:5m])
+max_over_time((1 - node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)[24h:1m])
+node_filesystem_avail_bytes{mountpoint=~"/|/home/you/work"}
+```
+
+The node_exporter textfile folder takes `*.prom` files (a finished `stile run` can leave a per-run line there).
+For attribution by repo or worktree, run work in a `systemd-run --user --scope --unit=stile-<class>-<repo>-<id>`; cAdvisor
+reports the unit name in the `id` label.

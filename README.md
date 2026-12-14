@@ -41,6 +41,14 @@ Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on bot
 started through a lane runner or any agent CLI that honours the hooks stile installs. Nothing else is required of a lane runner.
 `follow-main` for a Windows-merged repo fast-forwards the Windows clone through `stile run`, which needs no herdr.
 
+## Metrics
+
+An optional local metrics stack on WSL (VictoriaMetrics, node_exporter, cAdvisor, process-exporter, vmalert; pinned,
+sha256-verified, localhost only) is turned on by `[placements.wsl.metrics]` in the machine file. `stile metrics status` and
+`stile metrics query '<promql>'` read it; doctor D-L14..D-L17 check it. Ports, retention, costs and queries are in
+[docs/metrics.md](docs/metrics.md). `stile install --skip-online` downloads nothing (the pinned binaries then stay absent
+and D-L14 fails until an online install).
+
 ## Install
 
 stile needs a machine file describing your two placements. Copy [examples/machine.example.toml](examples/machine.example.toml),
