@@ -404,7 +404,9 @@ class WindowsPathTests(unittest.TestCase):
         for n in saved:
             delattr(signal, n)
         try:
-            f = runclass.Forwarder(isatty=lambda: True)
+            with mock.patch.object(runclass, "is_windows", return_value=True):
+                f = runclass.Forwarder(isatty=lambda: True)
+            self.assertEqual(sorted(f.old), sorted([signal.SIGTERM, signal.SIGINT]))
             f.restore()
         finally:
             for n, v in saved.items():

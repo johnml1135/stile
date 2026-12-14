@@ -296,10 +296,11 @@ class Forwarder:
         self.pending: list[int] = []
         self._isatty = isatty or (lambda: os.isatty(0))
         self.old: dict[int, object] = {}
-        for name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGINT"):  # SIGHUP and SIGQUIT do not exist on Windows
-            sig = getattr(signal, name, None)
-            if sig is not None:
-                self.old[sig] = signal.signal(sig, self._on)
+        sigs = [signal.SIGTERM, signal.SIGINT]
+        if not is_windows():  # SIGHUP and SIGQUIT do not exist on Windows
+            sigs += [signal.SIGHUP, signal.SIGQUIT]
+        for sig in sigs:
+            self.old[sig] = signal.signal(sig, self._on)
 
     def _on(self, n, frame) -> None:
         if n == signal.SIGINT and self._isatty():
