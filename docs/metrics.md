@@ -24,7 +24,7 @@ store_warn_gb = 20                # doctor D-L17 warns above this
 ```
 
 `stile install --user` (online) places it. Everything listens on `127.0.0.1` only. The five ports must differ from each other,
-from `bridge_port` and from `build.sccache_port`; when another program already listens on one, install skips that component's start (the rest installs), says so in its result, and doctor D-L14 FAILs naming the port key to change. Proxy environment variables are ignored for these local calls.
+from `bridge_port` and from `build.sccache_port`; when another program already listens on one, install writes that component's unit but neither enables nor starts it (the rest installs; it is recorded in `~/.local/state/stile/metrics/port-held.json`), says so in its result, and doctor D-L14 FAILs naming the port key to change. `stile heal` never retries a held port; once it is free heal does `reset-failed`, `enable` and `restart` and clears the record (so does a later `stile install --user`). Proxy environment variables are ignored for these local calls.
 
 ## What is installed
 
@@ -66,7 +66,7 @@ the last scrape interval of a scope that ends. There is no per-cgroup I/O (the u
 | D-L16 | FAIL when no series has a sample in the last 2 minutes |
 | D-L17 | WARN when the store is larger than `store_warn_gb` |
 
-`stile heal` restarts a component whose unit is not active (a missing binary is reported). D-U1 also lists the five units.
+`stile heal` restarts a component whose unit is not active, after `systemctl --user reset-failed` so a unit that hit its start limit recovers (a missing binary or a port held by another program is reported). D-U1 also lists the five units.
 
 ## Query it
 
