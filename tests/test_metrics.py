@@ -216,9 +216,16 @@ class InstallTest(unittest.TestCase):
             os.chmod(self.lay.exe(c), 0o755)
         s = metrics.step_metrics(M, "wsl", False, paths, self.run_, fetch=self.blobs.__getitem__,
                                  probe=lambda port: port == 9100)
-        self.assertIn("PORT CONFLICT: node_exporter not started", s["detail"])
+        self.assertIn("PORT CONFLICT: node_exporter is not enabled or started", s["detail"])
         self.assertIn("node_port", s["detail"])
         self.assertNotIn("cadvisor", s["detail"])
+        self.assertEqual(metrics.read_held(self.lay), {"node_exporter"})
+        enabled = {u.name: u.enabled for u in metrics.units(M, "wsl", self.paths)}
+        self.assertEqual({n for n, e in enabled.items() if not e}, {"stile-metrics-node.service"})  # never started, so no burst
+        s2 = metrics.step_metrics(M, "wsl", False, paths, self.run_, fetch=self.blobs.__getitem__, probe=lambda port: False)
+        self.assertEqual(metrics.read_held(self.lay), set())  # the next install, port free, enables it again
+        self.assertTrue(all(u.enabled for u in metrics.units(M, "wsl", self.paths)))
+        self.assertNotIn("PORT CONFLICT", s2["detail"])
 
     def test_a_port_conflict_does_not_stop_the_other_downloads(self):
         paths = dataclasses.replace(self.paths, root="/")
@@ -382,23 +389,46 @@ class HealTest(unittest.TestCase):
 
     def test_a_down_component_is_restarted_and_a_live_one_is_left(self):
         self.place("victoria-metrics", "node_exporter", "cadvisor", "process-exporter", "vmalert")
-        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}), env=self.env)
+        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}), env=self.env, probe=lambda port: False)
         self.assertEqual([(a["repo"], a["status"]) for a in acts], [("stile-metrics-node.service", "fixed")])
         self.assertIn(["systemctl", "--user", "restart", "stile-metrics-node.service"], self.calls)
 
+    def test_a_start_limit_hit_unit_is_reset_before_it_is_restarted(self):
+        self.place("node_exporter")
+        metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}), env=self.env,
+                             probe=lambda port: False)
+        verbs = [c[2] for c in self.calls if c[2] != "is-active"]
+        self.assertEqual(verbs[:3], ["reset-failed", "enable", "restart"])
+
+    def test_a_port_still_held_is_reported_and_nothing_is_started(self):
+        self.place("node_exporter")
+        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}),
+                                    env=self.env, probe=lambda port: port == F.node_port)
+        self.assertEqual(acts[0]["status"], "failed")
+        self.assertIn("node_port", acts[0]["detail"])
+        self.assertFalse([c for c in self.calls if c[2] in ("restart", "enable", "reset-failed")])
+
+    def test_a_held_component_is_started_and_released_once_its_port_is_free(self):
+        self.place("node_exporter")
+        metrics.write_held(self.lay, {"node_exporter"})
+        metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "inactive"}), env=self.env,
+                             probe=lambda port: False)
+        self.assertEqual(metrics.read_held(self.lay), set())
+        self.assertIn(["systemctl", "--user", "enable", "stile-metrics-node.service"], self.calls)
+
     def test_dry_run_restarts_nothing(self):
         self.place("vmalert")
-        acts = metrics.heal_metrics(M, "wsl", True, run=self.run_({"stile-metrics-vmalert.service": "inactive"}), env=self.env)
+        acts = metrics.heal_metrics(M, "wsl", True, run=self.run_({"stile-metrics-vmalert.service": "inactive"}), env=self.env, probe=lambda port: False)
         self.assertEqual(acts[-1]["status"], "would")
         self.assertFalse([c for c in self.calls if c[2] == "restart"])
 
     def test_a_missing_binary_is_reported_not_restarted(self):
-        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-vm.service": "inactive"}), env=self.env)
+        acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-vm.service": "inactive"}), env=self.env, probe=lambda port: False)
         self.assertTrue(any(a["status"] == "failed" and "not installed" in a["detail"] for a in acts))
         self.assertFalse([c for c in self.calls if c[2] == "restart"])
 
     def test_nothing_for_an_opt_out(self):
-        self.assertEqual(metrics.heal_metrics(machine(enabled=False, reason="r"), "wsl", False, run=self.run_({}), env=self.env), [])
+        self.assertEqual(metrics.heal_metrics(machine(enabled=False, reason="r"), "wsl", False, run=self.run_({}), env=self.env, probe=lambda port: False), [])
 
 
 class QueryTest(unittest.TestCase):

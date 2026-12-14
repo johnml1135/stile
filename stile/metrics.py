@@ -76,6 +76,11 @@ class Layout:
         return posixpath.join(self.conf, "process-exporter.yml")
 
     @property
+    def held(self) -> str:
+        """The components install found a port conflict for: their units are written but neither enabled nor started."""
+        return posixpath.join(self.conf, "port-held.json")
+
+    @property
     def rules(self) -> str:
         return posixpath.join(self.conf, "rules.yml")
 
@@ -223,8 +228,31 @@ def render_unit(c: Component, f: MetricsFacts, lay: Layout) -> str:
     return text.replace("\n\n[Service]", "\n[Service]")
 
 
+def read_held(lay: Layout) -> set[str]:
+    try:
+        with open(lay.held, encoding="utf-8") as fh:
+            got = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    return {n for n in got if n in UNIT_OF} if isinstance(got, list) else set()
+
+
+def write_held(lay: Layout, names: set[str]) -> None:
+    if not names:
+        try:
+            os.remove(lay.held)
+        except OSError:
+            pass
+        return
+    os.makedirs(lay.conf, exist_ok=True)
+    with open(lay.held, "w", encoding="utf-8") as fh:
+        json.dump(sorted(names), fh)
+
+
 def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
-    """The five user units, with their rendered configs as companion files. Empty unless the machine file asks for metrics."""
+    """The five user units, with their rendered configs as companion files. Empty when the stack is opted out. A component
+    install found a port conflict for (`port-held.json`) is written but not enabled, so nothing starts it and it never burns
+    its start limit; `stile heal` starts it once the port is free."""
     f = active(m, p)
     if f is None:
         return []
@@ -232,9 +260,11 @@ def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     extras = {"victoria-metrics": (lay.scrape, scrape_config(f)), "process-exporter": (lay.process_config, PROCESS_CONFIG),
               "vmalert": (lay.rules, RULES)}
     out = []
+    held = read_held(lay)
     for c in COMPONENTS:
         extra = ((*extras[c.name], 0o644),) if c.name in extras else ()
-        out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay), extra=extra))
+        out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay), enabled=c.name not in held,
+                        extra=extra))
     return out
 
 
@@ -319,10 +349,13 @@ def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run=subproce
     lay = layout(paths)
     missing = [c for c in COMPONENTS if not os.access(lay.exe(c), os.X_OK)]
     lines: list[str] = []
-    if paths.root == "/":  # a real machine: a port another program holds skips that component, not the install
-        lines += [f"PORT CONFLICT: {n} not started, 127.0.0.1:{f.ports[n]} is in use by another process; set "
-                  f"{KEY_OF[n]} in [placements.wsl.metrics] of machine.toml and run stile install --user again"
-                  for n in port_conflicts(f, run, probe)]
+    if paths.root == "/" or probe is not _tcp_open:  # a port another program holds skips that component, not the install
+        clash = port_conflicts(f, run, probe)
+        lines += [f"PORT CONFLICT: {n} is not enabled or started (its unit is written), 127.0.0.1:{f.ports[n]} is in use "
+                  f"by another process; set {KEY_OF[n]} in [placements.wsl.metrics] of machine.toml and run "
+                  "stile install --user again, or free the port and run stile heal" for n in clash]
+        if not dry and set(clash) != read_held(lay):
+            write_held(lay, set(clash))
     if not missing:
         return _step("metrics", False, lines)
     if not online:
@@ -559,9 +592,11 @@ def check_store(m, p, ctx, res):
     return res("D-L17", p, "ok", f"the metrics store is {gb:.2f} GiB (warns above {f.store_warn_gb:g})")
 
 
-def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | None = None) -> list[dict]:
-    """Restart each component whose unit is not active (the declared-unit repair has already rewritten drifted files).
-    A missing binary is reported: heal never downloads, `stile install` does."""
+def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | None = None,
+                 probe: Callable[[int], bool] = _tcp_open) -> list[dict]:
+    """Start each component whose unit is not active (the declared-unit repair has already rewritten drifted files). A unit
+    that hit its start limit is `reset-failed` first. A port another program holds is reported, never retried; once it is
+    free a component install skipped is enabled and started. A missing binary is reported: heal never downloads."""
     from .heal import _act, user_env
     f = active(m, p)
     if f is None:
@@ -570,20 +605,31 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | N
     run = run or subprocess.run
     penv = user_env(dict(os.environ if env is None else env))
     lay = layout(paths_for(p, penv))
+    held = read_held(lay)
     acts = []
+
+    def sc(*args: str):
+        return run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60, env=penv,
+                   stdin=subprocess.DEVNULL, **spawn.kw())
     for c in COMPONENTS:
         unit = UNIT_OF[c.name]
-        r = run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, timeout=30, env=penv,
-                stdin=subprocess.DEVNULL, **spawn.kw())
-        if (r.stdout or "").strip() == "active":
+        state = (sc("is-active", unit).stdout or "").strip()
+        if state == "active":
             continue
         if not os.access(lay.exe(c), os.X_OK):
             acts.append(_act(unit, "metrics", "failed", f"{c.name} {c.version} is not installed; run `stile install --user` online"))
+        elif probe(f.ports[c.name]):
+            acts.append(_act(unit, "metrics", "failed", f"{unit} is {state or 'down'} and 127.0.0.1:{f.ports[c.name]} is held "
+                             f"by another process; set {KEY_OF[c.name]} in [placements.wsl.metrics] of machine.toml"))
         elif dry:
-            acts.append(_act(unit, "metrics", "would", f"{unit} is {(r.stdout or '').strip() or 'down'}; would restart it"))
+            acts.append(_act(unit, "metrics", "would", f"{unit} is {state or 'down'}; would reset-failed, enable and restart it"))
         else:
-            r2 = run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, timeout=60, env=penv,
-                     stdin=subprocess.DEVNULL, **spawn.kw())
+            sc("reset-failed", unit)
+            if c.name in held:
+                held.discard(c.name)
+                write_held(lay, held)
+            sc("enable", unit)
+            r2 = sc("restart", unit)
             ok = r2.returncode == 0
             acts.append(_act(unit, "metrics", "fixed" if ok else "failed",
                              f"{unit} was down; restarted" if ok else f"{unit} would not restart: {(r2.stderr or '').strip()[:150]}"))
