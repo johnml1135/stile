@@ -238,7 +238,7 @@ class DigestFilesTest(unittest.TestCase):
 
 class TimerUnitsTest(unittest.TestCase):
     def setUp(self):
-        self.units = {u.name: u for u in metrics.units(M, "wsl", LPATHS)}
+        self.units = {u.name: u for u in metrics.digest_units(M, "wsl", LPATHS)}
 
     def test_digest_units_are_declared_with_the_metrics_stack(self):
         self.assertIn("stile-digest.timer", self.units)
@@ -262,7 +262,7 @@ class TimerUnitsTest(unittest.TestCase):
     def test_none_when_the_stack_is_opted_out(self):
         from tests.test_metrics import machine
         off = machine(enabled=False, reason="x")
-        self.assertEqual(metrics.units(off, "wsl", LPATHS), [])
+        self.assertEqual(metrics.digest_units(off, "wsl", LPATHS), [])
 
 
 if __name__ == "__main__":
