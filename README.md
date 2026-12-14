@@ -118,7 +118,7 @@ probe = "active"                 # optional: present | enabled | active | task
 ```
 
 `stile install --user` writes each user unit and task, enables and starts the enabled ones and restarts a timer whose file
-changed; `--system` does the same for the `wsl-system` ones. `stile doctor` (D-U1) lists every declared unit with its
+changed and `try-restart`s a running user service whose file changed (never a slice or an agent scope); doctor D-U1 warns "unit changed since start" when a running service's file is newer than its start; `--system` does the same for the `wsl-system` ones. `stile doctor` (D-U1) lists every declared unit with its
 owner: present, current, enabled, active, and for a scheduled task its last run result. A nonzero result fails and names
 the task, the code and the fix (`stile install --placement windows`); 267009 (0x41301, the task is running now), 267008
 and 267011 (not run yet) are healthy. `stile heal` repairs the same drift for user units and tasks, and reports a

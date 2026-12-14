@@ -552,6 +552,22 @@ class WslChecks(unittest.TestCase):
                 self.assertIn(needle, bad[0].summary)
                 self.assertRegex(bad[0].summary, r"\((stile|example-tool)\)")
 
+    def test_du1_a_running_service_older_than_its_file_warns(self):
+        entries = (("example-cleanup.timer", True),)
+        env = self.units_home(entries)
+        from stile import install
+        paths = paths_mod.paths_for("wsl", env)
+        svc = next(u for u in install.declared_units(M, "wsl", paths) if u.how == "active" and u.name == "stile-bridge.service")
+        path = install.unit_outs(svc, paths)[0].path
+        show = f"show {svc.name} -p ActiveEnterTimestamp --timestamp=unix"
+        for started, want in (("@100", "warn"), ("@300", "ok")):
+            h = self.du1_host(env=env, entries=entries, sysd={show: f"ActiveEnterTimestamp={started}\n"})
+            h.f.answers[f"-c %Y {path}"] = ok("200\n")
+            out = {r.detail["unit"]: r for r in doctor.run_checks(M, "wsl", h.ctx(), {"D-U1"})}
+            self.assertEqual(out[svc.name].status, want, started)
+            if want == "warn":
+                self.assertIn("unit changed since start", out[svc.name].summary)
+
     def test_du1_a_unit_that_is_not_enabled_by_default_needs_only_its_file(self):
         h = self.du1_host(entries=(("example-cleanup.timer", False),))
         out = doctor.run_checks(M, "wsl", h.ctx(), {"D-U1"})

@@ -843,11 +843,20 @@ def _sc(u: Unit) -> list[str]:
     return ["systemctl", *(["--user"] if u.placement == "wsl-user" else [])]
 
 
+def restartable(u: Unit) -> bool:
+    """A running service of a stile-managed user unit whose changed file should restart it. Never a scope (an agent pane's
+    only cgroup: restarting it would kill the pane; scopes are not install-managed anyway), a slice (the reload applies it),
+    a timer (restarted on its own path) or a template (its instances are another step's)."""
+    return (u.placement == "wsl-user" and u.name.endswith(".service") and "@" not in u.name
+            and not u.name.startswith("pane-"))
+
+
 def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str]) -> bool:
     """Make a systemd unit live; the caller has already written every unit file and run `daemon-reload` once (a timer
     must not be enabled before the service it triggers is loaded). For an enabled unit `enable --now` when the file
-    changed or it is not enabled and active (so a run after a failed enable tries again), and a restart of a timer
-    that was running when its file changed (so a new schedule takes effect). Returns True when it did anything."""
+    changed or it is not enabled and active (so a run after a failed enable tries again), a restart of a timer that was
+    running when its file changed (so a new schedule takes effect), and a `try-restart` of a user service that was running when its
+    file changed (so new flags take effect). Returns True when it did anything."""
     sc = _sc(u)
     if not u.enabled:
         return changed
@@ -856,15 +865,21 @@ def converge_unit(run: Run, u: Unit, changed: bool, dry: bool, lines: list[str])
         return False
     restart = (changed and u.name.endswith(".timer")
                and _command(run, [*sc, "is-active", u.name], check=False).returncode == 0)
+    try_restart = (changed and restartable(u)  # a service this run is about to start needs no restart on top
+                   and _command(run, [*sc, "is-active", u.name], check=False).returncode == 0)
     if dry:
         lines.append(f"run {' '.join(sc)} enable --now {u.name}"
-                     + (f"; {' '.join(sc)} restart {u.name}" if restart else ""))
+                     + (f"; {' '.join(sc)} restart {u.name}" if restart else "")
+                     + (f"; {' '.join(sc)} try-restart {u.name}" if try_restart else ""))
         return True
     _command(run, [*sc, "enable", "--now", u.name])
     lines.append(f"{' '.join(sc)} enable --now {u.name}")
     if restart:
         _command(run, [*sc, "restart", u.name])
         lines.append(f"{' '.join(sc)} restart {u.name} (its file changed)")
+    if try_restart:
+        _command(run, [*sc, "try-restart", u.name])
+        lines.append(f"{' '.join(sc)} try-restart {u.name} (its file changed)")
     return True
 
 

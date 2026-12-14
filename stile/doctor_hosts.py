@@ -947,6 +947,18 @@ def _task_status(ctx, u) -> tuple[str, str, dict]:
     return "ok", "", detail
 
 
+def _changed_since_start(ctx, u, path: str) -> str | None:
+    """Why a running user service is on an old unit file (its file is newer than its ActiveEnterTimestamp), or None when it
+    is not, or when either time cannot be read."""
+    shown = _unit_ctl(ctx, u, ["show", u.name, "-p", "ActiveEnterTimestamp", "--timestamp=unix"]) or ""
+    started = re.search(r"ActiveEnterTimestamp=@(\d+)", shown)
+    got = ctx.run(["stat", "-c", "%Y", path], 15.0)
+    mtime = got.out.strip()
+    if not started or got.code != 0 or not mtime.isdigit() or int(mtime) <= int(started.group(1)):
+        return None
+    return f"the file is {int(mtime) - int(started.group(1))} s newer than the running process"
+
+
 def _unit_result(m, p, ctx, paths, u) -> "CheckResult":
     from . import install, units
     who = f"{u.name} ({u.owner})"
@@ -983,6 +995,11 @@ def _unit_result(m, p, ctx, paths, u) -> "CheckResult":
             problems.append(f"{u.name} is not active ({(ac or '').strip() or 'unknown'})")
         if problems:
             status = "fail"
+        elif detail["active"] and u.name.endswith(".service"):
+            since = _changed_since_start(ctx, u, outs[0].path)
+            if since:
+                detail["changed_since_start"] = True
+                return _res("D-U1", p, "warn", f"{who}: unit changed since start ({since})", _unit_fix(u), **detail)
     if problems:
         return _res("D-U1", p, status, f"{who}: " + "; ".join(problems), _unit_fix(u), **detail)
     bits = ["present", "current"] + (["enabled", "active"] if u.how == "active" else ["enabled"] if u.how == "enabled" else [])

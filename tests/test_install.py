@@ -1060,6 +1060,34 @@ template = "t.service"
         self.assertIn(["systemctl", "--user", "restart", self.TIMER], self.run_.calls)
         self.assertIn("OnUnitActiveSec=2h", open(os.path.join(paths.home, ".config/systemd/user", self.TIMER)).read())
 
+    def test_a_changed_service_is_try_restarted_but_a_timer_and_a_slice_are_not(self):
+        paths = wsl_paths(self.tmp)
+        self.drop(paths)
+        with open(os.path.join(paths.units_dir, "example.toml"), "a") as f:
+            f.write('[[unit]]\nname = "example-run.service"\nowner = "example-tool"\nplacement = "wsl-user"\ntemplate = "r.service"\n'
+                    '[[unit]]\nname = "example.slice"\nowner = "example-tool"\nplacement = "wsl-user"\ntemplate = "s.slice"\n')
+        for name, body in (("r.service", "[Service]\nExecStart=@@STILE@@ a\n"), ("s.slice", "[Slice]\nCPUWeight=10\n")):
+            with open(os.path.join(paths.units_dir, name), "w") as f:
+                f.write(body)
+        self.user(paths)
+        self.assertNotIn("try-restart", " ".join(" ".join(c) for c in self.run_.calls))  # first install: nothing to restart
+        with open(os.path.join(paths.units_dir, "r.service"), "w") as f:
+            f.write("[Service]\nExecStart=@@STILE@@ b\n")
+        with open(os.path.join(paths.units_dir, "s.slice"), "w") as f:
+            f.write("[Slice]\nCPUWeight=20\n")
+        self.user(paths)
+        tries = [c for c in self.run_.calls if "try-restart" in c]
+        self.assertEqual(tries, [["systemctl", "--user", "try-restart", "example-run.service"]])
+        self.assertNotIn(["systemctl", "--user", "restart", "example.slice"], self.run_.calls)
+        self.user(paths)  # unchanged: no further restart
+        self.assertEqual(len([c for c in self.run_.calls if "try-restart" in c]), 1)
+
+    def test_no_scope_or_pane_is_ever_restartable(self):
+        for name in ("pane-w1-p2.scope", "stile-agents.slice", "x.timer", "stile-follow-main@.service", "pane-x.service"):
+            self.assertFalse(install.restartable(install.Unit(name, "o", "wsl-user", "")), name)
+        self.assertFalse(install.restartable(install.Unit("a.service", "o", "wsl-system", "")))
+        self.assertTrue(install.restartable(install.Unit("a.service", "o", "wsl-user", "")))
+
     def test_deleting_an_entry_disables_and_removes_its_unit(self):
         paths = wsl_paths(self.tmp)
         self.drop(paths)
