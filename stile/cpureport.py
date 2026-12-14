@@ -154,7 +154,13 @@ def q_mem(w: str) -> dict[str, str]:
 
 def q_disk(w: str) -> dict[str, str]:
     return {"groups": f"topk(5, sum by (groupname)(increase(namedprocess_namegroup_write_bytes_total[{w}])))",
-            "devices": f'increase(node_disk_written_bytes_total{{device=~"sd[a-z]+|nvme.*"}}[{w}])'}
+            "devices": f'increase(node_disk_written_bytes_total{{device=~"sd[a-z]+|nvme.*"}}[{w}])',
+            # per cgroup: only exists where the io controller is delegated (cAdvisor's fs series); empty on WSL
+            "cgroups": f'topk(5, sum by (id)(increase(container_fs_writes_bytes_total{{id=~"{LEAF}"}}[{w}])))',
+            # a job's own writes, from `stile run --class` exit records (issue 122)
+            "runs": f"topk(5, sum by (class, repo, kind)(increase(stile_run_write_bytes_total[{w}])))",
+            "runs_estimated": f"sum(increase(stile_run_io_estimated_total[{w}]))",
+            "runs_total": f"sum(increase(stile_run_total[{w}]))"}
 
 
 def q_overhead(w: str) -> dict[str, str]:
@@ -455,9 +461,13 @@ def sec_disk(q: Query, w: str) -> dict:
     qs = q_disk(w)
     groups = _bytes_rows(q(qs["groups"]), "groupname")
     devices = _bytes_rows(q(qs["devices"]), "device")
-    if not groups and not devices:
+    cgroups = _bytes_rows(q(qs["cgroups"]), "id", unit_of)
+    runs = sorted(({"name": "/".join(l.get(k, "?") for k in ("class", "repo", "kind")), "bytes": v}
+                   for l, v in q(qs["runs"]) if v > 0), key=lambda r: -r["bytes"])
+    if not groups and not devices and not cgroups and not runs:
         return {"status": "no-data", "note": "no disk write samples in the window"}
-    return {"status": "ok", "groups": groups, "devices": devices}
+    return {"status": "ok", "groups": groups, "devices": devices, "cgroups": cgroups, "runs": runs,
+            "runs_estimated": _one(q, qs["runs_estimated"]), "runs_total": _one(q, qs["runs_total"])}
 
 
 def sec_overhead(q: Query, w: str, cores: int, since_s: float) -> dict:
@@ -695,8 +705,18 @@ def report_text(r: dict) -> str:
     if _note(d):
         L.append(f"  disk writes: {_note(d)}")
     else:
-        L.append("  disk writes by group: " + (", ".join(f"{g['name'][:28]} {_mib(g['bytes'])}" for g in d["groups"][:4]) or "n/a")
-                 + "; by device: " + (", ".join(f"{g['name']} {_mib(g['bytes'])}" for g in d["devices"][:3]) or "n/a"))
+        top = lambda rows, n=4: ", ".join(f"{g['name'][:28]} {_mib(g['bytes'])}" for g in rows[:n])  # noqa: E731
+        L.append("  disk writes by cgroup: " + (top(d["cgroups"]) or "not available here (no per-cgroup io series; the io "
+                                                            "controller is not delegated to the user manager)"))
+        if d["runs"]:
+            est = d.get("runs_estimated") or 0
+            L.append("  disk writes by stile run class/repo/kind (the job's own, " + (
+                f"{est:.0f} of {d.get('runs_total') or 0:.0f} runs are getrusage estimates" if est else "exact") + "): " + top(d["runs"]))
+        else:
+            L.append("  disk writes by stile run class/repo/kind: no records yet")
+        L.append("  disk writes by process group (INCLUDES REAPED CHILDREN: a parent such as claude or bash shows its "
+                 "children's totals; a lower bound per real writer, not an exclusive share): " + (top(d["groups"]) or "n/a"))
+        L.append("  disk writes by device: " + (", ".join(f"{g['name']} {_mib(g['bytes'])}" for g in d["devices"][:3]) or "n/a"))
     o = r["overhead"]
     L.append("STILE OVERHEAD")
     if _note(o):

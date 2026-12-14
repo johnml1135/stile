@@ -61,6 +61,7 @@ def scalar(v):
 
 def full_store(span=86400, **kw):
     rules = [
+        ("container_fs_writes_bytes_total", kw.pop("fs_writes", [])),  # empty on WSL: the io controller is not delegated
         ("count(count by (cpu)", scalar(20)),
         ("min_over_time(timestamp(node_load1)", scalar(span)),
         ("avg_over_time(sum(rate(node_cpu_seconds_total", scalar(18.0)),
@@ -87,6 +88,8 @@ def full_store(span=86400, **kw):
         ("sum(increase(container_cpu_usage_seconds_total{id=~\".*[.](scope", scalar(56100.0)),
         ("node_memory_MemTotal_bytes - node", scalar(20 * 2 ** 30)), ("node_memory_MemTotal_bytes\"", scalar(0)),
         ("namedprocess_namegroup_write_bytes", [({"groupname": "cargo"}, 5 * 2 ** 30)]),
+        ("stile_run_write_bytes_total", [({"class": "normal", "repo": "r", "kind": "cargo"}, 3 * 2 ** 30)]),
+        ("stile_run_io_estimated_total", scalar(2.0)), ("sum(increase(stile_run_total", scalar(4.0)),
         ("node_disk_written_bytes_total", [({"device": "sdd"}, 9 * 2 ** 30)]),
         ("stile-(metrics-", [({"id": UNIT + "stile-metrics-vm.service"}, 100.0)]),
         ('groupname="stile"', scalar(50.0)),
@@ -116,6 +119,20 @@ class QueryTest(unittest.TestCase):
         out = c.det_refusals(f, "3600s")
         self.assertEqual(out["status"], "ok")
         self.assertEqual(out["rows"][0], {"name": "cpu_pressure", "count": 7.0})
+
+    def test_disk_section_leads_with_cgroups_and_labels_group_writes_as_including_children(self):
+        text = c.report_text(build(full_store(), 86400))
+        self.assertIn("disk writes by cgroup: not available here", text)
+        self.assertIn("INCLUDES REAPED CHILDREN", text)
+        self.assertIn("normal/r/cargo 3.0 GiB", text)
+        self.assertIn("2 of 4 runs are getrusage estimates", text)
+        self.assertLess(text.index("disk writes by cgroup"), text.index("disk writes by process group"))
+
+    def test_disk_section_shows_per_cgroup_writes_when_the_series_exists(self):
+        store = full_store(fs_writes=[({"id": UNIT + "stile-run-a.scope"}, 2 ** 30)])
+        d = build(store, 86400)["disk"]
+        self.assertEqual(d["cgroups"][0]["bytes"], 2 ** 30)
+        self.assertIn("stile-run-a.scope 1.0 GiB", c.report_text(build(store, 86400)))
 
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
