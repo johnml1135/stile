@@ -43,7 +43,14 @@ JOB_OF = {"victoria-metrics": "victoria-metrics", "node_exporter": "node", "cadv
 
 
 def facts(m: Machine, p: Placement) -> MetricsFacts | None:
+    """The metrics settings on the wsl placement, None elsewhere."""
     return m.placements["wsl"].metrics if p == "wsl" else None
+
+
+def active(m: Machine, p: Placement) -> MetricsFacts | None:
+    """The settings when the stack is wanted here (wsl, not opted out), else None."""
+    f = facts(m, p)
+    return f if f is not None and f.enabled else None
 
 
 # ---------------------------------------------------------------- where things live
@@ -216,7 +223,7 @@ def render_unit(c: Component, f: MetricsFacts, lay: Layout) -> str:
 
 def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     """The five user units, with their rendered configs as companion files. Empty unless the machine file asks for metrics."""
-    f = facts(m, p)
+    f = active(m, p)
     if f is None:
         return []
     lay = layout(paths)
@@ -305,7 +312,7 @@ def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run=subproce
     does not start (ConditionFileIsExecutable); doctor D-L14 fails until an online `stile install` places them. A test root
     (not "/") never downloads unless a `fetch` is given."""
     from .install import _step
-    f = facts(m, p)
+    f = active(m, p)
     if f is None:
         return _step("metrics", False, [])
     lay = layout(paths)
@@ -381,10 +388,10 @@ def table(result_type: str | None, result: list) -> str:
 
 
 def _need_facts(m: Machine, p: Placement) -> MetricsFacts:
-    f = facts(m, p)
+    f = active(m, p)
     if f is None:
-        raise Refused("the metrics stack is not configured here: add [placements.wsl.metrics] to machine.toml and run "
-                      "stile install --user (the stack lives on the wsl placement; use --placement wsl)")
+        raise Refused("the metrics stack is not active here: it lives on the wsl placement (use --placement wsl) and "
+                      "is off only when machine.toml sets [placements.wsl.metrics] enabled = false")
     return f
 
 
@@ -469,20 +476,38 @@ def _curl_json(ctx, url: str) -> dict | None:
     return got if isinstance(got, dict) and got.get("status") == "success" else None
 
 
-def check_components(m, p, ctx, res):
+FIX_ONLINE = "run `stile install --user` from a shell with network access (no --skip-online), then `stile heal`"
+
+
+def _opt_out(m, p, id, res):
+    """The result for a stack that is not wanted here, or None when it is wanted. Only D-L14 speaks for an opt-out."""
     f = facts(m, p)
     if f is None:
-        return res("D-L14", p, "ok", "the metrics stack is not configured here")
+        return res(id, p, "ok", "the metrics stack lives on the wsl placement")
+    if f.enabled:
+        return None
+    if id != "D-L14":
+        return res(id, p, "ok", "the metrics stack is opted out (see D-L14)")
+    if not f.reason:
+        return res(id, p, "fail", "the metrics stack is required (ADR 0012) and machine.toml opts out with no reason",
+                   'set reason = "..." beside enabled = false in [placements.wsl.metrics], or remove the opt-out')
+    return res(id, p, "warn", f"the metrics stack is opted out: {f.reason}", "remove `enabled = false` from [placements.wsl.metrics]")
+
+
+def check_components(m, p, ctx, res):
+    if (r := _opt_out(m, p, "D-L14", res)) is not None:
+        return r
+    f = facts(m, p)
     got = doctor_components(m, p, ctx)
     if got["problems"]:
-        return res("D-L14", p, "fail", "; ".join(got["problems"]), "stile install --user (online), then stile heal")
+        return res("D-L14", p, "fail", "; ".join(got["problems"]), FIX_ONLINE)
     return res("D-L14", p, "ok", "victoria-metrics, node_exporter, cadvisor, process-exporter and vmalert run at their pinned versions")
 
 
 def check_targets(m, p, ctx, res):
+    if (r := _opt_out(m, p, "D-L15", res)) is not None:
+        return r
     f = facts(m, p)
-    if f is None:
-        return res("D-L15", p, "ok", "the metrics stack is not configured here")
     got = _curl_json(ctx, query_url(f, "up"))
     if got is None:
         return res("D-L15", p, "fail", f"VictoriaMetrics does not answer on 127.0.0.1:{f.vm_port}", "stile heal")
@@ -494,9 +519,9 @@ def check_targets(m, p, ctx, res):
 
 
 def check_samples(m, p, ctx, res):
+    if (r := _opt_out(m, p, "D-L16", res)) is not None:
+        return r
     f = facts(m, p)
-    if f is None:
-        return res("D-L16", p, "ok", "the metrics stack is not configured here")
     got = _curl_json(ctx, query_url(f, f"count(count_over_time(up[{FRESH_S}s]))"))
     if got is None:
         return res("D-L16", p, "fail", f"VictoriaMetrics does not answer on 127.0.0.1:{f.vm_port}", "stile heal")
@@ -509,9 +534,9 @@ def check_samples(m, p, ctx, res):
 
 def check_store(m, p, ctx, res):
     from .paths import paths_for
+    if (r := _opt_out(m, p, "D-L17", res)) is not None:
+        return r
     f = facts(m, p)
-    if f is None:
-        return res("D-L17", p, "ok", "the metrics stack is not configured here")
     store = layout(paths_for("wsl", ctx.env)).store
     r = ctx.run(["du", "-sb", store], 60.0)
     first = r.out.split()[:1]
@@ -528,7 +553,7 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | N
     """Restart each component whose unit is not active (the declared-unit repair has already rewritten drifted files).
     A missing binary is reported: heal never downloads, `stile install` does."""
     from .heal import _act, user_env
-    f = facts(m, p)
+    f = active(m, p)
     if f is None:
         return []
     from .paths import paths_for

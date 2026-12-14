@@ -138,7 +138,10 @@ class DiskReclaimFacts(_Json):
 
 @dataclass(frozen=True, slots=True)
 class MetricsFacts(_Json):
-    """`[placements.wsl.metrics]`: the metrics stack (stile/metrics.py). The table's presence turns the stack on."""
+    """`[placements.wsl.metrics]`: the metrics stack (stile/metrics.py), required (ADR 0012): on with these defaults when the
+    table is absent. `enabled = false` opts out and needs a `reason`; doctor warns on an opt-out and fails when it has none."""
+    enabled: bool = True
+    reason: str | None = None
     vm_port: int = 18428
     node_port: int = 9100
     cadvisor_port: int = 8080
@@ -183,7 +186,7 @@ class PlacementFacts(_Json):
     work_label: str | None = None
     networking: Literal["mirrored"] | None = None
     reclaim: ReclaimFacts | None = None
-    metrics: MetricsFacts | None = None  # wsl only: None = no metrics stack
+    metrics: MetricsFacts = MetricsFacts()  # wsl only; the stack is on unless the machine file opts out
 
 
 def _join(p: Placement, *parts: str) -> str:
@@ -737,8 +740,8 @@ class _Validator:
 
     def metrics(self, v, k: str, reserved: dict[int, str]) -> MetricsFacts:
         mk = f"{k}.metrics"
-        t = self.table(v, mk, {"vm_port", "node_port", "cadvisor_port", "process_port", "vmalert_port", "retention",
-                               "memory_percent", "scrape_interval_s", "process_interval_s", "store_warn_gb"})
+        t = self.table(v, mk, {"enabled", "reason", "vm_port", "node_port", "cadvisor_port", "process_port", "vmalert_port",
+                               "retention", "memory_percent", "scrape_interval_s", "process_interval_s", "store_warn_gb"})
         d = MetricsFacts()
         port = lambda v, key: self.int_(v, key, 1024, 65535)  # noqa: E731
         got = {name: self.get(t, name, mk, port, getattr(d, name))
@@ -748,7 +751,12 @@ class _Validator:
         for name, n in got.items():
             if n in reserved:
                 self.fail(f"{mk}.{name}", f"{n} is the {reserved[n]}")
+        enabled = self.get(t, "enabled", mk, self.bool_, True)
+        reason = self.get(t, "reason", mk, lambda v, key: self.str_(v, key), None)
+        if enabled and reason is not None:
+            self.fail(f"{mk}.reason", "is only for `enabled = false`")
         return MetricsFacts(
+            enabled=enabled, reason=reason,
             **got,
             retention=self.get(t, "retention", mk, lambda v, key: self.str_(v, key, re.compile(r"^[1-9][0-9]*[hdwy]?$"), "a number with an optional unit h, d, w or y (VictoriaMetrics -retentionPeriod)"), d.retention),
             memory_percent=self.get(t, "memory_percent", mk, lambda v, key: self.int_(v, key, 1, 60), d.memory_percent),
@@ -858,7 +866,7 @@ class _Validator:
             networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
             metrics=(self.metrics(t["metrics"], k, {self.get(t, "bridge_port", k, self.port, 9419): "bridge_port",
                                                     build.sccache_port: "build.sccache_port"})
-                     if "metrics" in t else None),
+                     if "metrics" in t else MetricsFacts()),
             audit_script=self.get(t, "audit_script", k, posix, None),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 

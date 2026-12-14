@@ -138,7 +138,8 @@ enforcers = ["claude"]
 use = "stile worktree remove <path> (a build dir inside the worktree may be deleted by hand)"
 why = "Deleting or moving away a worktree, a clone, a worktrees folder or the repos root by hand (rm, find -delete, xargs rm, mv) skips every stile safety check and leaves no record of who removed it."
 
-# Optional: the local metrics stack on WSL (docs/metrics.md). The table's presence turns it on; all keys are optional.
+# The local metrics stack on WSL is required and on by default (docs/metrics.md); this table only tunes it.
+# Opting out: enabled = false plus reason = "..." (doctor warns; an opt-out with no reason fails).
 # [placements.wsl.metrics]
 # vm_port = 18428
 # retention = "1y"
