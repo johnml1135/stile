@@ -269,6 +269,45 @@ class InstallTest(unittest.TestCase):
         self.run_.return_value = SimpleNamespace(returncode=0, stdout="active\n", stderr="")
         self.assertEqual(metrics.port_conflicts(F, self.run_, lambda port: True), [])
 
+    def test_a_missing_binary_is_written_but_never_enabled_or_started(self):
+        by = {u.name: u.enabled for u in metrics.units(M, "wsl", self.paths)}
+        self.assertEqual(len(by), 5)
+        self.assertFalse(any(by.values()))
+        Path(self.lay.exe(self.comps[0])).parent.mkdir(parents=True)
+        Path(self.lay.exe(self.comps[0])).write_text("x")
+        os.chmod(self.lay.exe(self.comps[0]), 0o755)
+        by = {u.name: u.enabled for u in metrics.units(M, "wsl", self.paths)}
+        self.assertEqual([n for n, e in by.items() if e], ["stile-metrics-vm.service"])
+
+    def test_an_offline_install_never_calls_systemctl_enable_for_the_stack(self):
+        """CI's smoke test failed on `enable --now stile-metrics-vm.service`: with no binary nothing may be enabled."""
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        os.makedirs(self.paths.home, exist_ok=True)
+        res = install.install(M, "wsl", "user", dry=False, paths=self.paths, run=run, online=False)
+        step = next(s for s in res["steps"] if s["id"] == "metrics")
+        self.assertIn("not enabled or started", step["detail"])
+        self.assertFalse([c for c in calls if "enable" in c and any("stile-metrics" in a for a in c)])
+        self.assertTrue(all(os.path.exists(os.path.join(self.tmp.name, ".config/systemd/user", n))
+                            for n in metrics.UNIT_OF.values()))  # the files are written, in the user manager's folder
+
+    def test_a_failed_download_is_reported_and_the_rest_installs(self):
+        import urllib.error
+        blobs = dict(self.blobs)
+
+        def fetch(url):
+            if url == self.comps[1].url:
+                raise urllib.error.URLError("no route")
+            return blobs[url]
+        s = self.step(fetch=fetch)
+        self.assertIn("DOWNLOAD FAILED: vmalert", s["detail"])
+        self.assertTrue(os.access(self.lay.exe(self.comps[0]), os.X_OK))
+        self.assertFalse(os.path.exists(self.lay.exe(self.comps[1])))
+        self.assertTrue(os.access(self.lay.exe(self.comps[2]), os.X_OK))
+
     def test_install_threads_skip_online_to_the_step(self):
         with mock.patch.object(metrics, "step_metrics", return_value={"id": "metrics", "changed": False, "detail": ""}) as st:
             install.install(M, "wsl", "user", dry=True, paths=self.paths, run=self.run_, online=False)
