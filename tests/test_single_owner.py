@@ -26,6 +26,7 @@ ALLOWED = {
     ("stile/admit.py", "release_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
+    ("stile/textfile.py", "write_metrics", "os.remove"): (1, _TMP),
     ("stile/ticket.py", "drop_ticket", "os.remove"): (1, "removes the admit queue's own wait ticket file, a stile state file"),
     ("stile/ticket.py", "read_tickets", "os.remove"): (1, "removes an expired or unreadable admit wait ticket file, a stile state file"),
     ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),
