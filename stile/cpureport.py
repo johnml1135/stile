@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import cli, metrics
+from . import cli, metrics, spawn
 from .errors import StileError, Usage
 from .load import parse_since
 from .machine import Machine, Placement
@@ -343,7 +343,8 @@ def resolve_owner(id_: str, *, run=subprocess.run, cgroot: str = "/sys/fs/cgroup
     out: dict = {"state": "live"}
     try:
         scope = "--user" if "/user@" in id_ else "--system"
-        got = run(["systemctl", scope, "show", "-p", "Description,MainPID", unit], capture_output=True, text=True, timeout=5)
+        got = run(["systemctl", scope, "show", "-p", "Description,MainPID", unit], capture_output=True, text=True, timeout=5,
+                  stdin=subprocess.DEVNULL, **spawn.kw())
         kv = dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line)
         if kv.get("Description") and kv["Description"] != unit:
             out["description"] = kv["Description"][:80]
