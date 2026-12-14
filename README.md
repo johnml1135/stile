@@ -43,8 +43,8 @@ started through a lane runner or any agent CLI that honours the hooks stile inst
 
 ## Metrics
 
-An optional local metrics stack on WSL (VictoriaMetrics, node_exporter, cAdvisor, process-exporter, vmalert; pinned,
-sha256-verified, localhost only) is turned on by `[placements.wsl.metrics]` in the machine file. `stile metrics status` and
+A required local metrics stack on WSL (VictoriaMetrics, node_exporter, cAdvisor, process-exporter, vmalert; pinned,
+sha256-verified, localhost only, [ADR 0012](docs/adr/0012-required-metrics-and-priority-classes.md)) is installed by default; `[placements.wsl.metrics]` in the machine file tunes it, and `enabled = false` with a `reason` opts out (doctor warns). `stile metrics status` and
 `stile metrics query '<promql>'` read it; doctor D-L14..D-L17 check it. Ports, retention, costs and queries are in
 [docs/metrics.md](docs/metrics.md). `stile install --skip-online` downloads nothing (the pinned binaries then stay absent
 and D-L14 fails until an online install).

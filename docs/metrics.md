@@ -1,12 +1,16 @@
 # The metrics stack
 
 A local time-series store for the WSL placement, so the daily digest and agents can ask "who used the CPU, memory and
-disk, and how long did the machine stall" with a query instead of a guess. It is off until the machine file asks for it.
+disk, and how long did the machine stall" with a query instead of a guess. It is required
+([ADR 0012](adr/0012-required-metrics-and-priority-classes.md)): `stile install --user` installs it with the defaults below
+when `machine.toml` says nothing.
 
-## Turn it on
+## Settings and opting out
 
 ```toml
-[placements.wsl.metrics]          # the table's presence turns the stack on; every key is optional
+[placements.wsl.metrics]          # optional: omit the table to take every default below
+# enabled = false                 # opt out; needs a reason (doctor D-L14 warns and prints it; without one it fails)
+# reason = "disk too small"
 vm_port = 18428                   # VictoriaMetrics (the query port)
 node_port = 9100                  # node_exporter
 cadvisor_port = 8080              # cAdvisor
@@ -19,7 +23,7 @@ process_interval_s = 30           # process-exporter (the dearest to scrape)
 store_warn_gb = 20                # doctor D-L17 warns above this
 ```
 
-Then `stile install --user` (online). Everything listens on `127.0.0.1` only. The five ports must differ from each other,
+`stile install --user` (online) places it. Everything listens on `127.0.0.1` only. The five ports must differ from each other,
 from `bridge_port` and from `build.sccache_port`; install also refuses when another program already listens on one.
 
 ## What is installed
@@ -57,7 +61,7 @@ the last scrape interval of a scope that ends. There is no per-cgroup I/O (the u
 
 | id | status |
 |---|---|
-| D-L14 | FAIL when a component is not installed, reports another version than the pin, or its unit is not active |
+| D-L14 | FAIL when a component is not installed, reports another version than the pin, or its unit is not active (fix: `stile install --user` with network access and no `--skip-online`, then `stile heal`). An opt-out WARNs and names its reason; an opt-out with no reason FAILs. D-L15..D-L17 pass on an opt-out |
 | D-L15 | FAIL when a scrape target (`up`) is down or missing, or VictoriaMetrics does not answer |
 | D-L16 | FAIL when no series has a sample in the last 2 minutes |
 | D-L17 | WARN when the store is larger than `store_warn_gb` |

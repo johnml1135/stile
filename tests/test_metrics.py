@@ -55,9 +55,19 @@ class ManifestTest(unittest.TestCase):
 
 
 class MachineFileTest(unittest.TestCase):
-    def test_absent_table_means_no_metrics(self):
-        self.assertIsNone(validate(min_raw()).placements["wsl"].metrics)
-        self.assertEqual(metrics.units(validate(min_raw()), "wsl", LPATHS), [])
+    def test_absent_table_means_the_stack_is_on_with_defaults(self):
+        got = validate(min_raw()).placements["wsl"].metrics
+        self.assertEqual(got, F)
+        self.assertTrue(got.enabled)
+        self.assertEqual(len(metrics.units(validate(min_raw()), "wsl", LPATHS)), 5)
+
+    def test_opting_out_needs_enabled_false_and_removes_the_units(self):
+        out = machine(enabled=False, reason="disk too small")
+        self.assertEqual(metrics.units(out, "wsl", LPATHS), [])
+        self.assertEqual(out.placements["wsl"].metrics.reason, "disk too small")
+        self.assertEqual(machine(enabled=False).placements["wsl"].metrics.reason, None)  # doctor fails it, the file loads
+        with self.assertRaises(StileError):
+            machine(reason="x")  # a reason without an opt-out
 
     def test_ports_are_configurable_and_must_differ_from_each_other_and_the_bridge(self):
         self.assertEqual(machine(vm_port=19999).placements["wsl"].metrics.vm_port, 19999)
@@ -110,7 +120,8 @@ class GoldenTest(unittest.TestCase):
     def test_the_units_are_on_the_declared_list_and_retire_with_the_table(self):
         got = {u.name for u in install.builtin_units(M, "wsl", LPATHS)}
         self.assertTrue(set(metrics.UNIT_OF.values()) <= got)
-        self.assertFalse(set(metrics.UNIT_OF.values()) & {u.name for u in install.builtin_units(validate(min_raw()), "wsl", LPATHS)})
+        self.assertFalse(set(metrics.UNIT_OF.values()) & {u.name for u in install.builtin_units(
+            machine(enabled=False, reason="r"), "wsl", LPATHS)})
         units.check_unique(install.builtin_units(M, "wsl", LPATHS))
 
 
@@ -189,9 +200,11 @@ class InstallTest(unittest.TestCase):
         self.assertIn("download victoria-metrics 1.158.0", s["detail"])
         self.assertFalse(os.path.exists(self.lay.bin_root))
 
-    def test_without_the_table_nothing_happens(self):
-        s = metrics.step_metrics(validate(min_raw()), "wsl", False, self.paths, self.run_, fetch=mock.Mock())
+    def test_an_opt_out_downloads_nothing(self):
+        fetch = mock.Mock()
+        s = metrics.step_metrics(machine(enabled=False, reason="r"), "wsl", False, self.paths, self.run_, fetch=fetch)
         self.assertFalse(s["changed"])
+        fetch.assert_not_called()
 
     def test_a_port_held_by_another_program_is_refused(self):
         with self.assertRaises(Refused) as cm:
@@ -240,9 +253,20 @@ class DoctorTest(unittest.TestCase):
         ctx = h.ctx()
         return doctor.run_checks(m or M, "wsl", ctx, {id})[0]
 
-    def test_not_configured_is_ok(self):
-        for id in ("D-L14", "D-L15", "D-L16", "D-L17"):
-            self.assertEqual(self.result(self.host(), id, validate(min_raw())).status, "ok", id)
+    def test_an_opt_out_warns_with_its_reason_and_fails_without_one(self):
+        warn = self.result(self.host(), "D-L14", machine(enabled=False, reason="laptop, no disk"))
+        self.assertEqual(warn.status, "warn")
+        self.assertIn("laptop, no disk", warn.summary)
+        fail = self.result(self.host(), "D-L14", machine(enabled=False))
+        self.assertEqual(fail.status, "fail")
+        self.assertIn("no reason", fail.summary)
+        for id in ("D-L15", "D-L16", "D-L17"):
+            self.assertEqual(self.result(self.host(), id, machine(enabled=False, reason="r")).status, "ok", id)
+
+    def test_the_fix_for_a_missing_binary_names_the_command(self):
+        r = self.result(self.host(installed=False), "D-L14")
+        self.assertIn("stile install --user", r.fix)
+        self.assertIn("without --skip-online", r.fix.replace("(no --skip-online)", "without --skip-online"))
 
     def test_all_good(self):
         h = self.host()
@@ -320,8 +344,8 @@ class HealTest(unittest.TestCase):
         self.assertTrue(any(a["status"] == "failed" and "not installed" in a["detail"] for a in acts))
         self.assertFalse([c for c in self.calls if c[2] == "restart"])
 
-    def test_nothing_without_the_table(self):
-        self.assertEqual(metrics.heal_metrics(validate(min_raw()), "wsl", False, run=self.run_({}), env=self.env), [])
+    def test_nothing_for_an_opt_out(self):
+        self.assertEqual(metrics.heal_metrics(machine(enabled=False, reason="r"), "wsl", False, run=self.run_({}), env=self.env), [])
 
 
 class QueryTest(unittest.TestCase):
@@ -368,7 +392,7 @@ class QueryTest(unittest.TestCase):
 
     def test_unconfigured_and_empty_queries_are_refused(self):
         with self.assertRaises(Refused):
-            metrics.cmd_query(validate(min_raw()), "wsl", self.args("up"), lambda u: {})
+            metrics.cmd_query(machine(enabled=False, reason="r"), "wsl", self.args("up"), lambda u: {})
         with self.assertRaises(StileError):
             metrics.cmd_query(M, "wsl", self.args("  "), lambda u: {})
 
