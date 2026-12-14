@@ -208,12 +208,55 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(s["changed"])
         fetch.assert_not_called()
 
-    def test_a_port_held_by_another_program_is_refused(self):
-        with self.assertRaises(Refused) as cm:
-            metrics.step_metrics(M, "wsl", False, dataclasses.replace(self.paths, root="/"), self.run_,
-                                 fetch=self.blobs.__getitem__, probe=lambda port: port == 9100)
-        self.assertIn("9100", str(cm.exception))
-        self.assertIn("node_exporter", str(cm.exception))
+    def test_a_port_held_by_another_program_skips_that_component_and_reports_it(self):
+        paths = dataclasses.replace(self.paths, root="/")
+        for c in self.comps:  # every binary already placed, so only the port report is in play
+            os.makedirs(os.path.dirname(self.lay.exe(c)), exist_ok=True)
+            Path(self.lay.exe(c)).write_text("x")
+            os.chmod(self.lay.exe(c), 0o755)
+        s = metrics.step_metrics(M, "wsl", False, paths, self.run_, fetch=self.blobs.__getitem__,
+                                 probe=lambda port: port == 9100)
+        self.assertIn("PORT CONFLICT: node_exporter not started", s["detail"])
+        self.assertIn("node_port", s["detail"])
+        self.assertNotIn("cadvisor", s["detail"])
+
+    def test_a_port_conflict_does_not_stop_the_other_downloads(self):
+        paths = dataclasses.replace(self.paths, root="/")
+        with mock.patch.object(metrics, "layout", return_value=self.lay):
+            s = metrics.step_metrics(M, "wsl", False, paths, self.run_, fetch=self.blobs.__getitem__,
+                                     probe=lambda port: port == 9100)
+        self.assertTrue(s["changed"])
+        self.assertIn("PORT CONFLICT", s["detail"])
+        self.assertTrue(all(os.access(self.lay.exe(c), os.X_OK) for c in self.comps))
+
+    def test_hostile_tar_members_are_ignored(self):
+        c = self.comps[0]
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            for name, body in (("../escape", b"evil"), ("/abs-escape", b"evil"), (c.member, b"#!/bin/sh\n")):
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                t.addfile(info, io.BytesIO(body))
+        data = buf.getvalue()
+        c2 = dataclasses.replace(c, sha256=hashlib.sha256(data).hexdigest())
+        metrics.install_component(c2, self.lay, lambda url: data)
+        self.assertTrue(os.access(self.lay.exe(c2), os.X_OK))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "escape")))
+        self.assertFalse(os.path.exists("/abs-escape"))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.lay.exe(c2)))), [c2.binary])
+
+    def test_a_symlink_member_is_refused(self):
+        c = self.comps[0]
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            info = tarfile.TarInfo(c.member)
+            info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            t.addfile(info)
+        data = buf.getvalue()
+        c2 = dataclasses.replace(c, sha256=hashlib.sha256(data).hexdigest())
+        with self.assertRaises(StileError):
+            metrics.install_component(c2, self.lay, lambda url: data)
+        self.assertFalse(os.path.exists(self.lay.exe(c2)))
 
     def test_our_own_active_unit_holding_its_port_is_no_conflict(self):
         self.run_.return_value = SimpleNamespace(returncode=0, stdout="active\n", stderr="")
@@ -239,8 +282,8 @@ class DoctorTest(unittest.TestCase):
         upj = {"status": "success", "data": {"result": [{"metric": {"job": j}, "value": [0, v]} for j, v in up.items()]}}
         cnt = {"status": "success", "data": {"result": [{"metric": {}, "value": [0, str(samples)]}] if samples else []}}
         if vm:
-            h.f.answers[f"-fsS -m 10 {metrics.query_url(F, 'up')}"] = ok(json.dumps(upj))
-            h.f.answers[f"-fsS -m 10 {metrics.query_url(F, 'count(count_over_time(up[120s]))')}"] = ok(json.dumps(cnt))
+            h.f.answers[f"-fsS --noproxy * -m 10 {metrics.query_url(F, 'up')}"] = ok(json.dumps(upj))
+            h.f.answers[f"-fsS --noproxy * -m 10 {metrics.query_url(F, 'count(count_over_time(up[120s]))')}"] = ok(json.dumps(cnt))
         h.f.answers[f"-sb {LAY.store}"] = ok(du if store_gb is None else f"{int(store_gb * 2 ** 30)}\t{LAY.store}")
         orig = h.f.run
 
@@ -269,6 +312,14 @@ class DoctorTest(unittest.TestCase):
         r = self.result(self.host(installed=False), "D-L14")
         self.assertIn("stile install --user", r.fix)
         self.assertIn("without --skip-online", r.fix.replace("(no --skip-online)", "without --skip-online"))
+
+    def test_dl14_names_the_port_key_when_a_port_is_held(self):
+        h = self.host(active=False)
+        h.ports = {("127.0.0.1", F.node_port)}
+        r = self.result(h, "D-L14")
+        self.assertEqual(r.status, "fail")
+        self.assertIn(f"127.0.0.1:{F.node_port} is held by another process", r.summary)
+        self.assertIn("set node_port in [placements.wsl.metrics]", r.fix)
 
     def test_all_good(self):
         h = self.host()
@@ -391,6 +442,39 @@ class QueryTest(unittest.TestCase):
         with self.assertRaises(StileError) as cm:
             metrics.cmd_query(M, "wsl", self.args("(("), err)
         self.assertIn("bad expr", str(cm.exception))
+
+    def test_a_store_that_is_down_is_a_clear_error_for_query_and_status(self):
+        import socket
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        down = machine(vm_port=port)
+        for fn, a in ((metrics.cmd_query, self.args("up")), (metrics.cmd_status, SimpleNamespace())):
+            with self.assertRaises(StileError) as cm:
+                fn(down, "wsl", a)
+            self.assertIn("cannot query VictoriaMetrics", str(cm.exception))
+
+    def test_the_local_store_is_reached_without_a_proxy(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"status":"success","data":{"resultType":"vector","result":[]}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"}):
+            out = metrics.cmd_query(machine(vm_port=srv.server_address[1]), "wsl", self.args("up"))
+        self.assertEqual(out["result"], [])
 
     def test_unconfigured_and_empty_queries_are_refused(self):
         with self.assertRaises(Refused):

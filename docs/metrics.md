@@ -13,7 +13,7 @@ when `machine.toml` says nothing.
 # reason = "disk too small"
 vm_port = 18428                   # VictoriaMetrics (the query port)
 node_port = 9100                  # node_exporter
-cadvisor_port = 8080              # cAdvisor
+cadvisor_port = 18480             # cAdvisor
 process_port = 9256               # process-exporter
 vmalert_port = 18880              # vmalert
 retention = "1y"                  # VictoriaMetrics -retentionPeriod
@@ -24,7 +24,7 @@ store_warn_gb = 20                # doctor D-L17 warns above this
 ```
 
 `stile install --user` (online) places it. Everything listens on `127.0.0.1` only. The five ports must differ from each other,
-from `bridge_port` and from `build.sccache_port`; install also refuses when another program already listens on one.
+from `bridge_port` and from `build.sccache_port`; when another program already listens on one, install skips that component's start (the rest installs), says so in its result, and doctor D-L14 FAILs naming the port key to change. Proxy environment variables are ignored for these local calls.
 
 ## What is installed
 

@@ -2,6 +2,8 @@
 [Unit]
 Description=stile metrics: node_exporter
 ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/node_exporter-1.13.1/node_exporter
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
 ExecStartPre=/usr/bin/mkdir -p /home/you/.local/state/stile/metrics/textfile
 ExecStart=/home/you/.local/share/stile/metrics-bin/node_exporter-1.13.1/node_exporter --collector.disable-defaults \

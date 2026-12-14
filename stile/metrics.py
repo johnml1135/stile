@@ -38,6 +38,8 @@ FRESH_S = 120  # D-L16: a sample must be this recent
 UNIT_OF = {"victoria-metrics": "stile-metrics-vm.service", "node_exporter": "stile-metrics-node.service",
            "cadvisor": "stile-metrics-cadvisor.service", "process-exporter": "stile-metrics-process.service",
            "vmalert": "stile-metrics-vmalert.service"}
+KEY_OF = {"victoria-metrics": "vm_port", "node_exporter": "node_port", "cadvisor": "cadvisor_port",
+          "process-exporter": "process_port", "vmalert": "vmalert_port"}
 JOB_OF = {"victoria-metrics": "victoria-metrics", "node_exporter": "node", "cadvisor": "cadvisor",
           "process-exporter": "process", "vmalert": "vmalert"}
 
@@ -292,7 +294,7 @@ def _tcp_open(port: int) -> bool:
 
 
 def port_conflicts(f: MetricsFacts, run, probe: Callable[[int], bool] = _tcp_open) -> list[str]:
-    """Ports a component wants that something else already holds: listening while its own unit is not active."""
+    """Components whose port something else already holds: listening while their own unit is not active."""
     out = []
     for name, port in f.ports.items():
         if not probe(port):
@@ -300,8 +302,7 @@ def port_conflicts(f: MetricsFacts, run, probe: Callable[[int], bool] = _tcp_ope
         r = run(["systemctl", "--user", "is-active", UNIT_OF[name]], capture_output=True, text=True, timeout=30,
                 stdin=subprocess.DEVNULL, **spawn.kw())
         if (r.stdout or "").strip() != "active":
-            out.append(f"{name}: 127.0.0.1:{port} is already in use by another process "
-                       f"(change it in [placements.wsl.metrics] of machine.toml)")
+            out.append(name)
     return out
 
 
@@ -318,19 +319,19 @@ def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run=subproce
     lay = layout(paths)
     missing = [c for c in COMPONENTS if not os.access(lay.exe(c), os.X_OK)]
     lines: list[str] = []
-    if paths.root == "/":  # a real machine: refuse a port another program holds
-        clash = port_conflicts(f, run, probe)
-        if clash:
-            raise Refused("; ".join(clash))
+    if paths.root == "/":  # a real machine: a port another program holds skips that component, not the install
+        lines += [f"PORT CONFLICT: {n} not started, 127.0.0.1:{f.ports[n]} is in use by another process; set "
+                  f"{KEY_OF[n]} in [placements.wsl.metrics] of machine.toml and run stile install --user again"
+                  for n in port_conflicts(f, run, probe)]
     if not missing:
-        return _step("metrics", False, [])
+        return _step("metrics", False, lines)
     if not online:
-        return _step("metrics", False, [f"skipped (--skip-online): {c.name} {c.version} is not installed; doctor D-L14 "
+        return _step("metrics", False, lines + [f"skipped (--skip-online): {c.name} {c.version} is not installed; doctor D-L14 "
                                         "fails until `stile install` runs online" for c in missing])
     if paths.root != "/" and fetch is None:
-        return _step("metrics", False, [])
+        return _step("metrics", False, lines)
     if dry:
-        return _step("metrics", True, [f"download {c.name} {c.version} from {c.url} and verify sha256 {c.sha256[:12]}"
+        return _step("metrics", True, lines + [f"download {c.name} {c.version} from {c.url} and verify sha256 {c.sha256[:12]}"
                                        for c in missing])
     for c in missing:
         dest = install_component(c, lay, fetch or http_fetch)
@@ -345,7 +346,8 @@ Get = Callable[[str], dict]
 
 def http_json(url: str, timeout: float = QUERY_TIMEOUT_S) -> dict:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 - 127.0.0.1 only
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # the store is local: never via a proxy
+        with opener.open(url, timeout=timeout) as r:  # noqa: S310 - 127.0.0.1 only
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")[:300]
@@ -444,7 +446,7 @@ def doctor_components(m: Machine, p: Placement, ctx) -> dict:
     from .paths import paths_for
     f = facts(m, p)
     lay = layout(paths_for("wsl", ctx.env))
-    problems = []
+    problems, keys = [], []
     for c in COMPONENTS:
         exe = lay.exe(c)
         if not ctx.exists(exe):
@@ -461,12 +463,16 @@ def doctor_components(m: Machine, p: Placement, ctx) -> dict:
             problems.append("the systemd user manager could not be reached (no user bus)")
             break
         if active.strip() != "active":
-            problems.append(f"{un.name} is {active.strip() or 'not running'}")
-    return {"problems": problems, "ports": f.ports if f else {}}
+            why = f"{un.name} is {active.strip() or 'not running'}"
+            if f and ctx.probe("127.0.0.1", f.ports[c.name]):
+                why += f"; 127.0.0.1:{f.ports[c.name]} is held by another process"
+                keys.append(KEY_OF[c.name])
+            problems.append(why)
+    return {"problems": problems, "port_keys": keys, "ports": f.ports if f else {}}
 
 
 def _curl_json(ctx, url: str) -> dict | None:
-    r = ctx.run(["curl", "-fsS", "-m", "10", url], 20.0)
+    r = ctx.run(["curl", "-fsS", "--noproxy", "*", "-m", "10", url], 20.0)
     if r.code != 0:
         return None
     try:
@@ -500,7 +506,11 @@ def check_components(m, p, ctx, res):
     f = facts(m, p)
     got = doctor_components(m, p, ctx)
     if got["problems"]:
-        return res("D-L14", p, "fail", "; ".join(got["problems"]), FIX_ONLINE)
+        fix = FIX_ONLINE
+        if got["port_keys"]:
+            fix = (f"set {', '.join(got['port_keys'])} in [placements.wsl.metrics] of machine.toml to a free port, then "
+                   "`stile install --user`; " + FIX_ONLINE)
+        return res("D-L14", p, "fail", "; ".join(got["problems"]), fix)
     return res("D-L14", p, "ok", "victoria-metrics, node_exporter, cadvisor, process-exporter and vmalert run at their pinned versions")
 
 

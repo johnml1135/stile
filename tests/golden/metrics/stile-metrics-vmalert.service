@@ -2,6 +2,8 @@
 [Unit]
 Description=stile metrics: vmalert (rules)
 ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/vmalert-1.158.0/vmalert-prod
+StartLimitIntervalSec=300
+StartLimitBurst=5
 After=stile-metrics-vm.service
 [Service]
 ExecStart=/home/you/.local/share/stile/metrics-bin/vmalert-1.158.0/vmalert-prod -datasource.url=http://127.0.0.1:18428 \
