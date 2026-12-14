@@ -814,7 +814,7 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     from . import metrics
-    out += metrics.units(m, p, paths)
+    out += metrics.units(m, p, paths) + metrics.digest_units(m, p, paths)
     return out
 
 

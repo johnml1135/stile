@@ -261,16 +261,17 @@ def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
         placed = os.access(lay.exe(c), os.X_OK)  # no binary (offline, download failed): written, never enabled or started
         out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay),
                         enabled=placed and c.name not in held, extra=extra))
-    out += digest_units(paths)
     return out
 
 
 DIGEST_SERVICE, DIGEST_TIMER = "stile-digest.service", "stile-digest.timer"
 
 
-def digest_units(paths: Paths) -> list[Unit]:
+def digest_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     """The daily CPU digest (issue 103): a oneshot in stile-background.slice at Nice 19 and idle IO, run by a timer.
-    `stile cpu report --write` is the same thing on demand."""
+    `stile cpu report --write` is the same thing on demand. Empty when the stack is not active."""
+    if active(m, p) is None:
+        return []
     service = gen_shim.template(DIGEST_SERVICE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
     return [Unit(DIGEST_SERVICE, BUILTIN_OWNER, "wsl-user", service, enabled=False),
             Unit(DIGEST_TIMER, BUILTIN_OWNER, "wsl-user", gen_shim.template(DIGEST_TIMER))]
