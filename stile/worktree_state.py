@@ -789,8 +789,6 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
     """(untracked files the manifest's `clean` rules make disposable, keep and data-name hits) among the untracked,
     not ignored files; None when git could not say. Tracked changes are never touched by a rule."""
     keep, clean, _err = path_rules(m, repo, p)
-    if not (keep or clean):
-        return frozenset(), ()
     try:
         r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
                          env={"GIT_OPTIONAL_LOCKS": "0"})
@@ -800,6 +798,7 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
         return None
     cleaned: set[str] = set()
     hits: list[RuleHit] = []
+    tagged: dict[str, bool] = {}
     for rec in r.out.split("\0"):
         if not rec.startswith("?? ") or rec.endswith("/"):
             continue
@@ -812,6 +811,9 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
                 hits.append(RuleHit(name, "clean", pat, "data-name-wins"))
             else:
                 cleaned.add(name)
+        elif _under_cache_tag(m, p, path, name, tagged):  # build output by its own tag, whatever the directory is called
+            if not (_is_secret(os.path.join(path, name), base) or _is_data(base, data)):
+                cleaned.add(name)
     return frozenset(cleaned), tuple(hits)
 
 
@@ -820,6 +822,33 @@ def _disposable_file(name: str) -> bool:
 
 
 CACHEDIR_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"  # bford.org cache directory tagging spec
+
+
+def _cache_tag(d: str) -> bool:
+    """Does directory `d` hold a CACHEDIR.TAG whose first line is the standard signature (the cachedir spec)?"""
+    try:
+        with open(os.path.join(d, "CACHEDIR.TAG"), encoding="utf-8", errors="replace") as f:
+            return f.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
+    except OSError:
+        return False
+
+
+def _under_cache_tag(m: Machine, p: Placement, path: str, rel: str, cache: dict[str, bool]) -> bool:
+    """Does the untracked file `rel` sit below a directory (not the worktree root) that carries a valid CACHEDIR.TAG and
+    holds no tracked file? Such a directory is build output under any name. A tracked file there, or a git read that
+    fails, means the directory is the person's own: no."""
+    parts = rel.split("/")[:-1]
+    for i in range(1, len(parts) + 1):
+        d = "/".join(parts[:i])
+        if d not in cache:
+            ok = _cache_tag(os.path.join(path, d))
+            if ok:
+                r = _git(m, p, path, "ls-files", "-z", "--", d + "/", raw=True)
+                ok = r is not None and not r.raw
+            cache[d] = ok
+        if cache[d]:
+            return True
+    return False
 
 
 def _self_ignoring_tool_dir(d: str) -> bool:
@@ -834,11 +863,7 @@ def _self_ignoring_tool_dir(d: str) -> bool:
         return False
     if _disposable_dir(os.path.basename(d)) or os.path.lexists(os.path.join(d, "pyvenv.cfg")):
         return True
-    try:
-        with open(os.path.join(d, "CACHEDIR.TAG"), encoding="utf-8", errors="replace") as f:
-            return f.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
-    except OSError:
-        return False
+    return _cache_tag(d)
 
 
 def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
@@ -851,7 +876,7 @@ def _covered_by_ancestor(root: str, x: str, cache: dict) -> bool:
         rel = "/".join(parts[:i])
         if rel not in cache:
             d = os.path.join(root, rel)
-            marked = os.path.lexists(os.path.join(d, "CMakeCache.txt")) or _self_ignoring_tool_dir(d)
+            marked = os.path.lexists(os.path.join(d, "CMakeCache.txt")) or _self_ignoring_tool_dir(d) or _cache_tag(d)
             cache[rel] = marked
         if cache[rel]:
             return True

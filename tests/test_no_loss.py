@@ -402,6 +402,57 @@ class UncommittedTest(NoLossCase):
         (d / "x").write_text("c\n")
         self.assertEqual(self.blocker_codes(r), [])
 
+    TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo target\n"
+
+    def renamed_target(self, r, tag=None):
+        d = Path(r.path, "rust", "target.aside")
+        (d / "debug").mkdir(parents=True)
+        (d / "CACHEDIR.TAG").write_text(self.TAG if tag is None else tag)
+        (d / "debug" / "big.rlib").write_text("x" * 5000)
+        return d
+
+    def test_renamed_cargo_target_with_cachedir_tag_is_build_output_not_rescued(self):
+        r = self.new()
+        self.renamed_target(r)
+        with mock.patch.dict(os.environ, {"STILE_RESCUE_MAX_BYTES": "100"}):  # the 5000-byte file is over the limit
+            self.assertEqual(self.blocker_codes(r), [])
+            code, out = self.remove(r.path, "--rescue")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(Path(r.path).exists())
+        self.assertEqual(git("for-each-ref", "refs/stile/rescue/", cwd=self.win), "")
+
+    def test_cachedir_tag_with_a_wrong_signature_is_still_work(self):
+        r = self.new()
+        self.renamed_target(r, tag="Signature: nope\n")
+        with mock.patch.dict(os.environ, {"STILE_RESCUE_MAX_BYTES": "100"}):
+            code, out = self.remove(r.path, "--rescue")
+        self.assertNotEqual(code, 0, out)
+        self.assertTrue(Path(r.path, "rust", "target.aside", "debug", "big.rlib").exists())
+
+    def test_cachedir_tag_does_not_cover_data_or_secrets_or_tracked_dirs(self):
+        r = self.new()
+        d = self.renamed_target(r)
+        (d / "mine.fwdata").write_text("data\n")
+        self.assertTrue(self.blocker_codes(r))
+        (d / "mine.fwdata").unlink()
+        self.assertEqual(self.blocker_codes(r), [])
+        (d / ".env").write_text("secret\n")
+        self.assertTrue(self.blocker_codes(r))
+        (d / ".env").unlink()
+        self.commit(r.path, "rust/target.aside/tracked.txt", "mine\n")
+        self.assertTrue(self.blocker_codes(r))
+
+    def test_cachedir_tag_dir_ignored_with_a_commented_gitignore_is_disposable(self):
+        r = self.new()
+        self.commit(r.path, ".gitignore", "stuff/\n")
+        d = Path(r.path, "stuff")
+        d.mkdir()
+        (d / "CACHEDIR.TAG").write_text(self.TAG)
+        (d / "x").write_text("c\n")
+        self.assertEqual(self.blocker_codes(r), [])
+        (d / "CACHEDIR.TAG").write_text("Signature: nope\n")
+        self.assertIn("ignored-files", self.blocker_codes(r))
+
     def test_root_next_needs_package_json_and_self_ignoring_cache_needs_a_tool_name(self):
         r = self.new()
         self.commit(r.path, ".gitignore", ".next/\nnotes/\n")
