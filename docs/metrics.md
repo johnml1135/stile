@@ -90,5 +90,23 @@ node_filesystem_avail_bytes{mountpoint=~"/|/home/you/work"}
 ```
 
 The node_exporter textfile folder takes `*.prom` files (a finished `stile run` can leave a per-run line there).
+
+## What stile publishes itself
+
+Three files in the textfile folder, each written atomically (`stile/textfile.py`) by the code that produces the data. Nothing
+is written when the folder does not exist (the stack is not installed).
+
+| file, written by | metric | type and labels |
+|---|---|---|
+| `stile_admit.prom`, every admit answer | `stile_admit_decisions_total` | counter: `kind` (plain, lease, seed, release-blocker, lease-shrink), `result` (granted, refused), `reason` (none, load, build_jobs, memory, disk, grant_interval, lock_busy, readonly, other) |
+| | `stile_admit_queue_wait_seconds` | histogram of granted waits (buckets 1, 5, 15, 60, 300, 900, 3600 s) |
+| `stile_leases.prom`, the load sampler (each run, from its own two process snapshots) | `stile_leases`, `stile_lease_jobs` | gauges by `repo`: live leases and their jobs |
+| | `stile_lease_declared_jobs`, `stile_lease_used_cpu_cores` | gauges by `repo`, `worktree`: declared jobs against measured cores (utime+stime of the holder's live process tree over the sampler's 1 s window; short-lived children are missed) |
+| `stile_builds.prom`, each recorded build check | `stile_build_check_result` (value 1, `result` label), `stile_build_check_last_duration_seconds`, `stile_build_check_last_work`, `stile_build_check_last_timestamp_seconds` | gauges by `repo`, `check`: the last result per repo |
+
+Not published: stile's own CPU. cAdvisor already reports follow-main, the metrics units and the stile slices
+(`container_cpu_usage_seconds_total{id=~".*stile-.*"}`); only one-shot timer runs shorter than a scrape (load sample, heal,
+cache trim) are undercounted.
+
 For attribution by repo or worktree, run work in a `systemd-run --user --scope --unit=stile-<class>-<repo>-<id>`; cAdvisor
 reports the unit name in the `id` label.
