@@ -12,9 +12,16 @@ admission. Stdin, stdout and stderr stay attached; the exit code is the command'
 
 `systemd-run --user --scope --slice=stile-<class>.slice --unit=<name> --collect -- python -m stile.runclass ... -- <command>`.
 systemd-run execs into a small wrapper inside the scope; the wrapper starts the command, forwards SIGTERM, SIGHUP and SIGQUIT to
-it (a terminal's Ctrl-C already reaches both), waits, and reads the scope's own cgroup before it exits, so nothing is lost to
-`--collect`. The caller process stays outside the scope, holds the admission lease for exactly the run's lifetime (the lease
-dies with it, SIGKILL included), and forwards SIGTERM and SIGHUP to the scope.
+it, waits, and reads the scope's own cgroup before it exits, so nothing is lost to
+`--collect`. The caller process stays outside the scope. Both processes install their signal handlers before they spawn the next one, so a
+signal in the spawn window is kept and forwarded as soon as the child exists. SIGTERM, SIGHUP and SIGQUIT are always passed
+down (caller to wrapper to command); SIGINT is passed only when stdin is not a terminal, because a terminal's Ctrl-C already
+reaches the whole foreground group.
+
+Leases (normal, urgent): the caller holds the admission lease only until the wrapper exists, then grants the same lease to the
+wrapper's pid (systemd-run execs into it, so it is the scope's pid) and drops its own. If the caller is killed the command
+keeps running in its scope with its lease, and still writes its exit record; it is never unaccounted. The one thing that stays
+with the caller is the urgent release-blocker slot (a per-repo slot, not CPU), which ends with the caller.
 
 Unit name: `stile-<class>-<repo>-<worktree>-<pane>-<kind>-<6 hex>.scope`. Each component is reduced to letters, digits and `_`
 (at most 24 characters), so it holds no dash and needs no systemd escaping. Repo is the git toplevel's repo name
@@ -27,7 +34,11 @@ Unit name: `stile-<class>-<repo>-<worktree>-<pane>-<kind>-<6 hex>.scope`. Each c
 |---|---|
 | normal | `stile admit --jobs N --lease` for the run's own process. Waits (polls every 5 s, says why every 60 s) while admit answers 10. |
 | urgent | The same, and when that waits, the release-blocker path with the reason `stile run --class urgent <kind>`: load ceiling doubled, jobs cap skipped; memory and disk floors, and the repo's single release-blocker lease, stay. The lease is held by the run, so it ends with it. A held slot makes the run wait like normal. |
-| background | Only the read-only, memory and disk floors (`admit.admit_floors`): no load ceiling, jobs cap, grant interval, queue ticket or lease, because the idle class takes no CPU from anyone. `--jobs` still sizes the memory ask. |
+| background | Only the read-only, memory and disk floors (`admit.admit_floors`): no load ceiling, jobs cap, grant interval, queue ticket or lease, because the idle class takes no CPU from anyone. `--jobs` still sizes the memory ask. Starts are spaced: under a small lock, one background start per 10 s (`BACKGROUND_SPACING_S`), and the floors are read afresh after the wait, so MemAvailable already includes what the previous start allocated. Without it, several runs passing the floors on one reading would start together. |
+
+`stile-background.slice` also carries `MemoryHigh=75%` (of physical RAM, about 23 GiB on this 31 GiB machine). It is a throttle:
+past it the kernel reclaims and slows the slice's allocators, it never kills and caps no CPU. It leaves the last quarter for
+agents and the system; the slice's own start spacing and the floors keep it from reaching it by surprise. D-S1 does not check it.
 
 Pair background with a time limit when it matters: `idle` weight starves fully under constant load.
 
@@ -41,7 +52,10 @@ most 200 keys; more fold into kind `other`):
 `stile_run_total`, `stile_run_failed_total`, `stile_run_unscoped_total`, `stile_run_cpu_seconds_total` (counters),
 `stile_run_memory_peak_max_bytes`, `stile_run_last_exit_code`, `stile_run_last_cpu_seconds`,
 `stile_run_last_memory_peak_bytes`, `stile_run_last_end_timestamp_seconds` (gauges). CPU is the scope's `cpu.stat usage_usec`
-(children that already exited included); memory is `memory.peak`. A wrapper killed with SIGKILL writes nothing.
+(children that already exited included); memory is `memory.peak`. A wrapper killed with SIGKILL writes nothing. The `last_*`
+series stay per key forever: alert on the age of `stile_run_last_end_timestamp_seconds` (for example
+`time() - stile_run_last_end_timestamp_seconds > 3600` for a job expected hourly) and read `stile_run_last_exit_code` only
+together with it. Keys past 200 fold into kind `other` (up to 20 such keys), then into one `other|other|other` key.
 
 ## Without systemd
 

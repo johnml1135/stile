@@ -17,7 +17,7 @@ what `stile agents adopt` does.
 | `stile-normal.slice` | 100 | | the default class |
 | `stile-background.slice` | idle | | seed builds, follow-main, trim, scans, loops |
 
-No CPU quota anywhere. `CPUWeight=idle` is set on the slice: on a scope under a weight-100 slice it competes as an equal.
+No CPU quota anywhere. `stile-background.slice` also has `MemoryHigh=75%` of RAM: a reclaim throttle, not a kill and not a CPU cap (see run-class.md). `CPUWeight=idle` is set on the slice: on a scope under a weight-100 slice it competes as an equal.
 `MemoryLow=6G` (a fifth of 31 GiB, about what 8 to 10 live claude panes hold) protects only as far as every ancestor also
 has a `memory.low`, and `user.slice` and `user@<uid>.service` have none, so today it is declared intent. Making it bite needs
 a system drop-in on `user.slice` (root): `MemoryLow=6G`. D-S1 checks the declared value, not the effective one. After
