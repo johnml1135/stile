@@ -57,8 +57,11 @@ class FakeBus:
     def __init__(self, procs, fork_after=None, refuse=()):
         self.p, self.units, self.calls, self.refuse = procs, set(), [], set(refuse)
         self.fork_after = fork_after
+        self.plain = set()  # units that exist without Delegate=yes (created by an older adopt)
 
     def unit_exists(self, unit): return unit in self.units
+
+    def is_delegated(self, unit): return unit in self.units and unit not in self.plain
 
     def _put(self, unit, pids):
         for pid in pids:
@@ -79,6 +82,8 @@ class FakeBus:
 
     def attach(self, unit, pids):
         self.calls.append(("attach", unit, list(pids)))
+        if unit in self.plain:
+            raise Refused("AttachProcessesToUnit failed: Process migration not available on non-delegated units.")
         self._put(unit, pids)
 
 
@@ -208,6 +213,66 @@ class OtherScopesTest(unittest.TestCase):
         self.assertEqual(t.cgroup(121), agentscope.NON_SYSTEMD)
 
 
+class SiblingScopeTest(unittest.TestCase):
+    """A pane scope created without Delegate=yes refuses attaches; the left-behind pids go to pane-<id>-<n>.scope."""
+
+    def setup(self):
+        t = table()
+        t.p[103]["cg"] = "/user.slice/stile.slice/stile-agents.slice/pane-w1-p2.scope"  # the shell already moved
+        bus = FakeBus(t)
+        bus.units.add("pane-w1-p2.scope")
+        bus.plain.add("pane-w1-p2.scope")
+        return t, bus
+
+    def test_dry_run_plans_a_sibling(self):
+        t, bus = self.setup()
+        row = next(r for r in plan(t, 100, bus) if r["unit"] == "pane-w1-p2.scope")
+        self.assertEqual((row["todo"], row["into"]), ([104, 105], "pane-w1-p2-1.scope"))
+        self.assertIn("sibling scope pane-w1-p2-1.scope", agentscope.render_plan([row], 100))
+        self.assertEqual(bus.calls, [])
+
+    def test_apply_starts_the_sibling_and_never_touches_the_existing_scope(self):
+        t, bus = self.setup()
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        row = next(r for r in rows if r["unit"] == "pane-w1-p2.scope")
+        self.assertEqual(row["left_behind"], [])
+        self.assertEqual(sorted(row["moved"]), [104, 105])
+        self.assertIn("sibling pane-w1-p2-1.scope", row["result"])
+        self.assertIn(("start", "pane-w1-p2-1.scope", "stile-agents.slice", [104, 105]), bus.calls)
+        self.assertTrue(t.cgroup(104).endswith("/pane-w1-p2-1.scope"))
+        self.assertTrue(t.cgroup(103).endswith("/pane-w1-p2.scope"))  # the shell stays where it was
+        self.assertEqual([c for c in bus.calls if c[1] == "pane-w1-p2.scope"], [])
+        n = len(bus.calls)
+        apply(t, bus, 100, sleep=lambda s: None)  # idempotent
+        self.assertEqual(len(bus.calls), n)
+
+    def test_a_delegated_scope_is_attached_directly(self):
+        t, bus = self.setup()
+        bus.plain.clear()
+        apply(t, bus, 100, sleep=lambda s: None)
+        self.assertIn(("attach", "pane-w1-p2.scope", [104, 105]), bus.calls)
+
+    def test_the_attach_error_alone_also_triggers_the_sibling(self):
+        t, bus = self.setup()
+        bus.is_delegated = lambda unit: True  # delegation could not be read
+        rows = apply(t, bus, 100, sleep=lambda s: None)
+        self.assertEqual(next(r for r in rows if r["unit"] == "pane-w1-p2.scope")["left_behind"], [])
+        self.assertIn(("start", "pane-w1-p2-1.scope", "stile-agents.slice", [104, 105]), bus.calls)
+
+    def test_a_second_run_reuses_a_delegated_sibling(self):
+        t, bus = self.setup()
+        apply(t, bus, 100, sleep=lambda s: None)
+        t.add(160, 105, ["make"], pane_env("w1:p2"), cg=agentscope.NON_SYSTEMD)
+        apply(t, bus, 100, sleep=lambda s: None)
+        self.assertIn(("attach", "pane-w1-p2-1.scope", [160]), bus.calls)
+
+    def test_is_delegated_reads_systemctl(self):
+        def run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, "yes\n" if argv[-1] == "a.scope" else "no\n", "")
+        self.assertTrue(Bus(run).is_delegated("a.scope"))
+        self.assertFalse(Bus(run).is_delegated("b.scope"))
+
+
 class AsyncAttachTest(unittest.TestCase):
     def test_pids_that_arrive_in_the_scope_after_the_call_returns_are_waited_for(self):
         """StartTransientUnit returns when the job is queued; the pids show up in the scope a moment later."""
@@ -275,8 +340,9 @@ class BusctlTest(unittest.TestCase):
         a = seen[0]
         self.assertEqual(a[:8], ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                                  "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"])
-        self.assertEqual(a[8:], ["pane-w1-p1.scope", "fail", "5", "PIDs", "au", "2", "11", "12", "Slice", "s", "stile-agents.slice",
-                                 "Description", "s", "stile agents: w1:p1", "KillMode", "s", "none", "OOMPolicy", "s", "continue", "0"])
+        self.assertEqual(a[8:], ["pane-w1-p1.scope", "fail", "6", "PIDs", "au", "2", "11", "12", "Slice", "s", "stile-agents.slice",
+                                 "Description", "s", "stile agents: w1:p1", "KillMode", "s", "none", "OOMPolicy", "s", "continue",
+                                 "Delegate", "b", "true", "0"])
 
     def test_attach_encoding_and_failure(self):
         def run(argv, **kw):
