@@ -5,7 +5,8 @@ Description=stile agents: move herdr pane processes that started outside the age
 
 [Service]
 Type=oneshot
-Slice=stile-background.slice
+Slice=app.slice
 ExecStart=@@STILE@@ agents adopt --apply --auto
-Nice=19
-IOSchedulingClass=idle
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
