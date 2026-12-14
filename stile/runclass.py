@@ -306,6 +306,20 @@ def read_scope_io(d: str | None) -> tuple[int, int] | None:
         return None
 
 
+def proc_io(path: str = "/proc/self/io") -> tuple[int, int] | None:
+    """(read_bytes, write_bytes) of this process from /proc/self/io, or None when unreadable. Once the child is reaped its
+    counters are folded in, and write_bytes counts at page-dirty time, so writeback still pending is covered."""
+    try:
+        v = {}
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                k, _, n = line.partition(":")
+                v[k] = int(n)
+        return v["read_bytes"], v["write_bytes"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def rusage_io() -> tuple[int, int]:
     """(read bytes, write bytes) of the waited-for children, as ru_inblock/ru_oublock x 512. An estimate: it counts block
     io the kernel charged to those tasks, so buffered writes written back later by a flusher thread are not in it."""
@@ -388,6 +402,7 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
             i += 2
     cmd = argv[i + 1:]
     fwd = Forwarder()
+    io0 = proc_io()
     try:
         child = popen(cmd)
     except OSError as e:
@@ -400,8 +415,14 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         cpu, peak = rusage_children()
     else:
         cpu, peak = read_scope(cgroup())
+    io1 = proc_io()
     exact = None if unscoped else read_scope_io(cgroup())
-    io = (*exact, False) if exact else (*rusage_io(), True)
+    if exact:
+        io = (*exact, False)
+    elif io0 and io1:  # the wrapper's own io is near zero; the delta is the reaped child's, pending writeback included
+        io = (max(0, io1[0] - io0[0]), max(0, io1[1] - io0[1]), False)
+    else:
+        io = (*rusage_io(), True)
     try:
         record_exit(opts["state"], opts["textfile"], opts["class"], opts["repo"], opts["kind"], exit_code=code,
                     cpu_usec=cpu, mem_peak=peak, scoped=not unscoped, end=time.time(), io=io)

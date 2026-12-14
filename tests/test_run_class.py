@@ -267,9 +267,35 @@ class RunIoTests(unittest.TestCase):
             self.assertIn('stile_run_read_bytes_total{class="normal",repo="r",kind="k"} 7', body)
             self.assertIn('stile_run_io_estimated_total{class="normal",repo="r",kind="k"} 0', body)
 
-    def test_without_io_stat_the_record_falls_back_to_rusage_and_says_estimated(self):
+    def test_without_io_stat_proc_self_io_delta_is_the_exact_source(self):
         with tempfile.TemporaryDirectory() as cg, tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(runclass, "rusage_io", return_value=(512, 2048)):
+            with mock.patch.object(runclass, "proc_io", side_effect=[(100, 1000), (700, 5096)]), \
+                    mock.patch.object(runclass, "rusage_io", return_value=(512, 2048)):
+                runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
+                                     "--", sys.executable, "-c", "pass"], cgroup=lambda: cg)
+            body = open(d + "/t/stile_run.prom").read()
+            self.assertIn('stile_run_write_bytes_total{class="normal",repo="r",kind="k"} 4096', body)
+            self.assertIn('stile_run_read_bytes_total{class="normal",repo="r",kind="k"} 600', body)
+            self.assertIn('stile_run_io_estimated_total{class="normal",repo="r",kind="k"} 0', body)
+
+    def test_proc_io_parses_and_is_none_when_unreadable(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(d + "/io", "w").write("rchar: 1\nread_bytes: 7\nwrite_bytes: 9\ncancelled_write_bytes: 0\n")
+            self.assertEqual(runclass.proc_io(d + "/io"), (7, 9))
+            self.assertIsNone(runclass.proc_io(d + "/missing"))
+
+    @unittest.skipUnless(LINUX, "real /proc/self/io")
+    def test_a_child_that_writes_shows_in_the_proc_io_delta(self):
+        with tempfile.TemporaryDirectory() as d:
+            runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t", "--unscoped",
+                                 "--", sys.executable, "-c", f"open({d!r}+'/x','wb').write(b'x'*(4<<20))"])
+            body = open(d + "/t/stile_run.prom").read()
+            w = [float(l.split()[-1]) for l in body.splitlines() if l.startswith("stile_run_write_bytes_total")][0]
+            self.assertGreaterEqual(w, 4 << 20)
+
+    def test_without_proc_io_the_record_falls_back_to_rusage_and_says_estimated(self):
+        with tempfile.TemporaryDirectory() as cg, tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(runclass, "proc_io", return_value=None), mock.patch.object(runclass, "rusage_io", return_value=(512, 2048)):
                 runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
                                      "--", sys.executable, "-c", "pass"], cgroup=lambda: cg)
             body = open(d + "/t/stile_run.prom").read()
