@@ -191,9 +191,10 @@ def record_exit(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: 
 
 def cgroup_dir(proc_cgroup: str = "/proc/self/cgroup", root: str = CGROUP_ROOT) -> str | None:
     try:
-        for line in open(proc_cgroup, encoding="utf-8"):
-            if line.startswith("0::"):
-                return root + line[3:].strip()
+        with open(proc_cgroup, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return root + line[3:].strip()
     except OSError:
         pass
     return None
@@ -204,13 +205,15 @@ def read_scope(d: str | None) -> tuple[int | None, int | None]:
     cpu = peak = None
     if d:
         try:
-            for line in open(os.path.join(d, "cpu.stat"), encoding="utf-8"):
-                if line.startswith("usage_usec "):
-                    cpu = int(line.split()[1])
+            with open(os.path.join(d, "cpu.stat"), encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("usage_usec "):
+                        cpu = int(line.split()[1])
         except (OSError, ValueError):
             pass
         try:
-            peak = int(open(os.path.join(d, "memory.peak"), encoding="utf-8").read().strip())
+            with open(os.path.join(d, "memory.peak"), encoding="utf-8") as f:
+                peak = int(f.read().strip())
         except (OSError, ValueError):
             pass
     return cpu, peak
