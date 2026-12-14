@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from stile import cpureport as c
-from stile import metrics, paths as paths_mod
+from stile import metrics, metrics_manifest, paths as paths_mod
 from stile.errors import StileError
 from tests.test_metrics import M
 
@@ -377,7 +377,39 @@ class TimerUnitsTest(unittest.TestCase):
         t = self.units["stile-digest.timer"].text
         self.assertIn("OnCalendar=*-*-* 06:30:00", t)
         self.assertIn("Persistent=true", t)
-        self.assertTrue(self.units["stile-digest.timer"].enabled)
+
+    def test_without_the_store_binary_the_timer_is_written_but_never_enabled(self):
+        """The install-smoke case (STILE_SKIP_ONLINE=1: no binaries placed)."""
+        timer = self.units["stile-digest.timer"]
+        self.assertFalse(timer.enabled)
+        self.assertEqual((timer.how, self.units["stile-digest.service"].how), ("present", "present"))
+
+    def test_with_the_store_binary_the_timer_is_enabled(self):
+        with tempfile.TemporaryDirectory() as home:
+            paths = paths_mod.paths_for("wsl", {"HOME": home})
+            exe = metrics.layout(paths).exe(metrics_manifest.by_name("victoria-metrics"))
+            os.makedirs(os.path.dirname(exe))
+            Path(exe).write_text("#!/bin/sh\n")
+            os.chmod(exe, 0o755)
+            got = {u.name: u for u in metrics.digest_units(M, "wsl", paths)}
+            self.assertTrue(got["stile-digest.timer"].enabled)
+            self.assertEqual(got["stile-digest.timer"].how, "active")
+            metrics.write_held(metrics.layout(paths), {"victoria-metrics"})
+            held = {u.name: u for u in metrics.digest_units(M, "wsl", paths)}
+            self.assertFalse(held["stile-digest.timer"].enabled)
+
+    def test_install_step_never_enables_the_timer_when_the_store_is_not_placed(self):
+        from stile import install
+        with tempfile.TemporaryDirectory() as home:
+            paths = paths_mod.paths_for("wsl", {"HOME": home})
+            calls = []
+
+            def run(argv, **kw):
+                calls.append(argv)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            install.step_units_user(M, "wsl", False, paths, run)
+            self.assertTrue(os.path.exists(os.path.join(home, ".config", "systemd", "user", "stile-digest.timer")))
+        self.assertFalse([c_ for c_ in calls if "enable" in c_ and "stile-digest.timer" in c_], calls)
 
     def test_none_when_the_stack_is_opted_out(self):
         from tests.test_metrics import machine

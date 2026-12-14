@@ -258,10 +258,15 @@ def units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     held = read_held(lay)
     for c in COMPONENTS:
         extra = ((*extras[c.name], 0o644),) if c.name in extras else ()
-        placed = os.access(lay.exe(c), os.X_OK)  # no binary (offline, download failed): written, never enabled or started
         out.append(Unit(UNIT_OF[c.name], BUILTIN_OWNER, "wsl-user", render_unit(c, f, lay),
-                        enabled=placed and c.name not in held, extra=extra))
+                        enabled=runnable(c, lay, held), extra=extra))
     return out
+
+
+def runnable(c: Component, lay: Layout, held: set[str]) -> bool:
+    """The one answer to "may this component's unit be enabled": its binary is placed (offline, a failed download: written,
+    never enabled or started) and its port is not held by another program. Units that depend on the store use it too."""
+    return os.access(lay.exe(c), os.X_OK) and c.name not in held
 
 
 DIGEST_SERVICE, DIGEST_TIMER = "stile-digest.service", "stile-digest.timer"
@@ -273,8 +278,10 @@ def digest_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     if active(m, p) is None:
         return []
     service = gen_shim.template(DIGEST_SERVICE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
+    lay = layout(paths)
+    store_up = runnable(by_name("victoria-metrics"), lay, read_held(lay))  # a digest with no store to ask only fails
     return [Unit(DIGEST_SERVICE, BUILTIN_OWNER, "wsl-user", service, enabled=False),
-            Unit(DIGEST_TIMER, BUILTIN_OWNER, "wsl-user", gen_shim.template(DIGEST_TIMER))]
+            Unit(DIGEST_TIMER, BUILTIN_OWNER, "wsl-user", gen_shim.template(DIGEST_TIMER), enabled=store_up)]
 
 
 # ---------------------------------------------------------------- install: the pinned downloads
