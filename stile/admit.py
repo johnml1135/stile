@@ -893,6 +893,15 @@ def admit_seed_priority(m: Machine, p: Placement, repo: str, jobs: int, holder: 
     return False, f"the seed slot for {repo} is held by another seed build; waiting for it to finish", False
 
 
+def admit_floors(m: Machine, p: Placement, jobs: int = 1, *, reading: AdmitReading | None = None) -> AdmitVerdict:
+    """Admission for the background class (idle CPU weight): only the read-only, disk and memory floors. No load ceiling, no
+    jobs cap, no grant interval, no queue ticket and no lease, because an idle-weight job takes no CPU from anyone."""
+    facts = m.placements[p]
+    r = reading or gather(m, p)
+    return decide(dataclasses.replace(r, load1=None, since_grant_s=None), facts.admit, facts.disks, jobs, 1.0, burst=False,
+                  ignore_jobs_cap=True)
+
+
 def log_release_admission(p: Placement, entry: dict, *, state_dir: str | None = None) -> None:
     d = state_dir or _admit_dir(p)
     os.makedirs(d, exist_ok=True)
@@ -1180,7 +1189,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
         relaxed = decide(v.reading, facts.admit, facts.disks, args.jobs, RELEASE_LOAD_FACTOR, burst=False,
                          ignore_jobs_cap=True, load_room=args.jobs,
                          room_note="this release blocker's jobs")  # exempt from the grant interval and the jobs cap; does not queue behind waiters
-        rb_holder = os.getppid()
+        rb_holder = holder if holder is not None else os.getppid()  # `stile run --class urgent` holds it for its own lifetime
         repo = repo_of(cwd)
         if relaxed.start and claim_release_lease(p, repo, rb_holder, blocker.strip(), now):
             v, used = relaxed, True
