@@ -202,7 +202,7 @@ def component_args(name: str, f: MetricsFacts, lay: Layout) -> list[str]:
                 f"-housekeeping_interval={f.scrape_interval_s}s", "-store_container_labels=false",
                 "-disable_metrics=disk,diskIO,network,tcp,udp,percpu,sched,process,hugetlb,referenced_memory,"
                 "cpu_topology,resctrl,advtcp,memory_numa,oom_event",
-                f"-raw_cgroup_prefix_whitelist={user}/stile.slice,{user}/app.slice"]
+                f"-raw_cgroup_prefix_whitelist={user}/stile.slice,{user}/app.slice,/non-systemd,/system.slice"]
     if name == "process-exporter":
         return [f"-config.path={lay.process_config}", "-recheck", "-threads=false", "-gather-smaps=false",
                 f"-web.listen-address={local}:{f.process_port}"]

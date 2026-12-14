@@ -33,7 +33,7 @@ from `bridge_port` and from `build.sccache_port`; when another program already l
 | VictoriaMetrics single node (`victoria-metrics-prod`) | v1.158.0 | the store; scrapes the others itself from `scrape.yml` (no vmagent) |
 | vmalert | v1.158.0 | evaluates `rules.yml` against the store (a placeholder recording rule today, no notifier) |
 | node_exporter | 1.13.1 | only the cpu, meminfo, diskstats, filesystem, pressure (PSI), loadavg and textfile collectors |
-| cAdvisor | v0.61.1 | CPU, memory and pressure per cgroup, so per `stile run` scope and per unit; whitelisted to `stile.slice` and `app.slice` of the user manager |
+| cAdvisor | v0.61.1 | CPU, memory and pressure per cgroup, so per `stile run` scope and per unit; whitelisted to `stile.slice` and `app.slice` of the user manager, plus `/non-systemd` (agent panes) and `/system.slice`, so the CPU report can split the CPU no unit accounts for |
 | process-exporter | 0.8.7 | CPU, memory and I/O per process group (rustc, cargo, dotnet, testhost, VBCSCompiler, msbuild, pwsh and python by script, sh loops, motif, pangloss, stile, claude) |
 
 Versions, URLs and sha256 digests are one table, `stile/metrics_manifest.py`. The binaries go to
