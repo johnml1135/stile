@@ -32,7 +32,8 @@ fi
 if git -C "$repo" rev-parse --short HEAD >/dev/null 2>&1; then
   sha=$(git -C "$repo" rev-parse --short HEAD)
   # autocrlf: a Windows checkout read from WSL has CRLF files that are not changes (Windows git sets autocrlf)
-  if [ -n "$(git -C "$repo" -c core.autocrlf=true status --porcelain -- stile bin)" ]; then sha="$sha-dirty"; fi
+  if ! git -C "$repo" diff --ignore-cr-at-eol --quiet HEAD -- stile bin 2>/dev/null \
+     || [ -n "$(git -C "$repo" ls-files --others --exclude-standard -- stile bin)" ]; then sha="$sha-dirty"; fi
 else
   sha="local"
 fi
