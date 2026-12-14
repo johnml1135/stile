@@ -1,0 +1,18 @@
+# managed by stile
+[Unit]
+Description=stile metrics: vmalert (rules)
+ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/vmalert-1.158.0/vmalert-prod
+After=stile-metrics-vm.service
+[Service]
+ExecStart=/home/you/.local/share/stile/metrics-bin/vmalert-1.158.0/vmalert-prod -datasource.url=http://127.0.0.1:18428 \
+  -remoteWrite.url=http://127.0.0.1:18428 \
+  -rule=/home/you/.local/state/stile/metrics/rules.yml \
+  -evaluationInterval=1m \
+  -notifier.blackhole \
+  -httpListenAddr=127.0.0.1:18880
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+[Install]
+WantedBy=default.target

@@ -137,6 +137,26 @@ class DiskReclaimFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class MetricsFacts(_Json):
+    """`[placements.wsl.metrics]`: the metrics stack (stile/metrics.py). The table's presence turns the stack on."""
+    vm_port: int = 18428
+    node_port: int = 9100
+    cadvisor_port: int = 8080
+    process_port: int = 9256
+    vmalert_port: int = 18880
+    retention: str = "1y"
+    memory_percent: int = 10  # VictoriaMetrics -memory.allowedPercent
+    scrape_interval_s: int = 15
+    process_interval_s: int = 30
+    store_warn_gb: float = 20.0  # doctor D-L17 warns when the store is larger
+
+    @property
+    def ports(self) -> dict[str, int]:
+        return {"victoria-metrics": self.vm_port, "node_exporter": self.node_port, "cadvisor": self.cadvisor_port,
+                "process-exporter": self.process_port, "vmalert": self.vmalert_port}
+
+
+@dataclass(frozen=True, slots=True)
 class PlacementFacts(_Json):
     name: Placement
     repos_root: str
@@ -163,6 +183,7 @@ class PlacementFacts(_Json):
     work_label: str | None = None
     networking: Literal["mirrored"] | None = None
     reclaim: ReclaimFacts | None = None
+    metrics: MetricsFacts | None = None  # wsl only: None = no metrics stack
 
 
 def _join(p: Placement, *parts: str) -> str:
@@ -418,7 +439,7 @@ MOVED_REPO_KEYS = {"follow_main": "the `[seed]` table (and its build command und
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit", "disk_reclaim"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "disk_reclaim"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "disk_reclaim", "metrics"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -714,6 +735,27 @@ class _Validator:
             grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 15.0))
         return build, admit
 
+    def metrics(self, v, k: str, reserved: dict[int, str]) -> MetricsFacts:
+        mk = f"{k}.metrics"
+        t = self.table(v, mk, {"vm_port", "node_port", "cadvisor_port", "process_port", "vmalert_port", "retention",
+                               "memory_percent", "scrape_interval_s", "process_interval_s", "store_warn_gb"})
+        d = MetricsFacts()
+        port = lambda v, key: self.int_(v, key, 1024, 65535)  # noqa: E731
+        got = {name: self.get(t, name, mk, port, getattr(d, name))
+               for name in ("vm_port", "node_port", "cadvisor_port", "process_port", "vmalert_port")}
+        if len(set(got.values())) != len(got):
+            self.fail(mk, "the five ports must differ")
+        for name, n in got.items():
+            if n in reserved:
+                self.fail(f"{mk}.{name}", f"{n} is the {reserved[n]}")
+        return MetricsFacts(
+            **got,
+            retention=self.get(t, "retention", mk, lambda v, key: self.str_(v, key, re.compile(r"^[1-9][0-9]*[hdwy]?$"), "a number with an optional unit h, d, w or y (VictoriaMetrics -retentionPeriod)"), d.retention),
+            memory_percent=self.get(t, "memory_percent", mk, lambda v, key: self.int_(v, key, 1, 60), d.memory_percent),
+            scrape_interval_s=self.get(t, "scrape_interval_s", mk, lambda v, key: self.int_(v, key, 5, 300), d.scrape_interval_s),
+            process_interval_s=self.get(t, "process_interval_s", mk, lambda v, key: self.int_(v, key, 5, 600), d.process_interval_s),
+            store_warn_gb=self.get(t, "store_warn_gb", mk, lambda v, key: self.num(v, key, 0, lo_open=True), d.store_warn_gb))
+
     def disk_reclaim(self, t: dict, k: str) -> DiskReclaimFacts:
         dk = f"{k}.disk_reclaim"
         dt = self.table(t.get("disk_reclaim", {}), dk, {"temp_age_hours", "worktree_idle_hours"})
@@ -814,6 +856,9 @@ class _Validator:
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
             work_label=work_label,
             networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
+            metrics=(self.metrics(t["metrics"], k, {self.get(t, "bridge_port", k, self.port, 9419): "bridge_port",
+                                                    build.sccache_port: "build.sccache_port"})
+                     if "metrics" in t else None),
             audit_script=self.get(t, "audit_script", k, posix, None),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 

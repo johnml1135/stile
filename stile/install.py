@@ -778,6 +778,12 @@ def step_sccache_env(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
     return _step("sccache_env", changed, lines)
 
 
+def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run, **kw) -> Step:
+    """The pinned metrics binaries (stile/metrics.py); kw is `online=False` for `--skip-online`."""
+    from . import metrics
+    return metrics.step_metrics(m, p, dry, paths, run, **kw)
+
+
 # ---------------------------------------------------------------- the declared units (ADR 0008)
 
 def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
@@ -807,6 +813,8 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     out.extend(slices.units())  # the priority-class slices (ADR 0012)
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
+    from . import metrics
+    out += metrics.units(m, p, paths)
     return out
 
 
@@ -1062,13 +1070,15 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
                           step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
-                      step_codex_roots, step_sccache, step_follow_main_stop, step_units_user, step_follow_main),
+                      step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }
 
 
-def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, run: Run = subprocess.run) -> dict:
-    """Run this placement's steps for `scope` here. `all` is user, then system."""
+def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, run: Run = subprocess.run,
+            online: bool = True) -> dict:
+    """Run this placement's steps for `scope` here. `all` is user, then system. `online` False (`--skip-online`) downloads
+    nothing: the metrics step lists what it would have fetched."""
     scopes = ("user", "system") if scope == "all" else (scope,)
     if p == "wsl" and "system" in scopes:
         if "user" in scopes:  # the user steps record this very file; only the home must already be there
@@ -1079,7 +1089,8 @@ def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, 
     if "user" in scopes and not dry:  # the seed units follow the manifests, so read them from origin/main first (both placements)
         m, unread = manifest.refresh_machine(m, p, paths.state)
         warnings = [f"manifest of {n} not read from origin/main; its cached copy stands" for n in unread]
-    steps = [step(m, p, dry, paths, run) for s in scopes for step in STEPS[(p, s)]]
+    steps = [step(m, p, dry, paths, run, **({} if online or step is not step_metrics else {"online": False}))
+             for s in scopes for step in STEPS[(p, s)]]
     return {"placement": p, "scope": scope, "dry_run": dry, "steps": steps, **({"warnings": warnings} if warnings else {}),
             "changed": any(s["changed"] for s in steps)}
 
@@ -1088,8 +1099,9 @@ def _wsl_bin(m: Machine) -> str:
     return f"/home/{m.placements['wsl'].user}/.local/share/stile/bin/stile"
 
 
-def _remote_install(m: Machine, p: Placement, target: Placement, scope: str, dry: bool) -> list[str]:
-    tail = ["install", "--placement", target, f"--{scope}", "--json", *(["--dry-run"] if dry else [])]
+def _remote_install(m: Machine, p: Placement, target: Placement, scope: str, dry: bool, online: bool = True) -> list[str]:
+    tail = ["install", "--placement", target, f"--{scope}", "--json", *(["--dry-run"] if dry else []),
+            *([] if online else ["--skip-online"])]
     if target == "windows":
         return other_placement_argv(m, p, tail)
     exe = "wsl.exe" if p == "windows" else WSL_EXE_FROM_L
@@ -1117,7 +1129,7 @@ def is_root() -> bool:
 
 def install_placements(m: Machine, p: Placement, target: str, scope: Scope, *, dry: bool, paths: Paths,
                        run: Run = subprocess.run, root: bool | None = None,
-                       local: Callable[..., dict] = install) -> dict:
+                       local: Callable[..., dict] = install, online: bool = True) -> dict:
     """The orchestration of 4.9.1. `target` is windows, wsl or both. This placement goes first (user, then system,
     the system part through wsl.exe -u root when L is not already root); the other follows (user then system on L)."""
     root = is_root() if root is None else root
@@ -1129,14 +1141,14 @@ def install_placements(m: Machine, p: Placement, target: str, scope: Scope, *, d
             if s == "system" and p == "wsl" and not root:
                 results.append(_call(run, _self_root(m, dry), p, "system"))
             else:
-                results.append(local(m, p, s, dry=dry, paths=paths, run=run))
+                results.append(local(m, p, s, dry=dry, paths=paths, run=run, **({} if online else {"online": False})))
 
     def there() -> None:
         o = other(p)
         for s in want:  # user first: --system refuses until a user install has recorded the machine file
             if o == "windows" and s == "system":
                 continue
-            results.append(_call(run, _remote_install(m, p, o, s, dry), o, s))
+            results.append(_call(run, _remote_install(m, p, o, s, dry, online), o, s))
 
     if target in (p, "both"):
         here()
@@ -1191,6 +1203,8 @@ def _configure(sub: argparse.ArgumentParser) -> None:
     g.add_argument("--system", action="store_const", const="system", dest="scope", help="root-owned files (L)")
     g.add_argument("--all", action="store_const", const="all", dest="scope", help="user, then system (default)")
     sub.add_argument("--dry-run", action="store_true", help="print what would change and write nothing")
+    sub.add_argument("--skip-online", action="store_true",
+                     help="download nothing (the pinned metrics binaries); doctor D-L14 fails until an online install")
     sub.add_argument("--placement", choices=("windows", "wsl", "both"),
                      help="where to install (default: this placement)")
 
@@ -1209,7 +1223,8 @@ def _cmd_install(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     target = args.placement or p
     if target not in ("windows", "wsl", "both"):
         raise Usage(f"unknown placement {target}")
-    res = install_placements(m, p, target, scope, dry=args.dry_run, paths=_local_paths(m, p))
+    res = install_placements(m, p, target, scope, dry=args.dry_run, paths=_local_paths(m, p),
+                             online=not (args.skip_online or os.environ.get("STILE_SKIP_ONLINE")))
     lines = []
     for r in res["placements"]:
         for s in r["steps"]:

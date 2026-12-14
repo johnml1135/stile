@@ -1,0 +1,24 @@
+# managed by stile
+[Unit]
+Description=stile metrics: node_exporter
+ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/node_exporter-1.13.1/node_exporter
+[Service]
+ExecStartPre=/usr/bin/mkdir -p /home/you/.local/state/stile/metrics/textfile
+ExecStart=/home/you/.local/share/stile/metrics-bin/node_exporter-1.13.1/node_exporter --collector.disable-defaults \
+  --collector.cpu \
+  --collector.meminfo \
+  --collector.diskstats \
+  --collector.filesystem \
+  --collector.pressure \
+  --collector.loadavg \
+  --collector.textfile \
+  --collector.textfile.directory=/home/you/.local/state/stile/metrics/textfile \
+  "--collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|snap|mnt|usr/lib/wsl)($$|/)" \
+  "--collector.filesystem.fs-types-exclude=^(tmpfs|9p|fuse.*|rootfs|overlay|squashfs|devtmpfs)$$" \
+  --web.listen-address=127.0.0.1:9100
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+[Install]
+WantedBy=default.target

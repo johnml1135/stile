@@ -1,0 +1,13 @@
+# managed by stile
+[Unit]
+Description=@@DESC@@
+ConditionFileIsExecutable=@@EXE@@
+@@AFTER@@
+[Service]
+@@PRE@@ExecStart=@@EXE@@ @@ARGS@@
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+[Install]
+WantedBy=default.target

@@ -1,4 +1,4 @@
-"""stile doctor: the Windows and WSL host checks (spec 4.8, D-W1..D-W12 and D-L1..D-L13).
+"""stile doctor: the Windows and WSL host checks (spec 4.8, D-W1..D-W12 and D-L1..D-L17).
 
 Every read goes through the DoctorCtx fakes `registry`, `systemctl`, `probe` and `powershell` (plus the generic
 `run`, `read_file` and `exists`), so no test touches the real registry, .wslconfig, systemd, VHDX or a port. A read
@@ -596,6 +596,26 @@ def check_dl2(m, p, ctx):
                 "check .wslconfig networkingMode=mirrored and \\stile\\bridge")
 
 
+def check_dl14(m, p, ctx):
+    from . import metrics
+    return metrics.check_components(m, p, ctx, _res)
+
+
+def check_dl15(m, p, ctx):
+    from . import metrics
+    return metrics.check_targets(m, p, ctx, _res)
+
+
+def check_dl16(m, p, ctx):
+    from . import metrics
+    return metrics.check_samples(m, p, ctx, _res)
+
+
+def check_dl17(m, p, ctx):
+    from . import metrics
+    return metrics.check_store(m, p, ctx, _res)
+
+
 def check_dl12(m, p, ctx):
     return _sccache_check("D-L12", m, p, ctx)
 
@@ -1110,5 +1130,6 @@ CHECKS = [
     ("D-L1", "wsl", check_dl1), ("D-L2", "wsl", check_dl2), ("D-L3", "wsl", check_dl3), ("D-L4", "wsl", check_dl4),
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
-    ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-U1", "wsl", check_du1),
+    ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-L14", "wsl", check_dl14), ("D-L15", "wsl", check_dl15),
+    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-U1", "wsl", check_du1),
 ]
