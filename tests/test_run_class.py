@@ -13,6 +13,8 @@ from stile.admit import AdmitReading
 from stile.errors import Usage
 from stile.machine import AdmitFacts, DiskFact
 
+POSIX = os.name == "posix"
+LINUX = sys.platform.startswith("linux")
 FACTS = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=2, load_per_core=2.5)
 M = N(placements={"wsl": N(admit=FACTS, disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),))})
 
@@ -53,6 +55,9 @@ class NameTests(unittest.TestCase):
         self.assertEqual(a[-1], f"echo {d * 4} {d * 2}{{X}} 100%")
 
     def test_systemd_unavailable_cases(self):
+        patcher = mock.patch.object(runclass, "is_windows", return_value=False)  # the Linux cases, on any host
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.assertFalse(runclass.systemd_available(which=lambda n: None, environ={}))
         self.assertFalse(runclass.systemd_available(which=lambda n: "/x", environ={"XDG_RUNTIME_DIR": "/r"}, exists=lambda p: False))
         self.assertTrue(runclass.systemd_available(which=lambda n: "/x", environ={"XDG_RUNTIME_DIR": "/r"}, exists=lambda p: p == "/r/bus"))
@@ -200,6 +205,7 @@ class AggregateTests(unittest.TestCase):
             self.assertEqual([f for f in os.listdir(tf)], ["stile_run.prom"])  # no tmp left behind
 
 
+@unittest.skipUnless(LINUX, "the wrapper runs inside a systemd scope: Linux only (cgroups, resource, SIGKILL)")
 class ScopeMainTests(unittest.TestCase):
     def run_main(self, cmd, unscoped=True):
         d = tempfile.mkdtemp()
@@ -237,16 +243,22 @@ class ScopeMainTests(unittest.TestCase):
             self.assertIn('stile_run_memory_peak_max_bytes{class="normal",repo="r",kind="k"} 987654', body)
             self.assertIn('stile_run_unscoped_total{class="normal",repo="r",kind="k"} 0', body)
 
+
+class CgroupParseTests(unittest.TestCase):
     def test_cgroup_dir_reads_the_v2_line(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".cg") as f:
-            f.write("0::/user.slice/x.scope\n")
-            f.flush()
-            self.assertEqual(runclass.cgroup_dir(f.name, "/sys/fs/cgroup"), "/sys/fs/cgroup/user.slice/x.scope")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cgroup")
+            with open(path, "w") as f:
+                f.write("0::/user.slice/x.scope\n")
+            self.assertEqual(runclass.cgroup_dir(path, "/sys/fs/cgroup"), "/sys/fs/cgroup/user.slice/x.scope")
 
 
 class RunClassedTests(unittest.TestCase):
     def run_it(self, klass, rc, available=True, cmd=("echo", "hi"), **kw):
         popped, released, waits = [], [], []
+        patcher = mock.patch.object(runclass, "is_windows", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.granted = granted = []
         self.signals = signals = []
 
@@ -290,6 +302,7 @@ class RunClassedTests(unittest.TestCase):
         self.assertIn(os.getpid(), released)
         self.assertIn(777, released)
 
+    @unittest.skipUnless(POSIX, "sends a real signal to this process")
     def test_a_signal_during_the_spawn_is_forwarded_once_the_child_exists(self):
         old = signal.getsignal(signal.SIGTERM)
         self.run_it("normal", 0, during_spawn=(signal.SIGTERM, signal.SIGQUIT))
@@ -334,6 +347,7 @@ class RunClassedTests(unittest.TestCase):
         with self.assertRaises(Usage):
             runclass.run_classed(M, "wsl", "normal", ["x"], jobs=0, state_dir="/s", textfile_dir="/t")
 
+    @unittest.skipUnless(LINUX, "runs the wrapper with getrusage and sh")
     def test_end_to_end_unscoped_exit_code_and_stdio(self):
         # the real wrapper in a real subprocess, no systemd: stdout stays attached, the exit code comes back
         with tempfile.TemporaryDirectory() as d:
@@ -343,6 +357,58 @@ class RunClassedTests(unittest.TestCase):
                                capture_output=True, text=True, env=env)
             self.assertEqual((r.returncode, r.stdout.strip()), (9, "out"))
             self.assertTrue(os.path.exists(d + "/t/stile_run.prom"))
+
+
+class WindowsPathTests(unittest.TestCase):
+    """After admission the command runs directly: no scope, no wrapper, BELOW_NORMAL for background."""
+
+    def run_win(self, klass, rc):
+        popped, released, waits = [], [], []
+
+        class P:
+            def __init__(self, argv, **k):
+                popped.append((argv, k))
+
+            def wait(self):
+                return rc
+        with mock.patch.object(runclass, "is_windows", return_value=True):
+            code, info = runclass.run_classed(M, "wsl", klass, ["tool", "arg"], state_dir="/s", textfile_dir="/t", cwd=os.getcwd(),
+                                              environ={}, popen=P, admit_wait_fn=lambda *a, **k: waits.append(a),
+                                              release_fn=lambda p, pid: released.append(pid))
+        return code, info, popped, released, waits
+
+    def test_background_runs_directly_at_below_normal_and_passes_the_exit_code(self):
+        code, info, popped, released, waits = self.run_win("background", 6)
+        self.assertEqual((code, popped), (6, [(["tool", "arg"], {"creationflags": 0x4000})]))
+        self.assertFalse(info["scoped"])
+        self.assertIn("below-normal", info["fallback"])
+        self.assertEqual((released, waits[0][2]), ([os.getpid()], "background"))  # admitted first, lease dropped after
+
+    def test_normal_and_urgent_run_directly_at_normal_priority(self):
+        for klass in ("normal", "urgent"):
+            code, info, popped, _, _ = self.run_win(klass, 0)
+            self.assertEqual(popped, [(["tool", "arg"], {"creationflags": 0})])
+
+    @unittest.skipUnless(os.name == "nt", "a real process with creationflags: Windows only")
+    def test_real_process_on_windows_exit_code(self):
+        for klass in ("background", "normal"):
+            code, info = runclass.run_classed(M, "wsl", klass, [sys.executable, "-c", "raise SystemExit(4)"], state_dir="/s",
+                                              textfile_dir="/t", cwd=os.getcwd(), admit_wait_fn=lambda *a, **k: None,
+                                              release_fn=lambda p, pid: None)
+            self.assertEqual(code, 4)
+            self.assertFalse(info["scoped"])
+
+    def test_forwarder_builds_without_sighup_or_sigquit(self):
+        names = ("SIGHUP", "SIGQUIT")
+        saved = {n: getattr(signal, n) for n in names if hasattr(signal, n)}
+        for n in saved:
+            delattr(signal, n)
+        try:
+            f = runclass.Forwarder(isatty=lambda: True)
+            f.restore()
+        finally:
+            for n, v in saved.items():
+                setattr(signal, n, v)
 
 
 if __name__ == "__main__":
