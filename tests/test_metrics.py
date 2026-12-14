@@ -56,10 +56,12 @@ class ManifestTest(unittest.TestCase):
 
 class MachineFileTest(unittest.TestCase):
     def test_absent_table_means_the_stack_is_on_with_defaults(self):
-        got = validate(min_raw()).placements["wsl"].metrics
+        raw = min_raw()
+        del raw["placements"]["wsl"]["metrics"]
+        got = validate(raw).placements["wsl"].metrics
         self.assertEqual(got, F)
         self.assertTrue(got.enabled)
-        self.assertEqual(len(metrics.units(validate(min_raw()), "wsl", LPATHS)), 5)
+        self.assertEqual(len(metrics.units(validate(raw), "wsl", LPATHS)), 5)
 
     def test_opting_out_needs_enabled_false_and_removes_the_units(self):
         out = machine(enabled=False, reason="disk too small")

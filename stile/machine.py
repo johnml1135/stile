@@ -744,7 +744,7 @@ class _Validator:
                                "retention", "memory_percent", "scrape_interval_s", "process_interval_s", "store_warn_gb"})
         d = MetricsFacts()
         port = lambda v, key: self.int_(v, key, 1024, 65535)  # noqa: E731
-        got = {name: self.get(t, name, mk, port, getattr(d, name))
+        got = {name: self.get(t, name, mk, port, dataclasses.asdict(d)[name])
                for name in ("vm_port", "node_port", "cadvisor_port", "process_port", "vmalert_port")}
         if len(set(got.values())) != len(got):
             self.fail(mk, "the five ports must differ")
