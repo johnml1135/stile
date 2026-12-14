@@ -784,13 +784,12 @@ def path_rules(m: Machine, repo: str | None, p: Placement | None = None) -> tupl
             pathglob.Matcher(mf.worktree_clean if mf else ()), err)
 
 
-def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = ()
+def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = (), may_have_untracked: bool = True
                     ) -> tuple[frozenset[str], tuple[RuleHit, ...]] | None:
     """(untracked files the manifest's `clean` rules make disposable, keep and data-name hits) among the untracked,
     not ignored files; None when git could not say. Tracked changes are never touched by a rule."""
     keep, clean, _err = path_rules(m, repo, p)
-    tags = _tag_dirs(path)
-    if not (keep or clean or tags):
+    if not (keep or clean or may_have_untracked):  # a caller that knows nothing is untracked skips the status read
         return frozenset(), ()
     try:
         r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
@@ -801,7 +800,7 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
         return None
     cleaned: set[str] = set()
     hits: list[RuleHit] = []
-    tagged: dict[str, bool] = {}
+    tagged: dict[str, bool] = {}  # ancestor directory -> carries a valid tag (read lazily, only for candidates)
     for rec in r.out.split("\0"):
         if not rec.startswith("?? ") or rec.endswith("/"):
             continue
@@ -814,7 +813,7 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
                 hits.append(RuleHit(name, "clean", pat, "data-name-wins"))
             else:
                 cleaned.add(name)
-        elif _under_cache_tag(m, p, path, name, tagged, tags):  # build output by its own tag, whatever the directory is called
+        elif _under_cache_tag(m, p, path, name, tagged):  # build output by its own tag, whatever the directory is called
             if not (_is_secret(os.path.join(path, name), base) or _is_data(base, data)):
                 cleaned.add(name)
     return frozenset(cleaned), tuple(hits)
@@ -829,37 +828,17 @@ CACHEDIR_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"  # bford.
 
 def _cache_tag(d: str) -> bool:
     """Does directory `d` hold a CACHEDIR.TAG whose first line is the standard signature (the cachedir spec)?"""
+    tag = os.path.join(d, "CACHEDIR.TAG")
     try:
-        with open(os.path.join(d, "CACHEDIR.TAG"), encoding="utf-8", errors="replace") as f:
+        if not stat.S_ISREG(os.lstat(tag).st_mode):  # a symlinked tag is no tag
+            return False
+        with open(tag, encoding="utf-8", errors="replace") as f:
             return f.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
     except OSError:
         return False
 
 
-def _tag_dirs(path: str) -> frozenset[str]:
-    """The directories (relative, "/" separated, not the worktree root) holding a valid CACHEDIR.TAG. A tagged directory
-    is not entered; `.git` and package trees are skipped. Read with no git call, so a survey of many worktrees stays cheap."""
-    found: set[str] = set()
-    stack = [("", path)]
-    while stack:
-        rel, d = stack.pop()
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        if rel and _cache_tag(d):
-            found.add(rel)
-            continue
-        for e in entries:
-            try:
-                if e.is_dir(follow_symlinks=False) and e.name != ".git" and e.name not in PACKAGE_TREES:
-                    stack.append((f"{rel}/{e.name}" if rel else e.name, e.path))
-            except OSError:
-                pass
-    return frozenset(found)
-
-
-def _under_cache_tag(m: Machine, p: Placement, path: str, rel: str, cache: dict[str, bool], tags: frozenset[str]) -> bool:
+def _under_cache_tag(m: Machine, p: Placement, path: str, rel: str, cache: dict[str, bool]) -> bool:
     """Does the untracked file `rel` sit below a directory (not the worktree root) that carries a valid CACHEDIR.TAG and
     holds no tracked file? Such a directory is build output under any name. A tracked file there, or a git read that
     fails, means the directory is the person's own: no."""
@@ -867,7 +846,7 @@ def _under_cache_tag(m: Machine, p: Placement, path: str, rel: str, cache: dict[
     for i in range(1, len(parts) + 1):
         d = "/".join(parts[:i])
         if d not in cache:
-            ok = d in tags
+            ok = _cache_tag(os.path.join(path, d))
             if ok:
                 r = _git(m, p, path, "ls-files", "-z", "--", d + "/", raw=True)
                 ok = r is not None and not r.raw
@@ -1651,7 +1630,7 @@ class Survey:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
                 hits = got[2]
             if dirty is not None:
-                unt = untracked_rules(m, p, path, f.name, build_rules(m, f.name)[1])
+                unt = untracked_rules(m, p, path, f.name, build_rules(m, f.name)[1], bool(dirty))
                 if unt is None:
                     dirty = None  # the rules could not be applied to the untracked files: unknown, never "clean"
                 else:
@@ -1709,7 +1688,7 @@ class Survey:
             return None, (), 0, pdata
         names, embedded, bad, hidden = files
         twins = _NugetTwins(path)
-        cleaned = untracked_rules(self.m, self.p, path, repo, data)
+        cleaned = untracked_rules(self.m, self.p, path, repo, data, bool(names))
         if cleaned is None:
             return None, (), 0, pdata
         names = [n for n in names if n not in cleaned[0] and not _data_here(

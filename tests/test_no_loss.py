@@ -453,6 +453,32 @@ class UncommittedTest(NoLossCase):
         (d / "CACHEDIR.TAG").write_text("Signature: nope\n")
         self.assertIn("ignored-files", self.blocker_codes(r))
 
+    def test_cachedir_tag_at_the_worktree_root_is_not_honoured(self):
+        r = self.new()
+        Path(r.path, "CACHEDIR.TAG").write_text(self.TAG)
+        Path(r.path, "mine.txt").write_text("work\n")
+        self.assertTrue(self.blocker_codes(r))
+
+    def test_symlinked_cachedir_tag_is_no_tag(self):
+        r = self.new()
+        real = Path(self.tmp.name, "real-tag")
+        real.write_text(self.TAG)
+        d = self.renamed_target(r)
+        (d / "CACHEDIR.TAG").unlink()
+        (d / "CACHEDIR.TAG").symlink_to(real)
+        self.assertTrue(self.blocker_codes(r))
+
+    def test_nested_repo_with_unpushed_work_under_a_tagged_dir_blocks(self):
+        r = self.new()
+        d = self.renamed_target(r)
+        src = os.path.join(self.tmp.name, "nested-src2")
+        git("init", "-q", "-b", "main", src, cwd=self.tmp.name)
+        self.commit(src, "f.txt", "f\n")
+        n = d / "clone"
+        git("clone", "-q", src, str(n), cwd=r.path)
+        self.commit(str(n), "mine.txt", "unpushed\n")
+        self.assertIn("nested-repo-work", self.blocker_codes(r))
+
     def test_root_next_needs_package_json_and_self_ignoring_cache_needs_a_tool_name(self):
         r = self.new()
         self.commit(r.path, ".gitignore", ".next/\nnotes/\n")

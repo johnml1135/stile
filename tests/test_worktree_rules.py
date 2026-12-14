@@ -133,6 +133,16 @@ class RulesTest(unittest.TestCase):
             ws.remove(self.m, "windows", path2)
         self.assertTrue(os.path.exists(path2))
 
+    def test_keep_rule_inside_a_cachedir_tag_dir_still_blocks(self):
+        tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        for ignore in ("", "aside/\n"):  # untracked, then ignored
+            path = self.wt(ignore, ["aside/debug/a.rlib", "aside/keepme/notes.txt"])
+            Path(path, "aside", "CACHEDIR.TAG").write_text(tag)
+            self.assertEqual(self.codes(path), [])
+            self.rules(keep=["aside/keepme/**"])
+            self.assertTrue(self.codes(path))
+            self.rules()
+
     def test_an_invalid_manifest_blocks_every_removal_with_a_fix_hint(self):
         repo = manifest.with_manifest(self.m.repos[0], "schema = 1\n[worktree]\nkeep = ['[a]']\n")
         self.assertIn("worktree.keep[0]", repo.manifest_error)
