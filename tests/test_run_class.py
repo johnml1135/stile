@@ -1,0 +1,243 @@
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace as N
+from unittest import mock
+
+from stile import admit, runclass
+from stile.admit import AdmitReading
+from stile.errors import Usage
+from stile.machine import AdmitFacts, DiskFact
+
+FACTS = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=2, load_per_core=2.5)
+M = N(placements={"wsl": N(admit=FACTS, disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),))})
+
+
+def reading(**kw):
+    base = dict(mem_available_gb=40.0, mem_total_gb=64.0, load1=1.0, cores=8, disks_free_gb={"root": 200.0},
+                build_jobs=0, readonly_root=False)
+    base.update(kw)
+    return AdmitReading(**base)
+
+
+class NameTests(unittest.TestCase):
+    def test_parts_hold_only_letters_digits_and_underscore(self):
+        self.assertEqual(runclass.part("w1:p7V"), "w1_p7V")
+        self.assertEqual(runclass.part("a b-c.d/e\\f\"g"), "a_b_c_d_e_f_g")
+        self.assertEqual(runclass.part("--"), "x")
+        self.assertEqual(len(runclass.part("z" * 100)), runclass.PART_MAX)
+
+    def test_unit_name_carries_class_repo_worktree_pane_kind_and_suffix(self):
+        n = runclass.unit_name("normal", "my-repo", "run-class-102", "w1:p7V", "probe", "ab12cd")
+        self.assertEqual(n, "stile-normal-my_repo-run_class_102-w1_p7V-probe-ab12cd.scope")
+        self.assertEqual(runclass.unit_name("urgent", "r", "w", None, "k", "s"), "stile-urgent-r-w-nopane-k-s.scope")
+
+    def test_kind_is_the_label_else_the_command_name(self):
+        self.assertEqual(runclass.kind_of(None, ["/usr/bin/cargo", "build"]), "cargo")
+        self.assertEqual(runclass.kind_of("my label!", ["x"]), "my_label")
+
+    def test_scope_argv(self):
+        a = runclass.scope_argv("u.scope", "background", ["echo", "hi"])
+        self.assertEqual(a[:5], ["systemd-run", "--user", "--scope", "--slice=stile-background.slice", "--unit=u.scope"])
+        self.assertIn("--collect", a)
+        self.assertEqual(a[-3:], ["--", "echo", "hi"][-3:])
+        self.assertFalse(any("CPUQuota" in x for x in a))
+
+    def test_systemd_unavailable_cases(self):
+        self.assertFalse(runclass.systemd_available(which=lambda n: None, environ={}))
+        self.assertFalse(runclass.systemd_available(which=lambda n: "/x", environ={"XDG_RUNTIME_DIR": "/r"}, exists=lambda p: False))
+        self.assertTrue(runclass.systemd_available(which=lambda n: "/x", environ={"XDG_RUNTIME_DIR": "/r"}, exists=lambda p: p == "/r/bus"))
+
+
+class AdmitWaitTests(unittest.TestCase):
+    def test_normal_asks_admit_with_a_lease_held_by_this_process(self):
+        seen = []
+
+        def admit_fn(m, p, args):
+            seen.append(args)
+            return {"start": True, "reason": "ok", "_exit": 0}
+        runclass.admit_wait(M, "wsl", "normal", 3, "why", holder=4242, admit_fn=admit_fn)
+        a = seen[0]
+        self.assertEqual((a.jobs, a.lease, a.hold_pid, a.release_blocker), (3, True, 4242, None))
+
+    def test_normal_waits_on_exit_10_then_starts(self):
+        answers = [{"start": False, "reason": "load high", "_exit": 10}, {"start": True, "reason": "ok"}]
+        slept, warned = [], []
+        runclass.admit_wait(M, "wsl", "normal", 1, "w", admit_fn=lambda m, p, a: answers.pop(0), sleep=slept.append,
+                            warn=warned.append)
+        self.assertEqual(slept, [runclass.POLL_S])
+        self.assertIn("load high", warned[0])
+
+    def test_urgent_passes_a_release_blocker_reason(self):
+        seen = []
+        runclass.admit_wait(M, "wsl", "urgent", 1, "stile run urgent x", admit_fn=lambda m, p, a: (seen.append(a), {"start": True})[1])
+        self.assertEqual(seen[0].release_blocker, "stile run urgent x")
+
+    def test_background_checks_only_floors_and_takes_no_lease(self):
+        def boom(*a):
+            raise AssertionError("background must not call the lease path")
+        calls = []
+        v = N(start=True, reason="ok")
+        runclass.admit_wait(M, "wsl", "background", 1, "w", admit_fn=boom, floors_fn=lambda m, p, j: (calls.append(j), v)[1])
+        self.assertEqual(calls, [1])
+
+    def test_floors_ignore_load_jobs_cap_and_grant_interval_but_not_memory_or_disk(self):
+        busy = reading(load1=999.0, build_jobs=50, since_grant_s=1.0)
+        self.assertTrue(admit.admit_floors(M, "wsl", 1, reading=busy).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(mem_available_gb=2.0)).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(disks_free_gb={"root": 10.0})).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(readonly_root=True)).start)
+
+
+class AggregateTests(unittest.TestCase):
+    def test_aggregate_is_bounded_by_class_repo_kind_not_by_run(self):
+        agg = {}
+        for i in range(50):
+            runclass.update_aggregate(agg, "normal", "r", "cargo", exit_code=i % 2, cpu_usec=1_000_000, mem_peak=100 + i, scoped=True, end=1.0)
+        self.assertEqual(list(agg), ["normal|r|cargo"])
+        a = agg["normal|r|cargo"]
+        self.assertEqual((a["runs"], a["failed"], a["cpu_usec"], a["mem_peak_max"]), (50, 25, 50_000_000, 149))
+        self.assertEqual(len(runclass.render(agg)), len(runclass.render({"normal|r|cargo": a})))
+
+    def test_key_count_is_capped(self):
+        agg = {}
+        for i in range(runclass.MAX_KEYS + 30):
+            runclass.update_aggregate(agg, "background", "r", f"k{i}", exit_code=0, cpu_usec=1, mem_peak=1, scoped=True, end=1.0)
+        self.assertLessEqual(len(agg), runclass.MAX_KEYS + 1)
+        self.assertIn("background|r|other", agg)
+
+    def test_render_lines(self):
+        agg = {}
+        runclass.update_aggregate(agg, "background", "r", "probe", exit_code=3, cpu_usec=2_500_000, mem_peak=4096, scoped=False, end=5.0)
+        text = "\n".join(runclass.render(agg))
+        self.assertIn('stile_run_total{class="background",repo="r",kind="probe"} 1', text)
+        self.assertIn('stile_run_failed_total{class="background",repo="r",kind="probe"} 1', text)
+        self.assertIn('stile_run_unscoped_total{class="background",repo="r",kind="probe"} 1', text)
+        self.assertIn('stile_run_cpu_seconds_total{class="background",repo="r",kind="probe"} 2.5', text)
+        self.assertIn('stile_run_last_exit_code{class="background",repo="r",kind="probe"} 3', text)
+        self.assertIn('stile_run_last_memory_peak_bytes{class="background",repo="r",kind="probe"} 4096', text)
+
+    def test_record_exit_accumulates_across_calls_and_writes_the_textfile(self):
+        with tempfile.TemporaryDirectory() as d:
+            st, tf = os.path.join(d, "s"), os.path.join(d, "tf")
+            for code in (0, 2):
+                runclass.record_exit(st, tf, "normal", "r", "k", exit_code=code, cpu_usec=1_000_000, mem_peak=10, scoped=True, end=1.0)
+            body = open(os.path.join(tf, "stile_run.prom")).read()
+            self.assertIn('stile_run_total{class="normal",repo="r",kind="k"} 2', body)
+            self.assertIn('stile_run_cpu_seconds_total{class="normal",repo="r",kind="k"} 2', body)
+            self.assertEqual([f for f in os.listdir(tf)], ["stile_run.prom"])  # no tmp left behind
+
+
+class ScopeMainTests(unittest.TestCase):
+    def run_main(self, cmd, unscoped=True):
+        d = tempfile.mkdtemp()
+        argv = ["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t"]
+        argv += (["--unscoped"] if unscoped else []) + ["--", *cmd]
+        code = runclass.scope_main(argv, cgroup=lambda: None)
+        return code, d
+
+    def test_exit_code_passes_through_and_is_recorded(self):
+        code, d = self.run_main([sys.executable, "-c", "raise SystemExit(7)"])
+        self.assertEqual(code, 7)
+        body = open(d + "/t/stile_run.prom").read()
+        self.assertIn('stile_run_last_exit_code{class="normal",repo="r",kind="k"} 7', body)
+        self.assertIn('stile_run_unscoped_total{class="normal",repo="r",kind="k"} 1', body)
+
+    def test_a_signal_death_is_128_plus_the_signal(self):
+        code, _ = self.run_main([sys.executable, "-c", "import os,signal; os.kill(os.getpid(), signal.SIGKILL)"])
+        self.assertEqual(code, 137)
+
+    def test_a_missing_program_is_127(self):
+        code, _ = self.run_main(["/nonexistent/prog"])
+        self.assertEqual(code, 127)
+
+    def test_scope_numbers_come_from_the_cgroup_files(self):
+        with tempfile.TemporaryDirectory() as cg:
+            open(cg + "/cpu.stat", "w").write("usage_usec 1234567\nuser_usec 1\n")
+            open(cg + "/memory.peak", "w").write("987654\n")
+            self.assertEqual(runclass.read_scope(cg), (1234567, 987654))
+            self.assertEqual(runclass.read_scope(cg + "/missing"), (None, None))
+            d = tempfile.mkdtemp()
+            runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
+                                 "--", sys.executable, "-c", "pass"], cgroup=lambda: cg)
+            body = open(d + "/t/stile_run.prom").read()
+            self.assertIn('stile_run_cpu_seconds_total{class="normal",repo="r",kind="k"} 1.234567', body)
+            self.assertIn('stile_run_memory_peak_max_bytes{class="normal",repo="r",kind="k"} 987654', body)
+            self.assertIn('stile_run_unscoped_total{class="normal",repo="r",kind="k"} 0', body)
+
+    def test_cgroup_dir_reads_the_v2_line(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".cg") as f:
+            f.write("0::/user.slice/x.scope\n")
+            f.flush()
+            self.assertEqual(runclass.cgroup_dir(f.name, "/sys/fs/cgroup"), "/sys/fs/cgroup/user.slice/x.scope")
+
+
+class RunClassedTests(unittest.TestCase):
+    def run_it(self, klass, rc, available=True, cmd=("echo", "hi"), **kw):
+        popped, released, waits = [], [], []
+
+        class P:
+            def __init__(self, argv, **k):
+                popped.append((argv, k))
+
+            def wait(self):
+                return rc
+
+        code, info = runclass.run_classed(
+            M, "wsl", klass, list(cmd), state_dir="/s", textfile_dir="/t", cwd="/tmp", environ={"HERDR_PANE_ID": "w1:p2", "PATH": "/usr/bin"},
+            popen=P, available=available, suffix="abc123", label=kw.get("label"),
+            admit_wait_fn=lambda *a, **k: waits.append(a), release_fn=lambda p, pid: released.append(pid))
+        return code, info, popped, released, waits
+
+    def test_scoped_run_builds_the_systemd_run_command_and_passes_the_exit_code(self):
+        code, info, popped, released, waits = self.run_it("background", 5, label="probe")
+        argv = popped[0][0]
+        self.assertEqual(code, 5)
+        self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--slice=stile-background.slice"])
+        self.assertTrue(info["unit"].startswith("stile-background-") and info["unit"].endswith("-w1_p2-probe-abc123.scope"))
+        self.assertIn(f"--unit={info['unit']}", argv)
+        self.assertEqual(argv[argv.index("-m") + 1], "stile.runclass")
+        self.assertEqual(argv[-3:], ["--", "echo", "hi"][-3:])
+        self.assertNotIn("--unscoped", argv)
+        self.assertEqual(released, [os.getpid()])  # the lease goes with the run
+        self.assertEqual(waits[0][2:4], ("background", 1))
+
+    def test_signal_death_of_the_child_is_128_plus_signal(self):
+        code, *_ = self.run_it("normal", -signal.SIGTERM)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+
+    def test_fallback_without_systemd_runs_the_wrapper_unscoped_and_warns(self):
+        with mock.patch("sys.stderr") as err:
+            code, info, popped, released, _ = self.run_it("normal", 0, available=False)
+        argv = popped[0][0]
+        self.assertEqual(argv[0], sys.executable)
+        self.assertIn("--unscoped", argv)
+        self.assertFalse(info["scoped"])
+        self.assertIn("without a scope", info["fallback"])
+        self.assertTrue(any("warning" in str(c) for c in err.write.call_args_list))
+
+    def test_bad_arguments(self):
+        with self.assertRaises(Usage):
+            runclass.run_classed(M, "wsl", "weird", ["x"], state_dir="/s", textfile_dir="/t")
+        with self.assertRaises(Usage):
+            runclass.run_classed(M, "wsl", "normal", [], state_dir="/s", textfile_dir="/t")
+        with self.assertRaises(Usage):
+            runclass.run_classed(M, "wsl", "normal", ["x"], jobs=0, state_dir="/s", textfile_dir="/t")
+
+    def test_end_to_end_unscoped_exit_code_and_stdio(self):
+        # the real wrapper in a real subprocess, no systemd: stdout stays attached, the exit code comes back
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, PYTHONPATH=os.getcwd())
+            r = subprocess.run([sys.executable, "-m", "stile.runclass", "--class", "background", "--repo", "r", "--kind", "k",
+                                "--state", d + "/s", "--textfile", d + "/t", "--unscoped", "--", "sh", "-c", "echo out; exit 9"],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual((r.returncode, r.stdout.strip()), (9, "out"))
+            self.assertTrue(os.path.exists(d + "/t/stile_run.prom"))
+
+
+if __name__ == "__main__":
+    unittest.main()
