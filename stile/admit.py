@@ -271,8 +271,10 @@ def cgroup_roots(uid: int | None = None) -> list[str]:
     runs outside systemd). Background (idle weight) is left out on purpose: it soaks spare CPU and yields to anyone."""
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
     base = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    # app.slice holds the systemd-run chains and gate runs (run-*.scope, *.service) that are normal work, beside services and
+    # follow-main (whose own waiting is small); its pressure counts the whole subtree
     return [f"{base}/stile.slice/{n}" for n in ("stile-urgent.slice", "stile-normal.slice", "stile-agents.slice")] + [
-        f"{base}/non-systemd", "/sys/fs/cgroup/non-systemd"]  # a group that does not exist is skipped
+        f"{base}/app.slice", f"{base}/non-systemd", "/sys/fs/cgroup/non-systemd"]  # a group that does not exist is skipped
 
 
 def read_cgroup_cpu_pressure(roots: list[str] | None = None) -> tuple[float, float] | None:

@@ -269,6 +269,19 @@ class CgroupPressureTest(Base):
         with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]):
             self.assertNotIn("background", " ".join(admit.cgroup_roots()))
 
+    def test_the_default_roots_include_app_slice_and_exclude_background(self):
+        roots = admit.cgroup_roots(1000)
+        self.assertIn("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice", roots)
+        self.assertFalse([r for r in roots if "background" in r])
+
+    def test_app_slice_pressure_counts_in_the_max(self):
+        root = tempfile.mkdtemp(dir=self.tmp)
+        for n, v in (("app.slice", 55.0), ("stile-normal.slice", 10.0)):
+            os.makedirs(os.path.join(root, n))
+            with open(os.path.join(root, n, "cpu.pressure"), "w") as f:
+                f.write(f"some avg10={v} avg60=20 avg300=0 total=1\n")
+        self.assertEqual(admit.read_cgroup_cpu_pressure([os.path.join(root, n) for n in ("app.slice", "stile-normal.slice", "gone.slice")]), (55.0, 20.0))
+
     def test_read_pressure_uses_the_slices_not_the_system_figure_when_they_exist(self):
         root, paths = self.files(**{"stile-normal.slice": (12.0, 9.0)})
         sysfiles = {"/proc/pressure/cpu": "some avg10=90.0 avg60=90.0 avg300=1 total=1\n",
