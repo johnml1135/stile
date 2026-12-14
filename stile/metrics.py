@@ -23,7 +23,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import cli
+from . import cli, spawn
 from .errors import Refused, StileError, Usage
 from .guard import gen_shim
 from .machine import Machine, MetricsFacts, Placement
@@ -298,7 +298,7 @@ def port_conflicts(f: MetricsFacts, run, probe: Callable[[int], bool] = _tcp_ope
         if not probe(port):
             continue
         r = run(["systemctl", "--user", "is-active", UNIT_OF[name]], capture_output=True, text=True, timeout=30,
-                stdin=subprocess.DEVNULL)
+                stdin=subprocess.DEVNULL, **spawn.kw())
         if (r.stdout or "").strip() != "active":
             out.append(f"{name}: 127.0.0.1:{port} is already in use by another process "
                        f"(change it in [placements.wsl.metrics] of machine.toml)")
@@ -564,7 +564,7 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | N
     for c in COMPONENTS:
         unit = UNIT_OF[c.name]
         r = run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, timeout=30, env=penv,
-                stdin=subprocess.DEVNULL)
+                stdin=subprocess.DEVNULL, **spawn.kw())
         if (r.stdout or "").strip() == "active":
             continue
         if not os.access(lay.exe(c), os.X_OK):
@@ -573,7 +573,7 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | N
             acts.append(_act(unit, "metrics", "would", f"{unit} is {(r.stdout or '').strip() or 'down'}; would restart it"))
         else:
             r2 = run(["systemctl", "--user", "restart", unit], capture_output=True, text=True, timeout=60, env=penv,
-                     stdin=subprocess.DEVNULL)
+                     stdin=subprocess.DEVNULL, **spawn.kw())
             ok = r2.returncode == 0
             acts.append(_act(unit, "metrics", "fixed" if ok else "failed",
                              f"{unit} was down; restarted" if ok else f"{unit} would not restart: {(r2.stderr or '').strip()[:150]}"))

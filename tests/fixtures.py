@@ -42,7 +42,9 @@ def min_raw() -> dict:
         "placements": {
             "windows": {"repos_root": "D:\\repos", "python": "C:\\Users\\tester\\Python313\\python.exe"},
             "wsl": {"distro": "Ubuntu", "user": "you", "repos_root": "/home/you/work",
-                    "vhdx": "D:\\WSL\\Ubuntu\\ext4.vhdx", "disk_gb": 700},
+                    "vhdx": "D:\\WSL\\Ubuntu\\ext4.vhdx", "disk_gb": 700,
+                    # the metrics stack is on by default (ADR 0012); other tests count units and files without it
+                    "metrics": {"enabled": False, "reason": "test fixture"}},
         },
         "repos": [{"name": "r", "merge": "windows", "placements": ["windows", "wsl"],
                    "origin": "https://github.com/example/r.git"}],

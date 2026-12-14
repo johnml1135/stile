@@ -42,6 +42,10 @@ work_mount = "/home/you/work"
 work_label = "work"
 disks = { root = { path = "/", warn_gb = 40, block_gb = 15 }, work = { path = "/home/you/work", warn_gb = 75, block_gb = 25 } }
 
+[placements.wsl.metrics]
+enabled = false
+reason = "test fixture: other tests count units and files without the stack"
+
 [placements.wsl.build]
 nice = 10
 ionice_class = 3

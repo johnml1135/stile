@@ -227,7 +227,7 @@ class IdempotenceTest(TmpCase):
         os.makedirs(paths.home)
         first = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
         self.assertTrue(first["changed"])
-        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache", "follow_main_stop")))
+        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache", "metrics", "follow_main_stop")))
         before = {f: os.path.getmtime(os.path.join(self.tmp, f)) for f in files_under(self.tmp)}
         calls = len(self.run_.mutating())
         second = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
