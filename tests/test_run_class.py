@@ -444,6 +444,116 @@ class RunClassedTests(unittest.TestCase):
             self.assertTrue(os.path.exists(d + "/t/stile_run.prom"))
 
 
+class NestedRunTests(unittest.TestCase):
+    """A `stile run --class` inside an admitted run runs in place: no admission, scope or record."""
+    RID = "abc123"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cg = os.path.join(self.tmp.name, "cgroup")
+        self.state = os.path.join(self.tmp.name, "state")
+        self.set_cgroup(f"stile-normal-r-w-nopane-k-{self.RID}.scope")
+        p = mock.patch.object(runclass, "is_windows", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(runclass, "nested_outer", wraps=lambda env, sd, **k: self.real(env, sd, proc_cgroup=self.cg, **k))
+        self.real = runclass.nested_outer
+        p.start()
+        self.addCleanup(p.stop)
+
+    def set_cgroup(self, scope):
+        with open(self.cg, "w") as f:
+            f.write(f"0::/user.slice/user-1000.slice/user@1000.service/stile-normal.slice/{scope}\n")
+
+    def run_nested(self, klass, marker, rc=0, **kw):
+        waits, popped = [], []
+
+        class P:
+            pid = 5
+
+            def __init__(self, argv, **k):
+                popped.append((argv, k))
+
+            def send_signal(self, n):
+                pass
+
+            def wait(self):
+                return rc
+
+        env = {"PATH": "/usr/bin"}
+        if marker:
+            env[runclass.SCOPE_ENV] = marker
+        with mock.patch("sys.stderr") as err:
+            code, info = runclass.run_classed(M, "wsl", klass, ["echo", "hi"], state_dir=self.state, textfile_dir=self.tmp.name + "/t",
+                                              cwd="/tmp", environ=env, popen=P, available=True, suffix="def456",
+                                              admit_wait_fn=lambda *a, **k: waits.append(a),
+                                              grant_fn=lambda *a, **k: waits.append("grant"), release_fn=lambda *a: waits.append("rel"),
+                                              **kw)
+        return code, info, popped, waits, "".join(str(c.args[0]) for c in err.write.call_args_list)
+
+    def assert_in_place(self, popped, waits):
+        self.assertEqual(waits, [])  # no admission, lease or release
+        self.assertEqual([a for a, _ in popped], [["echo", "hi"]])  # the command itself, no systemd-run or wrapper
+        self.assertFalse(os.path.exists(self.state))  # no record
+        self.assertFalse(os.path.exists(self.tmp.name + "/t"))
+
+    def test_same_class_runs_in_place_and_passes_the_exit_code(self):
+        code, info, popped, waits, err = self.run_nested("normal", f"normal:{self.RID}:0", rc=7)
+        self.assertEqual(code, 7)
+        self.assert_in_place(popped, waits)
+        self.assertEqual(err, "")
+        self.assertTrue(info["nested"])
+
+    def test_lower_class_runs_in_place_silently(self):
+        code, _, popped, waits, err = self.run_nested("background", f"normal:{self.RID}:0")
+        self.assert_in_place(popped, waits)
+        self.assertEqual((code, err), (0, ""))
+
+    def test_higher_class_runs_in_place_with_one_note(self):
+        code, _, popped, waits, err = self.run_nested("urgent", f"normal:{self.RID}:0", rc=3)
+        self.assert_in_place(popped, waits)
+        self.assertEqual(code, 3)
+        self.assertEqual(err.count("keeping normal"), 1)
+
+    def test_memory_max_is_ignored_with_a_note(self):
+        _, _, popped, waits, err = self.run_nested("normal", f"normal:{self.RID}:0", memory_max=1 << 30)
+        self.assert_in_place(popped, waits)
+        self.assertIn("outer run has no cap", err)
+        _, _, _, _, err = self.run_nested("normal", f"normal:{self.RID}:1", memory_max=1 << 30)
+        self.assertIn("outer run's cap governs", err)
+
+    def test_a_stale_marker_in_another_cgroup_gets_normal_admission(self):
+        self.set_cgroup("some-daemon.service")
+        code, info, popped, waits, _ = self.run_nested("normal", f"normal:{self.RID}:0")
+        self.assertEqual(waits[0][2], "normal")  # admitted again
+        self.assertEqual(popped[0][0][0], "systemd-run")
+        self.assertNotIn("nested", info)
+
+    def test_a_marker_for_another_run_id_or_class_does_not_match(self):
+        for marker in (f"normal:ffffff:0", f"urgent:{self.RID}:0", "junk", "normal:abc123"):
+            _, _, _, waits, _ = self.run_nested("normal", marker)
+            self.assertEqual(waits[0][2], "normal", marker)
+
+    def test_outer_run_exports_the_marker_to_its_command(self):
+        _, _, popped, _, _ = self.run_nested("normal", None, memory_max=1 << 30)
+        self.assertEqual(popped[0][1]["env"][runclass.SCOPE_ENV], "normal:def456:1")
+
+    def test_windows_needs_a_live_run_record(self):
+        env = {runclass.SCOPE_ENV: f"normal:{self.RID}:0"}
+        self.assertIsNone(runclass.nested_outer(env, self.state, windows=True))
+        os.makedirs(self.state + "/live")
+        open(self.state + f"/live/{self.RID}", "w").close()
+        self.assertEqual(runclass.nested_outer(env, self.state, windows=True), ("normal", False))
+
+    @unittest.skipUnless(LINUX, "real subprocess")
+    def test_real_command_exit_code_and_output_pass_through(self):
+        os.makedirs(self.state, exist_ok=True)
+        real = runclass.run_in_place(("normal", False), "background", ["sh", "-c", "echo out; exit 9"], None, cwd=None,
+                                     environ=os.environ)
+        self.assertEqual(real, 9)
+
+
 class FakeJob:
     def __init__(self, ok=True, figures=(2_000_000, 5_000, 111, 222)):
         self.ok, self.figures, self.assigned, self.closed = ok, figures, [], False
@@ -617,7 +727,8 @@ class WindowsPathTests(unittest.TestCase):
 
     def test_environment_and_cwd_pass_through(self):
         _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"A": "1"}, cwd="/some/where")
-        self.assertEqual((popped[0][1]["env"], popped[0][1]["cwd"]), ({"A": "1"}, "/some/where"))
+        env = {k: v for k, v in popped[0][1]["env"].items() if k != runclass.SCOPE_ENV}
+        self.assertEqual((env, popped[0][1]["cwd"]), ({"A": "1"}, "/some/where"))
 
     def test_job_figures_are_recorded_like_a_scope(self):
         code, info, _, _, _, d, job = self.run_win("background", 3)
