@@ -27,7 +27,7 @@ ALLOWED = {
     ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
     ("stile/textfile.py", "write_metrics", "os.remove"): (1, _TMP),
-    ("stile/runclass.py", "run_classed", "os.remove"): (1, "removes the Windows live-run marker file <state>/run-class/live/<run id> when the run ends: a stile state file, no worktree or branch"),
+    ("stile/runclass.py", "drop_live", "os.remove"): (1, "removes the Windows live-run marker file <state>/run-class/live/<run id> when the run ends or its process is gone: a stile state file, no worktree or branch"),
     ("stile/claudeupdate.py", "_atomic_write", "os.remove"): (1, _TMP),
     ("stile/claudeupdate.py", "prune", "os.remove"): (1, "removes one old Claude Code binary file under ~/.local/share/claude/versions that is neither the launcher's target, the one before it, a newer one, nor in any process's exe or maps (re-checked just before the delete): a downloaded binary, never a worktree or branch"),
     ("stile/ticket.py", "drop_ticket", "os.remove"): (1, "removes the admit queue's own wait ticket file, a stile state file"),

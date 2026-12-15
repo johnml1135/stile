@@ -543,8 +543,55 @@ class NestedRunTests(unittest.TestCase):
         env = {runclass.SCOPE_ENV: f"normal:{self.RID}:0"}
         self.assertIsNone(runclass.nested_outer(env, self.state, windows=True))
         os.makedirs(self.state + "/live")
-        open(self.state + f"/live/{self.RID}", "w").close()
+        live = self.state + f"/live/{self.RID}"
+        open(live, "w").close()
+        self.assertIsNone(runclass.nested_outer(env, self.state, windows=True))  # an unreadable record is no record
+        with open(live, "w") as f:
+            f.write(runclass.live_record(os.getpid()))
         self.assertEqual(runclass.nested_outer(env, self.state, windows=True), ("normal", False))
+
+    def test_windows_live_record_must_name_the_same_live_process(self):
+        env = {runclass.SCOPE_ENV: f"normal:{self.RID}:0"}
+        os.makedirs(self.state + "/live")
+        live = self.state + f"/live/{self.RID}"
+        for rec in (runclass.live_record(os.getpid(), lambda pid: 111),  # the pid has been reused: another start stamp
+                    json.dumps({"pid": 2 ** 22 + 12345, "start": 5}),    # gone
+                    json.dumps({"pid": os.getpid(), "start": None})):    # the writer could not stamp it
+            with open(live, "w") as f:
+                f.write(rec)
+            self.assertIsNone(runclass.nested_outer(env, self.state, windows=True), rec)
+
+    def test_windows_job_membership_is_required_when_the_run_has_a_job(self):
+        env = {runclass.SCOPE_ENV: f"normal:{self.RID}:0"}
+        os.makedirs(self.state + "/live")
+        with open(self.state + f"/live/{self.RID}", "w") as f:
+            f.write(runclass.live_record(os.getpid()))
+        from stile import winjob
+        for in_job, want in ((False, None), (True, ("normal", False)), (None, ("normal", False))):  # None: the run had no job
+            with mock.patch.object(winjob, "in_named_job", return_value=in_job) as m:
+                self.assertEqual(runclass.nested_outer(env, self.state, windows=True), want, in_job)
+                m.assert_called_with(f"stile-run-{self.RID}")
+
+    def test_sweep_removes_dead_live_files_and_keeps_live_ones(self):
+        live = self.state + "/live"
+        os.makedirs(live)
+        with open(live + "/alive1", "w") as f:
+            f.write(runclass.live_record(os.getpid()))
+        with open(live + "/dead01", "w") as f:
+            f.write(json.dumps({"pid": 2 ** 22 + 12345, "start": 5}))
+        with open(live + "/junk01", "w") as f:
+            f.write("77")
+        runclass.sweep_live(live)
+        self.assertEqual(sorted(os.listdir(live)), ["alive1"])
+
+    def test_forwarder_survives_windows_refusing_sigint(self):
+        class Child:
+            def send_signal(self, n):
+                raise ValueError("Unsupported signal: 2")
+        fwd = runclass.Forwarder(isatty=lambda: False)
+        self.addCleanup(fwd.restore)
+        fwd.attach(Child())
+        fwd._on(signal.SIGINT, None)  # must not raise
 
     @unittest.skipUnless(LINUX, "real subprocess")
     def test_real_command_exit_code_and_output_pass_through(self):
@@ -600,6 +647,52 @@ class WindowsPathTests(unittest.TestCase):
                                               admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job, memory_max=memory_max,
                                               release_fn=lambda p, pid: released.append(pid))
         return code, info, popped, released, waits, d, job
+
+    def test_live_file_exists_while_the_command_runs_and_is_gone_after(self):
+        seen = []
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        live = d + "/s/live"
+
+        class P:
+            def __init__(self, argv, env=None, **k):
+                rid = env[runclass.SCOPE_ENV].split(":")[1]
+                seen.append((rid, os.path.exists(f"{live}/{rid}"), runclass.live_is_alive(f"{live}/{rid}")))
+
+            def wait(self, timeout=None):
+                return 0
+        os.makedirs(live)
+        with open(live + "/stale1", "w") as f:  # a hard-killed outer run's leftover is swept
+            f.write(json.dumps({"pid": 2 ** 22 + 12345, "start": 5}))
+        with mock.patch.object(runclass, "is_windows", return_value=True):
+            runclass.run_classed(M, "wsl", "normal", ["tool"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
+                                 environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
+                                 release_fn=lambda p, pid: None)
+        self.assertEqual([(e, a) for _, e, a in seen], [(True, True)])
+        self.assertEqual(os.listdir(live), [])
+
+    def test_live_file_is_removed_on_ctrl_c_and_on_an_error(self):
+        for how in ("interrupt", "error"):
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, True)
+
+            class P:
+                def __init__(self, argv, **k):
+                    if how == "error":
+                        raise RuntimeError("boom")
+
+                def wait(self, timeout=None):
+                    if timeout is None:
+                        raise KeyboardInterrupt
+                    return 0
+            with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch.object(runclass, "INTERRUPT_GRACE_S", 0.01):
+                try:
+                    runclass.run_classed(M, "wsl", "normal", ["tool"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
+                                         environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
+                                         release_fn=lambda p, pid: None)
+                except RuntimeError:
+                    pass
+            self.assertEqual(os.listdir(d + "/s/live"), [], how)
 
     def test_priority_per_class_and_exit_code_passes_through(self):
         for klass, flag, name in (("urgent", 0x8000, "above-normal"), ("normal", 0x4000, "below-normal"),
