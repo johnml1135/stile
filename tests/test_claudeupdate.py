@@ -70,6 +70,54 @@ class FileTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.paths.claude_settings[1]))
         self.assertFalse(os.path.exists(self.paths.claude_settings[0]))
 
+    def test_new_file_and_backup_keep_the_mode(self):
+        path = self.paths.claude_settings[0]
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write('{"a": 1}')
+        os.chmod(path, 0o600)
+        cu.converge_file(path, dry=False)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(path + cu.BACKUP).st_mode & 0o777, 0o600)
+
+    def test_a_write_during_the_merge_is_not_lost(self):
+        path = self.paths.claude_settings[0]
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write('{"a": 1}')
+        calls = []
+
+        def racer(p):
+            calls.append(p)
+            if len(calls) == 1:  # Claude writes between our read and our replace
+                with open(p, "w") as f:
+                    f.write('{"a": 1, "b": 2}')
+        orig, cu._guard_hook = cu._guard_hook, racer
+        self.addCleanup(setattr, cu, "_guard_hook", orig)
+        self.assertTrue(cu.converge_file(path, dry=False)[0])
+        with open(path) as f:
+            doc = json.load(f)
+        self.assertEqual((doc["b"], doc["env"]["DISABLE_AUTOUPDATER"]), (2, "1"))
+
+    def test_a_file_that_keeps_changing_is_skipped_with_a_warning(self):
+        path = self.paths.claude_settings[0]
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("{}")
+        n = []
+
+        def racer(p):
+            n.append(1)
+            with open(p, "w") as f:
+                f.write('{"x": %d}' % len(n))
+        orig, cu._guard_hook = cu._guard_hook, racer
+        self.addCleanup(setattr, cu, "_guard_hook", orig)
+        changed, line = cu.converge_file(path, dry=False)
+        self.assertFalse(changed)
+        self.assertIn("WARNING", line)
+        with open(path) as f:
+            self.assertNotIn("env", json.load(f))
+
     def test_windows_is_not_converged_until_a_task_exists(self):
         from tests.test_install import win_paths
         wp = win_paths(self.tmp)
@@ -97,6 +145,19 @@ class PruneTest(unittest.TestCase):
     def test_numeric_order_not_text_order(self):
         keep, doomed = cu.plan_prune(["2.1.9", "2.1.10", "2.1.100"], "2.1.100", set())
         self.assertEqual((keep, doomed), (["2.1.10", "2.1.100"], ["2.1.9"]))
+
+    def test_a_non_version_name_is_never_pruned_and_never_crashes(self):
+        keep, doomed = cu.plan_prune(["2.1.x", "2.1.346", "2.1.347", "2.1.345", "x.partial"], "2.1.347", set())
+        self.assertEqual(doomed, ["2.1.345"])
+        self.assertIn("2.1.x", keep)
+        self.assertIn("x.partial", keep)
+
+    def test_staleness_thresholds(self):
+        day = 86400
+        st = lambda ago: cu.staleness(json.dumps({"last_success": 10 * day - ago * day}), 10 * day)[0]
+        self.assertEqual((st(1), st(3.5), st(8)), ("ok", "warn", "fail"))
+        self.assertEqual(cu.staleness(None, 5)[0], "warn")
+        self.assertEqual(cu.staleness("{bad", 5)[0], "warn")
 
     def test_unknown_current_deletes_nothing(self):
         self.assertEqual(cu.plan_prune(["1", "2"], None, set())[1], [])
@@ -139,6 +200,21 @@ class FsTest(unittest.TestCase):
         self.assertEqual(r.bytes, 10)
         self.assertEqual(sorted(os.listdir(self.versions)), ["2.1.341", "2.1.346", "2.1.347"])
 
+    def test_a_process_that_appears_after_the_plan_saves_its_version(self):
+        real = cu.in_use_versions
+        calls = []
+
+        def late(vdir, proc_root="/proc"):
+            calls.append(1)
+            if len(calls) == 2:  # the recheck before deleting 2.1.341: a process just started on it
+                self.fake_proc(99, exe=os.path.join(self.versions, "2.1.341"))
+            return real(vdir, proc_root)
+        cu.in_use_versions = late
+        self.addCleanup(setattr, cu, "in_use_versions", real)
+        r = cu.prune(self.versions, self.launcher, self.proc)
+        self.assertIn("2.1.341", r.skipped)
+        self.assertTrue(os.path.exists(os.path.join(self.versions, "2.1.341")))
+
     def test_launcher_outside_versions_deletes_nothing(self):
         os.remove(self.launcher)
         with open(self.launcher, "w") as f:
@@ -174,6 +250,17 @@ class FsTest(unittest.TestCase):
         with self.assertRaises(Refused):
             cu.run_update(self.paths, run=fake, proc_root=self.proc)
         self.assertEqual(len(os.listdir(self.versions)), 4)
+
+
+class DoctorTest(unittest.TestCase):
+    def test_d_l19_fails_after_seven_days(self):
+        from types import SimpleNamespace
+        from stile import doctor_hosts
+        state = os.path.join("/h", ".local", "state", "stile", "claude-update.json")
+        for ago, want in ((1, "ok"), (4, "warn"), (9, "fail")):
+            files = {state: json.dumps({"last_success": 100 * 86400 - ago * 86400}).encode()}
+            ctx = SimpleNamespace(env={"HOME": "/h"}, read_file=files.get, now=lambda: 100 * 86400)
+            self.assertEqual(doctor_hosts.check_dl19(M, "wsl", ctx).status, want)
 
 
 class UnitTest(unittest.TestCase):

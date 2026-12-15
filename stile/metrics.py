@@ -168,6 +168,14 @@ groups:
     rules:
       - record: stile:cpu_busy:ratio_rate1m
         expr: 1 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))
+  - name: stile-claude-update
+    interval: 5m
+    rules:
+      - alert: StileClaudeUpdateStale
+        expr: time() - stile_claude_update_last_success_timestamp_seconds > 3 * 86400
+        for: 1h
+        annotations:
+          summary: "no successful claude update for over 3 days; the self-updater is off, so Claude is frozen (doctor D-L19)"
 """
 
 

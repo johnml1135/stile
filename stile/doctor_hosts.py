@@ -376,6 +376,13 @@ def check_dl18(m, p, ctx):
     return _claude_env_check("D-L18", p, ctx)
 
 
+def check_dl19(m, p, ctx):
+    from . import claudeupdate
+    pp = paths_mod.paths_for(p, ctx.env)
+    status, summary = claudeupdate.staleness(_text(ctx, posixpath.join(pp.state, "claude-update.json")), ctx.now())
+    return _res("D-L19", p, status, summary, None if status == "ok" else "journalctl --user -u stile-claude-update.service; stile claude update")
+
+
 def check_dw10(m, p, ctx):
     problems, unknown = _agent_config(m, p, ctx)
     if problems:
@@ -1168,5 +1175,5 @@ CHECKS = [
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
     ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-L14", "wsl", check_dl14), ("D-L15", "wsl", check_dl15),
-    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-U1", "wsl", check_du1),
+    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-L19", "wsl", check_dl19), ("D-U1", "wsl", check_du1),
 ]
