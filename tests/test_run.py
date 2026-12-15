@@ -125,11 +125,13 @@ def windows_split(line):
 class ClassedCwdTests(unittest.TestCase):
     def test_cwd_is_applied_and_timeout_refused(self):
         import argparse
+        import shutil
         import tempfile
         from unittest import mock
-        old = os.getcwd()
-        self.addCleanup(os.chdir, old)
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(run.runclass, "run_classed", return_value=(0, {})) as rc:
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)  # registered first, so it runs last: after the cwd is restored
+        self.addCleanup(os.chdir, os.getcwd())  # Windows cannot remove the directory that is the cwd
+        with mock.patch.object(run.runclass, "run_classed", return_value=(0, {})) as rc:
             args = argparse.Namespace(klass="normal", placement=None, timeout=None, cwd=d, name=None, json=False, jobs=1, cmd=["x"])
             run._cmd_classed(FakeM(), "wsl", args, ["x"])
             self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))

@@ -1,6 +1,6 @@
 """A Windows Job Object around one `stile run --class` command: the accounting a cgroup scope gives on Linux.
 
-The command's process is assigned to a job right after it starts; when it ends the job reports the CPU time (user plus
+The command's process is started suspended, assigned to a job, then resumed (so no grandchild escapes); when it ends the job reports the CPU time (user plus
 kernel), the peak memory of the job and the bytes read and written by every process that ran in it. Everything is read
 through ctypes from kernel32, so nothing is installed. If a job cannot be made or assigned (an older Windows, a parent job
 that forbids it) `Job.open()` returns None and the run goes ahead without accounting, recorded as unscoped.
@@ -13,6 +13,9 @@ from ctypes import wintypes
 
 JobObjectBasicAndIoAccountingInformation = 8
 JobObjectExtendedLimitInformation = 9
+JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x20
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x200
+CREATE_SUSPENDED = 0x4
 
 
 class _IoCounters(ctypes.Structure):
@@ -55,8 +58,11 @@ class Job:
         self._k32, self._h = k32, handle
 
     @classmethod
-    def open(cls) -> "Job | None":
-        """A new empty job, or None when this is not Windows or the job cannot be made."""
+    def open(cls, priority: int | None = None, memory_max: int | None = None) -> "Job | None":
+        """A new empty job, or None when this is not Windows or the job cannot be made. With `priority` (a process priority
+        class flag) every process in the job gets that class, so a grandchild keeps what the direct child was given (Windows
+        passes on only IDLE and BELOW_NORMAL by itself). With `memory_max` (bytes) the job's total committed memory is capped:
+        an allocation past it fails in the process that makes it."""
         if os.name != "nt":
             return None
         try:
@@ -69,10 +75,39 @@ class Job:
             k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
             k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
                                                       ctypes.POINTER(wintypes.DWORD)]
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            return cls(k32, h)
+            job = cls(k32, h)
+            if priority is not None or memory_max is not None:
+                job._set_limits(priority, memory_max)  # noqa: SLF001 - a failure only leaves the class to the direct child
+            return job
         except (OSError, AttributeError):
             return None
+
+    def _set_limits(self, priority: int | None, memory_max: int | None) -> bool:
+        ext = _ExtendedLimit()  # no kill-on-close flag: the command outlives the handle
+        if priority is not None:
+            ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            ext.BasicLimitInformation.PriorityClass = priority
+        if memory_max is not None:
+            ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY
+            ext.JobMemoryLimit = memory_max
+        return bool(self._k32.SetInformationJobObject(self._h, JobObjectExtendedLimitInformation, ctypes.byref(ext),
+                                                      ctypes.sizeof(ext)))
+
+    def resume(self, proc) -> None:
+        """Let a process started with CREATE_SUSPENDED run (after `assign`, so nothing it starts is outside the job)."""
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess(int(proc._handle))  # noqa: SLF001 - Popen's own handle
+
+    def total_processes(self) -> int | None:
+        """Processes that have ever been in the job (the direct child and everything it started)."""
+        basic, n = _BasicAndIo(), wintypes.DWORD()
+        if not self._k32.QueryInformationJobObject(self._h, JobObjectBasicAndIoAccountingInformation, ctypes.byref(basic),
+                                                   ctypes.sizeof(basic), ctypes.byref(n)):
+            return None
+        return int(basic.Basic.TotalProcesses)
 
     def assign(self, proc) -> bool:
         """Put a started process (a subprocess.Popen) in the job. Its children join it from here on."""

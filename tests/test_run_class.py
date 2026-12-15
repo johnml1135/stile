@@ -43,6 +43,19 @@ class NameTests(unittest.TestCase):
         self.assertEqual(runclass.kind_of(None, ["/usr/bin/cargo", "build"]), "cargo")
         self.assertEqual(runclass.kind_of("my label!", ["x"]), "my_label")
 
+    def test_parse_size_takes_k_m_g_suffixes_and_refuses_junk(self):
+        self.assertEqual([runclass.parse_size(x) for x in ("64K", "512m", "8G", "1.5G", "1000")],
+                         [65536, 512 * 1024 ** 2, 8 * 1024 ** 3, 1610612736, 1000])
+        for bad in ("", "0", "-1G", "8X", "G"):
+            with self.assertRaises(Usage):
+                runclass.parse_size(bad)
+
+    def test_scope_argv_carries_memory_max_only_when_given(self):
+        self.assertNotIn("MemoryMax", " ".join(runclass.scope_argv("u", "normal", ["x"])))
+        a = runclass.scope_argv("u", "normal", ["x"], 8 * 1024 ** 3)
+        self.assertIn("--property=MemoryMax=8589934592", a)
+        self.assertLess(a.index("--property=MemoryMax=8589934592"), a.index("--"))
+
     def test_scope_argv(self):
         a = runclass.scope_argv("u.scope", "background", ["echo", "hi"])
         self.assertEqual(a[:5], ["systemd-run", "--user", "--scope", "--slice=stile-background.slice", "--unit=u.scope"])
@@ -442,6 +455,9 @@ class FakeJob:
     def usage(self):
         return self.figures
 
+    def resume(self, proc):
+        self.resumed = getattr(self, "resumed", 0) + 1
+
     def close(self):
         self.closed = True
 
@@ -449,14 +465,16 @@ class FakeJob:
 class WindowsPathTests(unittest.TestCase):
     """After admission the command runs directly at the class's priority, in a job object that gives the exit record."""
 
-    def run_win(self, klass, rc, job=None, environ=None, cwd=None):
+    def run_win(self, klass, rc, job=None, environ=None, cwd=None, interrupt=False, memory_max=None):
         popped, released, waits = [], [], []
 
         class P:
             def __init__(self, argv, **k):
                 popped.append((argv, k))
 
-            def wait(self):
+            def wait(self, timeout=None):
+                if interrupt and timeout is None:
+                    raise KeyboardInterrupt
                 return rc
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
@@ -464,7 +482,7 @@ class WindowsPathTests(unittest.TestCase):
         with mock.patch.object(runclass, "is_windows", return_value=True):
             code, info = runclass.run_classed(M, "wsl", klass, ["tool", "arg"], state_dir=d + "/s", textfile_dir=d + "/t",
                                               cwd=cwd or os.getcwd(), environ=environ or {}, popen=P,
-                                              admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job,
+                                              admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job, memory_max=memory_max,
                                               release_fn=lambda p, pid: released.append(pid))
         return code, info, popped, released, waits, d, job
 
@@ -474,9 +492,76 @@ class WindowsPathTests(unittest.TestCase):
             code, info, popped, released, waits, _, _ = self.run_win(klass, 6)
             self.assertEqual(code, 6)
             self.assertEqual(popped[0][0], ["tool", "arg"])
-            self.assertEqual(popped[0][1]["creationflags"], flag)
+            self.assertEqual(popped[0][1]["creationflags"], flag | 0x4)  # suspended until in the job
             self.assertEqual(info["priority"], name)
             self.assertEqual((released, waits[0][2]), ([os.getpid()], klass))  # admitted first, lease dropped after
+
+    def test_memory_max_hit_is_recorded_as_the_exit_reason(self):
+        job = FakeJob(figures=(1_000_000, 9_000, 1, 2))
+        code, info, _, _, _, d, _ = self.run_win("normal", 1, job=job, memory_max=8_000)
+        self.assertEqual(info["exit_reason"], "memory-max")
+        with open(d + "/s/run-class.json", encoding="utf-8") as f:
+            self.assertEqual(next(iter(json.load(f).values()))["last_exit_reason"], "memory-max")
+        _, info, *_ = self.run_win("normal", 1, job=FakeJob(figures=(1, 100, 1, 2)), memory_max=8_000)
+        self.assertNotIn("exit_reason", info)
+
+    @unittest.skipUnless(os.name == "nt", "job objects: Windows only")
+    def test_a_job_memory_limit_stops_a_command_that_allocates_past_it(self):
+        from stile import winjob
+        job = winjob.Job.open(0x4000, 200 * 1024 ** 2)
+        self.assertIsNotNone(job)
+        proc = subprocess.Popen([sys.executable, "-c", "b = bytearray(600*1024*1024); b[::4096] = b'x' * len(b[::4096])"],
+                                stderr=subprocess.PIPE, creationflags=0x4000 | 0x4)
+        self.assertTrue(job.assign(proc))
+        job.resume(proc)
+        proc.communicate()
+        self.assertNotEqual(proc.returncode, 0)  # MemoryError
+        job.close()
+
+    def test_started_suspended_assigned_then_resumed(self):
+        _, _, popped, _, _, _, job = self.run_win("normal", 0)
+        self.assertEqual(popped[0][1]["creationflags"], 0x4000 | 0x4)
+        self.assertEqual((len(job.assigned), job.resumed), (1, 1))
+
+    def test_ctrl_c_still_writes_the_record_closes_the_job_and_exits_130(self):
+        code, info, _, released, _, d, job = self.run_win("normal", 0, interrupt=True)
+        self.assertEqual(code, 130)
+        self.assertTrue(job.closed)
+        self.assertEqual(released, [os.getpid()])
+        with open(d + "/s/run-class.json", encoding="utf-8") as f:
+            self.assertEqual(next(iter(json.load(f).values()))["runs"], 1)
+
+    def test_argv0_is_resolved_through_path_and_pathext(self):
+        with mock.patch.object(runclass.shutil, "which", return_value="C:\\bin\\code.cmd") as w:
+            _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"PATH": "P"})
+        w.assert_called_once_with("tool", path="P")
+        self.assertEqual(popped[0][0], ["C:\\bin\\code.cmd", "arg"])
+
+    @unittest.skipUnless(os.name == "nt", "a .cmd shim and PATHEXT: Windows only")
+    def test_a_cmd_shim_without_its_extension_runs(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(d + "\\shim138.cmd", "w") as f:
+            f.write("@exit /b 5\r\n")
+        env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]}
+        code, _ = runclass.run_classed(M, "wsl", "normal", ["shim138"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
+                                       environ=env, admit_wait_fn=lambda *a, **k: None, release_fn=lambda p, pid: None)
+        self.assertEqual(code, 5)
+
+    @unittest.skipUnless(os.name == "nt", "job objects: Windows only")
+    def test_a_suspended_start_puts_the_grandchild_in_the_job_with_the_class_priority(self):
+        from stile import winjob
+        job = winjob.Job.open(0x8000)  # ABOVE_NORMAL, which a grandchild does not inherit by itself
+        self.assertIsNotNone(job)
+        grand = ("import ctypes;print(ctypes.windll.kernel32.GetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess()))")
+        child = "import subprocess,sys;sys.stdout.write(subprocess.run([sys.executable,'-c',%r],capture_output=True,text=True).stdout)" % grand
+        proc = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True, creationflags=0x8000 | 0x4)
+        self.assertTrue(job.assign(proc))
+        job.resume(proc)
+        out = proc.communicate()[0]
+        self.assertGreaterEqual(job.total_processes(), 2)  # the grandchild is counted
+        self.assertEqual(int(out), 0x8000)
+        job.close()
 
     def test_environment_and_cwd_pass_through(self):
         _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"A": "1"}, cwd="/some/where")
@@ -511,7 +596,7 @@ class WindowsPathTests(unittest.TestCase):
                 def __init__(self, *a, **k):
                     pass
 
-                def wait(self):
+                def wait(self, timeout=None):
                     return 0
             code, info = runclass.run_classed(M, "wsl", "normal", ["x"], state_dir=d, textfile_dir=d, cwd=os.getcwd(), environ={},
                                               popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: None,

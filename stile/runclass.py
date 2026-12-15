@@ -67,12 +67,23 @@ def worktree_of(cwd: str) -> str:
     return os.path.basename((out or cwd).rstrip("/\\")) or "x"
 
 
-def scope_argv(unit: str, klass: str, inner: list[str]) -> list[str]:
+_SIZE = re.compile(r"^(\d+(?:\.\d+)?)([KMGT]?)B?$", re.I)
+
+
+def parse_size(text: str) -> int:
+    """Bytes from `8G`, `512M`, `64K`, `1.5G` or a plain byte count (powers of 1024, as systemd reads them)."""
+    m = _SIZE.match(text.strip())
+    if not m or float(m.group(1)) <= 0:
+        raise Usage(f"--memory-max {text!r}: give a size such as 8G, 512M or 64K")
+    return int(float(m.group(1)) * 1024 ** ("KMGT".index(m.group(2).upper()) + 1 if m.group(2) else 0))
+
+
+def scope_argv(unit: str, klass: str, inner: list[str], memory_max: int | None = None) -> list[str]:
     # systemd-run expands dollar words in the command (found by the real check: a doubled dollar reached the command as one),
     # so every dollar sign is doubled; percent signs and backslashes pass through untouched.
     dollar = chr(36)
     return ["systemd-run", "--user", "--scope", f"--slice=stile-{klass}.slice", f"--unit={unit}", "--collect", "--quiet",
-            "--", *(a.replace(dollar, dollar * 2) for a in inner)]
+            *([f"--property=MemoryMax={memory_max}"] if memory_max else []), "--", *(a.replace(dollar, dollar * 2) for a in inner)]
 
 
 def systemd_available(which: Callable[[str], str | None] = shutil.which, environ: Mapping[str, str] = os.environ,
@@ -178,7 +189,7 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
 
 def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
                      mem_peak: int | None, scoped: bool, end: float,
-                     io: tuple[int, int, bool] | None = None) -> None:
+                     io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
     """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage blocks x 512."""
     key = f"{klass}|{repo}|{kind}"
     if key not in agg and len(agg) >= MAX_KEYS:
@@ -190,6 +201,9 @@ def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: 
     a["failed"] += 1 if exit_code != 0 else 0
     a["unscoped"] += 0 if scoped else 1
     a["last_exit"], a["last_end"] = exit_code, end
+    if exit_reason:
+        a["last_exit_reason"] = exit_reason
+        a.setdefault("exit_reasons", {})[exit_reason] = a.get("exit_reasons", {}).get(exit_reason, 0) + 1
     if cpu_usec is not None:
         a["cpu_usec"] += cpu_usec
         a["last_cpu_usec"] = cpu_usec
@@ -434,41 +448,69 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
 # ---------------------------------------------------------------- the caller
 
 # Windows process priority per class (CreateProcess flags): urgent above normal, normal below normal, background idle.
+CREATE_SUSPENDED = 0x00000004
+INTERRUPT_GRACE_S = 5.0  # after Ctrl-C: how long the command gets to stop before it is terminated
 WIN_PRIORITY = {"urgent": 0x00008000, "normal": 0x00004000, "background": 0x00000040}
 WIN_PRIORITY_NAME = {"urgent": "above-normal", "normal": "below-normal", "background": "idle"}
 
 
 def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: str, textfile_dir: str, cwd: str | None,
-                environ: Mapping[str, str], popen=subprocess.Popen, job_factory: Callable | None = None, info: dict) -> int:
+                environ: Mapping[str, str], popen=subprocess.Popen, job_factory: Callable | None = None, info: dict,
+                memory_max: int | None = None) -> int:
     """Run `cmd` in the caller's console at the class's priority, in a job object that counts its CPU, peak memory and io, and
     write the same exit record a scope gives on Linux (metrics kind and class are the same). The environment, the working
     directory and the exit code pass through. Without a job (it cannot be made or assigned) the run goes ahead, recorded as
-    unscoped with no figures."""
+    unscoped with no figures. Ctrl-C: the command gets INTERRUPT_GRACE_S to stop, the record is written and stile exits 130.
+    If stile itself is killed the command keeps running (as a systemd scope outlives its wrapper on Linux) with no record."""
     from . import winjob
-    job = (job_factory or winjob.Job.open)()
+    job = (job_factory or (lambda: winjob.Job.open(WIN_PRIORITY[klass], memory_max)))()
     info["scoped"] = False
     info["priority"] = WIN_PRIORITY_NAME[klass]
-    info["fallback"] = f"windows: run directly at {WIN_PRIORITY_NAME[klass]} priority"
+    exe = shutil.which(cmd[0], path=environ.get("PATH")) if cmd else None  # PATHEXT: `code` finds code.cmd
+    if exe:
+        cmd = [exe, *cmd[1:]]
+    flags = WIN_PRIORITY[klass] | (CREATE_SUSPENDED if job else 0)  # suspended until it is in the job
     try:
-        child = popen(cmd, creationflags=WIN_PRIORITY[klass], cwd=cwd, env=dict(environ))
+        child = popen(cmd, creationflags=flags, cwd=cwd, env=dict(environ))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         if job:
             job.close()
         return 127
     accounted = bool(job and job.assign(child))
-    code = exit_code_of(child.wait())  # Ctrl-C reaches the child through the shared console; nothing to forward
+    if job:
+        job.resume(child)
+    interrupted = False
+    try:
+        code = exit_code_of(child.wait())
+    except KeyboardInterrupt:  # Ctrl-C reached the child through the shared console too; give it a moment, then stop it
+        interrupted = True
+        try:
+            code = exit_code_of(child.wait(timeout=INTERRUPT_GRACE_S))
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            child.terminate()
+            try:
+                child.wait(timeout=INTERRUPT_GRACE_S)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                pass
+            code = 130
+        code = 130 if code == 0 or code < 0 else code
     figures = job.usage() if accounted else None
     if job:
         job.close()
     info["scoped"] = figures is not None
+    if figures is None:
+        info["fallback"] = f"windows: no job object accounted the run; it ran at {WIN_PRIORITY_NAME[klass]} priority, recorded unscoped"
     cpu, peak, rd, wr = figures if figures else (None, None, None, None)
+    reason = "memory-max" if memory_max and peak is not None and peak >= memory_max and code != 0 else None
+    if reason:
+        info["exit_reason"] = reason
     try:
         record_exit(state_dir, textfile_dir, klass, repo, kind, exit_code=code, cpu_usec=cpu, mem_peak=peak,
-                    scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None)
+                    scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None, exit_reason=reason)
     except Exception as e:  # a record is never a reason to change the command's exit code
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
-    return code
+    return 130 if interrupted else code
 
 
 def hand_over_lease(p, klass: str, jobs: int, wrapper_pid: int, *, grant_fn: Callable | None = None,
@@ -486,7 +528,8 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
                 release_fn: Callable | None = None, grant_fn: Callable | None = None,
-                suffix: str | None = None, job_factory: Callable | None = None) -> tuple[int, dict]:
+                suffix: str | None = None, job_factory: Callable | None = None,
+                memory_max: int | None = None) -> tuple[int, dict]:
     """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
     If the caller dies mid-run the command keeps running: it still has its scope, its exit record, and (normal, urgent) a
     lease held by the wrapper's pid, so it is never unaccounted. Only the urgent release-blocker slot stays with the caller
@@ -507,7 +550,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
         try:
             (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
             code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=environ,
-                               popen=popen, job_factory=job_factory, info=info)
+                               popen=popen, job_factory=job_factory, info=info, memory_max=memory_max)
         finally:
             release(p, os.getpid())
         return code, info
@@ -518,8 +561,10 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     inner = [sys.executable, "-m", "stile.runclass", "--class", klass, "--repo", repo, "--kind", kind, "--state", state_dir,
              "--textfile", textfile_dir] + ([] if scoped else ["--unscoped"]) + ["--", *cmd]
-    argv = scope_argv(unit, klass, inner) if scoped else inner
+    argv = scope_argv(unit, klass, inner, memory_max) if scoped else inner
     info["scoped"] = scoped
+    if memory_max and not scoped:
+        print("stile run: warning: --memory-max needs a systemd scope and is not applied", file=sys.stderr)
     if not scoped:
         info["fallback"] = "systemd-run or the user manager is unavailable: ran without a scope"
         print(f"stile run: warning: {info['fallback']}; the {klass} class does not apply (recorded as unscoped)", file=sys.stderr)
