@@ -139,7 +139,7 @@ def content_refusal(m: Machine, p: Placement, wt: str, rel: str) -> str | None:
     if found and declared != rel:
         # A leftover of an earlier failed delete is judged by the name it had: `.vscode-test/` in the ignore rules does not
         # match `.vscode-test.stile-trim-5`, so each file is asked about at its declared path (git treats the parent as a folder).
-        mapped = {declared + x[len(rel):]: x for x in found}
+        mapped = {"./" + declared + x[len(rel):]: x for x in found}  # "./": a folder named like `:(top)` is not read as pathspec magic
         c = gitx.run_git(m, p, wt, "check-ignore", "-z", "--no-index", "--stdin", check=False, timeout_s=60,
                          env={"GIT_LITERAL_PATHSPECS": "0"},  # check-ignore refuses literal pathspecs; its input is not a pathspec
                          stdin="\0".join(mapped).encode("utf-8", "surrogateescape") + b"\0")
