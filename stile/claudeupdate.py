@@ -58,39 +58,65 @@ def with_autoupdater_off(text: str, where: str = "settings.json") -> str | None:
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
-def _atomic_write(path: str, text: str) -> None:
+def _atomic_write(path: str, text: str, mode: int | None = None) -> None:
     real = os.path.realpath(path)  # a symlinked settings.json stays a link
     tmp = f"{real}.stile-tmp.{os.getpid()}"
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)  # the new file keeps the old file's mode (a settings file can hold tokens)
         os.replace(tmp, real)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
 
 
-def converge_file(path: str, dry: bool) -> tuple[bool, str]:
-    """Make one settings.json right. (changed, line). An account with no config dir is skipped (nothing is created for it);
-    an unchanged file is not touched; a change keeps one backup of the file as it was."""
-    if not os.path.isdir(os.path.dirname(path)):
-        return False, ""
+def _read_settings(path: str) -> tuple[str, bytes | None]:
     try:
         with open(path, "rb") as f:
-            old = f.read().decode("utf-8")
+            raw = f.read()
     except FileNotFoundError:
-        old = ""
-    new = with_autoupdater_off(old, path)
-    if new is None:
+        return "", None
+    return raw.decode("utf-8"), raw
+
+
+def converge_file(path: str, dry: bool) -> tuple[bool, str]:
+    """Make one settings.json right. (changed, line). An account with no config dir is skipped (nothing is created for it);
+    an unchanged file is not touched; a change keeps one backup of the file as it was, in the file's own mode. The file is
+    re-read just before the replace: when Claude wrote it meanwhile the merge is redone once, and then skipped with a warning
+    line rather than overwriting that write."""
+    if not os.path.isdir(os.path.dirname(path)):
         return False, ""
-    if dry:
-        return True, f"write {path} (env.{VAR} = {WANT!r})"
-    if old:
+    for attempt in (1, 2):
+        old, raw = _read_settings(path)
+        new = with_autoupdater_off(old, path)
+        if new is None:
+            return False, ""
+        if dry:
+            return True, f"write {path} (env.{VAR} = {WANT!r})"
         real = os.path.realpath(path)
-        with open(real + BACKUP, "w", encoding="utf-8", newline="\n") as f:
-            f.write(old)
-    _atomic_write(path, new)
-    return True, f"wrote {path} (env.{VAR} = {WANT!r})"
+        mode = os.stat(real).st_mode & 0o777 if raw is not None else None
+        if _read_settings(path)[1] != raw:  # changed under us
+            continue
+        if old:
+            bak = real + BACKUP
+            fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode or 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(old)
+            if mode is not None and os.name != "nt":
+                os.chmod(bak, mode)
+        _guard_hook(path)  # a test seam: a write that lands here is the race
+        if _read_settings(path)[1] != raw:
+            continue
+        _atomic_write(path, new, mode)
+        return True, f"wrote {path} (env.{VAR} = {WANT!r})"
+    return False, f"WARNING {path} changed while stile was merging it twice; left it alone, the next install retries"
+
+
+def _guard_hook(path: str) -> None:
+    """Called after the backup and before the final re-read; does nothing (tests replace it)."""
 
 
 def step_settings(m: Machine, p: Placement, dry: bool, paths: Paths, run=subprocess.run) -> dict:
@@ -99,8 +125,8 @@ def step_settings(m: Machine, p: Placement, dry: bool, paths: Paths, run=subproc
         return {"id": "claude_env", "changed": False, "detail": "unchanged (Windows: not managed until #131 adds the update task)"}
     for path in paths.claude_settings:
         c, line = converge_file(path, dry)
-        if c:
-            changed = True
+        changed = changed or c
+        if line:
             lines.append(line)
     return {"id": "claude_env", "changed": changed, "detail": "\n".join(lines) if lines else "unchanged"}
 
@@ -124,21 +150,46 @@ def check_settings(texts: dict[str, str | None]) -> tuple[list[str], list[str]]:
     return problems, seen
 
 
+WARN_AGE_S = 3 * 86400
+FAIL_AGE_S = 7 * 86400
+
+
+def staleness(state_text: str | None, now: float) -> tuple[str, str]:
+    """(status, summary) for D-L19 from the text of <state>/claude-update.json: ok within 3 days of the last success, warn
+    after 3 days or when no run has succeeded yet, fail after 7 days."""
+    try:
+        last = float(json.loads(state_text)["last_success"]) if state_text else None
+    except (ValueError, KeyError, TypeError):
+        last = None
+    if last is None:
+        return "warn", "no successful stile claude update is recorded yet (the daily timer runs it)"
+    days = (now - last) / 86400
+    if now - last > FAIL_AGE_S:
+        return "fail", f"the last successful claude update was {days:.1f} days ago; Claude is frozen while its self-updater is off"
+    if now - last > WARN_AGE_S:
+        return "warn", f"the last successful claude update was {days:.1f} days ago"
+    return "ok", f"the last successful claude update was {days:.1f} days ago"
+
+
 # ---------------------------------------------------------------- pruning
 
-def version_key(name: str) -> tuple:
-    return tuple(int(x) if x.isdigit() else x for x in re.split(r"[.\-]", name))
+_VERSION = re.compile(r"^\d+(\.\d+)+$")
+
+
+def version_key(name: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in name.split("."))
 
 
 def plan_prune(names: list[str], current: str | None, in_use: set[str]) -> tuple[list[str], list[str]]:
     """(keep, delete) over the version file names. Kept: `current`, the newest version before it, every version after it, and
     anything in use. With no `current` nothing is deleted (the launcher could not be read, so no version is known to be spare)."""
-    ordered = sorted(names, key=version_key)
+    odd = sorted(n for n in names if not _VERSION.match(n))  # not a plain dotted-numeric version: never ours to prune
+    ordered = sorted((n for n in names if _VERSION.match(n)), key=version_key)
     if current is None or current not in ordered:
-        return ordered, []
+        return odd + ordered, []
     at = ordered.index(current)
     keep = set(ordered[max(at - 1, 0):]) | (set(ordered) & in_use)
-    return [n for n in ordered if n in keep], [n for n in ordered if n not in keep]
+    return odd + [n for n in ordered if n in keep], [n for n in ordered if n not in keep]
 
 
 def in_use_versions(versions_dir: str, proc_root: str = "/proc") -> set[str]:
