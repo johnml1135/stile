@@ -457,6 +457,11 @@ class FakeJob:
 
     def resume(self, proc):
         self.resumed = getattr(self, "resumed", 0) + 1
+        return getattr(self, "resume_ok", True)
+
+    def terminate(self):
+        self.terminated = True
+        return True
 
     def close(self):
         self.closed = True
@@ -497,13 +502,58 @@ class WindowsPathTests(unittest.TestCase):
             self.assertEqual((released, waits[0][2]), ([os.getpid()], klass))  # admitted first, lease dropped after
 
     def test_memory_max_hit_is_recorded_as_the_exit_reason(self):
-        job = FakeJob(figures=(1_000_000, 9_000, 1, 2))
+        job = FakeJob(figures=(1_000_000, 7_500, 1, 2))  # under the limit, as a failed allocation leaves it, but within 90%
         code, info, _, _, _, d, _ = self.run_win("normal", 1, job=job, memory_max=8_000)
         self.assertEqual(info["exit_reason"], "memory-max")
         with open(d + "/s/run-class.json", encoding="utf-8") as f:
             self.assertEqual(next(iter(json.load(f).values()))["last_exit_reason"], "memory-max")
         _, info, *_ = self.run_win("normal", 1, job=FakeJob(figures=(1, 100, 1, 2)), memory_max=8_000)
         self.assertNotIn("exit_reason", info)
+        _, info, *_ = self.run_win("normal", 0, job=FakeJob(figures=(1, 7_900, 1, 2)), memory_max=8_000)
+        self.assertNotIn("exit_reason", info)  # near the limit but it succeeded
+
+    def test_ctrl_c_timeout_terminates_the_job_not_just_the_child(self):
+        popped = []
+
+        class P:
+            terminated = False
+
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise KeyboardInterrupt
+                if not P.terminated and not job.terminated_flag():
+                    raise subprocess.TimeoutExpired("x", timeout)
+                return 1
+
+            def terminate(self):
+                P.terminated = True
+                popped.append("child")
+        job = FakeJob()
+        job.terminated_flag = lambda: getattr(job, "terminated", False)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch.object(runclass, "INTERRUPT_GRACE_S", 0.01):
+            code, _ = runclass.run_classed(M, "wsl", "normal", ["t"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
+                                           environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: job,
+                                           release_fn=lambda p, pid: None)
+        self.assertEqual(code, 130)
+        self.assertTrue(job.terminated)
+        self.assertEqual(popped, [])  # the job did it; child.terminate() is only the no-job fallback
+
+    def test_failed_resume_and_unapplied_limits_warn_and_are_in_the_record(self):
+        job = FakeJob()
+        job.resume_ok, job.limits_ok = False, False
+        import io
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            _, info, *_ = self.run_win("normal", 0, job=job)
+        self.assertTrue(info["resume_failed"])
+        self.assertTrue(info["limits_unapplied"])
+        self.assertIn("could not be resumed", err.getvalue())
+        self.assertIn("could not be set", err.getvalue())
 
     @unittest.skipUnless(os.name == "nt", "job objects: Windows only")
     def test_a_job_memory_limit_stops_a_command_that_allocates_past_it(self):
