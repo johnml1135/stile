@@ -117,10 +117,8 @@ class BuildFacts(_Json):
 @dataclass(frozen=True, slots=True)
 class AdmitFacts(_Json):
     reserve_mem_gb: float
-    per_job_mem_mb: int
-    max_jobs: int
     load_per_core: float
-    grant_interval_s: float = 15.0  # no admit passes this soon after a lease was granted: its load has not shown yet
+    grant_interval_s: float = 15.0  # no admit passes this soon after another grant: its load has not shown yet
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,9 +203,7 @@ class FollowMain(_Json):
     """Opt-in for `stile follow-main`: keep a warm build at the tip of the repo's default branch (WSL only)."""
     worktree: str  # the worktree's name under the repo's WSL worktree root
     command: tuple[str, ...]  # argv run in that worktree, under nice and ionice
-    jobs: int  # what `stile admit --jobs` is asked for
-    producer_admits: bool = False  # the command admits each heavy step itself (example-app): follow-main skips its own `stile admit` and treats exit 30 as deferred
-    seed_priority: bool = False  # the seed build is admitted through its own one slot per repo and is exempt from the max_jobs count only; memory, disk and the normal load ceiling still apply
+    producer_admits: bool = False  # the command admits each heavy step itself (example-app): follow-main skips its own admission and treats exit 30 as deferred
     ignore_paths: tuple[str, ...] = ()  # git-style globs (`**` crosses folders): when every file changed since the last seeded sha matches one, the bump is skipped (nothing a build reads changed)
     quiet_seconds: int = 0  # after the tip moves, wait until it has been still this long before building (0 = build at once)
     max_stale_seconds: int = 0  # with quiet_seconds, never let the gap since the first unseeded tip exceed this (0 = 4 x quiet_seconds)
@@ -729,12 +725,10 @@ class _Validator:
             sccache_port=self.get(build_t, "sccache_port", bk, lambda v, key: self.int_(v, key, 1024, 65535),
                                   4326 if p == "windows" else 4226),
             sccache_dir=sccache_dir, caches=caches)
-        at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "per_job_mem_mb", "max_jobs", "load_per_core", "grant_interval_s"})
+        at = self.table(t.get("admit", {}), f"{k}.admit", {"reserve_mem_gb", "load_per_core", "grant_interval_s"})
         ak = f"{k}.admit"
         admit = AdmitFacts(
             reserve_mem_gb=self.get(at, "reserve_mem_gb", ak, lambda v, key: self.num(v, key, 0), 6.0),
-            per_job_mem_mb=self.get(at, "per_job_mem_mb", ak, lambda v, key: self.int_(v, key, 0), 500),
-            max_jobs=self.get(at, "max_jobs", ak, lambda v, key: self.int_(v, key, 1), 30),
             load_per_core=self.get(at, "load_per_core", ak, lambda v, key: self.num(v, key, 0, lo_open=True), 2.5),
             grant_interval_s=self.get(at, "grant_interval_s", ak, lambda v, key: self.num(v, key, 0), 15.0))
         return build, admit

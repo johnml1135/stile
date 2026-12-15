@@ -44,8 +44,6 @@ worktree_idle_hours = 24     # remove clean, landed worktrees idle for this long
 
 [placements.windows.admit]
 reserve_mem_gb = 6.0
-per_job_mem_mb = 500
-max_jobs = 30
 load_per_core = 2.5
 
 [placements.wsl]
@@ -80,8 +78,6 @@ playwright = { path = "~/.cache/ms-playwright", cap = "3G" }
 
 [placements.wsl.admit]
 reserve_mem_gb = 6.0
-per_job_mem_mb = 500
-max_jobs = 30
 load_per_core = 2.5
 
 [placements.wsl.reclaim]

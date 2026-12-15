@@ -139,7 +139,7 @@ class ClassedCwdTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)  # registered first, so it runs last: after the cwd is restored
         self.addCleanup(os.chdir, os.getcwd())  # Windows cannot remove the directory that is the cwd
         with mock.patch.object(run.runclass, "run_classed", return_value=(0, {})) as rc:
-            args = argparse.Namespace(klass="normal", placement=None, timeout=None, cwd=d, name=None, json=False, jobs=1, cmd=["x"])
+            args = argparse.Namespace(klass="normal", placement=None, timeout=None, cwd=d, name=None, json=False, cmd=["x"])
             run._cmd_classed(FakeM(), "wsl", args, ["x"])
             self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))
             self.assertTrue(rc.called)

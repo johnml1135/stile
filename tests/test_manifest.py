@@ -28,11 +28,11 @@ class SchemaTest(unittest.TestCase):
         return manifest.parse(text, m.repos[0])
 
     def test_full_manifest(self):
-        mf = self.parse(manifest_text({"command": ["pwsh", "-File", "b.ps1"], "jobs": 2, "seed_priority": True, "producer_admits": True,
+        mf = self.parse(manifest_text({"command": ["pwsh", "-File", "b.ps1"], "producer_admits": True,
                                              "ignore_paths": ["docs/**"], "quiet_seconds": 300, "max_stale_seconds": 1200},
                                       tools=[{"name": "sccache", "why": "cache", "fix": "install it", "placements": ["wsl"]}]))
         self.assertEqual(mf.modes["seed"], ("pwsh", "-File", "b.ps1"))
-        self.assertEqual(mf.seed, FollowMain("seed-main", ("pwsh", "-File", "b.ps1"), 2, True, True, ("docs/**",), 300, 1200))
+        self.assertEqual(mf.seed, FollowMain("seed-main", ("pwsh", "-File", "b.ps1"), True, ("docs/**",), 300, 1200))
         self.assertEqual(mf.tools, (Tool("sccache", "cache", "install it", ("wsl",)),))
 
     def test_schema_only_has_no_seed(self):
@@ -47,7 +47,7 @@ class SchemaTest(unittest.TestCase):
             "schema = 1\n[land]\nroute = 'pr'\n": "land",  # the route is machine.toml's, not the manifest's
             "schema = 1\n[seed]\nproducer = 'nope'\n": "seed.producer",
             "schema = 1\n[build.modes]\na = []\n": "build.modes.a",
-            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\njobs = 0\n": "seed.jobs",
+            "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\njobs = 4\n": "seed.jobs",
             "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nproducer_admits = 'yes'\n": "seed.producer_admits",
             "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nworktree = '../x'\n": "seed.worktree",
             "schema = 1\n[build.modes]\na = ['x']\n[seed]\nproducer = 'a'\nquiet_seconds = 300\nmax_stale_seconds = 100\n": "seed.max_stale_seconds",
@@ -123,17 +123,17 @@ class OriginTest(unittest.TestCase):
         git("fetch", "origin", cwd=self.wsl)
 
     def test_read_from_origin_main_without_a_checkout(self):
-        self.publish(manifest_text({"command": ["true"], "jobs": 3}))
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 3}))
         self.assertFalse(os.path.exists(os.path.join(self.wsl, ".stile")))  # wsl's working tree has no manifest
         r = manifest.refresh(self.m, "wsl", self.repo, self.state)
-        self.assertEqual(r.follow_main.jobs, 3)
+        self.assertEqual(r.follow_main.quiet_seconds, 3)
         self.assertTrue(os.path.exists(manifest.cache_file(self.state, "r")))
 
     def test_cache_is_what_load_reads_and_refresh_updates_it(self):
-        self.publish(manifest_text({"command": ["true"], "jobs": 2}))
-        jobs = lambda r: r.follow_main.jobs
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 2}))
+        jobs = lambda r: r.follow_main.quiet_seconds
         self.assertEqual(jobs(manifest.refresh(self.m, "wsl", self.repo, self.state)), 2)
-        self.publish(manifest_text({"command": ["true"], "jobs": 7}))
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 7}))
         self.assertEqual(jobs(manifest.attach_cached(self.m, "wsl", self.state).repos[0]), 2)  # load never reads git once cached
         self.assertEqual(jobs(manifest.refresh(self.m, "wsl", self.repo, self.state)), 7)
         self.assertEqual(jobs(manifest.attach_cached(self.m, "wsl", self.state).repos[0]), 7)
@@ -149,24 +149,24 @@ class OriginTest(unittest.TestCase):
         self.assertEqual(manifest.read_cache(self.state, "r"), "")
 
     def test_unreadable_origin_keeps_the_cache(self):
-        manifest.write_cache(self.state, "r", manifest_text({"command": ["true"], "jobs": 9}))
+        manifest.write_cache(self.state, "r", manifest_text({"command": ["true"], "quiet_seconds": 9}))
         gone = dataclasses.replace(self.m, placements={**self.m.placements, "wsl": dataclasses.replace(self.m.placements["wsl"], repos_root="/nonexistent-root")})
-        self.assertEqual(manifest.refresh(gone, "wsl", gone.repos[0], self.state).follow_main.jobs, 9)
+        self.assertEqual(manifest.refresh(gone, "wsl", gone.repos[0], self.state).follow_main.quiet_seconds, 9)
 
     def test_follow_main_round_reads_the_seed_rules_from_origin(self):
-        self.publish(manifest_text({"command": ["true"], "jobs": 5}))
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 5}))
         seen = {}
 
         def refresh(m, p, repo, state):
             out = manifest.refresh(m, p, repo, state)
-            seen["jobs"] = out.follow_main and out.follow_main.jobs
+            seen["quiet"] = out.follow_main and out.follow_main.quiet_seconds
             return out
 
         paths = paths_for("wsl", {"HOME": self.tmp.name})
         repo = dataclasses.replace(self.repo, follow_main=None)  # the machine had no seed facts (empty cache)
         with self.assertRaises(Refused):  # the round then needs gh and a clone setup; it must at least get past the manifest
             follow.run_round(self.m, "wsl", repo, paths, now=True, d=follow.Deps(refresh=refresh, run=lambda a, t: (_ for _ in ()).throw(Refused("stop here"))))
-        self.assertEqual(seen["jobs"], 5)
+        self.assertEqual(seen["quiet"], 5)
 
     def test_follow_main_without_a_seed_declaration_refuses_naming_the_manifest(self):
         self.publish(manifest_text())
@@ -183,9 +183,9 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
     publish = OriginTest.publish
 
     def seeded(self, jobs=2):
-        self.publish(manifest_text({"command": ["true"], "jobs": jobs}))
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": jobs}))
         r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
-        self.assertEqual((status, r.follow_main.jobs), ("ok", jobs))
+        self.assertEqual((status, r.follow_main.quiet_seconds), ("ok", jobs))
         return r
 
     def failing(self, verb):
@@ -199,11 +199,11 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
 
     def test_a_git_error_keeps_the_cached_manifest(self):
         self.seeded()
-        self.publish(manifest_text({"command": ["true"], "jobs": 5}))  # a new sha, so a read is attempted
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 5}))  # a new sha, so a read is attempted
         for verb in ("ls-tree", "show"):
             with self.failing(verb):
                 r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
-            self.assertEqual((status, r.follow_main.jobs), ("unconfirmed", 2), verb)
+            self.assertEqual((status, r.follow_main.quiet_seconds), ("unconfirmed", 2), verb)
         self.assertEqual(manifest.refresh_status(self.m, "wsl", self.repo, self.state)[1], "ok")
 
     def test_a_first_read_error_caches_nothing(self):
@@ -218,7 +218,7 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
         self.seeded()
         git("update-ref", "-d", "refs/remotes/origin/main", cwd=self.wsl)
         r, status = manifest.refresh_status(self.m, "wsl", self.repo, self.state)
-        self.assertEqual((status, r.follow_main.jobs), ("unconfirmed", 2))
+        self.assertEqual((status, r.follow_main.quiet_seconds), ("unconfirmed", 2))
         self.assertFalse(manifest.confirmed(self.state, "r"))
         self.assertEqual(manifest.read_key(self.state, "r"), manifest.NO_ORIGIN)
 
@@ -279,7 +279,7 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
 
     def test_install_user_and_heal_refresh_the_cache_on_both_placements(self):
         from tests.test_install import FakeRun
-        self.publish(manifest_text({"command": ["true"], "jobs": 6}))
+        self.publish(manifest_text({"command": ["true"], "quiet_seconds": 6}))
         for p in ("wsl", "windows"):
             state = os.path.join(self.tmp.name, "st-" + p)
             paths = dataclasses.replace(paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "h")}), state=state)
@@ -287,13 +287,13 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
             self.assertTrue(os.path.isdir(clone))
             with mock.patch.dict(install.STEPS, {(p, "user"): ()}):
                 install.install(self.m, p, "user", dry=False, paths=paths, run=FakeRun())
-            self.assertIn("jobs = 6", manifest.read_cache(state, "r") or "", p)
+            self.assertIn("quiet_seconds = 6", manifest.read_cache(state, "r") or "", p)
         state = os.path.join(self.tmp.name, "st-heal")
         with mock.patch.dict(os.environ, {"HOME": os.path.join(self.tmp.name, "hh")}), \
                 mock.patch("stile.heal.heal_work_disk", lambda *a: []), mock.patch("stile.heal.heal_strays", lambda *a: []), \
                 mock.patch("stile.heal.paths_for", lambda p, env: dataclasses.replace(paths_for("wsl", {"HOME": "/h"}), state=state)):
             heal.heal(self.m, "wsl", dry=False, only={"nothing"})
-        self.assertIn("jobs = 6", manifest.read_cache(state, "r") or "")
+        self.assertIn("quiet_seconds = 6", manifest.read_cache(state, "r") or "")
 
 
 

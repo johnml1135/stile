@@ -17,14 +17,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "stile"
 OWNER = "stile/worktree_state.py"
 
-_LEASE = "removes stile's own lease or state file (a single file under its state dir), never a worktree"
+_LEASE = "removes stile's own state file (a single file under its state dir), never a worktree"
 _TMP = "removes a temp or staging file or folder stile itself just created"
 # (file, function, kind) -> (count, why it does not delete a worktree or a branch someone could miss)
 ALLOWED = {
-    ("stile/admit.py", "claim_release_lease", "os.remove"): (1, _LEASE),
-    ("stile/admit.py", "read_leases", "os.remove"): (2, _LEASE),
-    ("stile/admit.py", "release_lease", "os.remove"): (1, _LEASE),
-    ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
     ("stile/textfile.py", "write_metrics", "os.remove"): (1, _TMP),
     ("stile/runclass.py", "drop_live", "os.remove"): (1, "removes the Windows live-run marker file <state>/run-class/live/<run id> when the run ends or its process is gone: a stile state file, no worktree or branch"),
@@ -32,7 +28,6 @@ ALLOWED = {
     ("stile/claudeupdate.py", "prune", "os.remove"): (1, "removes one old Claude Code binary file under ~/.local/share/claude/versions that is neither the launcher's target, the one before it, a newer one, nor in any process's exe or maps (re-checked just before the delete): a downloaded binary, never a worktree or branch"),
     ("stile/ticket.py", "drop_ticket", "os.remove"): (1, "removes the admit queue's own wait ticket file, a stile state file"),
     ("stile/ticket.py", "read_tickets", "os.remove"): (1, "removes an expired or unreadable admit wait ticket file, a stile state file"),
-    ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),
     ("stile/agents.py", "delete_stale_records", "os.remove"): (1, "removes one Claude session record file <config dir>/sessions/<pid>.json that stile agents classified stale-record (re-checked, logged with caller heal): a pid record, no worktree or branch"),
     ("stile/agents.py", "_write_json_atomic", "os.unlink"): (1, "removes the notify ledger writer's own failed temp file next to notified.json: a stile state file, no worktree or branch"),
     ("stile/adopt.py", "_orphan", "os.remove"): (1, "removes the .git pointer of adopt's own empty --no-checkout temp worktree"),
@@ -56,7 +51,6 @@ ALLOWED = {
     ("stile/follow.py", "_remove", "os.remove"): (1, "removes follow-main's own marker or status file"),
     ("stile/follow.py", "render_status", "worktree dynamic subcommand"): (1, "a label and value pair in a status table"),
     ("stile/guard/state.py", "save", "os.remove"): (1, _TMP),
-    ("stile/heal.py", "heal_admit_leases", "os.remove"): (1, _LEASE),
     ("stile/heal.py", "heal_dotnet_tool_cache", "os.remove"): (1, "removes a stale dotnet tool cache file"),
     ("stile/heal.py", "heal_lock_files", "os.remove"): (1, "removes an index.lock or HEAD.lock a dead git left, found through worktree_state.git_locks"),
     ("stile/install.py", "_install_skill", "os.rmdir"): (1, "removes the empty folder mkdtemp made for stile's own skill copy"),

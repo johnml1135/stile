@@ -163,7 +163,7 @@ class CheckTest(unittest.TestCase):
         self.sha = git("rev-parse", "HEAD", cwd=other)
         git("fetch", "origin", "main:main", cwd=self.win)
         git("pull", "origin", "main", cwd=self.wsl)
-        self.cfg = FollowMain("seed-main", ("true",), 2)
+        self.cfg = FollowMain("seed-main", ("true",))
         mf = Manifest(modes={"build": ("make",)}, seed=self.cfg)
         self.repo = dataclasses.replace(m.repos[0], merge="direct", follow_main=self.cfg, manifest=mf)
         self.m = dataclasses.replace(m, repos=(self.repo,))
@@ -314,12 +314,6 @@ class CheckTest(unittest.TestCase):
         repo = dataclasses.replace(self.repo, manifest=Manifest(incremental=inc, seed=self.cfg))
         self.assertEqual(self.check(repo=repo)["hold"], "honoured")
 
-    def test_release_runs_after_the_build(self):
-        got = []
-        seedcheck.noop_check(self.m, "wsl", self.repo, self.cfg, self.paths, self.sha, admit=lambda: (True, ""),
-                             release=lambda: got.append(1), build=self.build, env={}, log=lambda s: None)
-        self.assertEqual(got, [1])
-
 
 @posix_only
 class RoundTest(unittest.TestCase):
@@ -340,7 +334,7 @@ class RoundTest(unittest.TestCase):
                            alert=lambda paths, text: self.alerts.append(text), check_build=t.build,
                            refresh=lambda m, p, repo, state: repo)
 
-    def admit(self, m, p, jobs):
+    def admit(self, m, p):
         """The producer's admission is granted; the check's follows the test's script."""
         self.calls += 1
         return (True, "ok") if self.calls == 1 else self.t.admits[0]
@@ -450,7 +444,7 @@ class BuildsCommandTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.win, self.wsl, m = two_clones(self.tmp.name, self)
-        self.repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("true",), 2))
+        self.repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("true",)))
         self.m = dataclasses.replace(m, repos=(self.repo,))
         self.paths = paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "home")})
         self.main = git("rev-parse", "HEAD", cwd=self.wsl)

@@ -21,7 +21,7 @@ It is a tool, not a skill; agents learn it from the profile it renders.
 flowchart LR
     M[machine.toml<br/>one file, both placements] --> P[profile<br/>startup text for agents]
     M --> G[guard<br/>git shim + hooks]
-    M --> A[admit<br/>capacity leases]
+    M --> A[admit<br/>pressure, memory, disk]
     M --> F[follow-main<br/>warm build seeds]
     M --> B[bridge<br/>read-only git daemon]
     D[doctor] -. checks .-> M
@@ -87,8 +87,7 @@ in the default branch always needs `--rescue`, which saves its HEAD under `refs/
 `[placements.<p>.build.caches]` in the machine file declares size-capped caches (`name = { path, cap }`; kinds sccache, nuget, cargo,
 uv, pip, playwright). On every `stile heal` run, low disk or not, a cache over its cap loses its least recently used whole units
 until it is under the cap (last use is the newest of the unit's own marker files, per kind in
-[ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)); uv is pruned with `uv cache prune` instead. A path that is not the tool's own cache folder (home, a repo root, the wrong layout) is refused loudly (load, doctor, heal) and nothing is evicted; eviction is report-only on Windows for now. Nothing runs while an admit
-lease is held or a build tool that uses the cache is running. Every unit is listed in `<state>/heal/cache-<name>-<time>.txt`, and
+[ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)); uv is pruned with `uv cache prune` instead. A path that is not the tool's own cache folder (home, a repo root, the wrong layout) is refused loudly (load, doctor, heal) and nothing is evicted; eviction is report-only on Windows for now. Nothing runs while a build tool that uses the cache is running. Every unit is listed in `<state>/heal/cache-<name>-<time>.txt`, and
 `stile heal --dry-run` lists without deleting. The sccache cap is exported as `SCCACHE_CACHE_SIZE` by `stile build-env` (WSL) and the
 persistent user environment on Windows (`stile install --user`), and doctor D-W12 / D-L12 check it.
 
@@ -141,7 +140,6 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `worktree new\|list\|remove\|adopt` | Create, list, remove and adopt worktrees. |
 | `fetch-other` | Fetch refs from the other placement's bridge. |
 | `build-env` | Print the build environment. |
-| `admit` | Decide whether a build may start; `--lease` reserves the jobs until the holder exits. |
 | `twin new\|remove` | Create and remove a twin worktree. |
 | `land` | Fast-forward the merge placement's main to a reviewed branch (refused for `direct` repos). |
 | `install` | Install launchers, hooks, shim and rules for a placement. |
@@ -237,14 +235,14 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 
 `stile worktree remove <path>` removes a worktree only when nothing is lost: it refuses uncommitted or untracked files, submodule work, ignored files that are not build output or cache (a local `.env`, a database, an ignored nested git clone with unpushed, stashed or dirty work), per-worktree refs (`refs/bisect`, `refs/worktree`, `refs/rewritten`), commits on no branch, locks, keep markers and busy folders, and says which. `--force` overrides only the uncommitted-file kinds (dirty, ignored, submodule): it speaks for what the check saw, never for commits, refs, locks, keep markers or busy folders, and a file written after the check still refuses the removal (the tree is renamed aside, compared with the check, and deleted only if unchanged). `--rescue` first saves a detached HEAD's commits and the per-worktree refs under `refs/stile/rescue/`. See [docs/worktree-removal.md](docs/worktree-removal.md).
 
-`stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, the seed, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, a live admit lease, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
+`stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, the seed, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
 
 ### Following main (warm build seeds)
 
-Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `[seed]` keys: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`, `priority`, `producer_admits`.
+Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `[seed]` keys: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`, `producer_admits`.
 
 A repo opts in with a `[seed]` table in its own `.stile/manifest.toml` (`producer` names a `[build.modes]` command and is
-required; `worktree` defaults to `seed-main`, `jobs` to 4; WSL only), read from origin/main ([ADR 0007](docs/adr/0007-repo-manifest.md),
+required; `worktree` defaults to `seed-main`; WSL only), read from origin/main ([ADR 0007](docs/adr/0007-repo-manifest.md),
 [examples/manifest.example.toml](examples/manifest.example.toml)). A repo without it is unaffected. machine.toml no longer
 takes `follow_main`; `merge` stays.
 
@@ -260,7 +258,7 @@ wait for the GitHub tip to move (`wait-main`), sync local main as `stile worktre
 to 10 min until it reaches the tip, then seeding whatever local main is), create the detached worktree or fast-forward
 it (a dirty one is refused, alerted through a profile notice, and left alone), write the keep markers there (`.stile-keep` and the `[lanes] keep_markers`; git-ignored
 through the clone's `info/exclude`) so cleanup keeps it, and run the command under nice and ionice once
-`stile admit --jobs N` says start (follow-main leases its jobs to its own process for the build and releases them after). When admit says wait it queues nothing: it backs off (30 s doubling to 10 min), re-reads
+The admission gate says start. When it says wait it queues nothing: it backs off (30 s doubling to 10 min), re-reads
 the tip and builds only the newest. A failed round records the tip as attempted, alerts once per distinct message and waits
 for the next move. `stile follow-main status [repo]` prints `~/.local/state/stile/follow-main/<repo>.json`. `--now` seeds the
 current tip without waiting and `--command` replaces the command (dry runs).
@@ -332,15 +330,31 @@ git config core.hooksPath scripts/hooks
 Bypass it on purpose with `git push --no-verify`. `scripts/install-smoke.sh` installs into a throwaway HOME and runs
 only in GitHub Actions; it refuses everywhere else.
 
-## Admit leases
+## Admission
 
-`stile admit --jobs N` alone is a point-in-time check and reserves nothing. `stile admit --jobs N --lease [--hold-pid PID]` also
-records `{pid, start time, jobs, repo, cwd, time}` in `<state>/admit/lease.<pid>.json` when it says start. PID is the long-lived process
-running the work (the script or shell: `$$` in bash, `$PID` in pwsh); the default is the parent of `stile admit`, which is only right when
-that parent is the script itself. A lease ends when that process exits (a pid reused by another process, seen by its start time, does not
-count), or on `stile admit --release [--hold-pid PID]`. `stile admit --lease --hold-pid P --shrink --jobs N` lowers P's own live lease to N with no load check or ticket (same lease, start identity and expiry; logged as kind `lease-shrink`); N equal to the lease is a no-op success, N above it or no live lease for P is refused with exit 2 and a reason. One lease per holder: asking again replaces it, and a holder never competes with its
-own lease. Every admit (leased or not) counts `N + sum over live holders of max(lease jobs, busy jobs in that holder's process tree) + busy jobs under no holder <= max_jobs` (where trees cannot be read, Windows, `max(busy, leased)`) and refuses for `grant_interval_s` (admit key,
-default 15) after a new holder's grant (a holder asking again keeps its first grant time; `--release-blocker` is exempt), so a burst cannot all pass one idle snapshot; load, memory and disk floors are unchanged (`--release-blocker` doubles the load ceiling and skips the max build jobs cap, a seed build skips only the max build jobs cap and keeps the normal load ceiling; the blocker's one lease per repo stays); a blocker asked for and not used is reported as `release_blocker_refused` (`relaxed-check` or `lease-held`) with `release_blocker_reason_detail` and `release_blocker_repo`, and one text line `release-blocker not granted: <why>`. The gate is CPU pressure (issue 106): `/proc/pressure/cpu` "some" avg10 and avg60 (percent of time some task waited for a core) and `/proc/pressure/memory` "full" avg10 are read at decision time. A normal ask (and a seed) is refused when avg10 >= 40% or avg60 >= 50% (reason `cpu pressure some avg10 45% (limit 40%), avg60 ...`, metrics reason `cpu_pressure`) or memory full avg10 >= 10%; `--release-blocker` (urgent) is refused only at avg10 >= 80%, avg60 >= 90% or memory full >= 25%, and skips the build-jobs cap. The load average is logged (`load1`, `load5`, `load15`) and gates only where `/proc/pressure` is absent (then load against 2.5 x cores, doubled for a release blocker). Memory and disk floors are unchanged. The build-jobs count charges a lease its measured cores (`ceil` of the load sampler's `lease-cpu.json` figure, capped at the jobs it declared) once a reading under 5 min old exists, and its declared jobs before that, so an idle lease stops holding slots. A refused ask takes a ticket `<state>/admit/wait.<key>.json` (key: directory, command line, jobs, so a fresh shell per poll keeps its place; known limit: two identical commands in one directory share one ticket; it keeps its first-refusal time); while an older ticket waits for CPU pressure, a newcomer is held behind it (`cpu pressure queue: an older ask ... goes first`), so small asks cannot take every dip ahead of a big one. There is no age ramp and no projection of grants not yet in the load: pressure is a measured stall, and the grant interval spaces bursts. A ticket is dropped when its process is gone and it has not asked for 60 s, or after 10 min of silence. Release blockers and seeds do not queue behind waiters. Dead leases are pruned on each admit and by `stile heal`; `stile doctor` (D-X11) lists the live ones
-and warns on a lease older than 8 h or a dead one. Every answer is appended to `<state>/admit/decisions.jsonl` (repeated refusals from one caller collapse into one row with a count), with the 1, 5 and 15-minute load and the jobs granted in the last two minutes (logged, not gated on), plus `cpu_some10`, `cpu_some60`, `mem_full10` and `waited_s`. `stile heal` removes a release-blocker or seed lease file only when its holder is gone. `stile load report [--since 24h]` shows the peak and the share of samples over the ceiling for the 1, 5 and 15-minute load (WSL; the `stile-load` timer samples each minute into `<state>/load/samples.jsonl`) and the busiest processes no lease covers. Ask for what the run really uses (a ExampleApp `test.ps1` run is about 12 processes).
+`stile run --class urgent|normal|background -- <cmd>` is the only way to get admitted; nothing else asks and there is no job
+count or reservation. A run waits (polling every 5 s, saying why every 60 s) until the class is admitted, then starts the command
+in its slice (docs/run-class.md). The answer comes from the class, CPU pressure (PSI), the memory floor and the disk floors.
 
-A lease carries a ttl (2 h). Past it, `stile heal` releases the lease only when the holder has no live child process and its process tree's CPU ticks and read+write bytes (`/proc/<pid>/io`) did not change over 15 min between heal runs; unreadable counters count as not idle, so a working build keeps its lease. Remaining blind spot: work done wholly outside the holder's tree by something that is not a live child of it (a reparented daemon, a systemd unit, Windows work behind WSL interop) looks idle.
+The gate is CPU pressure (issue 106): `/proc/pressure/cpu` "some" avg10 and avg60 (percent of time some task waited for a core) and
+`/proc/pressure/memory` "full" avg10, read at decision time. WSL requires them (`stile doctor` D-X11 fails without them). A normal
+run (and a seed) is refused when avg10 >= 40% or avg60 >= 50% (reason `cpu pressure some avg10 45% (limit 40%), avg60 ...`, metrics
+reason `cpu_pressure`) or memory full avg10 >= 10% while memory is also short; an urgent run is refused only at avg10 >= 80%,
+avg60 >= 90% or memory full >= 25%. Below the calm level (avg10 < 15% and avg60 < 20%) every ask is granted. Between calm and the
+gate asks go oldest first, one grant per `grant_interval_s` (default 15; reason `a run was admitted N s ago ...`, metrics reason
+`grant_interval`), so a burst cannot all pass one reading. Windows has no pressure counters: there only the grant interval, memory
+and disk apply, and the class sets the process priority. Memory refuses below `reserve_mem_gb` available (reason `memory 4.1 GB
+free < 6 GB reserve`); a disk refuses at or below its block limit and warns below its warn limit. The background class takes only
+the read-only, memory and disk floors, with starts spaced 10 s apart. `load_per_core` is no longer an admission gate; it sets the
+ceiling `stile load report` and the deep worktree scans compare the load average with.
+
+A refused normal ask takes a ticket `<state>/admit/wait.<key>.json` (key: the run's own pid; it keeps its first-refusal time).
+While an older ticket waits for CPU pressure and was seen asking within 180 s, a newcomer is held behind it unless pressure is calm
+(`cpu pressure queue: an older ask ... goes first`). A ticket is dropped when its process is gone and it has not asked for 60 s, or
+after 10 min of silence. Urgent runs and seeds do not queue behind waiters. Decisions run one at a time under
+`<state>/admit/admit.lock`; a lock held too long is itself a wait.
+
+Every answer is appended to `<state>/admit/decisions.jsonl` (repeated refusals from one run collapse into one row with a count),
+with the 1, 5 and 15-minute load, `cpu_some10`, `cpu_some60`, `mem_full10` and `waited_s`. `stile load report [--since 24h]` shows
+the peak and the share of samples over the ceiling for the 1, 5 and 15-minute load (WSL; the `stile-load` timer samples each minute
+into `<state>/load/samples.jsonl`) and the admit answers of the same window.

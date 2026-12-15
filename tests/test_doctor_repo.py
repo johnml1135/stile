@@ -95,50 +95,6 @@ def one(results, id, **detail):
     return found[0]
 
 
-class AdmitLeaseDoctor(unittest.TestCase):
-    D = "/home/you/.local/state/stile/admit"
-
-    def lease(self, pid, age_h, start="s"):
-        return json.dumps({"pid": pid, "start": start, "jobs": 12, "repo": "example-app", "cwd": "/x",
-                           "time": NOW - age_h * 3600}).encode()
-
-    def check(self, files, alive=(1,), extra=None):
-        fake = Fake(files={**{f"{self.D}/{n}": b for n, b in files.items()}, **(extra or {})}, dirs={self.D: list(files)})
-        with mock.patch("stile.admit.process_start", side_effect=lambda pid: "s" if pid in alive else None):
-            return one(doctor.run_checks(machine(), "wsl", fake.ctx(env={"HOME": "/home/you"}), {"D-X11"}), "D-X11")
-
-    def test_none_ok(self):
-        self.assertEqual(self.check({}).status, "ok")
-
-    def test_live_lease_listed(self):
-        r = self.check({"lease.1.json": self.lease(1, 1)})
-        self.assertEqual((r.status, r.detail["jobs"]), ("ok", 12))
-
-    def test_old_lease_warns(self):
-        self.assertEqual(self.check({"lease.1.json": self.lease(1, 9)}).status, "warn")
-
-    def test_old_lease_shows_a_stopped_holder(self):
-        with mock.patch("stile.admit.process_state", return_value="T"):
-            r = self.check({"lease.1.json": self.lease(1, 9)})
-        self.assertEqual(r.status, "warn")
-        self.assertIn("(stopped)", r.summary)
-        self.assertEqual(r.detail["leases"][0]["state"], "stopped")
-
-    def test_old_lease_shows_how_long_a_holder_was_stopped(self):
-        from stile import admit
-        lease = self.lease(1, 9)
-        key = admit.stopped_key(admit.parse_lease(lease.decode()))
-        seen = json.dumps({key: NOW - 600}).encode()
-        with mock.patch("stile.admit.process_state", return_value="T"):
-            r = self.check({"lease.1.json": lease},
-                           extra={"/home/you/.local/state/stile/heal/stopped.json": seen})
-        self.assertIn("stopped for 10m", r.summary)
-
-    def test_dead_lease_warns_with_heal_fix(self):
-        r = self.check({"lease.2.json": self.lease(2, 1)})
-        self.assertEqual((r.status, r.fix), ("warn", "stile heal"))
-
-
 class RepoChecks(unittest.TestCase):
     def run_id(self, m, p, fake, id, **kw):
         return doctor.run_checks(m, p, fake.ctx(**kw), {id})
@@ -632,3 +588,20 @@ class ConfigAgainstRealGit(unittest.TestCase):
                     want = g("config", "--get-all" if all_ else "--get", key, cwd=repo)
                     expect = [ln.strip() for ln in want.stdout.splitlines() if ln.strip()] if want.returncode == 0 else None
                     self.assertEqual(doctor._config(ctx, m, "wsl", repo, key, all_=all_), expect, (key, all_))
+
+
+class PsiCheck(unittest.TestCase):
+    """D-X11: WSL admission gates on CPU pressure, so unreadable /proc/pressure is a failure."""
+    def result(self, files):
+        f = Fake()
+        f.files.update(files)
+        return one(doctor.run_checks(machine(), "wsl", f.ctx(), {"D-X11"}), "D-X11")
+
+    def test_dx11(self):
+        both = {"/proc/pressure/cpu": b"some avg10=0.00\n", "/proc/pressure/memory": b"some avg10=0.00\n"}
+        self.assertEqual(self.result(both).status, "ok")
+        for gone in both:
+            r = self.result({k: v for k, v in both.items() if k != gone})
+            self.assertEqual(r.status, "fail")
+            self.assertIn(gone, r.summary)
+        self.assertEqual(self.result({}).status, "fail")

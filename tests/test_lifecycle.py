@@ -146,7 +146,7 @@ class SeedKeepTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.win, self.wsl, m = two_clones(self.tmp.name, self)
-        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("x",), 4))
+        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("x",)))
         self.m = dataclasses.replace(m, repos=(repo,))
 
     def seed(self):

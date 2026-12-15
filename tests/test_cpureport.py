@@ -136,19 +136,19 @@ class QueryTest(unittest.TestCase):
 
     def test_admit_waits_report_count_median_and_max_by_reason(self):
         f = Fake(("stile_admit_wait_seconds_count", scalar(4.0)), ("histogram_quantile", scalar(12.0)), ("max_over_time", scalar(788.0)),
-                 ("stile_admit_decisions_total", [({"reason": "cpu_pressure"}, 3.0), ({"reason": "build_jobs"}, 1.0)]))
+                 ("stile_admit_decisions_total", [({"reason": "cpu_pressure"}, 3.0), ({"reason": "memory"}, 1.0)]))
         out = c.det_refusals(f, "3600s")
         self.assertEqual(out["waits"], {"count": 4.0, "median_s": 12.0, "max_s": 788.0})
         r = build(f, 3600)
         text = c.report_text(r)
-        self.assertIn("(e) 4 asks waited (median 12 s, max 788 s) by reason: cpu_pressure 3, build_jobs 1", text)
+        self.assertIn("(d) 4 asks waited (median 12 s, max 788 s) by reason: cpu_pressure 3, memory 1", text)
 
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
         every = [c.q_cores(), c.q_span(w), c.q_groups(w), c.q_units(w), c.q_classes(w), c.q_runs(w), c.q_background_while_stalled(w),
                  c.q_noop_work(), c.q_refusals(w), *c.q_waits(w).values(), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
                  *c.q_class_psi(w).values(), *c.q_mem(w).values(), *c.q_disk(w).values(), *c.q_overhead(w).values(),
-                 *c.q_coverage(w).values(), *c.q_over_groups(w).values(), *c.q_psi_over(w).values(), *c.q_asked_used(w).values()]
+                 *c.q_coverage(w).values(), *c.q_over_groups(w).values(), *c.q_psi_over(w).values()]
         for q in every:
             self.assertNotIn("\\", q)
             self.assertEqual(q.count("("), q.count(")"), q)
@@ -160,8 +160,7 @@ class QueryTest(unittest.TestCase):
 
     def test_the_stile_series_names_are_the_ones_101_and_102_write(self):
         self.assertIn("stile_run_cpu_seconds_total", c.q_runs("60s"))
-        self.assertIn("stile_lease_declared_jobs", c.q_asked_used("60s")["asked"])
-        self.assertIn("stile_lease_used_cpu_cores", c.q_asked_used("60s")["used"])
+        self.assertFalse(hasattr(c, "q_asked_used"))
 
 
 class ReportTest(unittest.TestCase):
@@ -211,10 +210,8 @@ class ReportTest(unittest.TestCase):
         self.assertIn("rustfmt", self.text)
 
     def test_stile_series_missing_says_no_data_yet(self):
-        self.assertEqual(self.r["waste"]["asked_vs_used"]["status"], "pending")
+        self.assertNotIn("asked_vs_used", self.r["waste"])
         self.assertIn("no data yet (needs #101)", self.text)
-        self.assertIn("no data yet (needs #102)", self.text)
-        self.assertEqual(len(self.r["waste"]["pending"]), 3)
 
     def test_pull_back_skips_interactive_work_and_stiles_own_units(self):
         names = [x["name"] for x in self.r["pull_back"]["rows"]]
@@ -236,21 +233,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("holds only 10 min", c.report_text(r))
 
     def test_stile_series_present_fill_the_sections(self):
-        extra = [(c.M_DECLARED + "\"", scalar(1)), ("count(" + c.M_DECLARED, scalar(1)), ("count(" + c.M_USED, scalar(1)),
-                 ("avg_over_time(" + c.M_DECLARED, [({"repo": "a", "worktree": "w"}, 4.0), ({"repo": "b", "worktree": "w"}, 4.0)]),
-                 ("avg_over_time(" + c.M_USED, [({"repo": "a", "worktree": "w"}, 0.5), ({"repo": "b", "worktree": "w"}, 3.5)]),
-                 ("count(" + c.M_CHECK, scalar(1)), (c.M_CHECK + " > 0", [({"repo": "a", "check": "noop"}, 12.0)]),
+        extra = [("count(" + c.M_CHECK, scalar(1)), (c.M_CHECK + " > 0", [({"repo": "a", "check": "noop"}, 12.0)]),
                  ("count(" + c.M_RUN, scalar(1)),
                  ("sum by (class, repo, kind)", [({"class": "background", "repo": "a", "kind": "rustfmt"}, 3600.0)])]
         r = build(full_store(extra=extra), 86400)
-        rows = {x["name"]: x for x in r["waste"]["asked_vs_used"]["rows"]}
-        self.assertTrue(rows["a/w"]["flag"])
-        self.assertFalse(rows["b/w"]["flag"])
         self.assertEqual(r["waste"]["noop_did_work"]["rows"], [{"name": "a/noop", "work": 12.0}])
         self.assertEqual(r["piles"]["stile_runs"]["rows"][0]["name"], "background/a/rustfmt")
         text = c.report_text(r)
-        self.assertIn("a/w 4 vs 0.5 FLAG", text)
-        self.assertNotIn("needs #102", text)
+        self.assertNotIn("(c) no-op builds that did work: no data yet", text)
 
 
 class ParentGuardTest(unittest.TestCase):

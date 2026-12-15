@@ -6,7 +6,6 @@ seed = ["pwsh", "-NoProfile", "-File", "tools/build-seed.ps1", "-Action", "produ
 [seed]
 producer = "seed"
 worktree = "seed-main"
-jobs = 4
 producer_admits = true
 ignore_paths = [".github/**", "reports/**", "*.md"]
 quiet_seconds = 300

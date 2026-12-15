@@ -181,7 +181,7 @@ class RoundTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.win, self.wsl, m = two_clones(self.tmp.name, self)
-        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("true",), 2))
+        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("true",)))
         self.m = dataclasses.replace(m, repos=(repo,))
         self.repo = repo
         self.paths = follow.paths_for("wsl", {"HOME": os.path.join(self.tmp.name, "home")})
@@ -205,7 +205,7 @@ class RoundTest(unittest.TestCase):
             self.builds.append((argv, cwd, env))
             return self.code
         return follow.Deps(run=gh or FakeGh([ok(self.tip)]), sleep=self.clock.sleep, clock=self.clock, log=lambda m: None,
-                           admit_verdict=lambda m, p, j: (self.admit.pop(0) if len(self.admit) > 1 else self.admit[0], "busy"),
+                           admit_verdict=lambda m, p: (self.admit.pop(0) if len(self.admit) > 1 else self.admit[0], "busy"),
                            build=build, alert=lambda paths, text: self.alerts.append(text), winrun=self.herdr,
                            refresh=lambda m, p, repo, state: repo)  # the manifest is covered in test_manifest
 
@@ -222,7 +222,7 @@ class RoundTest(unittest.TestCase):
         return follow.run_round(self.m, "wsl", self.repo, self.paths, now=True, d=kw.pop("d", None) or self.deps(), **kw)
 
     def with_follow(self, **kw):
-        fm = FollowMain("seed-main", ("true",), 2, **kw)
+        fm = FollowMain("seed-main", ("true",), **kw)
         self.repo = dataclasses.replace(self.repo, follow_main=fm)
         self.m = dataclasses.replace(self.m, repos=(self.repo,))
 
@@ -344,7 +344,7 @@ class RoundTest(unittest.TestCase):
         self.assertIn(self.tip[:12], follow.render_status(st, 0))
 
     def producer_admits_round(self, code):
-        repo = dataclasses.replace(self.repo, follow_main=FollowMain("seed-main", ("true",), 2, True))
+        repo = dataclasses.replace(self.repo, follow_main=FollowMain("seed-main", ("true",), True))
         m = dataclasses.replace(self.m, repos=(repo,))
         self.code = code
         self.land("b.txt")
@@ -486,138 +486,36 @@ class RoundTest(unittest.TestCase):
         self.assertEqual((res["result"], len(self.builds)), ("seeded", 1))
         self.assertIsNone(follow.read_status(self.paths, "r")["pending_tip"])
 
-    def lease_round(self, load1, code=0, seed_priority=False, mem=40.0, pre=None, disk_free=None, busy=0):
-        """A round through the real admission (no injected verdict); returns (result or error, lease files seen during builds)."""
+    def admit_round(self, cpu10=5.0, code=0, mem=40.0, disk_free=None):
+        """A round through the real admission (no injected verdict); returns the result or the Refused."""
         state = os.path.join(self.tmp.name, "admit-state")
-        seen = []
-        gh = FakeGh([ok(self.tip)])
-        d = self.deps(gh)
-        d = dataclasses.replace(d, admit_verdict=None)
-
-        def build(argv, cwd, env):
-            seen.append(sorted(os.listdir(state)))
-            return code
-        d = dataclasses.replace(d, build=build)
-        m, repo = self.m, self.repo
-        if seed_priority:
-            repo = dataclasses.replace(repo, follow_main=dataclasses.replace(repo.follow_main, seed_priority=True))
-            m = dataclasses.replace(m, repos=(repo,))
+        d = dataclasses.replace(self.deps(FakeGh([ok(self.tip)])), admit_verdict=None, build=lambda argv, cwd, env: code)
+        m = self.m
         disks_free = {}
         if disk_free is not None:
             disks_free = {"root": disk_free}
             wsl = dataclasses.replace(m.placements["wsl"], disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),))
             m = dataclasses.replace(m, placements={**m.placements, "wsl": wsl})
-        if pre:
-            os.makedirs(state, exist_ok=True)
-            pre(state)
-        reading = admit.AdmitReading(mem_available_gb=mem, mem_total_gb=64.0, load1=load1, cores=8,
-                                     disks_free_gb=disks_free, build_jobs=busy, readonly_root=False)
+        reading = admit.AdmitReading(mem_available_gb=mem, mem_total_gb=64.0, load1=1.0, cores=8, disks_free_gb=disks_free,
+                                     readonly_root=False, cpu_some10=cpu10, cpu_some60=cpu10, mem_full10=0.0)
         with mock.patch("stile.admit._admit_dir", return_value=state), mock.patch("stile.admit.gather", return_value=reading):
             try:
-                res = follow.run_round(m, "wsl", repo, self.paths, now=True, d=d)
+                return follow.run_round(m, "wsl", self.repo, self.paths, now=True, d=d)
             except Refused as e:
-                res = e
-        leftover = sorted(n for n in os.listdir(state) if n.endswith(".lease") or n.startswith("lease.")) if os.path.isdir(state) else []
-        return res, seen, leftover
+                return e
 
-    def test_default_admission_leases_for_the_build_and_releases_on_success(self):
-        res, seen, leftover = self.lease_round(load1=1.0)
-        self.assertEqual(res["result"], "seeded")
-        self.assertEqual(seen, [["admit.lock", "last-grant.json", f"lease.{os.getpid()}.json", "wait.lock"]])
-        self.assertEqual(leftover, [])
+    def test_default_admission_builds_on_a_quiet_machine(self):
+        self.assertEqual(self.admit_round()["result"], "seeded")
 
-    def test_default_admission_releases_the_lease_when_the_build_fails(self):
-        res, seen, leftover = self.lease_round(load1=1.0, code=3)
-        self.assertIsInstance(res, Refused)
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(leftover, [])
+    def test_a_failed_build_is_refused(self):
+        self.assertIsInstance(self.admit_round(code=3), Refused)
 
-    def test_seed_priority_parses_defaults_false_and_must_be_boolean(self):
-        raw = min_raw()
-        raw["repos"][0]["follow_main"] = {"command": ["x"]}
-        self.assertFalse(machine_from_raw(raw).repos[0].follow_main.seed_priority)
-        raw["repos"][0]["follow_main"] = {"command": ["x"], "seed_priority": True}
-        self.assertTrue(machine_from_raw(raw).repos[0].follow_main.seed_priority)
-        raw["repos"][0]["follow_main"] = {"command": ["x"], "seed_priority": 1}
-        with self.assertRaises(Exception):
-            machine_from_raw(raw)
+    def test_default_admission_defers_under_cpu_pressure_and_does_not_build(self):
+        self.assertEqual(self.admit_round(cpu10=60.0)["result"], "deferred")
 
-    def test_default_still_defers_at_load_between_1x_and_2x(self):
-        res, seen, _ = self.lease_round(load1=30.0)  # cores 8: limit 20, release-blocker ceiling 40
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_priority_admits_through_the_elevated_path_over_the_job_cap(self):
-        res, seen, leftover = self.lease_round(load1=1.0, seed_priority=True, busy=40)
-        self.assertEqual(res["result"], "seeded")
-        self.assertEqual(len(seen), 1)
-        self.assertIn("seed-priority.r.lease", seen[0])
-        self.assertEqual(leftover, [])  # both the lease and the slot are released
-        st = follow.read_status(self.paths, "r")
-        self.assertTrue(st["admission"].startswith("elevated:"), st)
-        self.assertIn(f"follow-main seed r@{self.tip[:9]}", st["admission"])
-        self.assertIn("admission", follow.render_status(st, 0))
-
-    def test_seed_priority_skips_only_the_job_cap(self):
-        res, seen, _ = self.lease_round(load1=1.0, seed_priority=True, busy=40)
-        self.assertEqual(res["result"], "seeded")
-        self.assertIn("job cap exempt", follow.read_status(self.paths, "r")["admission"])
-        res, seen, _ = self.lease_round(load1=1.0, seed_priority=False, busy=40)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_priority_refuses_above_the_load_ceiling(self):
-        res, seen, _ = self.lease_round(load1=41.0, seed_priority=True)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_priority_keeps_the_grant_interval(self):
-        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])  # a live holder of our own
-        self.addCleanup(holder.wait)
-        self.addCleanup(holder.kill)
-
-        def just_granted(state):  # another holder was granted a start a second ago
-            admit.write_lease(state, admit.Lease(pid=holder.pid, start=admit.process_start(holder.pid), jobs=1,
-                                                 repo="x", cwd="/", time=time.time() - 1))
-        # the round retries against a fake clock but admission reads the wall clock; freeze it so the one-second-old
-        # grant cannot age past the 15 s interval while the real git fixtures run
-        frozen = time.time()
-        with mock.patch("time.time", return_value=frozen):
-            res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, pre=just_granted)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_priority_respects_the_memory_floor(self):
-        res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, mem=6.2)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_priority_respects_the_disk_floor(self):
-        res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, disk_free=10.0)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-
-    def test_seed_slot_is_separate_from_the_real_release_blocker_slot(self):
-        import json as _json
-        held = {}
-
-        def real_blocker(state):  # a live real release blocker already holds the repo's elevated slot
-            held["p"] = os.path.join(state, "release-blocker.r.lease")
-            with open(held["p"], "w", encoding="utf-8") as f:
-                _json.dump({"pid": os.getpid(), "reason": "example-app#1", "start": time.time()}, f)
-        res, seen, _ = self.lease_round(load1=1.0, seed_priority=True, busy=40, pre=real_blocker)
-        self.assertEqual(res["result"], "seeded")  # the seed did not need that slot
-        self.assertTrue(os.path.exists(held["p"]))  # and did not take or remove it
-
-    def test_a_held_seed_slot_defers_a_second_seed_and_does_not_block_real_blockers(self):
-        import json as _json
-
-        def seed_slot(state):
-            with open(os.path.join(state, "seed-priority.r.lease"), "w", encoding="utf-8") as f:
-                _json.dump({"pid": os.getpid(), "reason": "x", "start": time.time()}, f)
-        res, seen, _ = self.lease_round(load1=30.0, seed_priority=True, pre=seed_slot)
-        self.assertEqual((res["result"], seen), ("deferred", []))
-        with tempfile.TemporaryDirectory() as state:
-            seed_slot(state)
-            self.assertTrue(admit.claim_release_lease("wsl", "r", os.getpid(), "real", time.time(), state_dir=state))
-
-    def test_default_admission_takes_no_lease_on_a_deferral(self):
-        res, seen, leftover = self.lease_round(load1=99.0)
-        self.assertEqual((res["result"], seen, leftover), ("deferred", [], []))
+    def test_default_admission_defers_on_the_memory_and_disk_floors(self):
+        self.assertEqual(self.admit_round(mem=5.0)["result"], "deferred")
+        self.assertEqual(self.admit_round(disk_free=10.0)["result"], "deferred")
 
     def test_windows_main_is_fast_forwarded_through_stile_run_before_the_bridge_fetch(self):
         self.land("b.txt")

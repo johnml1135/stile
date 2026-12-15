@@ -151,7 +151,7 @@ class TrimTest(unittest.TestCase):
 
     def test_the_seed_worktree_and_a_kept_one_are_skipped(self):
         seed = self.worktree("seedwt")
-        repo = dataclasses.replace(self.m.repos[0], follow_main=FollowMain(worktree=os.path.basename(seed), command=("x",), jobs=1))
+        repo = dataclasses.replace(self.m.repos[0], follow_main=FollowMain(worktree=os.path.basename(seed), command=("x",)))
         self.m = dataclasses.replace(self.m, repos=(repo,))
         kept = self.worktree("kept")
         Path(kept, ".stile-keep").write_text("")
@@ -161,7 +161,7 @@ class TrimTest(unittest.TestCase):
         for wt in (seed, kept):
             self.assertTrue(os.path.exists(os.path.join(wt, "rust/target/debug/incremental/crate-1/big.bin")))
 
-    def test_a_cwd_an_open_file_a_mapped_file_or_a_lease_makes_a_worktree_busy(self):
+    def test_a_cwd_an_open_file_or_a_mapped_file_makes_a_worktree_busy(self):
         wt = self.worktree()
         inc = os.path.join(wt, "rust/target/debug/incremental/crate-1/big.bin")
         for why, links in (("cwd", {"cwd": os.path.join(wt, "rust")}),
@@ -177,11 +177,6 @@ class TrimTest(unittest.TestCase):
             self.assertTrue(os.path.exists(inc), why)
             import shutil
             shutil.rmtree(d)
-        admit.write_lease(os.path.join(self.state, "admit"),
-                          admit.Lease(os.getpid(), admit.process_start(os.getpid()), 4, "r", os.path.join(wt, "rust"), time.time()))
-        (row,) = self.run_apply()
-        self.assertIn("admit lease", row["reason"])
-        self.assertTrue(os.path.exists(inc))
 
     def test_a_recent_write_anywhere_under_the_worktree_makes_it_not_idle(self):
         wt = self.worktree()

@@ -452,7 +452,7 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
     its least recently used units (stile/cache_cap.py), whole units only. The tool's own pruning goes first where one
     exists (`uv cache prune`; sccache evicts by itself on write, but only then, so an idle over-cap sccache is trimmed here
     with its server stopped). A path that is not the kind's cache (home, a repo root, the wrong layout) is refused with a failed
-    action and nothing is deleted. Nothing runs while an admit lease is held or a tool that uses the cache is running, and
+    action and nothing is deleted. Nothing runs while a tool that uses the cache is running, and
     that is checked again before every batch of deletions. On Windows eviction is report-only until it has been live-tested."""
     from . import cache_cap, doctor
     run = run or doctor._run
@@ -473,15 +473,13 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
 
 
 def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]:
-    from . import admit, cache_cap, doctor_hosts as dh
+    from . import cache_cap, doctor_hosts as dh
     over = f"{c.path} is {disk_reclaim.gb(total)}, over its {c.cap} cap"
 
     def skip(why: str) -> list[dict]:
         return [_act(c.name, "cache-cap", "skipped", f"deferred: {why} ({over})")]
 
     def active() -> str | None:
-        if admit.read_leases(admit._admit_dir(p), prune=False)[0]:
-            return "an admit lease is held (a build was admitted)"
         busy = cache_cap.running(c.kind, p, run)
         if busy is None:
             return "cannot tell whether builds are running"
@@ -958,162 +956,6 @@ def heal_bridge(m: Machine, p: Placement, dry: bool, *, probe=None, run=None, st
     return acts
 
 
-def stopped_file(p: Placement) -> str:
-    return os.path.join(paths_for(p, os.environ).state, "heal", "stopped.json")
-
-
-def _load_stopped(path: str) -> dict[str, float]:
-    try:
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-        return {str(k): float(v) for k, v in d.items()}
-    except (OSError, ValueError, AttributeError, TypeError):
-        return {}
-
-
-def idle_file(p: Placement) -> str:
-    return os.path.join(paths_for(p, os.environ).state, "heal", "idle.json")
-
-
-def _load_idle(path: str) -> dict[str, list[float]]:
-    try:
-        with open(path, encoding="utf-8") as f:
-            return {str(k): [float(v[0]), float(v[1]), float(v[2])] for k, v in json.load(f).items()}
-    except (OSError, ValueError, AttributeError, TypeError, IndexError):
-        return {}
-
-
-def heal_admit_leases(p: Placement, dry: bool, *, state_dir: str | None = None, stopped_path: str | None = None,
-                      idle_path: str | None = None, activity_of: Callable[[int], tuple[int, int, int] | None] | None = None,
-                      now: Callable[[], float] = time.time) -> list[dict]:
-    """Admit leases whose holder exited (or whose pid was reused) are removed; they no longer count against max_jobs.
-
-    A zombie holder's lease is released at once. A stopped (T) holder may be a person's Ctrl-Z that `fg` resumes, so its
-    lease is released only on a heal run at least admit.STOPPED_RELEASE_S after the holder was first seen stopped
-    (recorded per pid and start time in <state>/heal/stopped.json; cleared when it runs again). A ptrace stop (t) is
-    left alone.
-
-    A lease past its own ttl (admit.LEASE_TTL_S from the grant) whose holder is alive and running is released only when
-    the holder has no live child process and its tree's CPU ticks and read+write bytes (/proc/<pid>/io) are unchanged
-    between heal runs admit.IDLE_RELEASE_S apart (the fingerprint is kept per holder in <state>/heal/idle.json; the clock
-    runs from the first sighting past the ttl and restarts on any change, so it is not continuous idleness). Unreadable
-    counters count as not idle. Blind spot: work done wholly outside the holder's tree by something that is not a live child
-    of it (a reparented daemon, a systemd unit, Windows work behind WSL interop) looks idle."""
-    from . import admit
-
-    d = state_dir or admit._admit_dir(p)
-    sp = stopped_path or stopped_file(p)
-    live, dead = admit.read_leases(d, prune=not dry)
-    acts = [_act("*", "admit-lease", "would" if dry else "fixed", f"{'would remove' if dry else 'removed'} dead lease {os.path.basename(x)}")
-            for x in dead]
-    t = now()
-    seen = _load_stopped(sp)
-    kept: dict[str, float] = {}
-    ip = idle_path or idle_file(p)
-    idle_seen = _load_idle(ip)
-    idle_kept: dict[str, list[float]] = {}
-    for lease in live:
-        state = admit.process_state(lease.pid) or ""
-        key = admit.stopped_key(lease)
-        if state == "T":
-            kept[key] = seen.get(key, t)
-            if t - kept[key] < admit.STOPPED_RELEASE_S:
-                continue
-            why = f"stopped for {int((t - kept[key]) // 60)} min"
-        elif state == "Z":
-            why = "a zombie"
-        elif state == "t" or t - lease.time <= lease.ttl:
-            continue  # ptrace stop is deliberate; a lease inside its ttl is not looked at
-        else:
-            act = (activity_of or admit.tree_activity)(lease.pid)
-            if act is None or act[2] > 0:
-                continue  # cannot tell, or the holder waits on a live child: never release
-            prev = idle_seen.get(key)
-            same = prev is not None and prev[0] == act[0] and prev[1] == act[1]
-            idle_kept[key] = [act[0], act[1], prev[2] if same else t]
-            if t - idle_kept[key][2] < admit.IDLE_RELEASE_S:
-                continue
-            why = (f"idle: past its {int(lease.ttl // 60)} min ttl and no CPU or I/O used by it or its children "
-                   f"for {int((t - idle_kept[key][2]) // 60)} min")
-        path = admit._lease_path(d, lease.pid)
-        if not dry:
-            try:
-                os.remove(path)
-            except OSError:
-                continue
-        kept.pop(key, None)
-        idle_kept.pop(key, None)
-        acts.append(_act("*", "admit-lease", "would" if dry else "fixed",
-                         f"{'would release' if dry else 'released'} lease {os.path.basename(path)}: holder pid {lease.pid} is {why}"))
-    if not dry:
-        for path, new, old in ((sp, kept, seen), (ip, idle_kept, idle_seen)):
-            if new == old:
-                continue
-            try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(new, f)
-            except OSError:
-                pass
-    return acts
-
-
-def _holder_here(claim: dict) -> bool:
-    """The claim's holder still runs: its pid exists with the start identity recorded in the claim (a reused pid has
-    another). A claim without one (made before it was recorded) is kept: it cannot be told from a live holder."""
-    from . import admit
-
-    if claim.get("pid_start") is None:
-        return True
-    return admit.process_start(int(claim["pid"])) == claim["pid_start"]
-
-
-def heal_release_leases(p: Placement, dry: bool, *, state_dir: str | None = None,
-                        alive: Callable[[dict], bool] | None = None, now: Callable[[], float] = time.time) -> list[dict]:
-    """Release-blocker and seed-priority lease files (`<kind>.<repo>.lease`) whose holder pid is gone, or runs with another
-    start identity than the claim recorded (a reused pid), are removed, one logged action each; a claim with no recorded
-    identity (an old one) is kept. A holder that still runs is never touched
-    here, however old the file: a claim past its 2 h is taken over by the next claim, and a live caller's own work is
-    judged by the idle rule of heal_admit_leases. A file that cannot be read is removed only once a minute old (a claim
-    writes it just after creating it)."""
-    from . import admit
-
-    d = state_dir or admit._admit_dir(p)
-    is_here = alive or _holder_here
-    try:
-        names = sorted(n for n in os.listdir(d) if n.endswith(".lease") and n.startswith((admit.SEED_LEASE_KIND + ".", "release-blocker.")))
-    except OSError:
-        return []
-    t = now()
-    acts = []
-    for n in names:
-        path = os.path.join(d, n)
-        try:
-            with open(path, encoding="utf-8") as f:
-                cur = json.load(f)
-            pid, began = int(cur["pid"]), float(cur["start"])
-            if is_here(cur):
-                continue
-            why = f"holder pid {pid} is gone (held {int((t - began) // 60)} min, reason: {cur.get('reason', '')})"
-        except (ValueError, KeyError, TypeError):
-            try:
-                if t - os.path.getmtime(path) < 60:
-                    continue
-            except OSError:
-                continue
-            why = "unreadable"
-        except OSError:
-            continue
-        if not dry:
-            try:
-                os.remove(path)
-            except OSError:
-                continue
-        acts.append(_act("*", "release-lease", "would" if dry else "fixed",
-                         f"{'would remove' if dry else 'removed'} {n}: {why}"))
-    return acts
-
-
 def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None, deleter=None) -> list[dict]:
     """Reap pure wait-loop orphans whose owning session is dead (the one safe class of `stile agents`), and say in one
     line when subagents were lost. Builds, tests and batches are never touched. It also deletes Claude's stale session
@@ -1174,8 +1016,6 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_bridge(m, p, dry)
         acts += heal_units(m, p, dry)
         acts += heal_metrics(m, p, dry)
-        acts += heal_admit_leases(p, dry)
-        acts += heal_release_leases(p, dry)
         acts += heal_agents(m, p, dry)
         try:
             acts += heal_follow_main(m, p, dry)

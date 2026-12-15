@@ -35,8 +35,7 @@ A path goes only when every line holds. A refusal is reported, not silent.
    folder when the manifest is unconfirmed), not on `adopt_keep`, no `.stile-keep` or configured keep marker, no `.keep` in a
    build folder.
 4. No process has its cwd, an executable, a mapped file or an open file descriptor under the worktree (a scan of `/proc`;
-   a process of another user whose `/proc` entries are unreadable is not seen), and no live admit lease has its cwd under it.
-   A `stile run --class` scope holds an admit lease and its processes have the cwd, so both checks cover it.
+   a process of another user whose `/proc` entries are unreadable is not seen), so a `stile run --class` command is covered by its own cwd.
 5. Nothing under the worktree, directories included, was modified or changed (the later of mtime and ctime, so `cp -a` and
    `tar x` cannot make fresh files look old) within `--idle-for` (default 6h, at least 1h: a shorter wait would trust
    `/proc` alone). The scan stops at the first recent time.

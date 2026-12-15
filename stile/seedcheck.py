@@ -220,7 +220,7 @@ def check_path(m: Machine, p: Placement, repo: RepoFacts, sha: str) -> str:
 
 
 def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths: Paths, sha: str, *,
-               admit: Callable[[], tuple[bool, str]] | None, release: Callable[[], None] = lambda: None,
+               admit: Callable[[], tuple[bool, str]] | None,
                build: Build = run_build, sleep: Callable[[float], None] = time.sleep,
                clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                env: dict | None = None, log: Callable[[str], None] = lambda s: None) -> dict | None:
@@ -251,7 +251,7 @@ def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths
         if ok:
             break
         if waited >= ADMIT_WAIT_MAX_S:
-            return done("not_run", None, f"not run: stile admit said wait for {int(waited)} s ({why})")
+            return done("not_run", None, f"not run: admission said wait for {int(waited)} s ({why})")
         log(f"check: admit says wait ({why}); retrying in {int(delay)} s")
         sleep(delay)
         waited += delay
@@ -297,7 +297,6 @@ def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths
     try:
         outcome = attempt()
     finally:
-        release()
         if state_box["output"] and os.path.exists(state_box["output"]):
             os.unlink(state_box["output"])
     if state_box["made"]:

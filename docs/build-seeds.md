@@ -21,12 +21,11 @@ none) in the environment (the value is exactly `1`; example-app reads unset/empt
 - exit non-zero on failure (follow-main records it, alerts once, waits for the next move; no silent fallback).
 `producer_admits = true` is for scripts that admit each heavy step themselves; exit 30 then means "admission timed out, retry".
 
-Admission: a `stile admit` run by the producer gets the seed treatment follow-main gives `seed_priority` repos: exempt from the
-30-job count only, through the repo's one seed slot (grant interval kept); memory, disk and the normal load ceiling still
-apply. It applies only when `STILE_SEED_PRODUCER` is `1` (unset/empty/`0` off, anything else an error), the repo's `follow_main`
-has `producer_admits` (a `seed_priority`-only repo is admitted by follow-main itself, which holds the seed slot), and the cwd is inside that repo's follow_main worktree; the variable set anywhere else
-changes nothing. The reason names it (`seed producer <repo>`, `job cap exempt: n/30`) and the `--json` payload carries
-`seed_producer` and `seed_elevated`. Producers need no change: they already inherit the variable.
+Admission: a `stile run --class normal` run by the producer is a seed ask: it does not queue behind waiting asks (the grant interval, memory, disk and
+the pressure gate still apply). It applies only when `STILE_SEED_PRODUCER` is `1` (unset/empty/`0` off, anything else an error), the repo's `follow_main`
+has `producer_admits`, and the cwd is inside that repo's follow_main worktree; the variable set anywhere else
+changes nothing. The reason names it (`seed producer <repo>`) and the `--json` payload carries
+`seed_producer`. Producers need no change: they already inherit the variable.
 
 ## Restore rules
 Both repos pick the seed for HEAD (exact), else the newest ancestor within 50 commits with the same key/toolchain (ancestor).
@@ -50,7 +49,7 @@ A miss is a normal outcome: one line, cold worktree.
 - `quiet_seconds` (default 0 = build at once) and `max_stale_seconds` (default 4 x quiet): after the tip moves, wait until it has
   been still for `quiet_seconds` (re-read every 15 s), but never past `max_stale_seconds` after the first unseeded tip. The latest
   tip is always the one built. Not applied to `--now` or a deferred (`pending_tip`) retry. Meanwhile status state is `quiet` and the tip is held as `pending_tip` (`last_tip` stays), so a restart builds it at once instead of losing it.
-- `seed_priority` and admit deferral are unchanged: see README "Following main".
+- Admit deferral is unchanged: see README "Following main".
 
 ## No-op check
 A seed that restores but still rebuilds is worse than none, and nothing used to measure it (2026-12-11: seeded worktrees
@@ -58,7 +57,7 @@ re-restored 13-16 projects on every build and a 5-file change recompiled 35 of 3
 seed (status `last_seeded_sha` advanced, repo lock released), follow-main runs the check in state `checking`. It is outside the
 round, so a long check never delays the next seed and never counts against D-F3's round limit; it has its own timeout
 (`timeout_seconds`, default 1800 s):
-1. Wait for `stile admit` (unless the repo's `producer_admits` says its script admits; it polls like the producer: 30 s doubling to 10 min, gives up after 2 h and logs `not_run`). The build and the restore hook run under nice and ionice.
+1. Wait for admission (unless the repo's `producer_admits` says its script admits; it polls like the producer: 30 s doubling to 10 min, gives up after 2 h and logs `not_run`). The build and the restore hook run under nice and ionice.
 2. Create a scratch worktree `<repo>.worktrees/seed-check-<sha12>` detached at the seed's commit with the ordinary `stile worktree new` path, so `.stile/on-worktree-new` restores the seed exactly as an agent's worktree does.
 3. Run the declared build there and count work. The build is `[build.incremental] command`, else the `build` mode in `[build.modes]`; a repo with neither has no check and logs nothing. It must be the ordinary build, never the seed producer's lean mode (the check sets no `STILE_SEED_PRODUCER`). Where it can tell the flag is welcome stile adds it: `-v:d` to `dotnet build|msbuild|test|publish` for `msbuild-corecompile` (unless `-v`, `-bl` or `log` is given), `--message-format=json` to `cargo` for `cargo-fresh`. A repo script is run as declared, so it must pass the verbosity itself.
 4. Remove the scratch worktree with `stile worktree remove --force`, the one remover. Ignored files that are not build output still block it.

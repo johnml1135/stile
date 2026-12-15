@@ -1,7 +1,7 @@
 # stile run --class (issue 102, ADR 0012)
 
 ```
-stile run --class urgent|normal|background [--jobs N] [--name LABEL] [--json] -- <command> [args...]
+stile run --class urgent|normal|background [--name LABEL] [--json] -- <command> [args...]
 ```
 
 Runs the command here, in a transient systemd user scope under `stile-<class>.slice` (weights only, no CPU caps), after
@@ -18,10 +18,8 @@ signal in the spawn window is kept and forwarded as soon as the child exists. SI
 down (caller to wrapper to command); SIGINT is passed only when stdin is not a terminal, because a terminal's Ctrl-C already
 reaches the whole foreground group.
 
-Leases (normal, urgent): the caller holds the admission lease only until the wrapper exists, then grants the same lease to the
-wrapper's pid (systemd-run execs into it, so it is the scope's pid) and drops its own. If the caller is killed the command
-keeps running in its scope with its lease, and still writes its exit record; it is never unaccounted. The one thing that stays
-with the caller is the urgent release-blocker slot (a per-repo slot, not CPU), which ends with the caller.
+Nothing is reserved after admission. If the caller is killed the command keeps running in its scope and still writes its exit
+record; it is never unaccounted.
 
 Unit name: `stile-<class>-<repo>-<worktree>-<pane>-<kind>-<6 hex>.scope`. Each component is reduced to letters, digits and `_`
 (at most 24 characters), so it holds no dash and needs no systemd escaping. Repo is the git toplevel's repo name
@@ -32,9 +30,9 @@ Unit name: `stile-<class>-<repo>-<worktree>-<pane>-<kind>-<6 hex>.scope`. Each c
 
 | Class | Admission |
 |---|---|
-| normal | `stile admit --jobs N --lease` for the run's own process. Waits (polls every 5 s, says why every 60 s) while admit answers 10. |
-| urgent | The same, and when that waits, the release-blocker path with the reason `stile run --class urgent <kind>`: load ceiling doubled, jobs cap skipped; memory and disk floors, and the repo's single release-blocker lease, stay. The lease is held by the run, so it ends with it. A held slot makes the run wait like normal. |
-| background | Only the read-only, memory and disk floors (`admit.admit_floors`): no load ceiling, jobs cap, grant interval, queue ticket or lease, because the idle class takes no CPU from anyone. `--jobs` still sizes the memory ask. Starts are spaced: under a small lock, one background start per 10 s (`BACKGROUND_SPACING_S`), and the floors are read afresh after the wait, so MemAvailable already includes what the previous start allocated. Without it, several runs passing the floors on one reading would start together. |
+| normal | The queued pressure, memory and disk gate (README "Admission"), ticketed by the run's own pid. Waits (polls every 5 s, says why every 60 s) while it refuses. |
+| urgent | The same gate with the urgent pressure limits, and it never queues behind waiting asks. Memory and disk floors stay. This is how release work gets through. |
+| background | Only the read-only, memory and disk floors (`admit.admit_floors`): no load ceiling, grant interval or queue ticket, because the idle class takes no CPU from anyone. Starts are spaced: under a small lock, one background start per 10 s (`BACKGROUND_SPACING_S`), and the floors are read afresh after the wait, so MemAvailable already includes what the previous start allocated. Without it, several runs passing the floors on one reading would start together. |
 
 `stile-background.slice` also carries `MemoryHigh=75%` (of physical RAM, about 23 GiB on this 31 GiB machine). It is a throttle:
 past it the kernel reclaims and slows the slice's allocators, it never kills and caps no CPU. It leaves the last quarter for

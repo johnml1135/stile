@@ -22,7 +22,6 @@ from dataclasses import dataclass
 
 from . import cli, metrics, spawn
 from .errors import StileError, Usage
-from .load import parse_since
 from .machine import Machine, Placement
 from .paths import paths_for
 
@@ -34,7 +33,6 @@ TOP = 8
 KEEP_DAYS = 30
 SHARE_FLAG = 0.05  # detector (a): a command kind at or above this share of the machine while cpu was stalled
 PSI_LEVELS = (0.10, 0.50)  # over-subscription: share of time cpu PSI "some" (waiting) was above these
-RATIO_LOW, RATIO_HIGH = 0.5, 1.5  # detector (b): used/asked CPU outside this band
 DIGEST_RE = re.compile(r"^cpu-digest-(\d{4}-\d{2}-\d{2})\.(txt|json)$")
 
 # What #101 and #102 write (node_exporter textfile; stile/promfiles.py and stile/runclass.py). A section whose series do not
@@ -42,8 +40,6 @@ DIGEST_RE = re.compile(r"^cpu-digest-(\d{4}-\d{2}-\d{2})\.(txt|json)$")
 M_ADMIT = "stile_admit_decisions_total"        # {kind, result="granted|refused|gave_up", reason}: once per ask, not per poll
 M_WAIT = "stile_admit_wait_seconds"            # histogram {outcome="start|gave_up"}: first refusal to outcome
 M_WAIT_MAX = "stile_admit_wait_max_seconds"    # gauge: the longest wait of any finished ask
-M_DECLARED = "stile_lease_declared_jobs"       # gauge {repo, worktree}: jobs a live lease asked for
-M_USED = "stile_lease_used_cpu_cores"          # gauge {repo, worktree}: cores the leaseholder's tree actually used
 M_CHECK = "stile_build_check_last_work"        # gauge {repo, check}: work a no-op check saw (0 = nothing rebuilt)
 M_RUN = "stile_run_cpu_seconds_total"          # counter {class, repo, kind}: CPU of finished `stile run` scopes
 NEEDS_101 = "no data yet (needs #101)"
@@ -184,10 +180,6 @@ def q_background_while_stalled(w: str) -> str:
     bg = f'sum(rate(container_cpu_usage_seconds_total{{id=~".*/stile-background[.]slice"}}[1m])) > 0.5'
     stall = 'max(rate(container_pressure_cpu_waiting_seconds_total{id=~".*/stile-(urgent|normal)[.]slice"}[1m])) > 0.1'
     return f"count_over_time(({bg} and on() {stall})[{w}:1m])"
-
-
-def q_asked_used(w: str) -> dict[str, str]:
-    return {"asked": f"avg_over_time({M_DECLARED}[{w}])", "used": f"avg_over_time({M_USED}[{w}])"}
 
 
 def q_noop_work() -> str:
@@ -509,23 +501,6 @@ def det_over(q: Query, w: str, cores: int) -> dict:
             "top": rows[:5], "lower_bound": True}
 
 
-def det_asked_used(q: Query, w: str) -> dict:
-    """Declared jobs against cores really used, per live lease (averaged over the samples where it was alive)."""
-    if not (_exists(q, M_DECLARED) and _exists(q, M_USED)):
-        return {"status": "pending", "note": NEEDS_101}
-    qs = q_asked_used(w)
-    key = lambda l: (l.get("repo", "?"), l.get("worktree", "?"))  # noqa: E731
-    asked = {key(l): v for l, v in q(qs["asked"])}
-    used = {key(l): v for l, v in q(qs["used"])}
-    rows = []
-    for k in sorted(set(asked) & set(used)):
-        ratio = used[k] / asked[k] if asked[k] else None
-        rows.append({"name": "/".join(k), "asked_jobs": asked[k], "used_cores": used[k], "ratio": ratio,
-                     "flag": ratio is not None and (ratio < RATIO_LOW or ratio > RATIO_HIGH)})
-    rows.sort(key=lambda r: (not r["flag"], r["name"]))
-    return {"status": "ok", "rows": rows, "band": [RATIO_LOW, RATIO_HIGH]}
-
-
 def det_noop_work(q: Query) -> dict:
     if not _exists(q, M_CHECK):
         return {"status": "pending", "note": NEEDS_101}
@@ -591,7 +566,6 @@ def build_report(q: Query, since_s: float, *, now: float | None = None, owner=No
     units_all = piles.pop("_units_all", [])
     over = _safe(lambda: det_over(q, w, cores))
     waste = {"over_subscribed_command_kinds": over,
-             "asked_vs_used": _safe(lambda: det_asked_used(q, w)),
              "noop_did_work": _safe(lambda: det_noop_work(q)),
              "admit_refusals": _safe(lambda: det_refusals(q, w)),
              "background_while_stalled": _safe(lambda: det_background_stalling(q, w)),
@@ -753,35 +727,27 @@ def report_text(r: dict) -> str:
                  + ", ".join(f"{x['name']} {x['share_pct']:.0f}%" for x in a["flagged"]))
     else:
         L.append(f"  (a) cpu stalled over {PSI_LEVELS[0]:.0%} for {a['over_minutes']:.0f} min; no command kind at or above {a['threshold_pct']:g}%")
-    b = w["asked_vs_used"]
-    if _note(b):
-        L.append(f"  (b) asked vs used jobs: {_note(b)}")
-    elif not b["rows"]:
-        L.append("  (b) asked vs used jobs: no lease with both numbers in the window")
-    else:
-        L.append(f"  (b) asked jobs vs cores used (flag outside {b['band'][0]:g}-{b['band'][1]:g}): " + ", ".join(
-            f"{x['name']} {x['asked_jobs']:.0f} vs {x['used_cores']:.1f}{' FLAG' if x['flag'] else ''}" for x in b["rows"][:5]))
     c = w["background_while_stalled"]
-    L.append("  (c) background class running while urgent/normal stalled: " + (
+    L.append("  (b) background class running while urgent/normal stalled: " + (
         f"unavailable ({c['note']})" if c["status"] == "error" else f"{c['minutes']:.0f} min"))
     n = w["noop_did_work"]
     if _note(n):
-        L.append(f"  (d) no-op builds that did work: {_note(n)}")
+        L.append(f"  (c) no-op builds that did work: {_note(n)}")
     else:
-        L.append("  (d) no-op builds that did work: " + (", ".join(f"{x['name']} ({x['work']:g})" for x in n["rows"][:5])
+        L.append("  (c) no-op builds that did work: " + (", ".join(f"{x['name']} ({x['work']:g})" for x in n["rows"][:5])
                                                          or "none"))
     rf = w["admit_refusals"]
     if _note(rf):
-        L.append(f"  (e) admit refusals by reason: {_note(rf)}")
+        L.append(f"  (d) admit refusals by reason: {_note(rf)}")
     else:
         wt = rf.get("waits")
         by = ", ".join(f"{x['name']} {x['count']:.0f}" for x in rf["rows"][:5]) or "none"
         if wt:
             def sec(v):
                 return "?" if v is None or v != v else f"{v:.0f}"
-            L.append(f"  (e) {wt['count']:.0f} asks waited (median {sec(wt['median_s'])} s, max {sec(wt['max_s'])} s) by reason: {by}")
+            L.append(f"  (d) {wt['count']:.0f} asks waited (median {sec(wt['median_s'])} s, max {sec(wt['max_s'])} s) by reason: {by}")
         else:
-            L.append(f"  (e) asks that waited by reason: {by}")
+            L.append(f"  (d) asks that waited by reason: {by}")
     L.append("  pending data: " + "; ".join(w["pending"]))
     pb = r["pull_back"]
     stall, load2 = pb["cpu_stall_over_50_pct_of_time"], pb["load1_over_2x_pct_of_time"]
@@ -830,6 +796,7 @@ def _args(sub: argparse.ArgumentParser) -> None:
 
 
 def cmd_report(m: Machine, p: Placement, args: argparse.Namespace, get=None) -> dict:
+    from .load import parse_since  # imported late: load and cpureport are both command modules
     since_s = parse_since(args.since)
     if since_s < 60:
         raise Usage("--since must be at least 1m: the queries step by a minute")

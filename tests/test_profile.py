@@ -126,9 +126,13 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("- example-direct: tool fixes: commit to main, push origin, then run "
                           "the installer", text)
 
-    def test_admit_line_omits_load_on_windows(self):
-        self.assertIn("at most 30 build jobs.\n", render("windows"))
-        self.assertIn("at most 30 build jobs, load ≤ 2.5 per core.\n", render("wsl"))
+    def test_capacity_names_only_stile_run_and_no_jobs(self):
+        for p in ("windows", "wsl"):
+            text = render(p)
+            self.assertIn("`stile run --class <urgent|normal|background> -- <cmd>`", text)
+            self.assertNotIn("stile admit", text)
+            for gone in ("jobs", " lease", "release-blocker", "load \u2264"):
+                self.assertNotIn(gone, text.split("## Capacity")[1].split("## Queue")[0])
 
     def test_free_space_failure_does_not_break_the_profile(self):
         def boom(path):

@@ -3,7 +3,7 @@
 wait-main polls the GitHub tip with `gh api` conditional requests (a 304 does not count against the primary rate
 limit). follow-main runs one round per process (a systemd user unit restarts it): wait for the tip to move, update local
 main exactly as `stile worktree new` does, create or fast-forward the opted-in worktree, protect it from a lane runner's
-cleanup, wait for `stile admit`, run the repo's build command and record the outcome in a status file.
+cleanup, wait for admission, run the repo's build command and record the outcome in a status file.
 A repo opts in with a `[seed]` table in its `.stile/manifest.toml` (docs/adr/0007), read from origin/main; WSL only.
 """
 from __future__ import annotations
@@ -208,7 +208,7 @@ def render_status(st: dict, now: float) -> str:
     rows = [("repo", st.get("repo")), ("state", f"{st.get('state')} (updated {ago})"),
             ("last result", st.get("last_result")), ("last seeded sha", st.get("last_seeded_sha")),
             ("last tip seen", st.get("last_tip")), ("worktree", st.get("worktree")),
-            ("admission", st.get("admission")), ("main lag", st.get("lag")), ("hook", st.get("hook")), ("last error", st.get("last_error")),
+            ("main lag", st.get("lag")), ("hook", st.get("hook")), ("last error", st.get("last_error")),
             ("timings (s)", json.dumps(st.get("timings"), sort_keys=True) if st.get("timings") else None),
             ("command", " ".join(st["command"]) if st.get("command") else None)]
     return "".join(f"{k:16} {v}\n" for k, v in rows if v)
@@ -301,7 +301,7 @@ class Deps:
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
     log: Callable[[str], None] = _log
-    admit_verdict: Callable[[Machine, Placement, int], tuple[bool, str]] | None = None
+    admit_verdict: Callable[[Machine, Placement], tuple[bool, str]] | None = None
     build: Callable[[list[str], str, dict], int] | None = None
     alert: Callable[[Paths, str], None] | None = None
     winrun: Callable[[list[str], str], "subprocess.CompletedProcess[str]"] | None = None  # (argv, windows cwd) -> result
@@ -325,27 +325,10 @@ def build_environment(m: Machine, p: Placement, base: dict, home: str) -> dict:
     return env
 
 
-ELEVATED = "elevated:"  # a reason starting so says the admission used the seed-priority path
-
-
-def _admit_verdict(m: Machine, p: Placement, jobs: int, seed_reason: str | None = None,
-                   repo: str = "") -> tuple[bool, str]:
-    """Admit under the lease lock and, on start, lease `jobs` to this process; the round releases it when the build ends.
-    With `seed_reason` (seed_priority) the release-blocker path is used, through the repo's own seed slot."""
-    d, holder = admit._admit_dir(p), os.getpid()
-    try:
-        with admit._state_lock(d):
-            if seed_reason is not None:
-                ok, why, elevated = admit.admit_seed_priority(m, p, repo, jobs, holder, seed_reason, state_dir=d)
-                if ok and not elevated:
-                    admit.grant_lease(p, holder, jobs, time.time(), os.getcwd(), state_dir=d)
-                return ok, why
-            v = admit.admit_decision(m, p, jobs, holder=holder, state_dir=d)
-            if v.start:
-                admit.grant_lease(p, holder, jobs, time.time(), os.getcwd(), state_dir=d)
-    except admit.LockBusy:
-        return False, "another admit holds the lease lock"
-    return v.start, v.reason
+def _admit_verdict(m: Machine, p: Placement) -> tuple[bool, str]:
+    """The same queued gate as `stile run --class normal` (pressure, memory, disk), asked once per look."""
+    r = admit.request(m, p, key=f"pid{os.getpid()}", pid=os.getpid(), argv0="follow-main", cmd="follow-main")
+    return bool(r.get("start")), str(r.get("reason", ""))
 
 
 def _build(argv: list[str], cwd: str, env: dict) -> int:
@@ -481,17 +464,10 @@ def _noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, path
     admit_fn = None
     if not cfg.producer_admits:
         def admit_fn() -> tuple[bool, str]:
-            if d.admit_verdict is None and cfg.seed_priority:
-                return _admit_verdict(m, p, cfg.jobs, f"follow-main check {repo.name}@{sha[:9]}", repo.name)
-            return (d.admit_verdict or _admit_verdict)(m, p, cfg.jobs)
+            return (d.admit_verdict or _admit_verdict)(m, p)
 
-    def release() -> None:
-        if d.admit_verdict is None and not cfg.producer_admits:
-            admit.release_lease(p, os.getpid())
-            if cfg.seed_priority:
-                admit.release_seed_lease(p, repo.name, os.getpid())
     try:
-        return seedcheck.noop_check(m, p, repo, cfg, paths, sha, admit=admit_fn, release=release, build=d.check_build or seedcheck.run_build,
+        return seedcheck.noop_check(m, p, repo, cfg, paths, sha, admit=admit_fn, build=d.check_build or seedcheck.run_build,
                                     sleep=d.sleep, clock=d.clock, wall=d.wall, log=d.log)
     except (StileError, OSError) as e:  # a broken check must not fail the round: say so in the log, judge nothing
         d.log(f"no-op check could not run: {e}")
@@ -625,25 +601,16 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 if hook_fail:
                     d.log(f".stile/on-worktree-new failed ({hook_fail}); building cold")
                 if cfg.producer_admits:
-                    ok, reason = True, ""  # the producer admits each heavy step itself with its real job count
+                    ok, reason = True, ""  # the producer admits each heavy step itself
                 else:
-                    if d.admit_verdict is None and cfg.seed_priority:
-                        ok, reason = _admit_verdict(m, p, cfg.jobs, f"follow-main seed {repo.name}@{sha[:9]}", repo.name)
-                    else:
-                        ok, reason = (d.admit_verdict or _admit_verdict)(m, p, cfg.jobs)
+                    ok, reason = (d.admit_verdict or _admit_verdict)(m, p)
                 if ok:
                     t1 = d.clock()
-                    try:
-                        put(state="building", admission=reason if reason.startswith(ELEVATED) else None)
-                        env = build_environment(m, p, dict(os.environ), paths.home)
-                        env["STILE_SEED_PRODUCER"] = "1"  # the producer contract: repo scripts enter their lean seed mode
-                        env["STILE_SEED_PREV_SHA"] = st.get("last_seeded_sha") or ""
-                        code = (d.build or _build)(niced(m, p, argv), path, env)
-                    finally:
-                        if d.admit_verdict is None and not cfg.producer_admits:
-                            admit.release_lease(p, os.getpid())
-                            if cfg.seed_priority:
-                                admit.release_seed_lease(p, repo.name, os.getpid())
+                    put(state="building")
+                    env = build_environment(m, p, dict(os.environ), paths.home)
+                    env["STILE_SEED_PRODUCER"] = "1"  # the producer contract: repo scripts enter their lean seed mode
+                    env["STILE_SEED_PREV_SHA"] = st.get("last_seeded_sha") or ""
+                    code = (d.build or _build)(niced(m, p, argv), path, env)
                     t_build = d.clock() - t1
                     if cfg.producer_admits and code == PRODUCER_ADMIT_DEFERRED:
                         ok, reason = False, f"the producer's own admission said wait (exit {code})"
@@ -657,7 +624,7 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         break  # published: the lock is released and the check runs after it
             finally:
                 lock.release()
-            # stile admit (or the producer's own admission) said wait: queue nothing. Back off, then look at the tip again and build only the newest.
+            # admission (or the producer's own admission) said wait: queue nothing. Back off, then look at the tip again and build only the newest.
             deferrals += 1
             if d.clock() - started > DEFER_MAX_S:
                 put(state="idle", last_tip=tip, pending_tip=tip, last_result=f"deferred: admit said wait for {int(DEFER_MAX_S)} s ({reason})")

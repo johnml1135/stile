@@ -16,8 +16,6 @@ env = { MSBUILDDISABLENODEREUSE = "1", UseSharedCompilation = "false", DOTNET_CL
 
 [placements.windows.admit]
 reserve_mem_gb = 6.0
-per_job_mem_mb = 500
-max_jobs = 30
 load_per_core = 2.5
 
 [placements.wsl]
@@ -54,8 +52,6 @@ env = { MSBUILDDISABLENODEREUSE = "1", UseSharedCompilation = "false", DOTNET_CL
 
 [placements.wsl.admit]
 reserve_mem_gb = 6.0
-per_job_mem_mb = 500
-max_jobs = 30
 load_per_core = 2.5
 
 [placements.wsl.reclaim]

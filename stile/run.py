@@ -113,7 +113,6 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--class", dest="klass", choices=runclass.CLASSES,
                    help="run on this placement in a priority class: a systemd user scope under stile-<class>.slice, admitted "
                         "first, with an exit record in the metrics textfile (docs/run-class.md)")
-    p.add_argument("--jobs", type=int, default=1, help="with --class: build jobs to admit (default 1)")
     p.add_argument("--name", help="with --class: a short label for the unit name and the metrics kind")
     p.add_argument("--memory-max", dest="memory_max", metavar="SIZE",
                    help="with --class: cap the command's memory (K, M or G suffix, e.g. 8G): systemd MemoryMax on Linux, a job "
@@ -152,7 +151,7 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
     memory_max = runclass.parse_size(args.memory_max) if getattr(args, "memory_max", None) else None
     paths = paths_for(p, os.environ)
     lay = metrics.layout(paths)
-    code, info = runclass.run_classed(m, p, args.klass, cmd, jobs=args.jobs, label=args.name, memory_max=memory_max,
+    code, info = runclass.run_classed(m, p, args.klass, cmd, label=args.name, memory_max=memory_max,
                                       state_dir=os.path.join(paths.state, "run-class"), textfile_dir=lay.textfile)
     return {"exit_code": code, **info, "_exit": code} if args.json else {"_exit": code}
 

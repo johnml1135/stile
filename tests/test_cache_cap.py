@@ -113,17 +113,12 @@ class NugetTest(CapCase):
         self.heal(1)
         self.assertEqual([], self.listing())
 
-    def test_an_admit_lease_or_a_running_build_tool_defers(self):
+    def test_a_running_build_tool_defers(self):
         d = self.pkg("a", "1.0.0", 90)
         self.busy = "msbuild msbuild /m\n"
         acts = self.heal(1)
         self.assertTrue(os.path.isdir(d))
         self.assertTrue(any("deferred" in a["detail"] and "tools running" in a["detail"] for a in acts), acts)
-        self.busy = False
-        with mock.patch("stile.admit.read_leases", lambda *a, **k: ([object()], [])):
-            acts = self.heal(1)
-        self.assertTrue(os.path.isdir(d))
-        self.assertTrue(any("admit lease" in a["detail"] for a in acts), acts)
 
     def test_an_idle_dotnet_build_server_does_not_count_but_a_restore_does(self):
         r = lambda line: cache_cap.running("nuget", "wsl", lambda argv, t=60.0, env=None: Proc(0, line, ""))
@@ -307,20 +302,6 @@ class GuardAndLimitsTest(CapCase):
             put(os.path.join(d, ".nupkg.metadata"), 5, NOW - (100 - i) * DAY)
             out.append(d)
         return out
-
-    @posix_only
-    def test_the_guard_is_checked_again_between_batches_and_stops_the_eviction(self):
-        dirs = self.pkgs(120)
-        calls = []
-
-        def leases(*a, **k):
-            calls.append(1)
-            return ([object()] if len(calls) >= 4 else [], [])
-        with mock.patch("stile.admit.read_leases", leases):
-            acts = self.heal(1)
-        gone = [d for d in dirs if not os.path.exists(d)]
-        self.assertEqual(50, len(gone))  # guard calls: before planning, after planning, first batch, second batch (lease)
-        self.assertTrue(any("stopped after" in a["detail"] and "admit lease" in a["detail"] for a in acts), acts)
 
     def test_windows_eviction_is_report_only(self):
         dirs = self.pkgs(3)
