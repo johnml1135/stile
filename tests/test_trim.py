@@ -316,6 +316,17 @@ class TrimTest(unittest.TestCase):
         self.assertEqual(row["status"], "skipped")
         self.assertTrue(os.path.exists(os.path.join(wt, ".vscode-test.stile-trim-6", "x")))
 
+    def test_a_leftover_under_a_folder_named_like_top_magic_is_judged_at_its_real_path(self):
+        self.set_trim("*/incremental")
+        Path(self.wsl, ".git", "info", "exclude").write_text("/incremental/\n")
+        wt = self.worktree(cache=False)
+        left = os.path.join(wt, ":", "incremental.stile-trim-5")
+        os.makedirs(left)
+        Path(left, "notes.md").write_text("only copy")  # untracked and not ignored where it really sits
+        (row,) = self.run_apply()
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(os.path.exists(os.path.join(left, "notes.md")))
+
     def test_a_git_failure_at_the_delete_time_recheck_skips_that_worktree_not_the_run(self):
         a, b = self.worktree("a"), self.worktree("b")
         rows = self.plan()
