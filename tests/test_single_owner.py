@@ -27,6 +27,8 @@ ALLOWED = {
     ("stile/admit.py", "release_seed_lease", "os.remove"): (1, _LEASE),
     ("stile/admit.py", "_record", "os.remove"): (1, _LEASE),
     ("stile/textfile.py", "write_metrics", "os.remove"): (1, _TMP),
+    ("stile/claudeupdate.py", "_atomic_write", "os.remove"): (1, _TMP),
+    ("stile/claudeupdate.py", "prune", "os.remove"): (1, "removes one old Claude Code binary file under ~/.local/share/claude/versions that is neither the launcher's target, the one before it, a newer one, nor in any process's exe or maps (re-checked just before the delete): a downloaded binary, never a worktree or branch"),
     ("stile/ticket.py", "drop_ticket", "os.remove"): (1, "removes the admit queue's own wait ticket file, a stile state file"),
     ("stile/ticket.py", "read_tickets", "os.remove"): (1, "removes an expired or unreadable admit wait ticket file, a stile state file"),
     ("stile/heal.py", "heal_release_leases", "os.remove"): (1, "removes a release-blocker or seed-priority lease file of a dead holder: lease files, no worktree or branch"),

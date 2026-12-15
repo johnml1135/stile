@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import cli, textfile
+from . import cli, spawn, textfile
 from .errors import Refused
 from .machine import Machine, Placement
 from .paths import Paths, paths_for
@@ -248,7 +248,7 @@ def run_update(paths: Paths, *, run: Callable = subprocess.run, now: Callable[[]
         env = {k: v for k, v in os.environ.items() if k != VAR}
         env["CLAUDE_CONFIG_DIR"] = cfg
         r = run([launcher, "update"], capture_output=True, text=True, timeout=UPDATE_TIMEOUT_S, env=env,
-                stdin=subprocess.DEVNULL, check=False)
+                stdin=subprocess.DEVNULL, check=False, **spawn.kw())
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         if r.returncode != 0:
             raise Refused(f"claude update exited {r.returncode}: {out[-300:]}")
