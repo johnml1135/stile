@@ -22,7 +22,7 @@ DISKS = (DiskFact("root", "/", warn_gb=75, block_gb=25),)
 
 def reading(**kw):
     base = dict(mem_available_gb=40.0, mem_total_gb=64.0, load1=1.0, cores=8,
-                disks_free_gb={"root": 200.0}, readonly_root=False)
+                disks_free_gb={"root": 200.0}, readonly_root=False, cpu_some10=5.0, cpu_some60=5.0, mem_full10=0.0)
     base.update(kw)
     return AdmitReading(**base)
 
@@ -126,6 +126,49 @@ class GatherTest(unittest.TestCase):
         self.assertEqual(gb, (4.0, 8.0))
         self.assertTrue(admit.root_readonly("/dev/sda / ext4 ro,relatime 0 0\nproc /proc proc rw 0 0\n"))
         self.assertFalse(admit.root_readonly("/dev/sda / ext4 rw,relatime 0 0\n/dev/x /data ext4 ro 0 0\n"))
+
+
+class NoPsiAndUrgentTest(unittest.TestCase):
+    def setUp(self):
+        self.m = machine_from_raw(min_raw())
+        self.state = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state.cleanup)
+        p = mock.patch("stile.admit._admit_dir", return_value=self.state.name)
+        p.start()
+        self.addCleanup(p.stop)
+
+    NOPSI = dict(cpu_some10=None, cpu_some60=None, mem_full10=None)
+
+    def test_wsl_without_psi_refuses_normal_naming_doctor(self):
+        code, payload = run_admit(self.m, reading(**self.NOPSI))
+        self.assertEqual((code, payload["start"], payload["reason"]), (10, False, admit.NO_PSI))
+        self.assertIn("stile doctor", payload["reason"])
+        self.assertIn("D-X11", payload["reason"])
+
+    def test_wsl_without_psi_lets_urgent_pass_with_a_warning(self):
+        code, payload = run_admit(self.m, reading(**self.NOPSI), urgent=True)
+        self.assertEqual((code, payload["start"]), (0, True))
+        self.assertIn("D-X11", payload["warning"])
+
+    def test_wsl_without_psi_refuses_the_background_floors(self):
+        v = admit.admit_floors(self.m, "wsl", reading=reading(**self.NOPSI))
+        self.assertEqual((v.start, v.reason), (False, admit.NO_PSI))
+
+    def test_windows_without_psi_is_not_refused(self):
+        self.assertFalse(admit.lacks_psi("windows", reading(**self.NOPSI)))
+        self.assertTrue(admit.decide(reading(**self.NOPSI), FACTS, DISKS).start)
+
+    def test_urgent_wins_over_a_waiting_normal_and_a_recent_grant(self):
+        rd = reading(cpu_some10=30.0, cpu_some60=30.0, since_grant_s=5.0)  # between calm and the normal gate, grant 5 s ago
+        facts_ok = machine_from_raw(min_raw())
+        code, _ = run_admit(facts_ok, rd, cmd="normal-1")  # a normal asks first and waits (interval or queue)
+        self.assertEqual(code, 10)
+        code, payload = run_admit(facts_ok, rd, urgent=True, cmd="release")
+        self.assertEqual((code, payload["start"]), (0, True))
+
+    def test_urgent_still_obeys_the_memory_floor(self):
+        code, _ = run_admit(self.m, reading(mem_available_gb=1.0), urgent=True)
+        self.assertEqual(code, 10)
 
 
 class RequestTest(unittest.TestCase):
@@ -361,6 +404,7 @@ class GrantIntervalTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def run_main(self, *argv, **kw):
+        kw = {"cpu_some10": 20.0, "cpu_some60": 25.0, **kw}  # between calm and the gate: the grant interval applies
         return run_admit(self.m, reading(**kw), cmd=self.cmd[0])
 
     def other_asker(self):

@@ -344,7 +344,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             if lg is not None and 0 <= now - lg and (r.since_grant_s is None or now - lg < r.since_grant_s):
                 r = dataclasses.replace(r, since_grant_s=now - lg)
             queued = kind != "seed" and not urgent  # seeds and the urgent class never wait behind another ask
-            v = decide(r, f, disks, urgent)
+            v = decide(r, f, disks, urgent, burst=not urgent)  # urgent skips the grant interval: floors and its own limits only
             # the queue orders asks only while pressure is not calm and the head is actually waiting (seen lately): under calm
             # pressure the machine would idle between the head's polls, so everyone is granted what the gate allows
             if (v.start and head is not None and head.why == ticket.WHY_CPU and queued
@@ -484,11 +484,22 @@ def _flock(d: str, name: str, timeout: float | None = None):
                 fcntl.flock(f, fcntl.LOCK_UN)
 
 
+NO_PSI = ("no CPU pressure signal: /proc/pressure/cpu or memory is unreadable on this WSL kernel; "
+          "run `stile doctor` (D-X11) and fix it before running heavy work")
+
+
+def lacks_psi(p: Placement, r: AdmitReading) -> bool:
+    """WSL admission is built on PSI; without it the gate would silently be memory and disk only. Windows has no PSI and says so."""
+    return p == "wsl" and r.cpu_some10 is None
+
+
 def admit_floors(m: Machine, p: Placement, *, reading: AdmitReading | None = None) -> AdmitVerdict:
     """Admission for the background class (idle CPU weight): only the read-only, disk and memory floors. No load ceiling, no
     grant interval and no queue ticket, because an idle-weight job takes no CPU from anyone."""
     facts = m.placements[p]
     r = reading or gather(m, p)
+    if lacks_psi(p, r):
+        return AdmitVerdict(False, NO_PSI, r)
     return decide(dataclasses.replace(r, load1=None, cpu_some10=None, cpu_some60=None, mem_full10=None, since_grant_s=None),
                   facts.admit, facts.disks, burst=False)
 
@@ -647,10 +658,16 @@ def request(m: Machine, p: Placement, *, key: str, pid: int, urgent: bool = Fals
             facts = m.placements[p]
             r = reading or gather(m, p)
             k = f"seed:{seed_repo}" if seed_repo else key
-            v, waited = ticketed_decide(r, facts.admit, facts.disks, d=d, key=k, pid=pid, now=now, urgent=urgent,
-                                        kind="seed" if seed_repo else "plain")
+            no_psi = lacks_psi(p, r)
+            if no_psi and not urgent:
+                v, waited = AdmitVerdict(False, NO_PSI, r), 0.0
+            else:
+                v, waited = ticketed_decide(r, facts.admit, facts.disks, d=d, key=k, pid=pid, now=now, urgent=urgent,
+                                            kind="seed" if seed_repo else "plain")
             payload: dict = {"start": v.start, "reason": v.reason, "reading": v.reading.to_json(),
                              "_exit": 0 if v.start else 10, "waited_s": round(waited, 1)}
+            if no_psi and urgent and v.start:
+                payload["warning"] = "no CPU pressure signal (D-X11, `stile doctor`): this urgent run passed on memory and disk only"
             if seed_repo:
                 payload["seed_producer"] = seed_repo
                 if v.start:

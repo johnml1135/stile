@@ -38,7 +38,7 @@ stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to
 - MSBuild hangs on node reuse: use the build-env settings above.
 - WSL work belongs in WSL: ask for a WSL agent rather than opening `\\wsl.localhost` paths.
 ## Capacity
-- Run every heavy build or test as `stile run --class <urgent|normal|background> -- <cmd>`; it waits until admitted. Limits here: reserve 6 GB RAM; admission waits on CPU pressure, memory and disk.
+- Run every heavy build or test as `stile run --class <urgent|normal|background> -- <cmd>` (`--memory-max SIZE` caps its memory); it waits until admitted. Limits here: reserve 6 GB RAM; admission checks only the memory and disk floors and spaces starts by the grant interval, and the class sets the process priority (no CPU gate).
 - Work holding up a release: `stile run --class urgent -- <cmd>` (higher pressure limits, never queues behind others; memory and disk floors unchanged). Everything else: `normal`; low-priority batch work: `background`.
 - D:\: block under 25 GB, warn under 150 GB (measured now: 412 GB free)
 - C:\: block under 15 GB, warn under 60 GB (measured now: 88 GB free)

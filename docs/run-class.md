@@ -68,6 +68,8 @@ children). The class does not apply.
 
 ## Windows
 
+There is no CPU gate and no queue on Windows: admission is the memory and disk floors plus the grant interval (waiting runs poll; the first to find the interval open starts), and the class sets the priority.
+
 No cgroups, so no slices and no systemd. After admission `stile run --class C -- cmd` starts the command directly in the
 caller's console at a process priority per class: urgent ABOVE_NORMAL, normal BELOW_NORMAL, background IDLE. The command
 joins a Job Object (kernel32 through ctypes) that reports its CPU time, peak memory and bytes read and written when it

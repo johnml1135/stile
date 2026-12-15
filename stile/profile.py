@@ -165,6 +165,9 @@ def f_build_lines(m, p, ctx):
 
 def f_admit_line(m, p, ctx):
     a = m.placements[p].admit
+    if p == "windows":  # no pressure counters there: no CPU gate and no queue
+        return (f"reserve {_g(a.reserve_mem_gb)} GB RAM; admission checks only the memory and disk floors and spaces starts by the "
+                f"grant interval, and the class sets the process priority (no CPU gate)")
     return f"reserve {_g(a.reserve_mem_gb)} GB RAM; admission waits on CPU pressure, memory and disk"
 
 
