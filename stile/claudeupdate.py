@@ -95,6 +95,8 @@ def converge_file(path: str, dry: bool) -> tuple[bool, str]:
 
 def step_settings(m: Machine, p: Placement, dry: bool, paths: Paths, run=subprocess.run) -> dict:
     changed, lines = False, []
+    if p == "windows":  # no Windows daily update task exists yet (issue 131): turning the updater off would freeze Claude there
+        return {"id": "claude_env", "changed": False, "detail": "unchanged (Windows: not managed until #131 adds the update task)"}
     for path in paths.claude_settings:
         c, line = converge_file(path, dry)
         if c:

@@ -70,6 +70,16 @@ class FileTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.paths.claude_settings[1]))
         self.assertFalse(os.path.exists(self.paths.claude_settings[0]))
 
+    def test_windows_is_not_converged_until_a_task_exists(self):
+        from tests.test_install import win_paths
+        wp = win_paths(self.tmp)
+        os.makedirs(os.path.dirname(wp.claude_settings[0]), exist_ok=True)
+        with open(wp.claude_settings[0], "w") as f:
+            f.write("{}")
+        step = cu.step_settings(M, "windows", False, wp)
+        self.assertFalse(step["changed"])
+        self.assertEqual(open(wp.claude_settings[0]).read(), "{}")
+
     def test_check_flags_missing_and_wrong_not_absent_accounts(self):
         problems, seen = cu.check_settings({"a": None, "b": '{"env": {"DISABLE_AUTOUPDATER": "1"}}', "c": "{}",
                                             "d": '{"env": {"DISABLE_AUTOUPDATER": "0"}}'})
