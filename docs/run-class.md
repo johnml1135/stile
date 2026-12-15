@@ -92,3 +92,21 @@ the lease belongs to the stile process, no admission lease.
 On Windows it is the job's memory limit: the command's allocations fail past it. If the command exits non-zero with the
 job's peak at the limit, the exit record carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in
 `run-class.json`). Linux does not set the reason.
+
+## Nested runs
+
+A `stile run --class X` started inside an admitted `stile run --class` (a gate that wraps each stage, a build that calls a
+wrapped tool) runs its command in place: no admission, no new scope or Job Object, no second exit record or metric row, and no
+second lease. The command's exit code and output pass through unchanged. The outer run's class governs.
+
+The outer run puts `STILE_RUN_SCOPE=<class>:<run id>:<1 if it has --memory-max, else 0>` in its command's environment (Linux only
+when the run really got a scope). The marker alone is not trusted, because a daemon started from inside a run inherits it:
+
+- Linux: this process's cgroup (`/proc/self/cgroup`) must still be the outer run's `stile-<class>-...-<run id>.scope`. A daemon
+  that left the scope, or a marker from another run, gets normal admission.
+- Windows: the run id must have a live run record (`<state>/run-class/live/<run id>`, removed when the outer run ends). Job
+  membership is not checked.
+
+The inner class may be the same, lower or higher. A higher one (urgent inside background) also runs in place and prints one stderr
+note that the outer class is kept. `--memory-max` on the inner run is ignored with a stderr note: the outer run's cap governs when it
+has one, otherwise there is none.

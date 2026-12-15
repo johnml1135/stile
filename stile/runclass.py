@@ -33,6 +33,7 @@ BACKGROUND_SPACING_S = 10.0  # one background start per this many seconds, so th
 TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
+SCOPE_ENV = "STILE_RUN_SCOPE"  # <class>:<run id>:<1 if the outer run has a memory cap, else 0>, set for the outer run's command
 
 
 def is_windows() -> bool:
@@ -526,6 +527,52 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     return 130 if interrupted else code
 
 
+def nested_outer(environ: Mapping[str, str], state_dir: str, *, proc_cgroup: str = "/proc/self/cgroup",
+                 windows: bool | None = None) -> tuple[str, bool] | None:
+    """(outer class, outer has a memory cap) when this process runs inside an admitted `stile run --class`, else None.
+    The env marker alone is not trusted: a daemon started from inside a run inherits it. Linux also needs this process's
+    cgroup to be that run's own scope (`stile-<class>-...-<run id>.scope`); Windows needs a live run record for the id."""
+    parts = environ.get(SCOPE_ENV, "").split(":")
+    if len(parts) != 3 or parts[0] not in CLASSES or not re.fullmatch(r"[0-9a-f]{6}", parts[1]) or parts[2] not in ("0", "1"):
+        return None
+    klass, rid, cap = parts
+    if is_windows() if windows is None else windows:
+        return (klass, cap == "1") if os.path.exists(os.path.join(state_dir, "live", rid)) else None
+    try:
+        with open(proc_cgroup, encoding="utf-8") as f:
+            lines = [ln[3:].strip() for ln in f if ln.startswith("0::")]
+    except OSError:
+        return None
+    for path in lines:
+        for seg in path.split("/"):
+            if seg.startswith(f"stile-{klass}-") and seg.endswith(f"-{rid}.scope"):
+                return klass, cap == "1"
+    return None
+
+
+def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max: int | None, *, cwd: str | None,
+                 environ: Mapping[str, str], popen=subprocess.Popen) -> int:
+    """Inside an admitted run: no admission, scope, job or record. The command runs here; its exit code passes through."""
+    oklass, ocap = outer
+    if CLASSES.index(klass) < CLASSES.index(oklass):
+        print(f"stile run: note: already inside an admitted {oklass} run; keeping {oklass} (not {klass})", file=sys.stderr)
+    if memory_max:
+        print("stile run: note: --memory-max ignored inside an admitted run; "
+              + ("the outer run's cap governs" if ocap else "the outer run has no cap"), file=sys.stderr)
+    fwd = Forwarder()
+    try:
+        child = popen(cmd, env=dict(environ), cwd=cwd)
+    except OSError as e:
+        print(f"stile run: {e}", file=sys.stderr)
+        fwd.restore()
+        return 127
+    try:
+        fwd.attach(child)
+        return exit_code_of(child.wait())
+    finally:
+        fwd.restore()
+
+
 def hand_over_lease(p, klass: str, jobs: int, wrapper_pid: int, *, grant_fn: Callable | None = None,
                     release_fn: Callable | None = None, cwd: str | None = None) -> None:
     """normal and urgent hold their admission lease as the caller until the wrapper exists, then as the wrapper: systemd-run
@@ -553,23 +600,39 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
         raise Usage("give the command after --, e.g. stile run --class background -- cargo build")
     if jobs < 1:
         raise Usage("--jobs must be at least 1")
+    outer = nested_outer(environ, state_dir)
+    if outer:
+        return run_in_place(outer, klass, cmd, memory_max, cwd=cwd, environ=environ, popen=popen), {"nested": True, "class": outer[0]}
     cwd = cwd or admit.safe_cwd()
     repo = admit.repo_of(cwd)
     kind = kind_of(label, cmd)
-    unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix or secrets.token_hex(3))
+    suffix = suffix or secrets.token_hex(3)
+    unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix)
+    marked = {**environ, SCOPE_ENV: f"{klass}:{suffix}:{1 if memory_max else 0}"}
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
     release = release_fn or admit.release_lease
     if is_windows():  # no cgroups or slices: run directly at the class's process priority, accounted by a job object
+        live = os.path.join(state_dir, "live", suffix)
         try:
             (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
-            code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=environ,
+            try:  # without the record a nested run just gets its own admission
+                os.makedirs(os.path.dirname(live), exist_ok=True)
+                with open(live, "w", encoding="utf-8") as f:
+                    f.write(str(os.getpid()))
+            except OSError:
+                pass
+            code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=marked,
                                popen=popen, job_factory=job_factory, info=info, memory_max=memory_max)
         finally:
+            try:
+                os.remove(live)
+            except OSError:
+                pass
             release(p, os.getpid())
         return code, info
     (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
     scoped = systemd_available(environ=environ) if available is None else available
-    env = dict(environ)
+    env = dict(marked if scoped else environ)  # no marker without a scope: the cgroup check could never pass
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     inner = [sys.executable, "-m", "stile.runclass", "--class", klass, "--repo", repo, "--kind", kind, "--state", state_dir,
