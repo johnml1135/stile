@@ -76,3 +76,19 @@ joins a Job Object (kernel32 through ctypes) that reports its CPU time, peak mem
 ends, and the same exit record and `stile_run_*` metrics are written as on Linux. The environment, `--cwd` and the exit code
 pass through. If the job cannot be made or assigned the command still runs, with no figures and the record counted unscoped.
 `--cwd DIR` (both placements) sets the directory the command runs in and the repo it is named for.
+
+Details. The command is started suspended, put in the job, then resumed, so nothing it starts escapes the accounting. The
+job also carries the class's priority, so a grandchild gets the same priority as the command (without it Windows hands on
+only IDLE and BELOW_NORMAL, and an urgent grandchild would run at Normal). The first word is resolved through `PATH` and
+`PATHEXT`, so `stile run --class normal -- code --version` finds `code.cmd`. On Ctrl-C the command gets a few seconds to
+stop (the console delivers the Ctrl-C to it as well), the exit record is written and stile exits 130. If stile itself is
+killed the command keeps running, as a systemd scope outlives its wrapper on Linux, but with no exit record and, because
+the lease belongs to the stile process, no admission lease.
+
+## Memory cap
+
+`--memory-max SIZE` (K, M or G suffix, powers of 1024; default none) caps the command's memory. On Linux it is the scope's
+`MemoryMax` (the kernel OOM-kills inside the scope when it is hit; without systemd it is not applied and a warning says so).
+On Windows it is the job's memory limit: the command's allocations fail past it. If the command exits non-zero with the
+job's peak at the limit, the exit record carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in
+`run-class.json`). Linux does not set the reason.
