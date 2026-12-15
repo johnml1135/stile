@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable
 
 from . import admit, cli, gitx, pathglob, removal_log, spawn, textfile, worktree_state, worktrees
-from .errors import Refused, Usage
+from .errors import Refused, StileError, Usage
 from .machine import Machine, Placement, RepoFacts
 from .paths import paths_for
 
@@ -134,7 +134,20 @@ def content_refusal(m: Machine, p: Placement, wt: str, rel: str) -> str | None:
     r = gitx.run_git(m, p, wt, "ls-files", "-z", "--others", "--exclude-standard", "--", rel, check=False, timeout_s=60, env=GIT_ENV)
     if r.code != 0 or r.timed_out:
         return "git could not say it holds no untracked file"
-    if (found := [x for x in r.out.split("\0") if x]):
+    found = [x for x in r.out.split("\0") if x]
+    declared = _ASIDE_RX.sub("", rel)
+    if found and declared != rel:
+        # A leftover of an earlier failed delete is judged by the name it had: `.vscode-test/` in the ignore rules does not
+        # match `.vscode-test.stile-trim-5`, so each file is asked about at its declared path (git treats the parent as a folder).
+        mapped = {declared + x[len(rel):]: x for x in found}
+        c = gitx.run_git(m, p, wt, "check-ignore", "-z", "--no-index", "--stdin", check=False, timeout_s=60,
+                         env={"GIT_LITERAL_PATHSPECS": "0"},  # check-ignore refuses literal pathspecs; its input is not a pathspec
+                         stdin="\0".join(mapped).encode("utf-8", "surrogateescape") + b"\0")
+        if c.code not in (0, 1) or c.timed_out:
+            return "git could not say which of its files are ignored"
+        ignored = {x for x in c.out.split("\0") if x}
+        found = [orig for want, orig in mapped.items() if want not in ignored]
+    if found:
         return f"holds {len(found)} untracked file(s) git does not ignore (first: {found[0]})"
     stack = [os.path.join(wt, rel)]
     while stack:
@@ -333,7 +346,7 @@ def _recheck_worktree(m: Machine, p: Placement, row: dict, *, idle_s: float, now
         for reg in worktrees.registrations(m, p, repo):
             if worktrees._norm(reg.path) == worktrees._norm(wt) and reg.locked is not None:
                 return f"locked by git ({reg.locked})"
-    except Refused as e:
+    except StileError as e:  # a git that fails here skips this worktree; the run goes on with the others
         return f"could not read its registration: {e}"
     if (keep := worktree_state.keep_reason(m, p, repo, wt)) is not None:
         return f"kept: {keep}"
