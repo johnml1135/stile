@@ -102,6 +102,28 @@ class AdmitCounters(Base):
         self.assertIn('stile_admit_wait_seconds_sum{outcome="gave_up"} 60', out)
         self.assertNotIn("stile_admit_waiting", out)
 
+    def test_the_sampler_sweep_clears_the_waiting_gauge_of_a_waiter_that_never_asks_again(self):
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some", waited_s=None, time=100.0, cwd="/a", caller_cmd="x", jobs=1))
+        self.assertIn('stile_admit_waiting{reason="cpu_pressure"} 1', self.prom("stile_admit"))
+        promfiles.sweep_admit(self.state, now=100.0 + promfiles.WAIT_IDLE_S)  # at the limit: still waiting
+        self.assertIn("stile_admit_waiting", self.prom("stile_admit"))
+        promfiles.sweep_admit(self.state, now=100.0 + promfiles.WAIT_IDLE_S + 1)
+        out = self.prom("stile_admit")
+        self.assertNotIn("stile_admit_waiting", out)  # no waiting series: the gauge reads 0
+        self.assertIn('stile_admit_decisions_total{kind="plain",reason="cpu_pressure",result="gave_up"} 1', out)
+        self.assertIn('stile_admit_wait_seconds_count{outcome="gave_up"} 1', out)
+
+    def test_an_ask_refused_as_plain_and_granted_as_a_release_blocker_started(self):
+        ask = dict(cwd="/a", caller_cmd="x", jobs=4)
+        promfiles.record_admit(self.admit_dir, entry(start=False, reason="cpu pressure some", waited_s=None, time=1.0, **ask))
+        promfiles.record_admit(self.admit_dir, entry(kind="release-blocker", time=5.0, **ask))
+        promfiles.sweep_admit(self.state, now=5000.0)
+        out = self.prom("stile_admit")
+        self.assertIn('stile_admit_wait_seconds_count{outcome="start"} 1', out)
+        self.assertNotIn("result=\"gave_up\"", out)
+        self.assertNotIn("outcome=\"gave_up\"", out)
+        self.assertNotIn("stile_admit_waiting", out)
+
     def test_record_decision_feeds_the_counters(self):
         admit.record_decision(self.admit_dir, {"time": 1.0, "cwd": "/w", "caller_cmd": "x", "jobs": 1, "kind": "lease", "start": True,
                                                "reason": "ok", "waited_s": 2.0})
