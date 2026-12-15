@@ -395,6 +395,12 @@ def step_claude(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
     return _step("claude", changed, lines)
 
 
+def step_claude_env(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """env.DISABLE_AUTOUPDATER = "1" in every Claude settings.json (stile/claudeupdate.py, issue 130)."""
+    from . import claudeupdate
+    return claudeupdate.step_settings(m, p, dry, paths, run)
+
+
 def _install_skill(base: str, files: dict[str, bytes]) -> None:
     """Put a skill folder in place whole. The files go into a temp folder next to `base` and a rename moves it into
     place, so an install killed part way leaves a temp folder (swept next time), never a half copy at the skill path."""
@@ -812,6 +818,10 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     out.append(Unit("stile-load.timer", own, "wsl-system", _template("stile-load.timer")))
     out.extend(slices.units())  # the priority-class slices (ADR 0012)
     out.extend(agentscope.units(posixpath.join(paths.bin, "stile")))  # the 2-minute re-adopt timer
+    out.append(Unit("stile-claude-update.service", own, "wsl-user",  # `stile claude update`, run by the timer (issue 130)
+                    _template("stile-claude-update.service").replace("@@STILE@@", posixpath.join(paths.bin, "stile")),
+                    enabled=False))
+    out.append(Unit("stile-claude-update.timer", own, "wsl-user", _template("stile-claude-update.timer")))
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     from . import metrics
@@ -1101,10 +1111,10 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
 # ---------------------------------------------------------------- orchestration
 
 STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
-    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_skills, step_codex,
+    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_claude_env, step_skills, step_codex,
                           step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
-    ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_skills, step_codex,
+    ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_claude_env, step_skills, step_codex,
                       step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }

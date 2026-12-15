@@ -1,0 +1,279 @@
+"""Claude Code updates, managed by stile (issue 130).
+
+Every running Claude process updates itself and writes about 0.6 GiB per release (a 313 MB download to
+`~/.cache/claude/staging`, then a copy into `~/.local/share/claude/versions`). With a dozen processes that is gigabytes a
+release. stile turns the self-updater off (`env.DISABLE_AUTOUPDATER = "1"` in every Claude settings.json) and runs one
+`claude update` a day (`stile-claude-update.timer`, WSL), then prunes old versions.
+
+Three parts, each pure where it can be so a test needs no Claude:
+  - `with_autoupdater_off` / `step_settings` / `check_settings`: the settings.json merge, install step and doctor check;
+  - `plan_prune` / `in_use_versions`: which version files may go. Kept: the version the launcher points to, the one before
+    it, any newer one, and any version a running process has as its exe or mapped in /proc/<pid>/maps;
+  - `run_update` and the `stile claude update` command: flock, `claude update`, prune, textfile metrics.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import re
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from . import cli, textfile
+from .errors import Refused
+from .machine import Machine, Placement
+from .paths import Paths, paths_for
+
+VAR = "DISABLE_AUTOUPDATER"
+WANT = "1"
+BACKUP = ".stile-env-bak"  # one copy, replaced on each change
+SERVICE = "stile-claude-update.service"
+TIMER = "stile-claude-update.timer"
+METRICS = "stile_claude_update"
+UPDATE_TIMEOUT_S = 900
+
+
+# ---------------------------------------------------------------- settings.json
+
+def with_autoupdater_off(text: str, where: str = "settings.json") -> str | None:
+    """`text` with env.DISABLE_AUTOUPDATER = "1", every other key and the key order kept; None when it already is.
+    Unreadable JSON (or one that is not an object) is refused, never overwritten."""
+    try:
+        doc = json.loads(text.lstrip("﻿")) if text.strip() else {}
+    except ValueError as e:
+        raise Refused(f"{where} is not readable JSON ({e}); stile left it alone") from e
+    if not isinstance(doc, dict):
+        raise Refused(f"{where} is not a JSON object; stile left it alone")
+    env = doc.get("env", {})
+    if not isinstance(env, dict):
+        raise Refused(f"{where}: 'env' is not an object; stile left it alone")
+    if env.get(VAR) == WANT:
+        return None
+    env[VAR] = WANT
+    doc["env"] = env
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def _atomic_write(path: str, text: str) -> None:
+    real = os.path.realpath(path)  # a symlinked settings.json stays a link
+    tmp = f"{real}.stile-tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, real)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def converge_file(path: str, dry: bool) -> tuple[bool, str]:
+    """Make one settings.json right. (changed, line). An account with no config dir is skipped (nothing is created for it);
+    an unchanged file is not touched; a change keeps one backup of the file as it was."""
+    if not os.path.isdir(os.path.dirname(path)):
+        return False, ""
+    try:
+        with open(path, "rb") as f:
+            old = f.read().decode("utf-8")
+    except FileNotFoundError:
+        old = ""
+    new = with_autoupdater_off(old, path)
+    if new is None:
+        return False, ""
+    if dry:
+        return True, f"write {path} (env.{VAR} = {WANT!r})"
+    if old:
+        real = os.path.realpath(path)
+        with open(real + BACKUP, "w", encoding="utf-8", newline="\n") as f:
+            f.write(old)
+    _atomic_write(path, new)
+    return True, f"wrote {path} (env.{VAR} = {WANT!r})"
+
+
+def step_settings(m: Machine, p: Placement, dry: bool, paths: Paths, run=subprocess.run) -> dict:
+    changed, lines = False, []
+    for path in paths.claude_settings:
+        c, line = converge_file(path, dry)
+        if c:
+            changed = True
+            lines.append(line)
+    return {"id": "claude_env", "changed": changed, "detail": "\n".join(lines) if lines else "unchanged"}
+
+
+def check_settings(texts: dict[str, str | None]) -> tuple[list[str], list[str]]:
+    """(problems, accounts checked) from {settings path: its text, or None when the file does not exist}. A missing file is
+    an account stile does not manage here, so it is not a problem."""
+    problems, seen = [], []
+    for path, text in texts.items():
+        if text is None:
+            continue
+        seen.append(path)
+        try:
+            doc = json.loads(text.lstrip("﻿")) if text.strip() else {}
+            got = doc.get("env", {}).get(VAR) if isinstance(doc, dict) and isinstance(doc.get("env", {}), dict) else None
+        except ValueError:
+            problems.append(f"{path} is not readable JSON")
+            continue
+        if got != WANT:
+            problems.append(f"{path}: env.{VAR} is {got!r}, want {WANT!r}")
+    return problems, seen
+
+
+# ---------------------------------------------------------------- pruning
+
+def version_key(name: str) -> tuple:
+    return tuple(int(x) if x.isdigit() else x for x in re.split(r"[.\-]", name))
+
+
+def plan_prune(names: list[str], current: str | None, in_use: set[str]) -> tuple[list[str], list[str]]:
+    """(keep, delete) over the version file names. Kept: `current`, the newest version before it, every version after it, and
+    anything in use. With no `current` nothing is deleted (the launcher could not be read, so no version is known to be spare)."""
+    ordered = sorted(names, key=version_key)
+    if current is None or current not in ordered:
+        return ordered, []
+    at = ordered.index(current)
+    keep = set(ordered[max(at - 1, 0):]) | (set(ordered) & in_use)
+    return [n for n in ordered if n in keep], [n for n in ordered if n not in keep]
+
+
+def in_use_versions(versions_dir: str, proc_root: str = "/proc") -> set[str]:
+    """Names of files under `versions_dir` that a running process has as its exe or mapped. A process that vanishes or is
+    another user's is skipped (its maps cannot be read, and then it cannot be ours)."""
+    prefix = versions_dir.rstrip("/") + "/"
+    used: set[str] = set()
+
+    def note(path: str) -> None:
+        path = path.removesuffix(" (deleted)")
+        if path.startswith(prefix):
+            used.add(path[len(prefix):].split("/", 1)[0])
+
+    try:
+        pids = [n for n in os.listdir(proc_root) if n.isdigit()]
+    except OSError:
+        return used
+    for pid in pids:
+        try:
+            note(os.readlink(os.path.join(proc_root, pid, "exe")))
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(proc_root, pid, "maps"), encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        note(parts[5].rstrip("\n"))
+        except OSError:
+            pass
+    return used
+
+
+@dataclass
+class Pruned:
+    kept: list[str]
+    removed: list[str]
+    bytes: int
+    skipped: list[str]  # in use at the moment of deleting, or refused by the OS
+
+
+def prune(versions_dir: str, launcher: str, proc_root: str = "/proc") -> Pruned:
+    try:
+        names = [n for n in os.listdir(versions_dir) if os.path.isfile(os.path.join(versions_dir, n))]
+    except OSError:
+        return Pruned([], [], 0, [])
+    target = os.path.realpath(launcher)
+    current = os.path.basename(target) if os.path.dirname(target) == os.path.realpath(versions_dir) else None
+    keep, doomed = plan_prune(names, current, in_use_versions(os.path.realpath(versions_dir), proc_root))
+    freed, removed, skipped = 0, [], []
+    for n in doomed:
+        path = os.path.join(versions_dir, n)
+        if n in in_use_versions(os.path.realpath(versions_dir), proc_root):  # a process may have started since the plan
+            skipped.append(n)
+            continue
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except OSError:
+            skipped.append(n)
+            continue
+        freed += size
+        removed.append(n)
+    return Pruned(keep, removed, freed, skipped)
+
+
+# ---------------------------------------------------------------- the daily run
+
+def _state_file(paths: Paths) -> str:
+    return posixpath.join(paths.state, "claude-update.json")
+
+
+def _read_total(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(json.load(f).get("pruned_bytes_total", 0))
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def metric_lines(version: str, now: float, total_bytes: int) -> list[str]:
+    return [*textfile.family("stile_claude_update_last_success_timestamp_seconds", "gauge",
+                             "Unix time of the last successful stile claude update run", [(None, int(now))]),
+            *textfile.family("stile_claude_version_info", "gauge", "The Claude Code version the launcher points to",
+                             [({"version": version}, 1)]),
+            *textfile.family("stile_claude_versions_pruned_bytes_total", "counter",
+                             "Bytes of old Claude Code versions removed", [(None, total_bytes)])]
+
+
+def run_update(paths: Paths, *, run: Callable = subprocess.run, now: Callable[[], float] = time.time,
+               proc_root: str = "/proc", home: str | None = None) -> dict:
+    """One locked `claude update`, then the prune and the metrics. A run that finds another one holding the lock does nothing.
+    `claude update` runs with an empty private config dir and no DISABLE_AUTOUPDATER, so no settings file can turn the update
+    off for the one run that is meant to do it."""
+    import fcntl  # POSIX only: the run is WSL-only, and this module is imported on Windows too
+    home = home or paths.home
+    launcher = posixpath.join(home, ".local", "bin", "claude")
+    versions = posixpath.join(home, ".local", "share", "claude", "versions")
+    if not os.path.exists(launcher):
+        raise Refused(f"{launcher} does not exist: no native Claude install to update")
+    os.makedirs(paths.state, exist_ok=True)
+    with open(posixpath.join(paths.state, "claude-update.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ran": False, "why": "another claude update run holds the lock"}
+        cfg = posixpath.join(paths.state, "claude-update-config")
+        os.makedirs(cfg, exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k != VAR}
+        env["CLAUDE_CONFIG_DIR"] = cfg
+        r = run([launcher, "update"], capture_output=True, text=True, timeout=UPDATE_TIMEOUT_S, env=env,
+                stdin=subprocess.DEVNULL, check=False)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        if r.returncode != 0:
+            raise Refused(f"claude update exited {r.returncode}: {out[-300:]}")
+        pruned = prune(versions, launcher, proc_root)
+        state = _state_file(paths)
+        total = _read_total(state) + pruned.bytes
+        version = os.path.basename(os.path.realpath(launcher))
+        t = now()
+        tmp = state + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pruned_bytes_total": total, "last_success": int(t), "version": version}, f)
+        os.replace(tmp, state)
+        wrote = textfile.write_metrics(METRICS, metric_lines(version, t, total), directory=textfile.dir_for(paths.state))
+    return {"ran": True, "version": version, "update_output": out, "kept": pruned.kept, "removed": pruned.removed,
+            "freed_bytes": pruned.bytes, "skipped": pruned.skipped, "metrics_written": wrote}
+
+
+def cmd_update(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    if p != "wsl":
+        raise Refused("stile claude update runs on WSL only for now (the Windows task is a follow-up)")
+    return run_update(paths_for(p, os.environ))
+
+
+def _args(sub: argparse.ArgumentParser) -> None:
+    pass
+
+
+cli.register("claude update", _args, cmd_update)

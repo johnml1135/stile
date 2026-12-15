@@ -1,0 +1,12 @@
+# managed by stile
+[Unit]
+Description=Update Claude Code once a day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
