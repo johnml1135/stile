@@ -357,6 +357,23 @@ def _agent_config(m, p, ctx) -> tuple[list[str], list[str]]:
     return problems, unknown
 
 
+def _claude_env_check(id_: str, p, ctx):
+    from . import claudeupdate
+    pp = paths_mod.paths_for(p, ctx.env)
+    problems, seen = claudeupdate.check_settings({path: _text(ctx, path) for path in pp.claude_settings})
+    if problems:
+        return _res(id_, p, "fail", "; ".join(problems), "stile install --user")
+    return _res(id_, p, "ok", f"{claudeupdate.VAR}=1 in {len(seen)} Claude settings file(s)")
+
+
+def check_dw14(m, p, ctx):
+    return _claude_env_check("D-W14", p, ctx)
+
+
+def check_dl18(m, p, ctx):
+    return _claude_env_check("D-L18", p, ctx)
+
+
 def check_dw10(m, p, ctx):
     problems, unknown = _agent_config(m, p, ctx)
     if problems:
@@ -1143,11 +1160,11 @@ CHECKS = [
     ("D-W1", "windows", check_dw1), ("D-W2", "windows", check_dw2), ("D-W3", "windows", check_dw3),
     ("D-W4", "windows", check_dw4), ("D-W5", "windows", check_dw5), ("D-W6", "windows", check_dw6),
     ("D-W7", "windows", check_dw7), ("D-W9", "windows", check_dw9),
-    ("D-W10", "windows", check_dw10), ("D-W11", "windows", check_dw11), ("D-W12", "windows", check_dw12), ("D-W13", "windows", check_dw13),
+    ("D-W10", "windows", check_dw10), ("D-W11", "windows", check_dw11), ("D-W12", "windows", check_dw12), ("D-W13", "windows", check_dw13), ("D-W14", "windows", check_dw14),
     ("D-U1", "windows", check_du1),
     ("D-L1", "wsl", check_dl1), ("D-L2", "wsl", check_dl2), ("D-L3", "wsl", check_dl3), ("D-L4", "wsl", check_dl4),
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
     ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-L14", "wsl", check_dl14), ("D-L15", "wsl", check_dl15),
-    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-U1", "wsl", check_du1),
+    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-U1", "wsl", check_du1),
 ]

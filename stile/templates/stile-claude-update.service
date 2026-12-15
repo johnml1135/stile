@@ -1,0 +1,10 @@
+# managed by stile: `stile claude update` (issue 130). Background class: it never takes CPU or disk bandwidth from real work.
+[Unit]
+Description=stile claude update: one daily Claude Code update, then prune old versions
+
+[Service]
+Type=oneshot
+Slice=stile-background.slice
+ExecStart=@@STILE@@ claude update --json
+Nice=19
+IOSchedulingClass=idle
