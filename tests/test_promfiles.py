@@ -151,6 +151,13 @@ class LeaseGauges(Base):
         self.assertIsNone(rows[0]["used_cores"])
         self.assertEqual(st, {})
 
+    def test_a_nested_holders_tree_is_measured_once(self):
+        a = admit.Lease(pid=10, start="s", jobs=2, repo="r", cwd="/w/r.worktrees/a", time=1.0)
+        b = admit.Lease(pid=11, start="s", jobs=2, repo="r", cwd="/w/r.worktrees/a", time=1.0)
+        snap = {10: Proc("sh", 1, 100, 0), 11: Proc("sh", 10, 0, 0), 12: Proc("cc", 11, 300, 0)}
+        _, st = promfiles.lease_use([a, b], snap, {}, 100.0, 100)
+        self.assertEqual((st["10:s"][0], st["11:s"][0]), (100, 300))  # not 400 and 300
+
     def test_a_reused_pid_with_another_start_is_a_new_holder(self):
         ls = admit.Lease(pid=10, start="s2", jobs=1, repo="r", cwd="/w/r", time=1.0)
         rows, _ = promfiles.lease_use([ls], {10: Proc("sh", 1, 9999, 0)}, {"10:s1": [0, 1.0]}, 50.0, 100)
