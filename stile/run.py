@@ -115,7 +115,7 @@ def _configure(p: argparse.ArgumentParser) -> None:
                         "first, with an exit record in the metrics textfile (docs/run-class.md)")
     p.add_argument("--name", help="with --class: a short label for the unit name and the metrics kind")
     p.add_argument("--memory-max", dest="memory_max", metavar="SIZE",
-                   help="with --class: cap the command's memory (K, M or G suffix, e.g. 8G): systemd MemoryMax on Linux, a job "
+                   help="with --class: cap the command's memory (K, M or G suffix, e.g. 8G): a hard cap (no swap) on Linux: systemd MemoryMax and MemorySwapMax=0, a job "
                         "memory limit on Windows (default: none)")
     p.add_argument("--cwd", help="working directory (with --class: where the command runs and what names its repo, on this placement, e.g. a drive path such as 'C:\\src\\example-app' on windows)")
     p.add_argument("--timeout", type=float, help="kill the command after this many seconds (exit 124)")

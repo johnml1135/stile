@@ -51,10 +51,11 @@ class NameTests(unittest.TestCase):
                 runclass.parse_size(bad)
 
     def test_scope_argv_carries_memory_max_only_when_given(self):
-        self.assertNotIn("MemoryMax", " ".join(runclass.scope_argv("u", "normal", ["x"])))
+        self.assertNotIn("MemorySwapMax", " ".join(runclass.scope_argv("u", "normal", ["x"])))
         a = runclass.scope_argv("u", "normal", ["x"], 8 * 1024 ** 3)
         self.assertIn("--property=MemoryMax=8589934592", a)
         self.assertLess(a.index("--property=MemoryMax=8589934592"), a.index("--"))
+        self.assertIn("--property=MemorySwapMax=0", a)  # a hard cap: no swap
 
     def test_scope_argv(self):
         a = runclass.scope_argv("u.scope", "background", ["echo", "hi"])
