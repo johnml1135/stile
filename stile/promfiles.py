@@ -119,23 +119,30 @@ def _finish_wait(data: dict, asker: str, outcome: str, end: float) -> None:
         data["counts"][key] = data["counts"].get(key, 0) + 1
 
 
-def _count_ask(data: dict, entry: Mapping, asker: str, start: bool, reason: str) -> None:
-    """Count by ask, not by poll: a refusal counts at the ask's first refusal only; the outcome (start) counts once."""
-    now = float(entry.get("time") or time.time())
+def _sweep(data: dict, now: float) -> None:
     for k, w in list(data["waiting"].items()):  # asks that stopped polling gave up
         if now - w["seen"] > WAIT_IDLE_S:
             _finish_wait(data, k, "gave_up", w["seen"])
+
+
+def _count_ask(data: dict, entry: Mapping, asker: str, base: str | None, start: bool, reason: str) -> None:
+    """Count by ask, not by poll: a refusal counts at the ask's first refusal only; the outcome (start) counts once."""
+    now = float(entry.get("time") or time.time())
+    _sweep(data, now)
     kind = str(entry.get("kind", "plain"))
     cur = data["waiting"].get(asker)
     if start:
         key = "|".join((kind, "granted", "none"))
         data["counts"][key] = data["counts"].get(key, 0) + 1
         _finish_wait(data, asker, "start", now)
+        for k, w in list(data["waiting"].items()):  # refused as another kind (plain), granted as this one (release-blocker): same ask
+            if base is not None and w.get("base") == base:
+                _finish_wait(data, k, "start", now)
         return
     if cur is None:
         key = "|".join((kind, "refused", reason))
         data["counts"][key] = data["counts"].get(key, 0) + 1
-        data["waiting"][asker] = {"first": now, "seen": now, "reason": reason, "kind": kind}
+        data["waiting"][asker] = {"first": now, "seen": now, "reason": reason, "kind": kind, "base": base}
     else:
         cur["seen"] = now
         cur["reason"] = reason
@@ -152,11 +159,14 @@ def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None
             from . import admit
             lock = admit._flock
         path = os.path.join(admit_dir, COUNTERS_FILE)
-        asker = hashlib.sha1("\0".join(str(entry.get(k, "")) for k in ("kind", "cwd", "caller_cmd", "jobs")).encode("utf-8", "replace")).hexdigest()[:16]
+        def digest(keys):
+            return hashlib.sha1("\0".join(str(entry.get(k, "")) for k in keys).encode("utf-8", "replace")).hexdigest()[:16]
+        asker = digest(("kind", "cwd", "caller_cmd", "jobs"))
+        base = digest(("cwd", "caller_cmd", "jobs")) if entry.get("cwd") and entry.get("caller_cmd") else None
         with lock(admit_dir, COUNTERS_LOCK):
             data = _read_counters(path)
             start = bool(entry.get("start"))
-            _count_ask(data, entry, asker, start, reason_class(str(entry.get("reason", "")), start))
+            _count_ask(data, entry, asker, base, start, reason_class(str(entry.get("reason", "")), start))
             waited = entry.get("waited_s")
             if start and isinstance(waited, (int, float)) and not isinstance(waited, bool):
                 _observe(data["wait"], float(waited))
@@ -166,6 +176,35 @@ def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None
             os.replace(tmp, path)
             textfile.write_metrics("stile_admit", stamped("stile_admit", render_admit(data)), directory=tdir)
     except Exception:  # noqa: BLE001 - a metric is never a reason to fail an admit
+        pass
+
+
+def sweep_admit(state: str, now: float | None = None, *, lock: Callable | None = None) -> None:
+    """Drop waiting asks idle past WAIT_IDLE_S and rewrite stile_admit.prom, so the waiting gauge never outlives its waiters
+    when nobody asks again (called by the 60 s sampler). Does nothing when nothing is waiting. Never raises."""
+    try:
+        tdir = textfile.dir_for(state)
+        admit_dir = os.path.join(state, "admit")
+        path = os.path.join(admit_dir, COUNTERS_FILE)
+        if not os.path.isdir(tdir) or not os.path.exists(path):
+            return
+        if lock is None:
+            from . import admit
+            lock = admit._flock
+        with lock(admit_dir, COUNTERS_LOCK):
+            data = _read_counters(path)
+            if not data["waiting"]:
+                return
+            before = len(data["waiting"])
+            _sweep(data, time.time() if now is None else now)
+            if len(data["waiting"]) == before:
+                return
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+            textfile.write_metrics("stile_admit", stamped("stile_admit", render_admit(data)), directory=tdir)
+    except Exception:  # noqa: BLE001
         pass
 
 

@@ -107,6 +107,7 @@ def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if s is None:
         return {"placement": p, "sampled": False, "text": "load average not readable; nothing sampled"}
     path = samples_path(p)
+    promfiles.sweep_admit(state)  # a waiting ask whose asker is gone must not stay in the waiting gauge
     promfiles.write_leases(state, s.pop("lease_use", []))
     promfiles.save_lease_state(state, s.pop("lease_state", {}))
     jsonlog.append(path, s)
