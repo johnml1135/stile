@@ -41,6 +41,73 @@ def is_windows() -> bool:
     return os.name == "nt"
 
 
+def process_start(pid: int) -> int | None:
+    """An opaque start stamp of a live process (Windows: creation FILETIME; Linux: /proc start ticks), None when it is gone."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+                return None
+            if (e.dwHighDateTime << 32 | e.dwLowDateTime) != 0:  # has exited (the handle only keeps its record)
+                return None
+            return c.dwHighDateTime << 32 | c.dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def live_record(pid: int, start_fn: Callable[[int], int | None] | None = None) -> str:
+    return json.dumps({"pid": pid, "start": (start_fn or process_start)(pid)})
+
+
+def live_is_alive(path: str, start_fn: Callable[[int], int | None] | None = None) -> bool:
+    """True when the live-run file names a process that is still running and has the start stamp it was written with."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+        pid, start = int(rec["pid"]), rec["start"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return start is not None and (start_fn or process_start)(pid) == start
+
+
+def drop_live(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def sweep_live(live_dir: str, start_fn: Callable[[int], int | None] | None = None) -> None:
+    """Remove the live-run files of outer runs that were killed hard (their pid is gone or reused)."""
+    try:
+        names = os.listdir(live_dir)
+    except OSError:
+        return
+    for n in names:
+        path = os.path.join(live_dir, n)
+        if not live_is_alive(path, start_fn):
+            drop_live(path)
+
+
+def job_name(rid: str) -> str:
+    return f"stile-run-{rid}"
+
+
 def part(s: str) -> str:
     """One unit-name component: letters, digits and underscore only, at most PART_MAX characters. Everything else (dash,
     colon, dot, space, backslash, anything a repo or pane id or label may hold) becomes `_`, so a component never holds a
@@ -388,7 +455,7 @@ class Forwarder:
     def _send(self, n: int) -> None:
         try:
             self.child.send_signal(n)
-        except (OSError, ProcessLookupError):
+        except (OSError, ProcessLookupError, ValueError):  # ValueError: Windows cannot send SIGINT to a child (the console does)
             pass
 
     def attach(self, child) -> None:
@@ -465,7 +532,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     unscoped with no figures. Ctrl-C: the command gets INTERRUPT_GRACE_S to stop, the record is written and stile exits 130.
     If stile itself is killed the command keeps running (as a systemd scope outlives its wrapper on Linux) with no record."""
     from . import winjob
-    job = (job_factory or (lambda: winjob.Job.open(WIN_PRIORITY[klass], memory_max)))()
+    rid = environ.get(SCOPE_ENV, "::").split(":")[1]
+    job = (job_factory or (lambda: winjob.Job.open(WIN_PRIORITY[klass], memory_max, name=job_name(rid) if rid else None)))()
     info["scoped"] = False
     info["priority"] = WIN_PRIORITY_NAME[klass]
     exe = shutil.which(cmd[0], path=environ.get("PATH")) if cmd else None  # PATHEXT: `code` finds code.cmd
@@ -531,13 +599,16 @@ def nested_outer(environ: Mapping[str, str], state_dir: str, *, proc_cgroup: str
                  windows: bool | None = None) -> tuple[str, bool] | None:
     """(outer class, outer has a memory cap) when this process runs inside an admitted `stile run --class`, else None.
     The env marker alone is not trusted: a daemon started from inside a run inherits it. Linux also needs this process's
-    cgroup to be that run's own scope (`stile-<class>-...-<run id>.scope`); Windows needs a live run record for the id."""
+    cgroup to be that run's own scope (`stile-<class>-...-<run id>.scope`); Windows needs a live run record for the id whose process is still the one that wrote it, and (when the run has a job) this process inside the run's named job."""
     parts = environ.get(SCOPE_ENV, "").split(":")
     if len(parts) != 3 or parts[0] not in CLASSES or not re.fullmatch(r"[0-9a-f]{6}", parts[1]) or parts[2] not in ("0", "1"):
         return None
     klass, rid, cap = parts
     if is_windows() if windows is None else windows:
-        return (klass, cap == "1") if os.path.exists(os.path.join(state_dir, "live", rid)) else None
+        if not live_is_alive(os.path.join(state_dir, "live", rid)):
+            return None
+        from . import winjob  # the run's named job, when it got one: this process must be in it (None: no job, the file alone)
+        return None if winjob.in_named_job(job_name(rid)) is False else (klass, cap == "1")
     try:
         with open(proc_cgroup, encoding="utf-8") as f:
             lines = [ln[3:].strip() for ln in f if ln.startswith("0::")]
@@ -617,17 +688,15 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
             (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
             try:  # without the record a nested run just gets its own admission
                 os.makedirs(os.path.dirname(live), exist_ok=True)
+                sweep_live(os.path.dirname(live))
                 with open(live, "w", encoding="utf-8") as f:
-                    f.write(str(os.getpid()))
+                    f.write(live_record(os.getpid()))
             except OSError:
                 pass
             code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=marked,
                                popen=popen, job_factory=job_factory, info=info, memory_max=memory_max)
         finally:
-            try:
-                os.remove(live)
-            except OSError:
-                pass
+            drop_live(live)
             release(p, os.getpid())
         return code, info
     (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")

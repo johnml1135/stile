@@ -53,14 +53,37 @@ def usage_from(basic: _BasicAndIo, ext: _ExtendedLimit) -> tuple[int, int, int, 
     return cpu, int(ext.PeakJobMemoryUsed), int(basic.Io.ReadTransferCount), int(basic.Io.WriteTransferCount)
 
 
+def in_named_job(name: str) -> bool | None:
+    """Is this process in the job called `name`? None when there is no such job (or not Windows): the caller has no evidence."""
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenJobObjectW.restype = wintypes.HANDLE
+        k32.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenJobObjectW(0x4, False, name)  # JOB_OBJECT_QUERY
+        if not h:
+            return None
+        try:
+            r = wintypes.BOOL()
+            return bool(r.value) if k32.IsProcessInJob(k32.GetCurrentProcess(), h, ctypes.byref(r)) else None
+        finally:
+            k32.CloseHandle(h)
+    except (OSError, AttributeError):
+        return None
+
+
 class Job:
     def __init__(self, k32, handle) -> None:
         self._k32, self._h = k32, handle
         self.limits_ok = True  # False when a requested class or memory cap could not be set
 
     @classmethod
-    def open(cls, priority: int | None = None, memory_max: int | None = None) -> "Job | None":
-        """A new empty job, or None when this is not Windows or the job cannot be made. With `priority` (a process priority
+    def open(cls, priority: int | None = None, memory_max: int | None = None, name: str | None = None) -> "Job | None":
+        """A new empty job (named `name` when given, so a nested run can find it), or None when this is not Windows or the job cannot be made. With `priority` (a process priority
         class flag) every process in the job gets that class, so a grandchild keeps what the direct child was given (Windows
         passes on only IDLE and BELOW_NORMAL by itself). With `memory_max` (bytes) the job's total committed memory is capped:
         an allocation past it fails in the process that makes it."""
@@ -70,7 +93,7 @@ class Job:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.CreateJobObjectW.restype = wintypes.HANDLE
             k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-            h = k32.CreateJobObjectW(None, None)
+            h = k32.CreateJobObjectW(None, name)
             if not h:
                 return None
             k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
