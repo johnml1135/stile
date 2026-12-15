@@ -1,16 +1,21 @@
 """stile worktree trim: only declared globs, never past a symlink, never a busy, seed, kept or recent worktree, and a dry run deletes nothing."""
+import argparse
 import dataclasses
+import glob
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stile import admit, trim, worktrees
-from stile.errors import Refused
+from stile.errors import Refused, Usage
 from stile.machine import FollowMain
-from tests.fixtures import git, posix_only, two_clones
+from tests.fixtures import GIT, git, posix_only, two_clones
 
 DECLARED = ("rust/target/*/incremental",)
 FAKE = lambda path: (1000, "apparent")  # noqa: E731
@@ -28,6 +33,8 @@ class TrimTest(unittest.TestCase):
         self.proc = os.path.join(self.tmp.name, "proc")
         os.makedirs(self.proc)
         self.later = time.time() + 24 * 3600  # "now": a day on, so everything just written is idle
+        # the fixture's build files are ignored, as a real cache is; a file named otherwise is untracked work
+        Path(self.wsl, ".git", "info", "exclude").write_text("*.bin\n*.rlib\n")
 
     def worktree(self, name="w", cache=True):
         r = worktrees.new_worktree(self.m, "wsl", "r", name, start=None, path=None, detach=None)
@@ -47,8 +54,15 @@ class TrimTest(unittest.TestCase):
 
     def run_apply(self, **kw):
         rows = self.plan(**kw)
-        return [trim.trim_worktree(self.m, "wsl", r, apply=True, state=self.state, proc_root=self.proc,
-                                   admit_dir=os.path.join(self.state, "admit")) for r in rows]
+        return [self.apply_row(r) for r in rows]
+
+    def apply_row(self, r, **kw):
+        kw.setdefault("now", self.later)
+        return trim.trim_worktree(self.m, "wsl", r, apply=True, state=self.state, proc_root=self.proc,
+                                  admit_dir=os.path.join(self.state, "admit"), idle_s=6 * 3600, **kw)
+
+    def set_trim(self, *globs):
+        self.m = dataclasses.replace(self.m, repos=(dataclasses.replace(self.m.repos[0], trim=globs),))
 
     def fake_proc(self, pid, **links):
         d = os.path.join(self.proc, pid)
@@ -183,8 +197,7 @@ class TrimTest(unittest.TestCase):
         wt = self.worktree()
         rows = self.plan()
         self.fake_proc("42", cwd=wt)
-        (row,) = [trim.trim_worktree(self.m, "wsl", r, apply=True, state=self.state, proc_root=self.proc,
-                                     admit_dir=os.path.join(self.state, "admit")) for r in rows]
+        (row,) = [self.apply_row(r) for r in rows]
         self.assertEqual(row["bytes_freed"], 0)
         self.assertIn("busy", row["refused"][0]["why"])
         self.assertTrue(os.path.exists(os.path.join(wt, "rust/target/debug/incremental/crate-1/big.bin")))
@@ -202,6 +215,134 @@ class TrimTest(unittest.TestCase):
         self.assertEqual(size, 100)
         self.assertIn(trim.measure(os.path.join(wt, "rust/target/debug/incremental"))[1], ("apparent", "exclusive"))
         self.assertEqual(how, "apparent")
+
+    # ---- review round: content, swap, partial, floor, delete-time facts, ctime, overlap
+
+    def test_an_untracked_file_git_does_not_ignore_is_work_and_blocks_the_folder(self):
+        wt = self.worktree()
+        note = os.path.join(wt, "rust/target/debug/incremental/notes.txt")
+        Path(note).write_text("only copy")
+        (row,) = self.run_apply()
+        self.assertEqual(row["status"], "skipped")
+        self.assertIn("untracked", row["refused"][0]["why"])
+        self.assertTrue(os.path.exists(note))
+
+    def test_a_nested_git_repository_below_the_folder_blocks_it(self):
+        wt = self.worktree()
+        nested = os.path.join(wt, "rust/target/debug/incremental/clone")
+        os.makedirs(nested)
+        git("init", "-q", "-b", "main", nested, cwd=wt)
+        Path(nested, "work.bin").write_text("unpushed")  # ignored by name, so only the .git check can save it
+        git("add", "-f", "work.bin", cwd=nested)
+        git("commit", "-q", "-m", "w", cwd=nested)
+        (row,) = self.run_apply()
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(os.path.exists(os.path.join(nested, "work.bin")))
+
+    def test_a_folder_named_like_pathspec_magic_cannot_hide_a_tracked_file(self):
+        self.set_trim("*/incremental")
+        wt = self.worktree(cache=False)
+        d = os.path.join(wt, ":(attr:zz)a", "incremental")
+        os.makedirs(d)
+        Path(d, "t.txt").write_text("tracked")
+        env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
+        subprocess.run([GIT, "add", "-f", "--", os.path.join(":(attr:zz)a", "incremental", "t.txt")], cwd=wt, env=env, check=True)
+        (row,) = self.run_apply()
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(os.path.exists(os.path.join(d, "t.txt")))
+
+    def test_a_component_swapped_for_a_symlink_after_the_plan_is_refused_at_the_delete(self):
+        wt = self.worktree()
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(os.path.join(outside, "debug", "incremental"))
+        Path(outside, "debug", "incremental", "precious").write_text("p")
+        rows = self.plan()
+        shutil.rmtree(os.path.join(wt, "rust", "target"))
+        os.symlink(outside, os.path.join(wt, "rust", "target"))
+        (row,) = [self.apply_row(r) for r in rows]
+        self.assertEqual(row["bytes_freed"], 0)
+        self.assertIn("no longer a plain folder", row["refused"][0]["why"])
+        self.assertTrue(os.path.exists(os.path.join(outside, "debug", "incremental", "precious")))
+
+    def test_a_half_failed_delete_is_logged_partial_and_the_next_run_finishes_it(self):
+        wt = self.worktree()
+        hard = os.path.join(wt, "rust/target/debug/incremental/crate-1")
+        os.chmod(hard, 0o500)  # rmtree cannot remove the file inside
+        self.addCleanup(lambda: [os.chmod(os.path.join(d, ".."), 0o700) for d in glob.glob(hard.replace("incremental/", "incremental*/"))])
+        (row,) = self.run_apply()
+        self.assertEqual(row["bytes_freed"], 0)
+        self.assertIn("remains", row["refused"][0]["why"])
+        log = [json.loads(x) for x in Path(self.state, "worktree", "removals.jsonl").read_text().splitlines()]
+        self.assertEqual(log[-1]["outcome"], "partial")
+        left = [n for n in os.listdir(os.path.join(wt, "rust/target/debug")) if "stile-trim" in n]
+        self.assertEqual(len(left), 1)
+        (again,) = self.plan()  # the leftover is found, not hidden
+        self.assertEqual([t["rel"] for t in again["targets"]], [f"rust/target/debug/{left[0]}"])
+        for dp, dn, _ in os.walk(os.path.join(wt, "rust/target/debug", left[0])):
+            os.chmod(dp, 0o700)
+        (done,) = self.run_apply()
+        self.assertGreater(done["bytes_freed"], 0)
+        self.assertEqual([n for n in os.listdir(os.path.join(wt, "rust/target/debug")) if "stile-trim" in n], [])
+
+    def test_idle_for_below_an_hour_is_refused(self):
+        for bad in ("0s", "59m", "30m", "1s"):
+            with self.assertRaises(Usage, msg=bad):
+                trim.parse_idle(bad)
+        self.assertEqual(trim.parse_idle("1h"), 3600)
+
+    def test_keep_marker_a_lock_or_a_write_after_the_plan_stop_the_delete(self):
+        wt = self.worktree()
+        inc = os.path.join(wt, "rust/target/debug/incremental")
+        rows = self.plan()
+        Path(wt, ".stile-keep").write_text("")
+        (row,) = [self.apply_row(r) for r in rows]
+        self.assertIn("kept", row["refused"][0]["why"])
+        os.remove(os.path.join(wt, ".stile-keep"))
+        (row,) = [self.apply_row(r, now=time.time() + 60) for r in rows]  # a file written "now" is not idle a minute on
+        self.assertIn("not idle", row["refused"][-1]["why"])
+        git("worktree", "lock", wt, cwd=self.wsl)
+        (row,) = [self.apply_row(r) for r in rows]
+        self.assertIn("locked", row["refused"][-1]["why"])
+        self.assertTrue(os.path.isdir(inc))
+
+    def test_a_locked_worktree_is_skipped_in_the_plan(self):
+        wt = self.worktree()
+        git("worktree", "lock", wt, cwd=self.wsl)
+        (row,) = self.plan()
+        self.assertEqual(row["status"], "skipped")
+        self.assertIn("locked", row["reason"])
+
+    def test_a_ctime_newer_than_a_restored_mtime_means_not_idle(self):
+        wt = self.worktree()
+        for dp, dn, fn in os.walk(wt):
+            for x in dn + fn:
+                os.utime(os.path.join(dp, x), (1, 1), follow_symlinks=False)
+            os.utime(dp, (1, 1))  # mtimes look a decade old; ctimes are just now
+        now = time.time() + 60
+        rows = trim.plan(self.m, "wsl", paths=[], repo=None, idle_s=6 * 3600, proc_root=self.proc, state=self.state, now=now, sizer=FAKE)
+        self.assertEqual(rows[0]["status"], "skipped")
+        self.assertIn("not idle", rows[0]["reason"])
+
+    def test_overlapping_globs_count_and_delete_the_outer_folder_once(self):
+        self.set_trim("rust/target", "rust/target/*/incremental")
+        self.worktree()
+        (row,) = self.plan()
+        self.assertEqual([t["rel"] for t in row["targets"]], ["rust/target"])
+        self.assertEqual(row["bytes"], 1000)
+
+    def test_the_command_defaults_to_a_dry_run_and_applies_only_with_the_flag(self):
+        wt = self.worktree()
+        inc = os.path.join(wt, "rust/target/debug/incremental")
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}), mock.patch("stile.trim.time.time", return_value=self.later):
+            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="6h", apply=False))
+            self.assertTrue(os.path.isdir(inc))
+            self.assertIn("dry run", out["text"])
+            with self.assertRaises(Usage):
+                trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="30m", apply=True))
+            self.assertTrue(os.path.isdir(inc))
+            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[wt], repo=None, idle_for="6h", apply=True))
+        self.assertFalse(os.path.exists(inc))
+        self.assertIn("freed", out["text"])
 
 
 class DeclarationTest(unittest.TestCase):

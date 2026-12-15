@@ -1056,3 +1056,96 @@ class GoneFolderPointerTest(NoLossCase):
         code, out = self.remove(r.path, "--force")
         self.assertRefused(code, out)  # --force never speaks for per-worktree refs
         self.assertEqual(Path(admin, "refs", "worktree", "precious").read_text().strip(), sha)
+
+
+@fixtures.posix_only
+class TrimNoLossTest(NoLossCase):
+    """`stile worktree trim` (#136) through cli.main: what a declared glob may not take, and that a dry run takes nothing.
+    The worktree is made idle by moving the clock a day on, since ctime cannot be set back."""
+
+    def setUp(self):
+        super().setUp()
+        import dataclasses
+        self.m = dataclasses.replace(self.m, repos=(dataclasses.replace(self.m.repos[0], trim=("rust/target/*/incremental",)),))
+        Path(self.wsl, ".git", "info", "exclude").write_text("*.bin\n")
+        self.home = os.path.join(self.tmp.name, "home")
+        os.makedirs(self.home)
+
+    def trim_cli(self, *argv):
+        buf = io.StringIO()
+        later = __import__("time").time() + 24 * 3600
+        with contextlib.redirect_stdout(buf), mock.patch("stile.cli.detect", return_value="wsl"), \
+                mock.patch("stile.cli.load", return_value=self.m), mock.patch.dict(os.environ, {"HOME": self.home}), \
+                mock.patch("stile.trim.time.time", return_value=later):
+            code = cli.main(["worktree", "trim", "--json", *argv])
+        return code, json.loads(buf.getvalue())
+
+    def wt(self, name="t"):
+        r = worktrees.new_worktree(self.m, "wsl", "r", name, start=None, path=None, detach=None)
+        inc = os.path.join(r.path, "rust", "target", "debug", "incremental")
+        os.makedirs(inc)
+        Path(inc, "c.bin").write_text("cache")
+        return r.path, inc
+
+    def test_a_dry_run_deletes_nothing_and_apply_deletes_only_the_cache(self):
+        wt, inc = self.wt()
+        deps = os.path.join(wt, "rust", "target", "debug", "deps")
+        os.makedirs(deps)
+        Path(deps, "keep.rlib").write_text("not declared")
+        code, out = self.trim_cli()
+        self.assertEqual((code, out["apply"]), (0, False))
+        self.assertEqual(out["worktrees"][0]["status"], "trim")
+        self.assertTrue(os.path.exists(os.path.join(inc, "c.bin")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "state", "stile", "worktree", "removals.jsonl")))
+        code, out = self.trim_cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(inc))
+        self.assertEqual(Path(deps, "keep.rlib").read_text(), "not declared")
+
+    def test_a_symlink_escape_loses_nothing_outside(self):
+        wt, inc = self.wt()
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(os.path.join(outside, "incremental"))
+        Path(outside, "incremental", "precious").write_text("p")
+        os.symlink(outside, os.path.join(wt, "rust", "target", "evil"))
+        code, out = self.trim_cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(outside, "incremental", "precious").read_text(), "p")
+
+    def test_tracked_untracked_and_nested_repo_content_is_never_deleted(self):
+        wt, inc = self.wt()
+        tracked = os.path.join(inc, "tracked.txt")
+        Path(tracked).write_text("t")
+        git("add", "-f", tracked, cwd=wt)
+        code, out = self.trim_cli("--apply")
+        self.assertTrue(os.path.exists(tracked))
+        git("rm", "-q", "--cached", tracked, cwd=wt)  # now it is an untracked, not ignored, file
+        code, out = self.trim_cli("--apply")
+        self.assertEqual(Path(tracked).read_text(), "t")
+        os.remove(tracked)
+        nested = os.path.join(inc, "clone")
+        os.makedirs(nested)
+        git("init", "-q", "-b", "main", nested, cwd=wt)
+        Path(nested, "w.bin").write_text("unpushed")
+        git("add", "-f", "w.bin", cwd=nested)
+        git("commit", "-q", "-m", "w", cwd=nested)
+        code, out = self.trim_cli("--apply")
+        self.assertEqual(Path(nested, "w.bin").read_text(), "unpushed")
+
+    def test_the_root_clone_is_refused_and_untouched(self):
+        inc = os.path.join(self.wsl, "rust", "target", "debug", "incremental")
+        os.makedirs(inc)
+        Path(inc, "c.bin").write_text("cache")
+        code, out = self.trim_cli(self.wsl, "--apply")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(Path(inc, "c.bin").read_text(), "cache")
+        code, out = self.trim_cli("--apply")  # and an unnamed run does not find it either
+        self.assertEqual(Path(inc, "c.bin").read_text(), "cache")
+
+    def test_a_busy_worktree_is_not_trimmed(self):
+        wt, inc = self.wt()
+        p = subprocess.Popen(["sleep", "30"], cwd=wt)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        code, out = self.trim_cli("--apply")
+        self.assertIn("busy", out["worktrees"][0]["reason"])
+        self.assertTrue(os.path.exists(os.path.join(inc, "c.bin")))

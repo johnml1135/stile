@@ -27,18 +27,34 @@ A path goes only when every line holds. A refusal is reported, not silent.
 
 1. The path matches a declared glob, found by walking one folder level at a time with `scandir`. A symlink at any level, or a
    match that does not resolve to itself inside the worktree, is refused and never entered. `.git` is never listed.
-2. The folder holds no git-tracked file (`git ls-files`; a git that cannot answer refuses).
-3. The worktree is a linked worktree of a declaring repo: not the root clone, not the follow-main seed (nor the default seed
+2. The folder holds only cache: no git-tracked file, no untracked file that git does not ignore
+   (`git ls-files --others --exclude-standard`), and no `.git` (a nested clone or worktree) anywhere below it. A git that
+   cannot answer refuses. Git is given the path literally (`GIT_LITERAL_PATHSPECS=1`), so a folder named like pathspec magic
+   cannot hide a tracked file. Where globs overlap, a match inside another match is dropped, so bytes count once.
+3. The worktree is a linked worktree of a declaring repo, not locked with `git worktree lock`: not the root clone, not the follow-main seed (nor the default seed
    folder when the manifest is unconfirmed), not on `adopt_keep`, no `.stile-keep` or configured keep marker, no `.keep` in a
    build folder.
 4. No process has its cwd, an executable, a mapped file or an open file descriptor under the worktree (a scan of `/proc`;
    a process of another user whose `/proc` entries are unreadable is not seen), and no live admit lease has its cwd under it.
    A `stile run --class` scope holds an admit lease and its processes have the cwd, so both checks cover it.
-5. Nothing under the worktree, directories included, changed within `--idle-for` (default 6h). The scan stops at the first
-   recent time.
+5. Nothing under the worktree, directories included, was modified or changed (the later of mtime and ctime, so `cp -a` and
+   `tar x` cannot make fresh files look old) within `--idle-for` (default 6h, at least 1h: a shorter wait would trust
+   `/proc` alone). The scan stops at the first recent time.
 
-The busy checks run again right before each delete, and the folder is renamed aside before it is removed, so a build that
-starts in between finds an empty path rather than a half-deleted one.
+Before the first delete in a worktree, lock, keep markers and idleness are read again; before every delete, the path
+(still a real folder inside the worktree), the busy checks and the content check are. The folder is then renamed aside and the
+renamed folder removed. If the removal fails half way, the result is logged `partial` and the `<name>.stile-trim-<n>`
+leftover stays beside it; the next run lists it as a target and finishes it, so a leftover is never lost track of.
+
+## What can still go wrong
+
+The re-checks and the rename leave a window of milliseconds to seconds, not zero. A process that starts in the worktree, or a
+swap of a folder for a symlink, after the last re-check and before the rename is not seen. Nothing is renamed or deleted by
+following a symlink that was there at the re-check, but one that appears inside that window would be followed by `rename` and
+`rmtree`. The threat model is accidental, not hostile. The realistic case is a build that starts in that window and loses its
+incremental session mid-compile: that one build can fail and a rerun fixes it. Cache lost this way costs a rebuild, never
+committed or uncommitted work, because the content check has already refused any folder holding any. A write a process makes
+to a file it opened before the busy check is caught by the open-fd check; one by a user the machine cannot see in `/proc` is not.
 
 ## Output and records
 
