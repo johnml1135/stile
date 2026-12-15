@@ -24,7 +24,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import admit, cli, gitx, pathglob, removal_log, textfile, worktree_state, worktrees
+from . import admit, cli, gitx, pathglob, removal_log, spawn, textfile, worktree_state, worktrees
 from .errors import Refused, Usage
 from .machine import Machine, Placement, RepoFacts
 from .paths import paths_for
@@ -204,7 +204,7 @@ def measure(path: str) -> tuple[int, str]:
     if exe:
         try:
             r = subprocess.run([exe, "filesystem", "du", "-s", "--raw", path], capture_output=True, text=True,
-                               timeout=BTRFS_TIMEOUT_S, stdin=subprocess.DEVNULL, check=False)
+                               timeout=BTRFS_TIMEOUT_S, stdin=subprocess.DEVNULL, check=False, **spawn.kw())
             rows = [ln.split() for ln in r.stdout.splitlines() if ln.strip()]
             if r.returncode == 0 and len(rows) >= 2 and rows[-1][1].isdigit() and rows[0][:2] == ["Total", "Exclusive"]:
                 return int(rows[-1][1]), "exclusive"
