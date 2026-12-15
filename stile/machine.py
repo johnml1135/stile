@@ -259,6 +259,7 @@ class RepoFacts(_Json):
     manifest_error: str = ""  # why the cached manifest was refused; the repo then has no seed and no declared tools
     worktree_rules_unknown: bool = False  # the refused manifest names [worktree] rules (or is not readable TOML): keep rules are unknown
     manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its seed is unknown, not absent
+    trim: tuple[str, ...] = ()  # worktree-relative globs of regenerable caches `stile worktree trim` may delete in an idle worktree (docs/worktree-trim.md)
 
     def clone(self, m: Machine, p: Placement) -> str:
         return _join(p, m.placements[p].repos_root, self.name)
@@ -880,7 +881,7 @@ class _Validator:
             for moved, home in MOVED_REPO_KEYS.items():
                 if isinstance(t, dict) and moved in t:
                     self.fail(f"{k}.{moved}", f"moved to the repo's own manifest: declare it as {home} in .stile/manifest.toml (docs/adr/0007)")
-            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note"},
+            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim"},
                            ("name", "merge", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
             if name in seen:
@@ -904,6 +905,7 @@ class _Validator:
                 self.fail(f"{k}.origin", "must start with https://github.com/")
             note = self.get(t, "note", k, lambda v, key: self.str_(v, key, _NOTE, "one line of text, at most 300 characters"), "")
             main = self.get(t, "main", k, lambda v, key: self.str_(v, key, _BRANCH, "a branch name"), "main")
+            trim = self.get(t, "trim", k, lambda v, key: self.strlist(v, key, self.trim_glob), ())
             wt = self.table(t.get("worktrees", {}), f"{k}.worktrees", set(PLACEMENTS))
             worktrees = {}
             for pl in listed:
@@ -915,8 +917,24 @@ class _Validator:
                 if pl not in listed:
                     self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
             out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
-                                 worktrees=MappingProxyType(worktrees), note=note))
+                                 worktrees=MappingProxyType(worktrees), note=note, trim=trim))
         return tuple(out)
+
+    def trim_glob(self, v, key: str) -> str:
+        """One `trim` glob: relative to the worktree root, "/" separated, `*` and `?` inside one folder (no `**`), and the last
+        component named in full, so a glob can never match `.git` or a whole worktree by wildcard."""
+        from . import pathglob
+        text = self.str_(v, key)
+        if (why := pathglob.problem(text)) is not None:
+            self.fail(key, why)
+        parts = text.rstrip("/").split("/")
+        if "**" in text:
+            self.fail(key, "may not use `**`; name each folder level (`*` matches one level)")
+        if any(part == ".git" for part in parts):
+            self.fail(key, "may not name .git")
+        if re.search(r"[*?]", parts[-1]):
+            self.fail(key, "must name its last folder in full (no `*` or `?` in the last component)")
+        return "/".join(parts)
 
     def worktree_root(self, v, key: str, p: Placement, facts: PlacementFacts) -> str:
         self.str_(v, key)

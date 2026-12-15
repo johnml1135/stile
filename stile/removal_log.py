@@ -178,9 +178,9 @@ def _append_private(path: str, entry: dict) -> bool:
 class Record:
     """One deletion's two lines. `begin` writes the intent, `finish` the result; neither raises."""
 
-    def __init__(self, p: Placement, kind: str, fields: dict, env=None):
+    def __init__(self, p: Placement, kind: str, fields: dict, env=None, state: str | None = None):
         self.p, self.kind, self.fields, self.done = p, kind, dict(fields), False
-        self.path = log_path(p, env)
+        self.path = os.path.join(state, SUBDIR, FILE) if state else log_path(p, env)  # `state`: a caller that already knows the state folder
         self.id = f"{os.getpid()}-{time.time_ns()}"
         self.caller = caller(env)
 
