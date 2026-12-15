@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -430,10 +431,25 @@ class RunClassedTests(unittest.TestCase):
             self.assertTrue(os.path.exists(d + "/t/stile_run.prom"))
 
 
-class WindowsPathTests(unittest.TestCase):
-    """After admission the command runs directly: no scope, no wrapper, BELOW_NORMAL for background."""
+class FakeJob:
+    def __init__(self, ok=True, figures=(2_000_000, 5_000, 111, 222)):
+        self.ok, self.figures, self.assigned, self.closed = ok, figures, [], False
 
-    def run_win(self, klass, rc):
+    def assign(self, child):
+        self.assigned.append(child)
+        return self.ok
+
+    def usage(self):
+        return self.figures
+
+    def close(self):
+        self.closed = True
+
+
+class WindowsPathTests(unittest.TestCase):
+    """After admission the command runs directly at the class's priority, in a job object that gives the exit record."""
+
+    def run_win(self, klass, rc, job=None, environ=None, cwd=None):
         popped, released, waits = [], [], []
 
         class P:
@@ -442,32 +458,100 @@ class WindowsPathTests(unittest.TestCase):
 
             def wait(self):
                 return rc
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        job = job or FakeJob()
         with mock.patch.object(runclass, "is_windows", return_value=True):
-            code, info = runclass.run_classed(M, "wsl", klass, ["tool", "arg"], state_dir="/s", textfile_dir="/t", cwd=os.getcwd(),
-                                              environ={}, popen=P, admit_wait_fn=lambda *a, **k: waits.append(a),
+            code, info = runclass.run_classed(M, "wsl", klass, ["tool", "arg"], state_dir=d + "/s", textfile_dir=d + "/t",
+                                              cwd=cwd or os.getcwd(), environ=environ or {}, popen=P,
+                                              admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job,
                                               release_fn=lambda p, pid: released.append(pid))
-        return code, info, popped, released, waits
+        return code, info, popped, released, waits, d, job
 
-    def test_background_runs_directly_at_below_normal_and_passes_the_exit_code(self):
-        code, info, popped, released, waits = self.run_win("background", 6)
-        self.assertEqual((code, popped), (6, [(["tool", "arg"], {"creationflags": 0x4000})]))
+    def test_priority_per_class_and_exit_code_passes_through(self):
+        for klass, flag, name in (("urgent", 0x8000, "above-normal"), ("normal", 0x4000, "below-normal"),
+                                  ("background", 0x40, "idle")):
+            code, info, popped, released, waits, _, _ = self.run_win(klass, 6)
+            self.assertEqual(code, 6)
+            self.assertEqual(popped[0][0], ["tool", "arg"])
+            self.assertEqual(popped[0][1]["creationflags"], flag)
+            self.assertEqual(info["priority"], name)
+            self.assertEqual((released, waits[0][2]), ([os.getpid()], klass))  # admitted first, lease dropped after
+
+    def test_environment_and_cwd_pass_through(self):
+        _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"A": "1"}, cwd="/some/where")
+        self.assertEqual((popped[0][1]["env"], popped[0][1]["cwd"]), ({"A": "1"}, "/some/where"))
+
+    def test_job_figures_are_recorded_like_a_scope(self):
+        code, info, _, _, _, d, job = self.run_win("background", 3)
+        self.assertTrue(info["scoped"])
+        self.assertEqual(len(job.assigned), 1)
+        self.assertTrue(job.closed)
+        with open(d + "/s/run-class.json", encoding="utf-8") as f:
+            a = next(iter(json.load(f).values()))
+        self.assertEqual((a["runs"], a["failed"], a["cpu_usec"], a["mem_peak_max"], a["read_bytes"], a["write_bytes"]),
+                         (1, 1, 2_000_000, 5_000, 111, 222))
+        with open(d + "/t/stile_run.prom", encoding="utf-8") as f:
+            self.assertIn('class="background"', f.read())
+
+    def test_a_job_that_cannot_be_assigned_is_unaccounted_but_the_run_goes_on(self):
+        code, info, _, _, _, d, job = self.run_win("normal", 0, job=FakeJob(ok=False))
+        self.assertEqual(code, 0)
         self.assertFalse(info["scoped"])
-        self.assertIn("below-normal", info["fallback"])
-        self.assertEqual((released, waits[0][2]), ([os.getpid()], "background"))  # admitted first, lease dropped after
+        with open(d + "/s/run-class.json", encoding="utf-8") as f:
+            a = next(iter(json.load(f).values()))
+        self.assertEqual((a["runs"], a["unscoped"]), (1, 1))
 
-    def test_normal_and_urgent_run_directly_at_normal_priority(self):
-        for klass in ("normal", "urgent"):
-            code, info, popped, _, _ = self.run_win(klass, 0)
-            self.assertEqual(popped, [(["tool", "arg"], {"creationflags": 0})])
+    def test_no_job_at_all_still_runs(self):
+        with mock.patch.object(runclass, "is_windows", return_value=True):
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, True)
+
+            class P:
+                def __init__(self, *a, **k):
+                    pass
+
+                def wait(self):
+                    return 0
+            code, info = runclass.run_classed(M, "wsl", "normal", ["x"], state_dir=d, textfile_dir=d, cwd=os.getcwd(), environ={},
+                                              popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: None,
+                                              release_fn=lambda p, pid: None)
+        self.assertEqual((code, info["scoped"]), (0, False))
+
+    def test_a_missing_program_is_127(self):
+        def boom(*a, **k):
+            raise FileNotFoundError("nope")
+        with mock.patch.object(runclass, "is_windows", return_value=True):
+            code, _ = runclass.run_classed(M, "wsl", "normal", ["x"], state_dir="/s", textfile_dir="/t", cwd=os.getcwd(),
+                                           environ={}, popen=boom, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
+                                           release_fn=lambda p, pid: None)
+        self.assertEqual(code, 127)
+
+    def test_usage_from_converts_job_units(self):
+        from stile import winjob
+        if os.name != "nt":
+            self.skipTest("ctypes wintypes structures need Windows")
+        b, e = winjob._BasicAndIo(), winjob._ExtendedLimit()
+        b.Basic.TotalUserTime, b.Basic.TotalKernelTime, b.Io.ReadTransferCount, b.Io.WriteTransferCount = 30, 20, 7, 9
+        e.PeakJobMemoryUsed = 4096
+        self.assertEqual(winjob.usage_from(b, e), (5, 4096, 7, 9))
+
+    def test_job_open_is_none_off_windows(self):
+        from stile import winjob
+        if os.name == "nt":
+            self.skipTest("Windows has jobs")
+        self.assertIsNone(winjob.Job.open())
 
     @unittest.skipUnless(os.name == "nt", "a real process with creationflags: Windows only")
     def test_real_process_on_windows_exit_code(self):
         for klass in ("background", "normal"):
-            code, info = runclass.run_classed(M, "wsl", klass, [sys.executable, "-c", "raise SystemExit(4)"], state_dir="/s",
-                                              textfile_dir="/t", cwd=os.getcwd(), admit_wait_fn=lambda *a, **k: None,
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, True)
+            code, info = runclass.run_classed(M, "wsl", klass, [sys.executable, "-c", "raise SystemExit(4)"], state_dir=d + "/s",
+                                              textfile_dir=d + "/t", cwd=os.getcwd(), admit_wait_fn=lambda *a, **k: None,
                                               release_fn=lambda p, pid: None)
             self.assertEqual(code, 4)
-            self.assertFalse(info["scoped"])
+            self.assertTrue(info["scoped"])  # the job object accounted it
 
     def test_forwarder_signals_omit_sighup_and_sigquit_off_posix(self):
         with mock.patch.object(os, "name", "nt"):

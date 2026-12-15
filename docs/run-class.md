@@ -70,5 +70,9 @@ children). The class does not apply.
 
 ## Windows
 
-No cgroups: after admission the command runs directly, at BELOW_NORMAL priority for background and the normal priority
-otherwise. No exit record.
+No cgroups, so no slices and no systemd. After admission `stile run --class C -- cmd` starts the command directly in the
+caller's console at a process priority per class: urgent ABOVE_NORMAL, normal BELOW_NORMAL, background IDLE. The command
+joins a Job Object (kernel32 through ctypes) that reports its CPU time, peak memory and bytes read and written when it
+ends, and the same exit record and `stile_run_*` metrics are written as on Linux. The environment, `--cwd` and the exit code
+pass through. If the job cannot be made or assigned the command still runs, with no figures and the record counted unscoped.
+`--cwd DIR` (both placements) sets the directory the command runs in and the repo it is named for.

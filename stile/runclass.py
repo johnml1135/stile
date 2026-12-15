@@ -433,6 +433,44 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
 
 # ---------------------------------------------------------------- the caller
 
+# Windows process priority per class (CreateProcess flags): urgent above normal, normal below normal, background idle.
+WIN_PRIORITY = {"urgent": 0x00008000, "normal": 0x00004000, "background": 0x00000040}
+WIN_PRIORITY_NAME = {"urgent": "above-normal", "normal": "below-normal", "background": "idle"}
+
+
+def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: str, textfile_dir: str, cwd: str | None,
+                environ: Mapping[str, str], popen=subprocess.Popen, job_factory: Callable | None = None, info: dict) -> int:
+    """Run `cmd` in the caller's console at the class's priority, in a job object that counts its CPU, peak memory and io, and
+    write the same exit record a scope gives on Linux (metrics kind and class are the same). The environment, the working
+    directory and the exit code pass through. Without a job (it cannot be made or assigned) the run goes ahead, recorded as
+    unscoped with no figures."""
+    from . import winjob
+    job = (job_factory or winjob.Job.open)()
+    info["scoped"] = False
+    info["priority"] = WIN_PRIORITY_NAME[klass]
+    info["fallback"] = f"windows: run directly at {WIN_PRIORITY_NAME[klass]} priority"
+    try:
+        child = popen(cmd, creationflags=WIN_PRIORITY[klass], cwd=cwd, env=dict(environ))
+    except OSError as e:
+        print(f"stile run: {e}", file=sys.stderr)
+        if job:
+            job.close()
+        return 127
+    accounted = bool(job and job.assign(child))
+    code = exit_code_of(child.wait())  # Ctrl-C reaches the child through the shared console; nothing to forward
+    figures = job.usage() if accounted else None
+    if job:
+        job.close()
+    info["scoped"] = figures is not None
+    cpu, peak, rd, wr = figures if figures else (None, None, None, None)
+    try:
+        record_exit(state_dir, textfile_dir, klass, repo, kind, exit_code=code, cpu_usec=cpu, mem_peak=peak,
+                    scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None)
+    except Exception as e:  # a record is never a reason to change the command's exit code
+        print(f"stile run: exit record not written: {e}", file=sys.stderr)
+    return code
+
+
 def hand_over_lease(p, klass: str, jobs: int, wrapper_pid: int, *, grant_fn: Callable | None = None,
                     release_fn: Callable | None = None, cwd: str | None = None) -> None:
     """normal and urgent hold their admission lease as the caller until the wrapper exists, then as the wrapper: systemd-run
@@ -448,7 +486,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
                 release_fn: Callable | None = None, grant_fn: Callable | None = None,
-                suffix: str | None = None) -> tuple[int, dict]:
+                suffix: str | None = None, job_factory: Callable | None = None) -> tuple[int, dict]:
     """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
     If the caller dies mid-run the command keeps running: it still has its scope, its exit record, and (normal, urgent) a
     lease held by the wrapper's pid, so it is never unaccounted. Only the urgent release-blocker slot stays with the caller
@@ -465,18 +503,14 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix or secrets.token_hex(3))
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
     release = release_fn or admit.release_lease
-    if is_windows():  # no cgroups or slices: run directly; background gets BELOW_NORMAL priority
-        (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
-        flags = 0x4000 if klass == "background" else 0  # BELOW_NORMAL_PRIORITY_CLASS
-        info["scoped"] = False
-        info["fallback"] = "windows: run directly" + (" at below-normal priority" if flags else "")
+    if is_windows():  # no cgroups or slices: run directly at the class's process priority, accounted by a job object
         try:
-            return exit_code_of(popen(cmd, creationflags=flags).wait()), info
-        except OSError as e:
-            print(f"stile run: {e}", file=sys.stderr)
-            return 127, info
+            (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
+            code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=environ,
+                               popen=popen, job_factory=job_factory, info=info)
         finally:
             release(p, os.getpid())
+        return code, info
     (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
     scoped = systemd_available(environ=environ) if available is None else available
     env = dict(environ)

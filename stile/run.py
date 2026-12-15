@@ -115,7 +115,7 @@ def _configure(p: argparse.ArgumentParser) -> None:
                         "first, with an exit record in the metrics textfile (docs/run-class.md)")
     p.add_argument("--jobs", type=int, default=1, help="with --class: build jobs to admit (default 1)")
     p.add_argument("--name", help="with --class: a short label for the unit name and the metrics kind")
-    p.add_argument("--cwd", help="working directory on that placement (a drive path such as 'C:\\src\\example-app' for windows)")
+    p.add_argument("--cwd", help="working directory (with --class: where the command runs and what names its repo; on that placement (a drive path such as 'C:\\src\\example-app' for windows)")
     p.add_argument("--timeout", type=float, help="kill the command after this many seconds (exit 124)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <command and arguments>")
 
@@ -137,8 +137,13 @@ def cmd_run(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
 def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[str]) -> dict:
     if args.placement and args.placement != p:
         raise Usage("--class runs on this placement; run `stile run --class` there instead of combining it with --placement")
-    if args.timeout or args.cwd:
-        raise Usage("--timeout and --cwd belong to --placement runs; with --class use the shell's cd and `timeout`")
+    if args.timeout:
+        raise Usage("--timeout belongs to --placement runs; with --class use the shell's `timeout`")
+    if args.cwd:
+        try:
+            os.chdir(args.cwd)
+        except OSError as e:
+            raise Usage(f"--cwd {args.cwd}: {e}") from e
     paths = paths_for(p, os.environ)
     lay = metrics.layout(paths)
     code, info = runclass.run_classed(m, p, args.klass, cmd, jobs=args.jobs, label=args.name,

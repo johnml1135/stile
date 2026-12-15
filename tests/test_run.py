@@ -122,6 +122,26 @@ def windows_split(line):
     return out
 
 
+class ClassedCwdTests(unittest.TestCase):
+    def test_cwd_is_applied_and_timeout_refused(self):
+        import argparse
+        import tempfile
+        from unittest import mock
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run.runclass, "run_classed", return_value=(0, {})) as rc:
+            args = argparse.Namespace(klass="normal", placement=None, timeout=None, cwd=d, name=None, json=False, jobs=1, cmd=["x"])
+            run._cmd_classed(FakeM(), "wsl", args, ["x"])
+            self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))
+            self.assertTrue(rc.called)
+            args.timeout = 5.0
+            with self.assertRaises(Usage):
+                run._cmd_classed(FakeM(), "wsl", args, ["x"])
+            args.timeout, args.cwd = None, d + "/missing"
+            with self.assertRaises(Usage):
+                run._cmd_classed(FakeM(), "wsl", args, ["x"])
+
+
 class QuotingTests(unittest.TestCase):
     def build(self, cmd):
         return run.build(FakeM(), "wsl", "windows", cmd, "C:\\src\\example-app", 5, interop=__file__, exists=lambda p: True)[0]
