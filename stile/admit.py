@@ -267,11 +267,13 @@ def parse_pressure(text: str, kind: str) -> tuple[float, float] | None:
     return None
 
 
-IDLE_APP_CHILDREN = "app-stile-follow-main"  # follow-main seeds run at idle weight and wait by design, like background
+IDLE_APP_CHILDREN = ("app-stile-follow-main",  # follow-main seeds run at idle weight and wait by design, like background
+                     "stile-metrics-", "stile-digest", "stile-adopt")  # stile's own observability and adopt units: their stalls are not user work starved
 
 
 def idle_app_child(name: str) -> bool:
-    """Is this app.slice child name (systemd escapes dashes as `\\x2d`) the idle-weight follow-main group?"""
+    """Is this app.slice child name (systemd escapes dashes as `\\x2d`) the idle-weight follow-main group or one of stile's own
+    observability units (metrics exporters, digest, adopt)? Those are left out of the groups whose pressure gates admission."""
     return name.replace("\\x2d", "-").startswith(IDLE_APP_CHILDREN)
 
 
@@ -310,13 +312,26 @@ def read_cgroup_cpu_pressure(roots: list[str] | None = None) -> tuple[float, flo
     return best
 
 
+def read_cgroup_memory_pressure(roots: list[str] | None = None) -> tuple[float, float] | None:
+    """Max (full avg10, full avg60) over the readable memory.pressure files of the competing groups; None when none is readable."""
+    best: tuple[float, float] | None = None
+    for root in cgroup_roots() if roots is None else roots:
+        try:
+            v = parse_pressure(_read(os.path.join(root, "memory.pressure")), "full")
+        except OSError:
+            continue
+        if v is not None:
+            best = v if best is None else (max(best[0], v[0]), max(best[1], v[1]))
+    return best
+
+
 def read_pressure() -> tuple[float, float, float] | None:
     """(cpu some avg10, cpu some avg60, memory full avg10) in percent, or None where /proc/pressure cannot be read. The CPU
     figure is the max over the stile slices a new job competes with (system-wide "some" also counts idle-weight background
     tasks waiting, which never hold anyone up); the system-wide figure when no slice file is readable."""
     try:
         cpu = read_cgroup_cpu_pressure() or parse_pressure(_read("/proc/pressure/cpu"), "some")
-        mem = parse_pressure(_read("/proc/pressure/memory"), "full")
+        mem = read_cgroup_memory_pressure() or parse_pressure(_read("/proc/pressure/memory"), "full")
     except OSError:
         return None
     return None if cpu is None else (cpu[0], cpu[1], mem[0] if mem else 0.0)
@@ -379,6 +394,7 @@ RELEASE_LOAD_FACTOR = 2.0  # without PSI (no /proc/pressure) the load ceiling is
 # a scheduler slice; avg60 < 50 keeps one quiet 10 s window inside a long stall from letting a burst in. An urgent
 # (release-blocker) ask waits only for a hard stall (80 / 90): it never queues behind background-grade load.
 PSI_NORMAL = {"cpu10": 40.0, "cpu60": 50.0, "mem10": 10.0}
+MEM_SHORT_SHARE = 0.25  # memory counts as short below the reserve plus this share of total RAM
 PSI_URGENT = {"cpu10": 80.0, "cpu60": 90.0, "mem10": 25.0}
 LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or after this long
 
@@ -425,8 +441,12 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
                   + (f"; top holders: {held}" if held else "") + ")")
     if r.cpu_some10 is not None:  # the gate: pressure now (avg10) and lately (avg60); load is only logged
         lim = PSI_URGENT if urgent else PSI_NORMAL
-        if r.mem_full10 is not None and r.mem_full10 >= lim["mem10"]:
-            return no(f"memory stall {r.mem_full10:g}% (full avg10) >= {lim['mem10']:g}%")
+        # a stall refuses only while memory is also short: short reclaim stalls (the file-cache trim, a capped service) with
+        # plenty available are no reason to hold a build (a 10% stall with 22 of 31 GB free refused every normal ask)
+        short_below = f.reserve_mem_gb + MEM_SHORT_SHARE * r.mem_total_gb
+        if r.mem_full10 is not None and r.mem_full10 >= lim["mem10"] and r.mem_available_gb < short_below:
+            return no(f"memory stall {r.mem_full10:g}% (full avg10) >= {lim['mem10']:g}% with {r.mem_available_gb:.1f} GB free "
+                      f"(short below {short_below:.1f} GB)")
         if r.cpu_some10 >= lim["cpu10"] or (r.cpu_some60 is not None and r.cpu_some60 >= lim["cpu60"]):
             return no(f"cpu pressure some avg10 {r.cpu_some10:g}% (limit {lim['cpu10']:g}%), avg60 "
                       f"{'?' if r.cpu_some60 is None else format(r.cpu_some60, 'g')}% (limit {lim['cpu60']:g}%)")
@@ -465,10 +485,12 @@ QUEUE_LOCK_S = 5.0  # the queue lock is held for a few small file operations; wa
 QUEUE_ERRORS_FILE = "queue-errors.jsonl"
 
 
-def ask_key(cwd: str, cmd: str, jobs: int) -> str:
+def ask_key(cwd: str, cmd: str, jobs: int, holder: int | None = None) -> str:
     """Who is asking, stable across a fresh shell per poll (the decision log's asker): directory, command line, jobs.
-    Known limit: two identical commands in one directory share one ticket."""
-    return _digest(cwd, cmd, jobs)
+    Known limit: two identical commands in one directory share one ticket. An ask that names its holder (`--hold-pid`) is
+    that process: one key per holder whatever the job count, so a process that tries 14, 7, 3 then 2 jobs in a row (the
+    pg.ps1 ladder) holds one ticket and cannot queue behind its own smaller asks."""
+    return _digest("holder", holder) if holder is not None else _digest(cwd, cmd, jobs)
 
 
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: int, *, d: str, key: str, pid: int,
@@ -494,7 +516,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
                                         f"for CPU goes first", r)
             if not v.start and v.reason.startswith(WAITING_REASONS) and kind not in ("seed", "release-blocker"):
                 why = ticket.WHY_CPU if v.reason.startswith("cpu pressure") else (mine.why if mine else "")
-                ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, jobs=jobs, time=mine.time if mine else now, seen=now,
+                ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, jobs=max(jobs, mine.jobs) if mine else jobs, time=mine.time if mine else now, seen=now,
                                                      kind=kind, why=why))
             elif mine is not None:
                 ticket.drop_ticket(d, key)  # refused for memory or disk, or granted: not waiting for room any more
@@ -1332,7 +1354,7 @@ def _decide_and_record(m: Machine, p: Placement, args: argparse.Namespace, block
     reading = gather(m, p)
     leases, _ = read_leases(d)
     reading = with_leases(reading, leases, now, exclude_pid=holder, used=lease_used(d, now))
-    key = ask_key(cwd, caller_cmd(), args.jobs)
+    key = ask_key(cwd, caller_cmd(), args.jobs, holder)
     kind = "release-blocker" if blocker is not None else "lease" if holder is not None else "plain"
     v, waited = ticketed_decide(reading, facts.admit, facts.disks, args.jobs, d=d, key=key, pid=holder or os.getppid(), now=now, kind=kind)
     used = False
