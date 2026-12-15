@@ -38,4 +38,4 @@ other units and heal repairs them. `stile claude update` can also be run by hand
 
 The settings change applies on Windows. The daily update and prune do not yet: `stile claude update` refuses on Windows. The task
 (`\stile\claude-update`, a daily trigger like `\stile\heal`) needs its own prune rule, because the Windows launcher
-`%USERPROFILE%\.local\bin\claude.exe` is a copy, not a link, and in-use detection is by file lock. It is a follow-up issue.
+`%USERPROFILE%\.local\bin\claude.exe` is a copy, not a link, and in-use detection is by file lock. It is a follow-up: issue 131.
