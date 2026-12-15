@@ -368,7 +368,8 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
         holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
 
 
-LEASE_FRESH_S = 90.0  # a lease with no sampler reading yet counts its declared jobs this long (one 60 s sampler run plus slack)
+LEASE_FRESH_S = 150.0  # a lease with no sampler reading yet counts its declared jobs this long (the sampler needs two 60 s runs plus slack)
+LEASE_RAMP_S = 300.0  # a lease this young charges at least half its declared jobs, however idle it measures
 LOAD_LAG_S = 120.0  # recent_grant_jobs (a log column, not gated on) counts grants this young
 RELEASE_LOAD_FACTOR = 2.0  # without PSI (no /proc/pressure) the load ceiling is the gate; --release-blocker doubles it
 # Issue 106: admission gates on pressure (PSI), a measured stall, not on the load average, which counts IO wait and lags
@@ -817,6 +818,11 @@ def _holder_of(pid: int, holders: set[int], ppid_of: Callable[[int], int | None]
     return None
 
 
+def _holder_alive(pid: int) -> bool:
+    """False only where the holder is known gone (/proc has no such pid); where /proc is not readable it is taken as alive."""
+    return not os.path.isdir("/proc/self") or os.path.isdir(f"/proc/{pid}")
+
+
 def lease_used(d: str, now: float) -> dict[str, tuple[float, float]]:
     """Measured cores per lease holder (`promfiles.lease_key`) from the load sampler, beside the admit folder `d`."""
     with contextlib.suppress(Exception):
@@ -832,7 +838,8 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
     jobs under no live holder. When `used` has a holder's measured cores (the sampler's lease-cpu.json, issue 106) the lease
     counts round(cores) capped at its declared jobs instead of the declared jobs, so an idle lease (under half a core) holds
     no slot; before a first reading, or when the reading predates the lease's grant (a holder asking again keeps its key but
-    is a fresh ask), the declared jobs count for LEASE_FRESH_S after the grant, then nothing (busy jobs under it still count);
+    is a fresh ask), the declared jobs count for LEASE_FRESH_S after the grant, then still do while the holder lives (0 once gone);
+    for LEASE_RAMP_S after the grant a measured lease charges at least half its declared jobs;
     with no fresh reading from anyone the sampler is down and every lease counts as declared. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
     others = [x for x in leases if x.pid != exclude_pid]
     born = {promfiles.lease_key(x): max(x.time, x.asked) for x in others}
@@ -840,10 +847,12 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
     used = {k: u for k, u in (used or {}).items() if k in born and u[1] >= born[k]}  # a reading from before the (re)ask is not this lease's
 
     def charge(x: Lease) -> int:  # what a lease counts for: its measured cores once read, never more than declared
-        u = used.get(promfiles.lease_key(x))
-        if u is None:  # no reading yet: the declared jobs for the first sampler interval (or with no sampler), then nothing
-            return x.jobs if not sampling or now - born[promfiles.lease_key(x)] < LEASE_FRESH_S else 0
-        return max(0, min(x.jobs, math.floor(u[0] + 0.5)))  # an idle lease (under half a core) holds no slot
+        k = promfiles.lease_key(x)
+        u = used.get(k)
+        if u is None:  # no reading yet: declared for the first sampler runs or with no sampler; later only a vanished holder counts 0
+            return x.jobs if not sampling or now - born[k] < LEASE_FRESH_S or _holder_alive(x.pid) else 0
+        m = max(0, min(x.jobs, math.floor(u[0] + 0.5)))  # an idle lease (under half a core) holds no slot
+        return max(m, math.ceil(x.jobs / 2)) if now - born[k] < LEASE_RAMP_S else m  # a young lease may still ramp up
     leased = sum(charge(x) for x in others)
     newest = max(others, key=lambda x: x.time) if others else None
     since = (now - newest.time) if newest else None
