@@ -1,6 +1,6 @@
 ---
 name: operating-stile
-description: Use when operating stile as the machine lead of a Windows and WSL machine, for example to add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F, D-A), pause or resume follow-main, stile admit, --release-blocker, build leases, reap a stuck process, a stile refusal or machine drift.
+description: Use when operating stile as the machine lead of a Windows and WSL machine, for example to add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F, D-A), pause or resume follow-main, stile admit, --release-blocker, reap a stuck process, a stile refusal or machine drift.
 allowed-tools: Read Bash Glob Grep Edit
 ---
 
@@ -15,7 +15,7 @@ stile is the kit for a Windows machine that runs WSL. Agents learn the everyday 
 On any stile refusal, odd git state or "machine drift", run in this order:
 
 1. `stile heal` (add `--repo example-app`, `--dry-run` to preview). It applies every repair that cannot lose work (stale
-   locks, moved refs kept on a backup branch, a down bridge, a dead follow-main unit, dead leases) and reports what it
+   locks, moved refs kept on a backup branch, a down bridge, a dead follow-main unit) and reports what it
    cannot fix. It also runs on a timer.
 2. Retry what failed.
 3. `stile doctor` (`--json`, `--only D-R2,D-R4`, `--repo example-app`, `--placement both`) for what heal could not fix.
@@ -30,7 +30,7 @@ only that id. `unknown` means stile could not look (the other placement did not 
 
 | Prefix | About |
 |---|---|
-| `D-X` | The machine: name and machine file (X1 and X2 compare the copies on both placements; they must be byte-identical), the other placement answering (X3), version skew (X4, fix: `stile install --user` on both), guard review (X5), foreign worktree registrations (X6, X8), `gh` auth (X7), sccache and bwrap (X9, X10), admit leases (X11), installed skills (X12). |
+| `D-X` | The machine: name and machine file (X1 and X2 compare the copies on both placements; they must be byte-identical), the other placement answering (X3), version skew (X4, fix: `stile install --user` on both), guard review (X5), foreign worktree registrations (X6, X8), `gh` auth (X7), sccache and bwrap (X9, X10), PSI readable (X11), installed skills (X12). |
 | `D-R` | One repo on one placement: clone and origin (R2), registrations (R3), the bridge remote (R4), main vs origin (R5), locks (R6), stale twins (R7), branch owned by both sides (R8). |
 | `D-W`, `D-L` | Windows and WSL host checks: Defender, `.wslconfig`, bridge task or service, hooks, disks, units and timers. |
 | `D-U` | The declared units (U1, one result per unit with its owner): present, current, enabled, active, and for a scheduled task its last run result. A nonzero result names the task and the code; the fix is the `stile install` it prints. 267009 (running now) is healthy. Add a unit by dropping a file in `units.d` (README, Units); remove one by deleting its entry. |
@@ -78,14 +78,12 @@ installed sha.
 - The seed worktree is nobody's working tree and carries a keep marker; never remove it by hand (see the
   cleaning-up-worktrees skill).
 
-## Admit, leases and release blockers
+## Admission and priority classes
 
-Before a heavy build or test run `stile admit --jobs <n>`. Exit 10 means wait and retry; never start after a 10.
-`--lease [--hold-pid <pid>]` reserves the jobs until that process exits or `stile admit --release` runs. For work
-that is holding up a release, `stile admit --jobs <n> --release-blocker "reason"` raises the load ceiling to 2x and skips the max-jobs cap for one
-holder per repo (2 h lease); memory and disk floors do not change. When a blocker is asked for and not used, the
-answer carries `release_blocker_refused` (`relaxed-check` or `lease-held`), `release_blocker_reason_detail` and
-`release_blocker_repo`, and the text adds `release-blocker not granted: <why>`; `reason` is the plain verdict, except that it never cites the jobs cap (it carries the same why). D-X11 and `stile heal` clear dead leases.
+Run every heavy build or test as `stile run --class urgent|normal|background -- <cmd>`; it waits until admitted (CPU pressure,
+memory floor, disk floors) and then runs the command in the class's slice (docs/run-class.md). There is no `stile admit`, no job
+count and nothing to release. Release work uses `--class urgent`: higher pressure limits and no queueing behind waiting asks;
+memory and disk floors do not change. D-X11 fails on WSL when `/proc/pressure` is unreadable, because admission then has no CPU signal.
 
 ## Reaping a stuck process
 

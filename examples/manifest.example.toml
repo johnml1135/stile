@@ -11,8 +11,6 @@ debug = ["pwsh", "-NoProfile", "-File", "./build.ps1"]
 [seed]
 producer = "debug"           # a key of [build.modes]
 worktree = "seed-main"
-jobs = 4
-priority = false             # admit the seed through the release-blocker path
 producer_admits = false      # the producer admits each heavy step itself (exit 30 = deferred)
 # A bump touching only these builds nothing. Only the repo knows which files its build reads.
 ignore_paths = ["docs/**", "*.md", ".github/**"]

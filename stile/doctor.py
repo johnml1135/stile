@@ -665,6 +665,15 @@ def check_dx10(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
                 "(and, on Ubuntu with AppArmor, kernel.apparmor_restrict_unprivileged_userns=0)")
 
 
+def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
+    """Admission on WSL gates on CPU pressure (PSI); without /proc/pressure it has no CPU signal, so this fails."""
+    missing = [n for n in ("cpu", "memory") if not ctx.read_file(f"/proc/pressure/{n}")]
+    if not missing:
+        return _res("D-X11", p, "ok", "pressure stall information (PSI) is readable")
+    return _res("D-X11", p, "fail", f"/proc/pressure/{' and /proc/pressure/'.join(missing)} unreadable: admission has no CPU signal",
+                "use a WSL kernel built with CONFIG_PSI (wsl --update) and not booted with psi=0")
+
+
 def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     """The skills stile ships are installed and current in each Claude skills folder (a skill of the owner's own is left alone)."""
     from . import skills
@@ -687,49 +696,6 @@ def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
         return _res("D-X12", p, "warn", "; ".join(bad), "stile install --user", missing_or_outdated=bad, foreign=foreign)
     note = f" ({len(foreign)} of the owner's own skills left alone)" if foreign else ""
     return _res("D-X12", p, "ok", f"{len(shipped)} stile skill(s) installed and current{note}", foreign=foreign)
-
-
-def check_dx11(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
-    """Live `stile admit --lease` leases: what they reserve, and which are dead or older than LEASE_WARN_HOURS."""
-    from . import admit
-
-    j = _mod(p).join
-    d = j(paths_mod.paths_for(p, ctx.env).state, "admit")
-    live, dead, old = [], [], []
-    try:
-        seen = json.loads((ctx.read_file(j(paths_mod.paths_for(p, ctx.env).state, "heal", "stopped.json")) or b"{}").decode("utf-8", "replace"))
-    except ValueError:
-        seen = {}
-    for name in sorted(ctx.listdir(d)):
-        if not (name.startswith("lease.") and name.endswith(".json")):
-            continue
-        raw = ctx.read_file(j(d, name))
-        lease = admit.parse_lease(raw.decode("utf-8", "replace")) if raw is not None else None
-        if lease is None or not admit.lease_alive(lease):
-            dead.append(name)
-            continue
-        hours = (ctx.now() - lease.time) / 3600
-        state = admit.STUCK_STATES.get(admit.process_state(lease.pid) or "", "")
-        since = seen.get(admit.stopped_key(lease)) if state == "stopped" and isinstance(seen, dict) else None
-        if isinstance(since, (int, float)):
-            state = f"stopped for {max(0, int(ctx.now() - since)) // 60}m"
-        live.append({"pid": lease.pid, "jobs": lease.jobs, "repo": lease.repo, "hours": round(hours, 1), "state": state,
-                     "ttl_h": round(lease.ttl / 3600, 1), "past_ttl": ctx.now() - lease.time > lease.ttl})
-        if hours > admit.LEASE_WARN_HOURS:
-            old.append(lease)
-    total = sum(x["jobs"] for x in live)
-    held = "; ".join(f"pid {x['pid']} {x['jobs']} jobs {x['repo']} {x['hours']} h"
-                     + (f" ({x['state']})" if x["state"] else "")
-                     + (f" past its {x['ttl_h']} h ttl" if x["past_ttl"] else "") for x in live)
-    detail = {"leases": live, "dead": dead, "jobs": total}
-    if dead:
-        return _res("D-X11", p, "warn", f"{len(dead)} dead admit lease(s) still on disk", "stile heal", **detail)
-    if old:
-        return _res("D-X11", p, "warn", f"{len(old)} admit lease(s) held over {admit.LEASE_WARN_HOURS} h "
-                    f"({total} jobs): {held}", "stile admit --release --hold-pid <pid> if the work is finished", **detail)
-    if live:
-        return _res("D-X11", p, "ok", f"{len(live)} admit lease(s), {total} jobs: {held}", **detail)
-    return _res("D-X11", p, "ok", "no admit leases")
 
 
 # ---- follow-main (D-F1..D-F5): one result per repo with follow_main on this placement -------------------------
@@ -1001,7 +967,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X1", "machine", check_dx1), ("D-X2", "machine", check_dx2), ("D-X3", "machine", check_dx3),
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
     ("D-X7", "each", check_dx7), ("D-X8", "each", check_dx8), ("D-X9", "wsl", check_dx9),
-    ("D-X10", "wsl", check_dx10), ("D-X11", "each", check_dx11), ("D-X12", "each", check_dx12), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
+    ("D-X10", "wsl", check_dx10), ("D-X11", "wsl", check_dx11), ("D-X12", "each", check_dx12), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
     ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5), ("D-F6", "wsl", check_df6),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),

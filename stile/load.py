@@ -1,13 +1,11 @@
 """stile load: the machine's load over time (issue 34). `load sample` appends one reading to <state>/load/samples.jsonl
-(a systemd timer runs it every minute): the 1/5/15-minute load, the jobs held by admit leases, and the busiest processes
-that no admit lease covers, which is who loads the machine without asking. `load report` reads the samples back."""
+(a systemd timer runs it every minute): the 1/5/15-minute load. `load report` reads the samples back with the admit
+answers of the same window."""
 from __future__ import annotations
 
 import argparse
 import os
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 
 from . import admit, cli, jsonlog, promfiles
 from .errors import Usage
@@ -15,105 +13,34 @@ from .machine import Machine, Placement
 from .paths import paths_for
 
 SAMPLES_FILE = "samples.jsonl"
-TOP_UNCOUNTED = 5
-MIN_CPU_PCT = 5.0  # below this a process is housekeeping, not load
-SAMPLE_SECONDS = 1.0
 
 
 def samples_path(p: Placement) -> str:
     return os.path.join(paths_for(p, os.environ).state, "load", SAMPLES_FILE)
 
 
-@dataclass(frozen=True, slots=True)
-class Proc:
-    name: str
-    ppid: int
-    ticks: int  # utime + stime
-    cticks: int = 0  # cutime + cstime: children it already waited for
-
-
-def snapshot() -> dict[int, Proc]:
-    """Every readable process: name, parent and CPU ticks (Linux /proc)."""
-    procs: dict[int, Proc] = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            text = admit._read(f"/proc/{entry}/stat")
-            name, ticks = admit.parse_stat(text)
-            f = text.rpartition(")")[2].split()
-            ppid, cticks = int(f[1]), int(f[13]) + int(f[14])
-        except (OSError, ValueError, IndexError):
-            continue
-        procs[int(entry)] = Proc(name, ppid, ticks, cticks)
-    return procs
-
-
-def _cwd_of(pid: int) -> str:
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return ""
-
-
-def uncounted_top(before: Mapping[int, Proc], after: Mapping[int, Proc], seconds: float, clk_tck: int,
-                  holders: set[int], *, skip: set[int] = frozenset(), cwd_of: Callable[[int], str] = _cwd_of,
-                  limit: int = TOP_UNCOUNTED) -> list[dict]:
-    """The `limit` busiest processes (CPU over the window, % of one core) that are neither a lease holder nor under
-    one, nor in `skip`. A process that left or appeared between the samples is not measured."""
-    ppid_of = lambda pid: after[pid].ppid if pid in after else None  # noqa: E731
-    rows = []
-    for pid, proc in after.items():
-        if pid not in before or pid in skip:
-            continue
-        pct = 100.0 * (proc.ticks - before[pid].ticks) / (seconds * clk_tck)
-        if pct < MIN_CPU_PCT:
-            continue
-        if holders and admit._holder_of(pid, holders, ppid_of) is not None:
-            continue
-        rows.append((pct, pid, proc.name))
-    rows.sort(key=lambda r: (-r[0], r[1]))
-    return [{"name": n, "pid": pid, "cpu_pct": round(pct, 1), "cwd": cwd_of(pid)} for pct, pid, n in rows[:limit]]
-
-
-def take_sample(p: Placement, *, now: float | None = None, state_dir: str | None = None,
-                avgs: tuple[float, float, float] | None = None, snap: Callable[[], dict[int, Proc]] = snapshot,
-                sleep: Callable[[float], None] = time.sleep, clk_tck: int | None = None,
-                lease_prev: Mapping[str, list[float]] | None = None) -> dict | None:
+def take_sample(p: Placement, *, now: float | None = None, avgs: tuple[float, float, float] | None = None) -> dict | None:
     """One reading; None where the load average cannot be read (nothing to say)."""
     avgs = avgs or admit.load_averages()
     if avgs is None:
         return None
-    leases, _ = admit.read_leases(state_dir or admit._admit_dir(p), prune=False)
-    before = snap()
-    sleep(SAMPLE_SECONDS)
-    after = snap()
-    top = uncounted_top(before, after, SAMPLE_SECONDS, clk_tck or os.sysconf("SC_CLK_TCK"),
-                        {x.pid for x in leases}, skip={os.getpid()})
-    tck = clk_tck or os.sysconf("SC_CLK_TCK")
     t = time.time() if now is None else now
-    use, lease_state = promfiles.lease_use(leases, after, lease_prev or {}, t, tck)
-    return {"time": round(t, 3), "placement": p, "load1": avgs[0], "load5": avgs[1],
-            "load15": avgs[2], "cores": os.cpu_count() or 1, "lease_jobs": sum(x.jobs for x in leases),
-            "uncounted": top, "lease_use": use, "lease_state": lease_state}
+    return {"time": round(t, 3), "placement": p, "load1": avgs[0], "load5": avgs[1], "load15": avgs[2],
+            "cores": os.cpu_count() or 1}
 
 
 def cmd_sample(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if p != "wsl":
         return {"placement": p, "sampled": False, "text": "no load average here; nothing sampled"}
     state = paths_for(p, os.environ).state
-    prev = promfiles.read_lease_state(state)
-    s = take_sample(p, lease_prev=prev)
+    s = take_sample(p)
     if s is None:
         return {"placement": p, "sampled": False, "text": "load average not readable; nothing sampled"}
     path = samples_path(p)
     promfiles.sweep_admit(state)  # a waiting ask whose asker is gone must not stay in the waiting gauge
-    promfiles.write_leases(state, s.pop("lease_use", []))
-    promfiles.save_lease_state(state, s.pop("lease_state", {}))
     jsonlog.append(path, s)
     return {"placement": p, "sampled": True, "sample": s,
-            "text": f"load {s['load1']:g} {s['load5']:g} {s['load15']:g}, {s['lease_jobs']} leased jobs, "
-                    f"{len(s['uncounted'])} uncounted busy"}
+            "text": f"load {s['load1']:g} {s['load5']:g} {s['load15']:g}"}
 
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -128,8 +55,8 @@ def parse_since(text: str) -> float:
 
 
 def build_report(samples: list[dict], per_core: float, *, since_s: float, decisions: list[dict] | None = None) -> dict:
-    """Per average (1, 5, 15 min): peak, and the share of samples whose value was over per_core x cores; the processes
-    most often busy outside every lease; the admit answers over the same window."""
+    """Per average (1, 5, 15 min): peak, and the share of samples whose value was over per_core x cores; the admit
+    answers over the same window."""
     rows: dict[str, dict] = {}
     for key, label in (("load1", "1 min"), ("load5", "5 min"), ("load15", "15 min")):
         vals = [(x[key], per_core * x.get("cores", 1)) for x in samples if isinstance(x.get(key), (int, float))]
@@ -137,19 +64,8 @@ def build_report(samples: list[dict], per_core: float, *, since_s: float, decisi
         rows[label] = {"peak": max((v for v, _ in vals), default=None),
                        "limit": vals[-1][1] if vals else None,
                        "over_pct": round(100.0 * over / len(vals), 1) if vals else None}
-    agg: dict[str, dict] = {}
-    for x in samples:
-        for u in x.get("uncounted", []):
-            a = agg.setdefault(u["name"], {"name": u["name"], "samples": 0, "cpu_sum": 0.0, "cpu_max": 0.0, "cwd": ""})
-            a["samples"] += 1
-            a["cpu_sum"] += u["cpu_pct"]
-            if u["cpu_pct"] >= a["cpu_max"]:
-                a["cpu_max"], a["cwd"] = u["cpu_pct"], u.get("cwd", "")
-    top = sorted(agg.values(), key=lambda a: (-a["cpu_sum"], a["name"]))[:TOP_UNCOUNTED]
-    uncounted = [{"name": a["name"], "samples": a["samples"], "avg_cpu_pct": round(a["cpu_sum"] / a["samples"], 1),
-                  "max_cpu_pct": a["cpu_max"], "cwd": a["cwd"]} for a in top]
     d = decisions or []
-    return {"since_s": since_s, "samples": len(samples), "load": rows, "uncounted": uncounted,
+    return {"since_s": since_s, "samples": len(samples), "load": rows,
             "decisions": {"grants": sum(1 for x in d if x.get("start")),
                           "refusals": sum(x.get("count", 1) for x in d if not x.get("start"))}}
 
@@ -164,10 +80,6 @@ def report_text(r: dict) -> str:
     for what, first in r.get("truncated", {}).items():
         lines.append(f"warning: the {what} log was cut by rotation; it starts {time.strftime('%Y-%m-%d %H:%M', time.localtime(first))}, "
                      f"after the start of this window")
-    if r["uncounted"]:
-        lines.append("busiest processes no admit lease covers (by CPU summed over samples):")
-        lines += [f"  {u['name']}: in {u['samples']} samples, avg {u['avg_cpu_pct']:g}%, max {u['max_cpu_pct']:g}% of a core"
-                  f"{', in ' + u['cwd'] if u['cwd'] else ''}" for u in r["uncounted"]]
     return "\n".join(lines)
 
 

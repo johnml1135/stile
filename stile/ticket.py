@@ -1,6 +1,6 @@
 """The admit queue (issues 35, 106). An asker refused for CPU pressure holds a ticket (its arrival time); while an older
 ticket waits for the same reason a newcomer is not admitted ahead of it, so a small ask cannot keep slipping in at every
-pressure dip. There is no age ramp: pressure (PSI) is a measured stall, not a forecast of jobs, so nothing needs relaxing
+pressure dip. There is no age ramp: pressure (PSI) is a measured stall, not a forecast, so nothing needs relaxing
 and an old ticket is simply first in line. The store is a few small files."""
 from __future__ import annotations
 
@@ -19,11 +19,10 @@ WHY_CPU = "cpu_pressure"  # the ticket was written for a CPU-pressure refusal
 class Ticket:
     key: str  # who is waiting, stable across a fresh shell per poll
     pid: int  # the latest caller seen
-    jobs: int
     time: float  # arrival: the first refusal
     seen: float  # the latest ask
     kind: str = "plain"
-    why: str = ""  # what the asker waits for: WHY_CPU, or "" for anything else (jobs cap)
+    why: str = ""  # what the asker waits for: WHY_CPU, or "" for anything else (the grant interval)
 
     def to_json(self) -> dict:
         return asdict(self)

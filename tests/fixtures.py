@@ -65,13 +65,11 @@ def _toml_value(v) -> str:
 
 
 def manifest_text(follow_main: dict | None = None, tools: list[dict] | None = None) -> str:
-    """The `.stile/manifest.toml` text for a follow_main-style dict (command, jobs, seed_priority...) and tools."""
+    """The `.stile/manifest.toml` text for a follow_main-style dict (command, quiet_seconds...) and tools."""
     out = ["schema = 1"]
     if follow_main is not None:
         fm = dict(follow_main)
         out += ["", "[build.modes]", f"seed = {_toml_value(fm.pop('command'))}", "", "[seed]", 'producer = "seed"']
-        if "seed_priority" in fm:
-            fm["priority"] = fm.pop("seed_priority")
         out += [f"{k} = {_toml_value(v)}" for k, v in fm.items()]
     for t in tools or ():
         out += ["", "[[tools]]", *[f"{k} = {_toml_value(v)}" for k, v in t.items()]]

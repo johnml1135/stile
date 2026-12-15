@@ -165,10 +165,7 @@ def f_build_lines(m, p, ctx):
 
 def f_admit_line(m, p, ctx):
     a = m.placements[p].admit
-    text = f"reserve {_g(a.reserve_mem_gb)} GB RAM, {a.per_job_mem_mb} MB per job, at most {a.max_jobs} build jobs"
-    if p == "wsl":  # load is not known on W
-        text += f", load ≤ {_g(a.load_per_core)} per core"
-    return text
+    return f"reserve {_g(a.reserve_mem_gb)} GB RAM; admission waits on CPU pressure, memory and disk"
 
 
 def _free(path: str, ctx: ProfileCtx) -> str:

@@ -7,8 +7,7 @@ Safety is the point (docs/worktree-trim.md). A path goes only when all of these 
   no untracked file git does not ignore, no `.git` below it;
 - the worktree is a registered linked worktree: not the repo's root clone, not the follow-main seed, not on `adopt_keep`, and
   without a keep marker (`.stile-keep`, a `.keep` in a build folder);
-- the worktree is idle: not locked, no process has its cwd, an open file or a mapped file under it, no live admit lease (which
-  is also what a `stile run` scope holds) has its cwd under it, and nothing under it was modified or changed (mtime or ctime)
+- the worktree is idle: not locked, no process has its cwd, an open file or a mapped file under it, and nothing under it was modified or changed (mtime or ctime)
   within `--idle-for` (at least 1h); locks, keep markers and idleness are read again before the first delete.
 
 Without `--apply` nothing is deleted. Each deletion is logged twice (intent, result) in `<state>/worktree/removals.jsonl` as kind
@@ -192,8 +191,8 @@ def _fd_holders(root: str, base: str) -> list[str]:
     return out
 
 
-def busy_reason(wt: str, *, proc_root: str, admit_dir: str) -> str | None:
-    """Why the worktree is in use (cwd, executable, mapped file, open file, live lease), or None."""
+def busy_reason(wt: str, *, proc_root: str) -> str | None:
+    """Why the worktree is in use (cwd, executable, mapped file, open file), or None."""
     base = worktrees._norm(wt)
     held = worktree_state.ProcSnapshot(proc_root).holders(wt)
     for kind, text in (("cwd", "has its cwd inside it"), ("exe", "runs an executable from it"), ("map", "maps a file from it")):
@@ -201,10 +200,6 @@ def busy_reason(wt: str, *, proc_root: str, admit_dir: str) -> str | None:
             return f"process {', '.join(pids[:5])} {text}"
     if (pids := _fd_holders(proc_root, base)):
         return f"process {', '.join(pids[:5])} has a file open under it"
-    leases, _dead = admit.read_leases(admit_dir, prune=False)
-    for lease in leases:
-        if lease.cwd and _inside(worktrees._norm(lease.cwd), base):
-            return f"a live admit lease (pid {lease.pid}, {lease.jobs} jobs) has its cwd inside it"
     return None
 
 
@@ -283,7 +278,7 @@ def _judge(m: Machine, p: Placement, repo: RepoFacts, wt: str, *, idle_s: float,
         return skip(f"locked by git ({locked})")
     if (keep := worktree_state.keep_reason(m, p, repo, wt)) is not None:
         return skip(f"kept: {keep}")
-    if (why := busy_reason(wt, proc_root=proc_root, admit_dir=admit_dir)) is not None:
+    if (why := busy_reason(wt, proc_root=proc_root)) is not None:
         return skip(f"busy: {why}")
     targets, refused = resolve(wt, repo.trim)
     row["refused"] = [{"path": r, "why": w} for r, w in refused]
@@ -363,7 +358,7 @@ def _delete_target(m: Machine, p: Placement, wt: str, target: dict, *, proc_root
     path, root = target["path"], os.path.realpath(wt)
     if os.path.islink(path) or not os.path.isdir(path) or os.path.realpath(path) != path or not _inside(path, root):
         return "refused", "no longer a plain folder inside the worktree"
-    if (why := busy_reason(wt, proc_root=proc_root, admit_dir=admit_dir)) is not None:
+    if (why := busy_reason(wt, proc_root=proc_root)) is not None:
         return "refused", f"busy: {why}"
     if (why := content_refusal(m, p, wt, target["rel"])) is not None:
         return "refused", why

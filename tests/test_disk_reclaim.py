@@ -318,16 +318,6 @@ class SccacheGuardTest(ReclaimCase):
     def files(self):
         return sorted(os.listdir(os.path.join(self.cache, "a")))
 
-    def test_an_admit_lease_defers_the_trim(self):
-        from stile import admit
-        d = admit._admit_dir("wsl")
-        os.makedirs(d, exist_ok=True)
-        with mock.patch("stile.admit.read_leases", lambda *a, **k: ([object()], [])):
-            acts = self.caches(run=self.run_)
-        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
-        self.assertNotIn("--stop-server", self.calls)
-        self.assertTrue(any("admit lease" in a["detail"] for a in acts), acts)
-
     def test_a_build_that_appears_after_the_stop_gets_its_server_back_and_nothing_is_deleted(self):
         self.busy = [False, False, True]
         acts = self.caches(run=self.run_)

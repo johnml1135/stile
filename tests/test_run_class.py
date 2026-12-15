@@ -16,13 +16,13 @@ from stile.machine import AdmitFacts, DiskFact
 
 POSIX = os.name == "posix"
 LINUX = sys.platform.startswith("linux")
-FACTS = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=2, load_per_core=2.5)
+FACTS = AdmitFacts(reserve_mem_gb=6.0, load_per_core=2.5)
 M = N(placements={"wsl": N(admit=FACTS, disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),))})
 
 
 def reading(**kw):
     base = dict(mem_available_gb=40.0, mem_total_gb=64.0, load1=1.0, cores=8, disks_free_gb={"root": 200.0},
-                build_jobs=0, readonly_root=False)
+                readonly_root=False)
     base.update(kw)
     return AdmitReading(**base)
 
@@ -78,62 +78,61 @@ class NameTests(unittest.TestCase):
 
 
 class AdmitWaitTests(unittest.TestCase):
-    def test_normal_asks_admit_with_a_lease_held_by_this_process(self):
+    def test_normal_asks_keyed_by_this_process(self):
         seen = []
 
-        def admit_fn(m, p, args):
-            seen.append(args)
+        def admit_fn(m, p, **kw):
+            seen.append(kw)
             return {"start": True, "reason": "ok", "_exit": 0}
-        runclass.admit_wait(M, "wsl", "normal", 3, "why", holder=4242, admit_fn=admit_fn)
-        a = seen[0]
-        self.assertEqual((a.jobs, a.lease, a.hold_pid, a.release_blocker), (3, True, 4242, None))
+        runclass.admit_wait(M, "wsl", "normal", "why", admit_fn=admit_fn)
+        self.assertEqual((seen[0]["key"], seen[0]["pid"], seen[0]["urgent"]), (f"pid{os.getpid()}", os.getpid(), False))
 
-    def test_normal_waits_on_exit_10_then_starts(self):
-        answers = [{"start": False, "reason": "load high", "_exit": 10}, {"start": True, "reason": "ok"}]
+    def test_normal_waits_on_a_refusal_then_starts(self):
+        answers = [{"start": False, "reason": "cpu pressure high", "_exit": 10}, {"start": True, "reason": "ok"}]
         slept, warned = [], []
-        runclass.admit_wait(M, "wsl", "normal", 1, "w", admit_fn=lambda m, p, a: answers.pop(0), sleep=slept.append,
+        runclass.admit_wait(M, "wsl", "normal", "w", admit_fn=lambda m, p, **kw: answers.pop(0), sleep=slept.append,
                             warn=warned.append)
         self.assertEqual(slept, [runclass.POLL_S])
-        self.assertIn("load high", warned[0])
+        self.assertIn("cpu pressure high", warned[0])
 
-    def test_urgent_passes_a_release_blocker_reason(self):
+    def test_urgent_asks_with_the_urgent_limits(self):
         seen = []
-        runclass.admit_wait(M, "wsl", "urgent", 1, "stile run urgent x", admit_fn=lambda m, p, a: (seen.append(a), {"start": True})[1])
-        self.assertEqual(seen[0].release_blocker, "stile run urgent x")
+        runclass.admit_wait(M, "wsl", "urgent", "stile run urgent x", admit_fn=lambda m, p, **kw: (seen.append(kw), {"start": True})[1])
+        self.assertTrue(seen[0]["urgent"])
 
-    def test_background_checks_only_floors_and_takes_no_lease(self):
-        def boom(*a):
-            raise AssertionError("background must not call the lease path")
+    def test_background_checks_only_floors(self):
+        def boom(*a, **k):
+            raise AssertionError("background must not take the queued gate")
         calls = []
         v = N(start=True, reason="ok")
-        runclass.admit_wait(M, "wsl", "background", 1, "w", admit_fn=boom, floors_fn=lambda m, p, j: (calls.append(j), v)[1])
+        runclass.admit_wait(M, "wsl", "background", "w", admit_fn=boom, floors_fn=lambda m, p: (calls.append(1), v)[1])
         self.assertEqual(calls, [1])
 
-    def test_floors_ignore_load_jobs_cap_and_grant_interval_but_not_memory_or_disk(self):
-        busy = reading(load1=999.0, build_jobs=50, since_grant_s=1.0)
-        self.assertTrue(admit.admit_floors(M, "wsl", 1, reading=busy).start)
-        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(mem_available_gb=2.0)).start)
-        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(disks_free_gb={"root": 10.0})).start)
-        self.assertFalse(admit.admit_floors(M, "wsl", 1, reading=reading(readonly_root=True)).start)
+    def test_floors_ignore_pressure_and_grant_interval_but_not_memory_or_disk(self):
+        busy = reading(load1=999.0, cpu_some10=99.0, cpu_some60=99.0, since_grant_s=1.0)
+        self.assertTrue(admit.admit_floors(M, "wsl", reading=busy).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", reading=reading(mem_available_gb=2.0)).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", reading=reading(disks_free_gb={"root": 10.0})).start)
+        self.assertFalse(admit.admit_floors(M, "wsl", reading=reading(readonly_root=True)).start)
 
 
 class BackgroundSpacingTests(unittest.TestCase):
     def test_second_start_inside_the_spacing_waits_then_reads_the_floors_afresh(self):
         reads = []
-        floors = lambda m, p, j: (reads.append(j), N(start=True, reason="ok"))[1]
+        floors = lambda m, p: (reads.append(1), N(start=True, reason="ok"))[1]
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 100.0), (True, "ok"))
-            ok, why = runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 103.0)
+            self.assertEqual(runclass.background_gate(M, "wsl", floors_fn=floors, state_dir=d, clock=lambda: 100.0), (True, "ok"))
+            ok, why = runclass.background_gate(M, "wsl", floors_fn=floors, state_dir=d, clock=lambda: 103.0)
             self.assertFalse(ok)
             self.assertIn("spacing", why)
             self.assertEqual(len(reads), 1)  # no floor read while inside the spacing
-            self.assertTrue(runclass.background_gate(M, "wsl", 1, floors_fn=floors, state_dir=d, clock=lambda: 100.0 + runclass.BACKGROUND_SPACING_S)[0])
+            self.assertTrue(runclass.background_gate(M, "wsl", floors_fn=floors, state_dir=d, clock=lambda: 100.0 + runclass.BACKGROUND_SPACING_S)[0])
             self.assertEqual(len(reads), 2)
 
     def test_a_failed_floor_does_not_stamp_a_start(self):
         with tempfile.TemporaryDirectory() as d:
-            no = lambda m, p, j: N(start=False, reason="memory")
-            self.assertEqual(runclass.background_gate(M, "wsl", 1, floors_fn=no, state_dir=d, clock=lambda: 5000.0), (False, "memory"))
+            no = lambda m, p: N(start=False, reason="memory")
+            self.assertEqual(runclass.background_gate(M, "wsl", floors_fn=no, state_dir=d, clock=lambda: 5000.0), (False, "memory"))
             self.assertFalse(os.path.exists(d + "/background-start"))
 
 
@@ -344,7 +343,6 @@ class RunClassedTests(unittest.TestCase):
         patcher = mock.patch.object(runclass, "is_windows", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.granted = granted = []
         self.signals = signals = []
 
         class P:
@@ -364,7 +362,7 @@ class RunClassedTests(unittest.TestCase):
         code, info = runclass.run_classed(
             M, "wsl", klass, list(cmd), state_dir="/s", textfile_dir="/t", cwd="/tmp", environ={"HERDR_PANE_ID": "w1:p2", "PATH": "/usr/bin"},
             popen=P, available=available, suffix="abc123", label=kw.get("label"),
-            admit_wait_fn=lambda *a, **k: waits.append(a), grant_fn=lambda *a, **k: granted.append(a[1:3]), release_fn=lambda p, pid: released.append(pid))
+            admit_wait_fn=lambda *a, **k: waits.append(a))
         return code, info, popped, released, waits
 
     def test_scoped_run_builds_the_systemd_run_command_and_passes_the_exit_code(self):
@@ -377,15 +375,7 @@ class RunClassedTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-m") + 1], "stile.runclass")
         self.assertEqual(argv[-3:], ["--", "echo", "hi"][-3:])
         self.assertNotIn("--unscoped", argv)
-        self.assertEqual(released, [os.getpid()])  # background holds no lease: only the caller's own (nothing) is dropped
-        self.assertEqual(self.granted, [])
-        self.assertEqual(waits[0][2:4], ("background", 1))
-
-    def test_normal_hands_its_lease_to_the_wrapper_pid_then_drops_its_own(self):
-        code, info, popped, released, waits = self.run_it("normal", 0, cmd=("echo",))
-        self.assertEqual(self.granted, [(777, 1)])  # holder = the wrapper (systemd-run execs into it), jobs 1
-        self.assertIn(os.getpid(), released)
-        self.assertIn(777, released)
+        self.assertEqual(waits[0][2], "background")
 
     @unittest.skipUnless(POSIX, "sends a real signal to this process")
     def test_a_signal_during_the_spawn_is_forwarded_once_the_child_exists(self):
@@ -429,8 +419,6 @@ class RunClassedTests(unittest.TestCase):
             runclass.run_classed(M, "wsl", "weird", ["x"], state_dir="/s", textfile_dir="/t")
         with self.assertRaises(Usage):
             runclass.run_classed(M, "wsl", "normal", [], state_dir="/s", textfile_dir="/t")
-        with self.assertRaises(Usage):
-            runclass.run_classed(M, "wsl", "normal", ["x"], jobs=0, state_dir="/s", textfile_dir="/t")
 
     @unittest.skipUnless(LINUX, "runs the wrapper with getrusage and sh")
     def test_end_to_end_unscoped_exit_code_and_stdio(self):
@@ -644,8 +632,7 @@ class WindowsPathTests(unittest.TestCase):
         with mock.patch.object(runclass, "is_windows", return_value=True):
             code, info = runclass.run_classed(M, "wsl", klass, ["tool", "arg"], state_dir=d + "/s", textfile_dir=d + "/t",
                                               cwd=cwd or os.getcwd(), environ=environ or {}, popen=P,
-                                              admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job, memory_max=memory_max,
-                                              release_fn=lambda p, pid: released.append(pid))
+                                              admit_wait_fn=lambda *a, **k: waits.append(a), job_factory=lambda: job, memory_max=memory_max)
         return code, info, popped, released, waits, d, job
 
     def test_live_file_exists_while_the_command_runs_and_is_gone_after(self):
@@ -702,7 +689,7 @@ class WindowsPathTests(unittest.TestCase):
             self.assertEqual(popped[0][0], ["tool", "arg"])
             self.assertEqual(popped[0][1]["creationflags"], flag | 0x4)  # suspended until in the job
             self.assertEqual(info["priority"], name)
-            self.assertEqual((released, waits[0][2]), ([os.getpid()], klass))  # admitted first, lease dropped after
+            self.assertEqual(waits[0][2], klass)  # admitted first
 
     def test_memory_max_hit_is_recorded_as_the_exit_reason(self):
         job = FakeJob(figures=(1_000_000, 7_500, 1, 2))  # under the limit, as a failed allocation leaves it, but within 90%
@@ -781,7 +768,6 @@ class WindowsPathTests(unittest.TestCase):
         code, info, _, released, _, d, job = self.run_win("normal", 0, interrupt=True)
         self.assertEqual(code, 130)
         self.assertTrue(job.closed)
-        self.assertEqual(released, [os.getpid()])
         with open(d + "/s/run-class.json", encoding="utf-8") as f:
             self.assertEqual(next(iter(json.load(f).values()))["runs"], 1)
 
@@ -799,7 +785,7 @@ class WindowsPathTests(unittest.TestCase):
             f.write("@exit /b 5\r\n")
         env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]}
         code, _ = runclass.run_classed(M, "wsl", "normal", ["shim138"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
-                                       environ=env, admit_wait_fn=lambda *a, **k: None, release_fn=lambda p, pid: None)
+                                       environ=env, admit_wait_fn=lambda *a, **k: None)
         self.assertEqual(code, 5)
 
     @unittest.skipUnless(os.name == "nt", "job objects: Windows only")
@@ -855,8 +841,7 @@ class WindowsPathTests(unittest.TestCase):
                 def wait(self, timeout=None):
                     return 0
             code, info = runclass.run_classed(M, "wsl", "normal", ["x"], state_dir=d, textfile_dir=d, cwd=os.getcwd(), environ={},
-                                              popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: None,
-                                              release_fn=lambda p, pid: None)
+                                              popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: None)
         self.assertEqual((code, info["scoped"]), (0, False))
 
     def test_a_missing_program_is_127(self):
@@ -864,8 +849,7 @@ class WindowsPathTests(unittest.TestCase):
             raise FileNotFoundError("nope")
         with mock.patch.object(runclass, "is_windows", return_value=True):
             code, _ = runclass.run_classed(M, "wsl", "normal", ["x"], state_dir="/s", textfile_dir="/t", cwd=os.getcwd(),
-                                           environ={}, popen=boom, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
-                                           release_fn=lambda p, pid: None)
+                                           environ={}, popen=boom, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob())
         self.assertEqual(code, 127)
 
     def test_usage_from_converts_job_units(self):
@@ -889,8 +873,7 @@ class WindowsPathTests(unittest.TestCase):
             d = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, d, True)
             code, info = runclass.run_classed(M, "wsl", klass, [sys.executable, "-c", "raise SystemExit(4)"], state_dir=d + "/s",
-                                              textfile_dir=d + "/t", cwd=os.getcwd(), admit_wait_fn=lambda *a, **k: None,
-                                              release_fn=lambda p, pid: None)
+                                              textfile_dir=d + "/t", cwd=os.getcwd(), admit_wait_fn=lambda *a, **k: None)
             self.assertEqual(code, 4)
             self.assertTrue(info["scoped"])  # the job object accounted it
 

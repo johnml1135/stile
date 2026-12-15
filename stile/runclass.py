@@ -1,6 +1,6 @@
 """`stile run --class urgent|normal|background`: run a command in a transient user scope under a priority slice (ADR 0012).
 
-Two processes. The caller (`run_classed`) admits the run, holds its lease for its own lifetime, and starts
+Two processes. The caller (`run_classed`) admits the run and starts
 `systemd-run --user --scope --slice=stile-<class>.slice --unit=<name> --collect -- python -m stile.runclass ...`.
 systemd-run execs into that wrapper inside the scope. The wrapper (`scope_main`) starts the real command, forwards
 SIGTERM, SIGHUP and SIGQUIT to it, and when it exits reads the scope's own cgroup (cpu.stat usage_usec, memory.peak) while
@@ -165,22 +165,21 @@ def systemd_available(which: Callable[[str], str | None] = shutil.which, environ
 
 # ---------------------------------------------------------------- admission
 
-def admit_wait(m, p, klass: str, jobs: int, reason: str, *, holder: int | None = None, admit_fn: Callable | None = None,
+def admit_wait(m, p, klass: str, reason: str, *, admit_fn: Callable | None = None,
                floors_fn: Callable | None = None, sleep: Callable[[float], None] = time.sleep,
                warn: Callable[[str], None] | None = None, now: Callable[[], float] = time.monotonic,
                state_dir: str | None = None, clock: Callable[[], float] = time.time) -> str:
-    """Block until the class is admitted; return the admit reason. normal: `stile admit --lease` for this process. urgent:
-    the same, and when that waits, the release-blocker path (load ceiling doubled, jobs cap skipped; memory and disk floors
-    and the repo's single release-blocker lease stay). background: only the memory and disk floors, no lease."""
-    holder = os.getpid() if holder is None else holder
+    """Block until the class is admitted; return the admit reason. normal: the queued pressure, memory and disk gate, ticketed by
+    this process's pid. urgent: the same with the urgent pressure limits. background: only the memory and disk floors."""
+    holder = os.getpid()
     warn = warn or (lambda s: print(s, file=sys.stderr))
     last = -WARN_EVERY_S
     while True:
         if klass == "background":
-            ok, why = background_gate(m, p, jobs, floors_fn=floors_fn, state_dir=state_dir, clock=clock)
+            ok, why = background_gate(m, p, floors_fn=floors_fn, state_dir=state_dir, clock=clock)
         else:
-            args = _admit_args(jobs, holder, reason if klass == "urgent" else None)
-            r = (admit_fn or admit.cmd_admit)(m, p, args)
+            r = (admit_fn or admit.request)(m, p, key=f"pid{holder}", pid=holder, urgent=klass == "urgent", argv0="stile",
+                                            cmd=reason)
             ok, why = bool(r.get("start")), str(r.get("reason", ""))
         if ok:
             return why
@@ -191,12 +190,12 @@ def admit_wait(m, p, klass: str, jobs: int, reason: str, *, holder: int | None =
         sleep(POLL_S)
 
 
-def background_gate(m, p, jobs: int, *, floors_fn: Callable | None = None, state_dir: str | None = None,
+def background_gate(m, p, *, floors_fn: Callable | None = None, state_dir: str | None = None,
                     clock: Callable[[], float] = time.time) -> tuple[bool, str]:
     """One background start per BACKGROUND_SPACING_S. Under a small lock: if the last background start is younger than that,
     wait; else read the floors afresh (MemAvailable now includes what the previous start has allocated) and, when they pass,
     stamp the start. Several background runs that pass the floors on one reading would otherwise start together and starve
-    memory. Idle CPU weight takes no CPU, so this is the only gate: no lease, no load or jobs check."""
+    memory. Idle CPU weight takes no CPU, so this is the only gate: no load check."""
     d = state_dir or admit._admit_dir(p)
     try:
         with admit._flock(d, "background-start.lock", 5.0):
@@ -209,19 +208,13 @@ def background_gate(m, p, jobs: int, *, floors_fn: Callable | None = None, state
             now = clock()
             if 0 <= now - last < BACKGROUND_SPACING_S:
                 return False, f"another background run started {now - last:.0f} s ago; spacing starts {BACKGROUND_SPACING_S:g} s apart"
-            v = (floors_fn or admit.admit_floors)(m, p, jobs)
+            v = (floors_fn or admit.admit_floors)(m, p)
             if v.start:
                 with open(stamp, "w", encoding="utf-8") as f:
                     f.write(repr(now))
             return v.start, v.reason
     except admit.LockBusy:
         return False, "another background start holds the spacing lock"
-
-
-def _admit_args(jobs: int, holder: int, blocker: str | None):
-    import argparse
-    return argparse.Namespace(jobs=jobs, release_blocker=blocker, lease=True, hold_pid=holder, shrink=False, release=False,
-                              json=True)
 
 
 # ---------------------------------------------------------------- the aggregate and the textfile
@@ -644,33 +637,17 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
         fwd.restore()
 
 
-def hand_over_lease(p, klass: str, jobs: int, wrapper_pid: int, *, grant_fn: Callable | None = None,
-                    release_fn: Callable | None = None, cwd: str | None = None) -> None:
-    """normal and urgent hold their admission lease as the caller until the wrapper exists, then as the wrapper: systemd-run
-    execs into it, so its pid is the child's pid, and a lease on it lives exactly as long as the command's scope does even if
-    the caller is killed. The caller's own lease is then dropped. (background holds none.)"""
-    if klass == "background":
-        return
-    (grant_fn or admit.grant_lease)(p, wrapper_pid, jobs, time.time(), cwd or admit.safe_cwd())
-    (release_fn or admit.release_lease)(p, os.getpid())
-
-
-def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str | None = None, state_dir: str,
+def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, state_dir: str,
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
-                release_fn: Callable | None = None, grant_fn: Callable | None = None,
                 suffix: str | None = None, job_factory: Callable | None = None,
                 memory_max: int | None = None) -> tuple[int, dict]:
     """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
-    If the caller dies mid-run the command keeps running: it still has its scope, its exit record, and (normal, urgent) a
-    lease held by the wrapper's pid, so it is never unaccounted. Only the urgent release-blocker slot stays with the caller
-    and ends with it."""
+    If the caller dies mid-run the command keeps running: it still has its scope and its exit record."""
     if klass not in CLASSES:
         raise Usage(f"--class must be one of {', '.join(CLASSES)}")
     if not cmd:
         raise Usage("give the command after --, e.g. stile run --class background -- cargo build")
-    if jobs < 1:
-        raise Usage("--jobs must be at least 1")
     outer = nested_outer(environ, state_dir)
     if outer:
         return run_in_place(outer, klass, cmd, memory_max, cwd=cwd, environ=environ, popen=popen), {"nested": True, "class": outer[0]}
@@ -681,11 +658,10 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
     unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix)
     marked = {**environ, SCOPE_ENV: f"{klass}:{suffix}:{1 if memory_max else 0}"}
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
-    release = release_fn or admit.release_lease
     if is_windows():  # no cgroups or slices: run directly at the class's process priority, accounted by a job object
         live = os.path.join(state_dir, "live", suffix)
         try:
-            (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
+            (admit_wait_fn or admit_wait)(m, p, klass, f"stile run --class {klass} {kind}")
             try:  # without the record a nested run just gets its own admission
                 os.makedirs(os.path.dirname(live), exist_ok=True)
                 sweep_live(os.path.dirname(live))
@@ -697,9 +673,8 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
                                popen=popen, job_factory=job_factory, info=info, memory_max=memory_max)
         finally:
             drop_live(live)
-            release(p, os.getpid())
         return code, info
-    (admit_wait_fn or admit_wait)(m, p, klass, jobs, f"stile run --class {klass} {kind}")
+    (admit_wait_fn or admit_wait)(m, p, klass, f"stile run --class {klass} {kind}")
     scoped = systemd_available(environ=environ) if available is None else available
     env = dict(marked if scoped else environ)  # no marker without a scope: the cgroup check could never pass
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -722,16 +697,9 @@ def run_classed(m, p, klass: str, cmd: list[str], *, jobs: int = 1, label: str |
             print(f"stile run: {e}", file=sys.stderr)
             return 127, info
         fwd.attach(child)
-        try:
-            hand_over_lease(p, klass, jobs, child.pid, grant_fn=grant_fn, release_fn=release, cwd=cwd)
-        except Exception as e:  # keep the caller's own lease: still accounted, just not past the caller's death
-            print(f"stile run: lease not handed to the scope: {e}", file=sys.stderr)
         rc = child.wait()
     finally:
         fwd.restore()
-        release(p, os.getpid())
-        if child is not None and klass != "background":
-            release(p, child.pid)
     return exit_code_of(rc), info
 
 

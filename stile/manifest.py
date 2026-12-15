@@ -103,18 +103,15 @@ class _ManifestValidator(_Validator):
         key = "seed"
         if "wsl" not in repo.placements:
             self.fail(key, f"seeds run on the wsl placement, which the machine file does not list for {repo.name}")
-        t = self.table(v, key, {"producer", "worktree", "jobs", "producer_admits", "priority", "ignore_paths", "quiet_seconds", "max_stale_seconds"},
+        t = self.table(v, key, {"producer", "worktree", "producer_admits", "ignore_paths", "quiet_seconds", "max_stale_seconds"},
                        ("producer",))
         producer = self.str_(t["producer"], f"{key}.producer")
         if producer not in modes:
             self.fail(f"{key}.producer", f"names the build mode {producer!r}, which [build.modes] does not declare")
         worktree = self.get(t, "worktree", key, lambda x, kk: self.str_(x, kk, re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$"), "a plain folder name"), "seed-main")
-        jobs = self.get(t, "jobs", key, lambda x, kk: self.int_(x, kk, 1, 64), 4)
-        flags = {}
-        for name in ("producer_admits", "priority"):
-            flags[name] = t.get(name, False)
-            if not isinstance(flags[name], bool):
-                self.fail(f"{key}.{name}", "must be true or false")
+        producer_admits = t.get("producer_admits", False)
+        if not isinstance(producer_admits, bool):
+            self.fail(f"{key}.producer_admits", "must be true or false")
         ignore = self.strlist(t["ignore_paths"], f"{key}.ignore_paths") if "ignore_paths" in t else ()
         quiet = self.get(t, "quiet_seconds", key, lambda x, kk: self.int_(x, kk, 0, 86400), 0)
         stale = self.get(t, "max_stale_seconds", key, lambda x, kk: self.int_(x, kk, 0, 7 * 86400), 0)
@@ -123,8 +120,8 @@ class _ManifestValidator(_Validator):
                 self.fail(f"{key}.ignore_paths[{i}]", "must name a path; only `*`, `?` and `**` work as wildcards (no bare `**`, `[..]`, `{..}`, leading `/`)")
         if stale and stale < quiet:
             self.fail(f"{key}.max_stale_seconds", "must be at least quiet_seconds")
-        return FollowMain(worktree=worktree, command=modes[producer], jobs=jobs, producer_admits=flags["producer_admits"],
-                          seed_priority=flags["priority"], ignore_paths=tuple(ignore), quiet_seconds=quiet, max_stale_seconds=stale)
+        return FollowMain(worktree=worktree, command=modes[producer], producer_admits=producer_admits,
+                          ignore_paths=tuple(ignore), quiet_seconds=quiet, max_stale_seconds=stale)
 
     def tools(self, v) -> tuple[Tool, ...]:
         if not isinstance(v, list):
