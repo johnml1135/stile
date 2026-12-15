@@ -155,12 +155,12 @@ class QueueTest(Base):
         g.c10, g.c60 = 5.0, 20.0  # calm needs both averages low
         self.assertFalse(g.ask("mid", 4)[0].start)
 
-    def test_a_head_not_seen_for_thirty_seconds_blocks_nobody(self):
+    def test_a_head_not_seen_for_three_minutes_blocks_nobody(self):
         g = self.waiting_head()
         g.c10 = 20.0
         g.now += admit.HEAD_FRESH_S - 1
         self.assertFalse(g.ask("mid", 4)[0].start)  # still fresh
-        g.now += 2  # head last seen 31 s ago (not refreshed: its holder is between polls)
+        g.now += 2  # head last seen past HEAD_FRESH_S ago (not refreshed: its holder is between polls)
         self.assertTrue(g.ask("mid", 4)[0].start)
 
     def test_a_small_ask_backfills_past_a_waiting_head_while_pressure_is_clearly_under_the_gate(self):
@@ -361,6 +361,20 @@ class HolderKeyTest(Base):
         self.assertFalse(g.ask(key, 2, pid=99, kind="lease")[0].start)
         (t,) = g.tickets()
         self.assertEqual((t.key, t.jobs, t.time), (key, 13, 1000.0))
+
+    def test_merging_into_an_existing_holder_ticket_keeps_the_earliest_time_and_largest_jobs(self):
+        g = Gate(self)
+        g.c10, g.c60 = 45.0, 45.0
+        key = admit.ask_key("/w", "x", 2, 99)
+        g.ask("old13", 13, pid=99, kind="lease")  # arrival 1000
+        g.now += 5
+        g.ask(key, 3, pid=99, kind="lease")  # merges (new key written after the old one)
+        g.now += 5
+        g.ask("old20", 20, pid=99, kind="lease")  # an old-key ask again: the tickets merge under whichever key asks
+        g.now += 5
+        g.ask(key, 2, pid=99, kind="lease")
+        (t,) = g.tickets()
+        self.assertEqual((t.key, t.jobs, t.time), (key, 20, 1000.0))
 
 
 class CgroupMemoryPressureTest(Base):
