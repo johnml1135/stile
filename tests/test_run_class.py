@@ -553,7 +553,8 @@ class WindowsPathTests(unittest.TestCase):
         from stile import winjob
         job = winjob.Job.open(0x8000)  # ABOVE_NORMAL, which a grandchild does not inherit by itself
         self.assertIsNotNone(job)
-        grand = ("import ctypes;print(ctypes.windll.kernel32.GetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess()))")
+        grand = ("import ctypes;k=ctypes.windll.kernel32;k.GetCurrentProcess.restype=ctypes.c_void_p;"
+                 "k.GetPriorityClass.argtypes=[ctypes.c_void_p];print(k.GetPriorityClass(k.GetCurrentProcess()))")
         child = "import subprocess,sys;sys.stdout.write(subprocess.run([sys.executable,'-c',%r],capture_output=True,text=True).stdout)" % grand
         proc = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True, creationflags=0x8000 | 0x4)
         self.assertTrue(job.assign(proc))
