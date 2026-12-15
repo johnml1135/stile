@@ -1122,7 +1122,10 @@ class TrimNoLossTest(NoLossCase):
         git("rm", "-q", "--cached", tracked, cwd=wt)  # now it is an untracked, not ignored, file
         code, out = self.trim_cli("--apply")
         self.assertEqual(Path(tracked).read_text(), "t")
-        os.remove(tracked)
+
+    def test_a_nested_repo_under_an_ignored_cache_folder_is_never_deleted(self):
+        Path(self.wsl, ".git", "info", "exclude").write_text("rust/target/\n")  # git lists nothing: only the .git check helps
+        wt, inc = self.wt()
         nested = os.path.join(inc, "clone")
         os.makedirs(nested)
         git("init", "-q", "-b", "main", nested, cwd=wt)

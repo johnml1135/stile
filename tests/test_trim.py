@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import admit, trim, worktrees
-from stile.errors import Refused, Usage
+from stile import admit, gitx, trim, worktrees
+from stile.errors import GitError, Refused, Usage
 from stile.machine import FollowMain
 from tests.fixtures import GIT, git, posix_only, two_clones
 
@@ -228,11 +228,12 @@ class TrimTest(unittest.TestCase):
         self.assertTrue(os.path.exists(note))
 
     def test_a_nested_git_repository_below_the_folder_blocks_it(self):
+        Path(self.wsl, ".git", "info", "exclude").write_text("rust/target/\n")  # as in a real repo: git lists nothing here
         wt = self.worktree()
         nested = os.path.join(wt, "rust/target/debug/incremental/clone")
         os.makedirs(nested)
         git("init", "-q", "-b", "main", nested, cwd=wt)
-        Path(nested, "work.bin").write_text("unpushed")  # ignored by name, so only the .git check can save it
+        Path(nested, "work.bin").write_text("unpushed")  # all ignored, so only the .git check can save it
         git("add", "-f", "work.bin", cwd=nested)
         git("commit", "-q", "-m", "w", cwd=nested)
         (row,) = self.run_apply()
@@ -283,6 +284,50 @@ class TrimTest(unittest.TestCase):
         (done,) = self.run_apply()
         self.assertGreater(done["bytes_freed"], 0)
         self.assertEqual([n for n in os.listdir(os.path.join(wt, "rust/target/debug")) if "stile-trim" in n], [])
+
+    def test_only_the_exact_leftover_name_is_picked_up(self):
+        wt = self.worktree()
+        base = os.path.join(wt, "rust/target/debug")
+        for name in ("incremental.stile-trim-", "incremental.stile-trim-1x", "incremental.stile-trim-1.bak",
+                     "incrementalX.stile-trim-1", "incremental.stile-trim-1.stile-trim-2", "incremental.stile-trim-old"):
+            os.makedirs(os.path.join(base, name))
+            Path(base, name, "c.bin").write_text("x")
+        os.makedirs(os.path.join(base, "incremental.stile-trim-7"))
+        Path(base, "incremental.stile-trim-7", "c.bin").write_text("x")
+        (row,) = self.plan()
+        self.assertEqual(sorted(t["rel"] for t in row["targets"]),
+                         ["rust/target/debug/incremental", "rust/target/debug/incremental.stile-trim-7"])
+
+    def test_a_leftover_of_a_folder_ignored_by_its_exact_name_is_finished(self):
+        self.set_trim(".vscode-test")
+        Path(self.wsl, ".git", "info", "exclude").write_text(".vscode-test/\n")
+        wt = self.worktree(cache=False)
+        left = os.path.join(wt, ".vscode-test.stile-trim-5")
+        os.makedirs(os.path.join(left, "sub"))
+        Path(left, "sub", "f.txt").write_text("cache")
+        (row,) = self.run_apply()
+        self.assertEqual(row.get("bytes_freed"), 1000, row)
+        self.assertFalse(os.path.exists(left))
+        # a leftover that holds something the declared name would not ignore still blocks
+        os.makedirs(os.path.join(wt, ".vscode-test.stile-trim-6"))
+        Path(wt, ".vscode-test.stile-trim-6", "x").write_text("x")
+        Path(self.wsl, ".git", "info", "exclude").write_text("")
+        (row,) = self.run_apply()
+        self.assertEqual(row["status"], "skipped")
+        self.assertTrue(os.path.exists(os.path.join(wt, ".vscode-test.stile-trim-6", "x")))
+
+    def test_a_git_failure_at_the_delete_time_recheck_skips_that_worktree_not_the_run(self):
+        a, b = self.worktree("a"), self.worktree("b")
+        rows = self.plan()
+        boom = GitError(gitx.GitResult(("git",), 1, "", "boom", False))
+        with mock.patch("stile.trim.worktrees.registrations", side_effect=boom):
+            out = [self.apply_row(r) for r in rows]
+        self.assertEqual(len(out), 2)
+        for r in out:
+            self.assertEqual(r["bytes_freed"], 0)
+            self.assertIn("could not read its registration", r["refused"][0]["why"])
+        for wt in (a, b):
+            self.assertTrue(os.path.isdir(os.path.join(wt, "rust/target/debug/incremental")))
 
     def test_idle_for_below_an_hour_is_refused(self):
         for bad in ("0s", "59m", "30m", "1s"):
