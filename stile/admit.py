@@ -470,7 +470,7 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
 BACKFILL_MARGIN = 15.0  # a small ask passes a waiting head only while avg10 and avg60 are this far under the gate (issue 125)
 BACKFILL_JOBS = 2  # "small": at most this many jobs, or at most BACKFILL_SHARE of the head's
 BACKFILL_SHARE = 0.25
-HEAD_FRESH_S = 30.0  # a head not seen asking for this long is not waiting at this moment (its holder polls every ~2 min): it blocks nobody
+HEAD_FRESH_S = 180.0  # a head not seen asking for this long is not waiting at this moment (its holder polls every ~2.5 min): it blocks nobody
 BACKFILL_HEAD_MAX_S = 300.0  # once the head has waited this long nobody passes it until it is granted: it cannot starve
 
 
@@ -516,9 +516,10 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
                 for t in dupes:
                     ticket.drop_ticket(d, t.key)
                 tickets = [t for t in tickets if t not in dupes]
-                if dupes and mine is None:
-                    old = min(dupes, key=lambda t: t.time)
-                    mine = dataclasses.replace(old, key=key, jobs=max(t.jobs for t in dupes))
+                if dupes:  # the merged ticket keeps the earliest arrival and the largest jobs, with or without a ticket of its own
+                    base = mine or min(dupes, key=lambda t: t.time)
+                    mine = dataclasses.replace(base, key=key, time=min(t.time for t in [*dupes, base]),
+                                               jobs=max(t.jobs for t in [*dupes, base]))
             head = ticket.head_of([t for t in tickets if t.key != key], mine)
             waited = now - mine.time if mine else 0.0
             lg = _last_grant(d, key)
