@@ -1,6 +1,7 @@
 """Claude update management (issue 130): the settings merge, the prune rule, the daily run and the unit text."""
 import json
 import os
+import posixpath
 import subprocess
 import tempfile
 import unittest
@@ -70,6 +71,7 @@ class FileTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.paths.claude_settings[1]))
         self.assertFalse(os.path.exists(self.paths.claude_settings[0]))
 
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
     def test_new_file_and_backup_keep_the_mode(self):
         path = self.paths.claude_settings[0]
         os.makedirs(os.path.dirname(path))
@@ -164,6 +166,7 @@ class PruneTest(unittest.TestCase):
         self.assertEqual(cu.plan_prune(["1", "2"], "9", set())[1], [])
 
 
+@unittest.skipIf(os.name == "nt", "WSL-only: /proc, symlinks and flock")
 class FsTest(unittest.TestCase):
     def setUp(self):
         self._t = tempfile.TemporaryDirectory()
@@ -256,7 +259,7 @@ class DoctorTest(unittest.TestCase):
     def test_d_l19_fails_after_seven_days(self):
         from types import SimpleNamespace
         from stile import doctor_hosts
-        state = os.path.join("/h", ".local", "state", "stile", "claude-update.json")
+        state = posixpath.join("/h", ".local", "state", "stile", "claude-update.json")
         for ago, want in ((1, "ok"), (4, "warn"), (9, "fail")):
             files = {state: json.dumps({"last_success": 100 * 86400 - ago * 86400}).encode()}
             ctx = SimpleNamespace(env={"HOME": "/h"}, read_file=files.get, now=lambda: 100 * 86400)
