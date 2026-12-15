@@ -34,7 +34,7 @@ $build_lines
 - File cache above $floor_gb GB is returned to Windows every $interval_s s; you never need `drop_caches`.
 @{end}
 ## Capacity
-- Run every heavy build or test as `stile run --class <urgent|normal|background> -- <cmd>`; it waits until admitted. Limits here: $admit_line.
+- Run every heavy build or test as `stile run --class <urgent|normal|background> -- <cmd>` (`--memory-max SIZE` caps its memory); it waits until admitted. Limits here: $admit_line.
 - Work holding up a release: `stile run --class urgent -- <cmd>` (higher pressure limits, never queues behind others; memory and disk floors unchanged). Everything else: `normal`; low-priority batch work: `background`.
 $disk_lines
 ## Queue work as GitHub Issues

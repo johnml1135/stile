@@ -12,7 +12,7 @@ repo's producer command there and so produces the seed for each new tip.
 
 ## Producer contract
 stile runs the `[seed]` producer (its `[build.modes]` command in `.stile/manifest.toml`) with `STILE_SEED_PRODUCER=1` and `STILE_SEED_PREV_SHA=<last seeded sha>` (empty when
-none) in the environment (the value is exactly `1`; example-app reads unset/empty/`0` as off and throws on anything else), under nice and ionice, after `stile admit`. A repo script entering its lean seed mode must:
+none) in the environment (the value is exactly `1`; example-app reads unset/empty/`0` as off and throws on anything else), under nice and ionice, after admission. A repo script entering its lean seed mode must:
 - build incrementally in the persistent worktree (never clean first);
 - compile everything a restored worktree will use, test projects included;
 - skip non-compile gates that CI already runs on main (hygiene, formatting, goldens);

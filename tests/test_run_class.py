@@ -95,6 +95,21 @@ class AdmitWaitTests(unittest.TestCase):
         self.assertEqual(slept, [runclass.POLL_S])
         self.assertIn("cpu pressure high", warned[0])
 
+    def test_a_missing_pressure_signal_is_an_error_not_a_wait(self):
+        from stile.errors import Refused
+        for klass in ("normal", "background"):
+            with self.assertRaises(Refused) as cm:
+                runclass.admit_wait(M, "wsl", klass, "w", admit_fn=lambda m, p, **kw: {"start": False, "reason": runclass.admit.NO_PSI},
+                                    floors_fn=lambda m, p: N(start=False, reason=runclass.admit.NO_PSI), sleep=lambda s: self.fail("waited"),
+                                    state_dir=tempfile.mkdtemp())
+            self.assertIn("stile doctor", str(cm.exception))
+
+    def test_urgent_without_pressure_warns_on_stderr_and_starts(self):
+        warned = []
+        runclass.admit_wait(M, "wsl", "urgent", "w", admit_fn=lambda m, p, **kw: {"start": True, "reason": "ok", "warning": "no CPU pressure signal"},
+                            warn=warned.append)
+        self.assertTrue(any("no CPU pressure signal" in w for w in warned))
+
     def test_urgent_asks_with_the_urgent_limits(self):
         seen = []
         runclass.admit_wait(M, "wsl", "urgent", "stile run urgent x", admit_fn=lambda m, p, **kw: (seen.append(kw), {"start": True})[1])
@@ -727,8 +742,7 @@ class WindowsPathTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch.object(runclass, "INTERRUPT_GRACE_S", 0.01):
             code, _ = runclass.run_classed(M, "wsl", "normal", ["t"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
-                                           environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: job,
-                                           release_fn=lambda p, pid: None)
+                                           environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: job)
         self.assertEqual(code, 130)
         self.assertTrue(job.terminated)
         self.assertEqual(popped, [])  # the job did it; child.terminate() is only the no-job fallback

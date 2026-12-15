@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from . import admit, spawn
-from .errors import Usage
+from .errors import Refused, Usage
 
 CLASSES = ("urgent", "normal", "background")
 POLL_S = 5.0
@@ -181,6 +181,10 @@ def admit_wait(m, p, klass: str, reason: str, *, admit_fn: Callable | None = Non
             r = (admit_fn or admit.request)(m, p, key=f"pid{holder}", pid=holder, urgent=klass == "urgent", argv0="stile",
                                             cmd=reason)
             ok, why = bool(r.get("start")), str(r.get("reason", ""))
+            if r.get("warning"):
+                warn(f"stile run: {r['warning']}")
+        if not ok and why == admit.NO_PSI:
+            raise Refused(why)  # waiting cannot fix a missing signal
         if ok:
             return why
         t = now()

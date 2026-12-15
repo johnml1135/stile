@@ -314,7 +314,7 @@ class GrantIntervalTest(Base):
     def test_without_psi_the_full_interval_applies(self):
         d = tempfile.mkdtemp(dir=self.tmp)
         admit.settle_grant(d, "a", 1000.0)
-        r = reading(cores=CORES)
+        r = reading(cores=CORES, cpu_some10=None, cpu_some60=None, mem_full10=None)  # Windows: no PSI
         v, _ = admit.ticketed_decide(r, self.F, DISKS, d=d, key="b", pid=2, now=1005.0)
         self.assertFalse(v.start)
         self.assertIn("waiting 10 s", v.reason)

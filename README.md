@@ -340,12 +340,12 @@ The gate is CPU pressure (issue 106): `/proc/pressure/cpu` "some" avg10 and avg6
 `/proc/pressure/memory` "full" avg10, read at decision time. WSL requires them (`stile doctor` D-X11 fails without them). A normal
 run (and a seed) is refused when avg10 >= 40% or avg60 >= 50% (reason `cpu pressure some avg10 45% (limit 40%), avg60 ...`, metrics
 reason `cpu_pressure`) or memory full avg10 >= 10% while memory is also short; an urgent run is refused only at avg10 >= 80%,
-avg60 >= 90% or memory full >= 25%. Below the calm level (avg10 < 15% and avg60 < 20%) every ask is granted. Between calm and the
+avg60 >= 90% or memory full >= 25%. Without PSI on WSL a normal or background run is refused with an error naming `stile doctor` (D-X11); an urgent run passes on memory and disk with a stderr warning. Below the calm level (avg10 < 15% and avg60 < 20%) every ask is granted. Urgent skips the queue and the grant interval. Between calm and the
 gate asks go oldest first, one grant per `grant_interval_s` (default 15; reason `a run was admitted N s ago ...`, metrics reason
-`grant_interval`), so a burst cannot all pass one reading. Windows has no pressure counters: there only the grant interval, memory
-and disk apply, and the class sets the process priority. Memory refuses below `reserve_mem_gb` available (reason `memory 4.1 GB
+`grant_interval`), so a burst cannot all pass one reading. Windows has no pressure counters and no queue: there only the grant interval, memory
+and disk floors apply (waiting runs poll and the first to find the interval open starts), and the class sets the process priority. Memory refuses below `reserve_mem_gb` available (reason `memory 4.1 GB
 free < 6 GB reserve`); a disk refuses at or below its block limit and warns below its warn limit. The background class takes only
-the read-only, memory and disk floors, with starts spaced 10 s apart. `load_per_core` is no longer an admission gate; it sets the
+the read-only, memory and disk floors, with starts spaced 10 s apart. `load_per_core` is no longer an admission gate; it is still read by the deep worktree scans (`scan_deferral`) and `stile load report`, which compare the load average with the
 ceiling `stile load report` and the deep worktree scans compare the load average with.
 
 A refused normal ask takes a ticket `<state>/admit/wait.<key>.json` (key: the run's own pid; it keeps its first-refusal time).
