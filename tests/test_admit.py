@@ -556,6 +556,7 @@ class SeedProducerTest(unittest.TestCase):
         self.assertEqual(payload["seed_producer"], "example-app")
         self.assertIn("seed producer example-app", payload["reason"])
 
+    @mock.patch.object(admit, "_pid_alive", lambda pid: True)  # Windows cannot probe a pid the way posix does
     def test_a_seed_does_not_queue_behind_a_waiting_ask(self):
         ticket.write_ticket(self.state.name, ticket.Ticket(key="waiter", pid=os.getpid(), time=time.time() - 60, seen=time.time(),
                                                            why=ticket.WHY_CPU))
