@@ -88,7 +88,7 @@ the lease belongs to the stile process, no admission lease.
 ## Memory cap
 
 `--memory-max SIZE` (K, M or G suffix, powers of 1024; default none) caps the command's memory. On Linux it is the scope's
-`MemoryMax` (the kernel OOM-kills inside the scope when it is hit; without systemd it is not applied and a warning says so).
+`MemoryMax` with `MemorySwapMax=0`, a hard cap: no swap (the kernel OOM-kills inside the scope when it is hit; without systemd it is not applied and a warning says so).
 On Windows it is the job's memory limit: the command's allocations fail past it. If the command exits non-zero with the
 job's peak at the limit, the exit record carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in
 `run-class.json`). Linux does not set the reason.

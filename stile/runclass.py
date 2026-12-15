@@ -151,7 +151,7 @@ def scope_argv(unit: str, klass: str, inner: list[str], memory_max: int | None =
     # so every dollar sign is doubled; percent signs and backslashes pass through untouched.
     dollar = chr(36)
     return ["systemd-run", "--user", "--scope", f"--slice=stile-{klass}.slice", f"--unit={unit}", "--collect", "--quiet",
-            *([f"--property=MemoryMax={memory_max}"] if memory_max else []), "--", *(a.replace(dollar, dollar * 2) for a in inner)]
+            *([f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0"] if memory_max else []), "--", *(a.replace(dollar, dollar * 2) for a in inner)]
 
 
 def systemd_available(which: Callable[[str], str | None] = shutil.which, environ: Mapping[str, str] = os.environ,
