@@ -44,7 +44,8 @@ A path goes only when every line holds. A refusal is reported, not silent.
 Before the first delete in a worktree, lock, keep markers and idleness are read again; before every delete, the path
 (still a real folder inside the worktree), the busy checks and the content check are. The folder is then renamed aside and the
 renamed folder removed. If the removal fails half way, the result is logged `partial` and the `<name>.stile-trim-<n>`
-leftover stays beside it; the next run lists it as a target and finishes it, so a leftover is never lost track of.
+leftover stays beside it; the next run lists it as a target and finishes it, so a leftover is never lost track of. A leftover is judged by the name it had, so one of a folder ignored
+by its exact name (`.vscode-test/`) is still finished. Only `<declared>.stile-trim-<digits>` counts as a leftover.
 
 ## What can still go wrong
 
