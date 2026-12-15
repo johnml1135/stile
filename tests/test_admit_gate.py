@@ -393,22 +393,28 @@ class CgroupPressureTest(Base):
 class UsedCoresTest(Base):
     """with_leases charges a lease its measured cores once the sampler has a reading (issue 106)."""
 
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(admit, "_holder_alive", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def lease(self, pid, jobs):
         return admit.Lease(pid=pid, start="s", jobs=jobs, repo="r", cwd="/w", time=100.0)
 
-    def committed(self, used):
+    def committed(self, used, now=1000.0, read=950.0):
         r = reading(build_jobs=0)
         leases = [self.lease(10, 14), self.lease(11, 10), self.lease(12, 6)]
-        used = {k: (v, 150.0) for k, v in used.items()}  # read at t=150, after the grant at t=100
-        return admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=used).committed_jobs
+        used = {k: (v, read) for k, v in used.items()}  # read after the grant at t=100
+        return admit.with_leases(r, leases, now, ppid_of=lambda p: None, used=used).committed_jobs
 
     def test_a_reading_from_before_the_grant_is_not_this_leases(self):
         r = reading(build_jobs=0)
         leases = [admit.Lease(pid=10, start="s", jobs=14, repo="r", cwd="/w", time=100.0, asked=150.0)]  # re-asked at t=150, key kept
         old = {"10:s": (0.2, 140.0)}
-        self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=old).committed_jobs, 14)
-        new = {"10:s": (0.7, 151.0)}
-        self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=new).committed_jobs, 1)
+        self.assertEqual(admit.with_leases(r, leases, 1000.0, ppid_of=lambda p: None, used=old).committed_jobs, 14)
+        new = {"10:s": (0.7, 951.0)}
+        self.assertEqual(admit.with_leases(r, leases, 1000.0, ppid_of=lambda p: None, used=new).committed_jobs, 1)
 
     def test_declared_jobs_count_before_a_first_reading(self):
         self.assertEqual(self.committed({}), 30)
@@ -421,14 +427,21 @@ class UsedCoresTest(Base):
         # 10 idle -> 0; 11 under half a core -> 0; 12 at 0.6 -> 1 (round, not ceil)
         self.assertEqual(self.committed({"10:s": 0.0, "11:s": 0.49, "12:s": 0.6}), 1)
 
-    def test_an_unread_lease_keeps_its_declared_jobs_only_for_the_fresh_interval(self):
+    def test_a_young_lease_charges_at_least_half_its_declared_jobs(self):
+        # age 100 s (< LEASE_RAMP_S): idle ones floor at ceil(declared/2); 12 measured 9 stays capped at 6
+        self.assertEqual(self.committed({"10:s": 0.0, "11:s": 0.0, "12:s": 9.0}, now=200.0, read=150.0), 7 + 5 + 6)
+        self.assertEqual(self.committed({"10:s": 0.0, "11:s": 0.0, "12:s": 9.0}, now=401.0, read=390.0), 0 + 0 + 6)  # 301 s old: measured only
+
+    def test_an_unread_lease_is_declared_for_the_fresh_interval_and_after_while_its_holder_lives(self):
         r = reading(build_jobs=0)
         leases = [self.lease(10, 14), self.lease(11, 10)]  # granted at t=100
-        used = {"11:s": (3.0, 150.0)}  # the sampler is running and has read 11, not 10
         def at(now):
+            used = {"11:s": (3.0, now - 5)}  # the sampler is running and has read 11, not 10
             return admit.with_leases(r, leases, now, ppid_of=lambda p: None, used=used).committed_jobs
-        self.assertEqual(at(150.0), 14 + 3)  # 10 is 50 s old: still declared
-        self.assertEqual(at(200.0), 0 + 3)   # 100 s old with a live sampler: holds nothing
+        self.assertEqual(at(600.0), 14 + 3)  # alive, unmeasurable: declared
+        with mock.patch.object(admit, "_holder_alive", return_value=False):
+            self.assertEqual(at(240.0), 14 + 5)  # (11 is young: floor 5) 140 s old, inside the fresh interval (150 s): declared even if gone
+            self.assertEqual(at(600.0), 0 + 3)  # gone: nothing
 
     def test_no_reading_from_anyone_means_the_sampler_is_down_and_all_count_declared(self):
         self.assertEqual(self.committed({}), 30)
