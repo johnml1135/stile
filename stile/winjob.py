@@ -56,6 +56,7 @@ def usage_from(basic: _BasicAndIo, ext: _ExtendedLimit) -> tuple[int, int, int, 
 class Job:
     def __init__(self, k32, handle) -> None:
         self._k32, self._h = k32, handle
+        self.limits_ok = True  # False when a requested class or memory cap could not be set
 
     @classmethod
     def open(cls, priority: int | None = None, memory_max: int | None = None) -> "Job | None":
@@ -79,7 +80,7 @@ class Job:
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
             job = cls(k32, h)
             if priority is not None or memory_max is not None:
-                job._set_limits(priority, memory_max)  # noqa: SLF001 - a failure only leaves the class to the direct child
+                job.limits_ok = job._set_limits(priority, memory_max)  # noqa: SLF001 - a failure only leaves the class to the direct child
             return job
         except (OSError, AttributeError):
             return None
@@ -95,11 +96,24 @@ class Job:
         return bool(self._k32.SetInformationJobObject(self._h, JobObjectExtendedLimitInformation, ctypes.byref(ext),
                                                       ctypes.sizeof(ext)))
 
-    def resume(self, proc) -> None:
-        """Let a process started with CREATE_SUSPENDED run (after `assign`, so nothing it starts is outside the job)."""
-        ntdll = ctypes.WinDLL("ntdll")
-        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-        ntdll.NtResumeProcess(int(proc._handle))  # noqa: SLF001 - Popen's own handle
+    def resume(self, proc) -> bool:
+        """Let a process started with CREATE_SUSPENDED run (after `assign`, so nothing it starts is outside the job).
+        False when it could not be resumed (NtResumeProcess returns a non-zero NTSTATUS on failure)."""
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+            ntdll.NtResumeProcess.restype = ctypes.c_long
+            return ntdll.NtResumeProcess(int(proc._handle)) >= 0  # noqa: SLF001 - Popen's own handle
+        except (OSError, AttributeError, ValueError):
+            return False
+
+    def terminate(self) -> bool:
+        """End every process in the job (the direct child and its grandchildren)."""
+        try:
+            self._k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            return bool(self._k32.TerminateJobObject(self._h, 1))
+        except (OSError, AttributeError):
+            return False
 
     def total_processes(self) -> int | None:
         """Processes that have ever been in the job (the direct child and everything it started)."""

@@ -127,6 +127,8 @@ def cmd_run(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     cmd = list(args.cmd)
     if cmd[:1] == ["--"]:
         cmd = cmd[1:]
+    if getattr(args, "memory_max", None) and not args.klass:
+        raise Usage("--memory-max needs --class (it caps the classed run)")
     if args.klass:
         return _cmd_classed(m, p, args, cmd)
     if not args.placement:

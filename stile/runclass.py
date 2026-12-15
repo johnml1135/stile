@@ -449,6 +449,7 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
 
 # Windows process priority per class (CreateProcess flags): urgent above normal, normal below normal, background idle.
 CREATE_SUSPENDED = 0x00000004
+MEMORY_HIT_FRACTION = 0.9
 INTERRUPT_GRACE_S = 5.0  # after Ctrl-C: how long the command gets to stop before it is terminated
 WIN_PRIORITY = {"urgent": 0x00008000, "normal": 0x00004000, "background": 0x00000040}
 WIN_PRIORITY_NAME = {"urgent": "above-normal", "normal": "below-normal", "background": "idle"}
@@ -478,8 +479,18 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
             job.close()
         return 127
     accounted = bool(job and job.assign(child))
+    if job and not getattr(job, "limits_ok", True):
+        info["limits_unapplied"] = True
+        print("stile run: warning: the job's priority class or --memory-max could not be set; the run is not capped", file=sys.stderr)
     if job:
-        job.resume(child)
+        try:
+            resumed = job.resume(child) is not False
+        except Exception as e:  # noqa: BLE001 - reported below, never raised
+            print(f"stile run: resume: {e}", file=sys.stderr)
+            resumed = False
+        if not resumed:
+            info["resume_failed"] = True
+            print("stile run: warning: the suspended command could not be resumed; it may hang", file=sys.stderr)
     interrupted = False
     try:
         code = exit_code_of(child.wait())
@@ -488,7 +499,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
         try:
             code = exit_code_of(child.wait(timeout=INTERRUPT_GRACE_S))
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            child.terminate()
+            if not (job and job.terminate()):  # the job ends grandchildren too; without one only the direct child
+                child.terminate()
             try:
                 child.wait(timeout=INTERRUPT_GRACE_S)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -502,7 +514,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     if figures is None:
         info["fallback"] = f"windows: no job object accounted the run; it ran at {WIN_PRIORITY_NAME[klass]} priority, recorded unscoped"
     cpu, peak, rd, wr = figures if figures else (None, None, None, None)
-    reason = "memory-max" if memory_max and peak is not None and peak >= memory_max and code != 0 else None
+    # A job memory limit makes allocations fail, so the peak stays just under the limit: 90% and a failing exit counts as a hit.
+    reason = "memory-max" if memory_max and peak is not None and peak >= MEMORY_HIT_FRACTION * memory_max and code != 0 else None
     if reason:
         info["exit_reason"] = reason
     try:
