@@ -402,6 +402,12 @@ LEASE_SECONDS = 2 * 3600  # a release-blocker lease ends when its holder dies or
 PSI_CALM = (15.0, 20.0)  # cpu some avg10 / avg60 below both: far under the gate, so a new grant cannot push it over before avg10 shows it
 
 
+def pressure_calm(r: AdmitReading) -> bool:
+    """CPU pressure is under the calm level on both averages (PSI_CALM): the gate is far from refusing."""
+    return (r.cpu_some10 is not None and r.cpu_some10 < PSI_CALM[0]
+            and (r.cpu_some60 is None or r.cpu_some60 < PSI_CALM[1]))
+
+
 def grant_wait(r: AdmitReading, f: AdmitFacts) -> float:
     """How long after a grant the next one waits for pressure to show it (issue 106). With PSI: none while the machine is
     calm (avg10 < 15 and avg60 < 20); otherwise one second per job of the last grant, at most the configured grant interval
@@ -464,6 +470,7 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], jobs: in
 BACKFILL_MARGIN = 15.0  # a small ask passes a waiting head only while avg10 and avg60 are this far under the gate (issue 125)
 BACKFILL_JOBS = 2  # "small": at most this many jobs, or at most BACKFILL_SHARE of the head's
 BACKFILL_SHARE = 0.25
+HEAD_FRESH_S = 30.0  # a head not seen asking for this long is not waiting at this moment (its holder polls every ~2 min): it blocks nobody
 BACKFILL_HEAD_MAX_S = 300.0  # once the head has waited this long nobody passes it until it is granted: it cannot starve
 
 
@@ -504,13 +511,24 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
         with _flock(d, "wait.lock", QUEUE_LOCK_S):
             tickets = ticket.read_tickets(d, now, _pid_alive)
             mine = next((t for t in tickets if t.key == key), None)
+            if kind == "lease" and pid > 0:  # one holder, one ticket: tickets of the same holder under another key (an older stile's per-jobs keys) merge into this one
+                dupes = [t for t in tickets if t.pid == pid and t.key != key]
+                for t in dupes:
+                    ticket.drop_ticket(d, t.key)
+                tickets = [t for t in tickets if t not in dupes]
+                if dupes and mine is None:
+                    old = min(dupes, key=lambda t: t.time)
+                    mine = dataclasses.replace(old, key=key, jobs=max(t.jobs for t in dupes))
             head = ticket.head_of([t for t in tickets if t.key != key], mine)
             waited = now - mine.time if mine else 0.0
             lg = _last_grant(d, key)
             if lg is not None and 0 <= now - lg[0] and (r.since_grant_s is None or now - lg[0] < r.since_grant_s):
                 r = dataclasses.replace(r, since_grant_s=now - lg[0], last_grant_jobs=lg[1])
             v = decide(r, f, disks, jobs)
+            # the queue orders asks only while pressure is not calm and the head is actually waiting (seen lately): under calm
+            # pressure the machine would idle between the head's polls, so everyone is granted what the gate allows
             if (v.start and head is not None and head.why == ticket.WHY_CPU and kind not in ("seed", "release-blocker")
+                    and now - head.seen <= HEAD_FRESH_S and not pressure_calm(r)
                     and not may_backfill(r, jobs, head, now)):
                 v = AdmitVerdict(False, f"cpu pressure queue: an older ask ({head.jobs} jobs, waiting {now - head.time:.0f} s) "
                                         f"for CPU goes first", r)

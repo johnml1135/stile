@@ -38,6 +38,10 @@ class Gate:
             admit.settle_grant(self.d, key, self.now)
         return v, waited
 
+    def keep_head_seen(self):  # the head's holder polled just now
+        for t in self.tickets():
+            ticket.write_ticket(self.d, ticket.Ticket(**{**t.to_json(), "seen": self.now}))
+
     def tickets(self):
         return ticket.read_tickets(self.d, self.now, self.alive)
 
@@ -133,6 +137,32 @@ class QueueTest(Base):
         self.assertFalse(g.ask("big", jobs)[0].start)
         return g
 
+    def test_calm_pressure_grants_whatever_the_queue_holds(self):
+        g = self.waiting_head()
+        g.now += 10
+        g.keep_head_seen()
+        g.c10, g.c60 = 0.2, 0.3  # the 2026-12 incident: calm, yet "an older ask goes first"
+        self.assertTrue(g.ask("mid", 4)[0].start)
+        self.assertTrue(g.ask("another", 13)[0].start)
+        self.assertEqual([t.key for t in g.tickets()], ["big"])
+
+    def test_the_queue_holds_between_calm_and_the_gate_while_the_head_is_fresh(self):
+        g = self.waiting_head()
+        g.now += 10
+        g.keep_head_seen()
+        g.c10 = 20.0
+        self.assertFalse(g.ask("mid", 4)[0].start)
+        g.c10, g.c60 = 5.0, 20.0  # calm needs both averages low
+        self.assertFalse(g.ask("mid", 4)[0].start)
+
+    def test_a_head_not_seen_for_thirty_seconds_blocks_nobody(self):
+        g = self.waiting_head()
+        g.c10 = 20.0
+        g.now += admit.HEAD_FRESH_S - 1
+        self.assertFalse(g.ask("mid", 4)[0].start)  # still fresh
+        g.now += 2  # head last seen 31 s ago (not refreshed: its holder is between polls)
+        self.assertTrue(g.ask("mid", 4)[0].start)
+
     def test_a_small_ask_backfills_past_a_waiting_head_while_pressure_is_clearly_under_the_gate(self):
         g = self.waiting_head()
         g.now += 10
@@ -144,13 +174,13 @@ class QueueTest(Base):
 
     def test_a_share_of_the_head_counts_as_small(self):
         g = self.waiting_head(jobs=16)
-        g.c10 = 5.0
+        g.c10 = 20.0  # not calm (15), well under the gate
         self.assertTrue(g.ask("four", 4)[0].start)  # 25% of 16
         self.assertFalse(g.ask("five", 5)[0].start)
 
     def test_backfill_needs_a_small_ask_and_a_margin_on_both_averages(self):
         g = self.waiting_head()
-        g.c10 = 5.0
+        g.c10 = 20.0
         v, _ = g.ask("mid", 4)  # more than 2 jobs and more than 25% of 13
         self.assertTrue(v.reason.startswith("cpu pressure queue"), v.reason)
         for c10, c60 in ((25.0, 5.0), (5.0, 35.0)):  # either average inside the margin keeps the queue
@@ -161,10 +191,12 @@ class QueueTest(Base):
 
     def test_the_head_is_not_passed_after_it_has_waited_five_minutes(self):
         g = self.waiting_head()
-        g.c10 = 5.0
+        g.c10 = 20.0
         g.now += admit.BACKFILL_HEAD_MAX_S - 1
+        g.keep_head_seen()
         self.assertTrue(g.ask("early", 1)[0].start)
         g.now += 2
+        g.keep_head_seen()
         v, _ = g.ask("late", 1)
         self.assertFalse(v.start)
         self.assertTrue(v.reason.startswith("cpu pressure queue"), v.reason)
@@ -317,6 +349,18 @@ class HolderKeyTest(Base):
         g.c10, g.c60 = 5.0, 5.0  # pressure clears: the process is first in line, not behind its own 14-job ticket
         self.assertTrue(g.ask(key, 2, pid=99, kind="lease")[0].start)
         self.assertEqual(g.tickets(), [])
+
+
+    def test_old_tickets_of_the_same_holder_under_other_keys_merge_into_the_holders_ticket(self):
+        g = Gate(self)
+        g.c10, g.c60 = 45.0, 45.0
+        for jobs in (13, 6, 3):  # per-jobs keys written by a stile before the holder key
+            g.ask(f"old{jobs}", jobs, pid=99, kind="lease")
+            g.now += 1
+        key = admit.ask_key("/w", "x", 2, 99)
+        self.assertFalse(g.ask(key, 2, pid=99, kind="lease")[0].start)
+        (t,) = g.tickets()
+        self.assertEqual((t.key, t.jobs, t.time), (key, 13, 1000.0))
 
 
 class CgroupMemoryPressureTest(Base):
