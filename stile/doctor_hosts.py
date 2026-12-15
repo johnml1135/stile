@@ -359,6 +359,8 @@ def _agent_config(m, p, ctx) -> tuple[list[str], list[str]]:
 
 def _claude_env_check(id_: str, p, ctx):
     from . import claudeupdate
+    if p == "windows":
+        return _res(id_, p, "ok", "not managed yet (#131): no Windows daily update task, so the self-updater stays on")
     pp = paths_mod.paths_for(p, ctx.env)
     problems, seen = claudeupdate.check_settings({path: _text(ctx, path) for path in pp.claude_settings})
     if problems:

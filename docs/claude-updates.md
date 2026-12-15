@@ -7,13 +7,13 @@ per release, and releases come almost daily. stile turns the self-updater off an
 ## Settings
 
 `stile install` (user scope, both placements) converges `env.DISABLE_AUTOUPDATER = "1"` into every file in `paths.claude_settings`:
-`~/.claude/settings.json` and `~/.claude-personal/settings.json` on WSL, the same under `%USERPROFILE%` on Windows.
+`~/.claude/settings.json` and `~/.claude-personal/settings.json` on WSL (not Windows yet, see below).
 
 - The file is merged: every other key and the key order stay. It is written atomically, and only when the content changes.
 - An account whose config dir does not exist is skipped; stile never creates one.
 - A change leaves one backup, `settings.json.stile-env-bak`, replaced by the next change.
 - Unreadable JSON, or an `env` that is not an object, is refused and left alone.
-- Doctor D-L18 (WSL) and D-W14 (Windows) fail when an existing settings file lacks the value or has another one. Fix: `stile install --user`.
+- Doctor D-L18 (WSL) fails when an existing settings file lacks the value or has another one. Fix: `stile install --user`.
 
 ## Daily update (WSL)
 
@@ -36,6 +36,6 @@ other units and heal repairs them. `stile claude update` can also be run by hand
 
 ## Windows
 
-The settings change applies on Windows. The daily update and prune do not yet: `stile claude update` refuses on Windows. The task
+Nothing is managed on Windows yet: install leaves the Windows settings alone (turning the updater off with no update task would freeze Claude there) and D-W14 reports "not managed yet (#131)" as ok. `stile claude update` refuses on Windows. The task
 (`\stile\claude-update`, a daily trigger like `\stile\heal`) needs its own prune rule, because the Windows launcher
 `%USERPROFILE%\.local\bin\claude.exe` is a copy, not a link, and in-use detection is by file lock. It is a follow-up: issue 131.
