@@ -14,7 +14,7 @@ from stile import admit, cli, ticket
 from stile.admit import AdmitReaders, AdmitReading
 from stile.errors import Usage
 from stile.machine import AdmitFacts, DiskFact
-from tests.fixtures import machine_from_raw, min_raw
+from tests.fixtures import posix_only, machine_from_raw, min_raw
 
 FACTS = AdmitFacts(reserve_mem_gb=6.0, load_per_core=2.5)
 DISKS = (DiskFact("root", "/", warn_gb=75, block_gb=25),)
@@ -556,7 +556,7 @@ class SeedProducerTest(unittest.TestCase):
         self.assertEqual(payload["seed_producer"], "example-app")
         self.assertIn("seed producer example-app", payload["reason"])
 
-    @mock.patch.object(admit, "_pid_alive", lambda pid: True)  # Windows cannot probe a pid the way posix does
+    @posix_only  # the CPU-pressure queue is a WSL feature: Windows has no PSI, so no ask ever takes a ticket there
     def test_a_seed_does_not_queue_behind_a_waiting_ask(self):
         ticket.write_ticket(self.state.name, ticket.Ticket(key="waiter", pid=os.getpid(), time=time.time() - 60, seen=time.time(),
                                                            why=ticket.WHY_CPU))
