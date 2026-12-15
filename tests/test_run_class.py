@@ -508,13 +508,14 @@ class WindowsPathTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "job objects: Windows only")
     def test_a_job_memory_limit_stops_a_command_that_allocates_past_it(self):
         from stile import winjob
-        job = winjob.Job.open(0x4000, 200 * 1024 ** 2)
+        job = winjob.Job.open(0x4000, 512 * 1024 ** 2)
         self.assertIsNotNone(job)
-        proc = subprocess.Popen([sys.executable, "-c", "b = bytearray(600*1024*1024); b[::4096] = b'x' * len(b[::4096])"],
-                                stderr=subprocess.PIPE, creationflags=0x4000 | 0x4)
+        proc = subprocess.Popen([sys.executable, "-c", "b = bytearray(1500 * 1024 * 1024)"], stderr=subprocess.PIPE,
+                                creationflags=0x4000 | 0x4)
+        self.addCleanup(proc.kill)
         self.assertTrue(job.assign(proc))
         job.resume(proc)
-        proc.communicate()
+        proc.communicate(timeout=120)
         self.assertNotEqual(proc.returncode, 0)  # MemoryError
         job.close()
 
