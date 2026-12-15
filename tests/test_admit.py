@@ -760,7 +760,7 @@ class LeaseTest(unittest.TestCase):
             self.clock[0] += 20
             self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")[0], 0)
         self.clock[0] += 1  # 61 s after the first grant (interval 60), 1 s after the last re-ask
-        self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4343")[0], 0)
+        self.assertEqual(self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")[0], 0)  # one holder is one asker: its own grants never gate it
 
     def test_a_new_holders_grant_still_starts_the_interval(self):
         self.run_main("--jobs", "2", "--lease", "--hold-pid", "4242")

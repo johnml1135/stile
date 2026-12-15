@@ -73,12 +73,21 @@ class PressureTest(Base):
         self.assertFalse(self.decide(urgent=True, c10=80.0).start)
         self.assertFalse(self.decide(urgent=True, c10=10.0, c60=90.0).start)
 
-    def test_memory_full_stall_refuses_and_keeps_the_memory_class(self):
-        v = self.decide(m10=10.0)
+    def test_memory_full_stall_with_short_memory_refuses_and_keeps_the_memory_class(self):
+        short = dict(mem_available_gb=10.0, mem_total_gb=31.0)  # short below 6 + 25% of 31 = 13.75 GB
+        v = self.decide(m10=10.0, **short)
         self.assertFalse(v.start)
         self.assertEqual(admit.promfiles.reason_class(v.reason, False), "memory")
-        self.assertTrue(self.decide(urgent=True, m10=10.0).start)
-        self.assertFalse(self.decide(urgent=True, m10=25.0).start)
+        self.assertTrue(self.decide(urgent=True, m10=10.0, **short).start)
+        self.assertFalse(self.decide(urgent=True, m10=25.0, **short).start)
+
+    def test_a_stall_with_plenty_of_memory_does_not_refuse(self):  # the 2026-12 incident: 10.3% stall, 22 of 31 GB available
+        plenty = dict(mem_available_gb=22.0, mem_total_gb=31.0)
+        self.assertTrue(self.decide(m10=10.31, **plenty).start)
+        self.assertTrue(self.decide(m10=60.0, **plenty).start)
+        self.assertTrue(self.decide(urgent=True, m10=60.0, **plenty).start)
+        self.assertFalse(self.decide(m10=10.0, mem_available_gb=13.7, mem_total_gb=31.0).start)  # just under the margin
+        self.assertTrue(self.decide(m10=10.0, mem_available_gb=13.8, mem_total_gb=31.0).start)
 
     def test_the_floors_still_apply_under_low_pressure(self):
         self.assertFalse(self.decide(disks_free_gb={"root": 1.0}).start)
@@ -290,6 +299,53 @@ class FailureTest(Base):
         self.assertNotEqual(admit.ask_key("/w", "build.sh", 4), admit.ask_key("/w", "build.sh", 5))
 
 
+class HolderKeyTest(Base):
+    def test_one_holder_is_one_key_whatever_the_jobs(self):
+        keys = {admit.ask_key("/w", "pwsh pg.ps1", j, 4092043) for j in (14, 7, 3, 2)}
+        self.assertEqual(len(keys), 1)
+        self.assertNotEqual(admit.ask_key("/w", "x", 2, 1), admit.ask_key("/w", "x", 2, 2))
+        self.assertNotEqual(admit.ask_key("/w", "x", 2, None), admit.ask_key("/w", "x", 2, 1))
+
+    def test_a_ladder_from_one_holder_holds_one_ticket_with_the_largest_jobs_and_never_queues_behind_itself(self):
+        g = Gate(self)
+        g.c10, g.c60 = 45.0, 45.0
+        key = admit.ask_key("/w", "pwsh pg.ps1", 14, 99)
+        for jobs in (14, 7, 3, 2):
+            self.assertFalse(g.ask(admit.ask_key("/w", "pwsh pg.ps1", jobs, 99), jobs, pid=99, kind="lease")[0].start)
+        (t,) = g.tickets()
+        self.assertEqual((t.key, t.jobs), (key, 14))
+        g.c10, g.c60 = 5.0, 5.0  # pressure clears: the process is first in line, not behind its own 14-job ticket
+        self.assertTrue(g.ask(key, 2, pid=99, kind="lease")[0].start)
+        self.assertEqual(g.tickets(), [])
+
+
+class CgroupMemoryPressureTest(Base):
+    def test_max_full_over_the_competing_groups_and_observability_units_are_left_out(self):
+        base = tempfile.mkdtemp(dir=self.tmp)
+        vals = {"run-p1.scope": 3.0, "stile-metrics-vm.service": 10.1, "stile-digest.service": 40.0, "stile-adopt.timer": 40.0,
+                "app-stile-follow-main.slice": 40.0}
+        for n, v in vals.items():
+            os.makedirs(os.path.join(base, "app.slice", n))
+            with open(os.path.join(base, "app.slice", n, "memory.pressure"), "w") as f:
+                f.write(f"some avg10=0 avg60=0 avg300=0 total=1\nfull avg10={v} avg60=2 avg300=0 total=1\n")
+        roots = admit.cgroup_roots(1000, base)
+        self.assertEqual(sorted(os.path.basename(r) for r in roots if "app.slice" in r), ["run-p1.scope"])
+        self.assertEqual(admit.read_cgroup_memory_pressure(roots), (3.0, 2.0))
+
+    def test_read_pressure_takes_the_memory_figure_from_the_slices_before_the_system(self):
+        root = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(os.path.join(root, "stile-normal.slice"))
+        with open(os.path.join(root, "stile-normal.slice", "cpu.pressure"), "w") as f:
+            f.write("some avg10=1 avg60=1 avg300=0 total=1\n")
+        with open(os.path.join(root, "stile-normal.slice", "memory.pressure"), "w") as f:
+            f.write("full avg10=2.5 avg60=1 avg300=0 total=1\n")
+        sysfiles = {"/proc/pressure/cpu": "some avg10=90 avg60=90 avg300=1 total=1\n",
+                    "/proc/pressure/memory": "full avg10=30 avg60=30 avg300=1 total=1\n"}
+        with mock.patch.object(admit, "cgroup_roots", return_value=[os.path.join(root, "stile-normal.slice")]), \
+                mock.patch.object(admit, "_read", side_effect=lambda p: sysfiles[p] if p in sysfiles else open(p).read()):
+            self.assertEqual(admit.read_pressure(), (1.0, 1.0, 2.5))
+
+
 class GrantIntervalTest(Base):
     F = AdmitFacts(reserve_mem_gb=6.0, per_job_mem_mb=500, max_jobs=999, load_per_core=2.5, grant_interval_s=15)
 
@@ -357,7 +413,9 @@ class CgroupPressureTest(Base):
         self.assertTrue(admit.idle_app_child("app-stile\\x2dfollow\\x2dmain.slice"))
         self.assertTrue(admit.idle_app_child("app-stile-follow-main.slice"))
         self.assertFalse(admit.idle_app_child("run-p1.scope"))
-        self.assertFalse(admit.idle_app_child("stile-metrics-vm.service"))
+        self.assertTrue(admit.idle_app_child("stile-metrics-vm.service"))  # stile's own observability units are left out too
+        self.assertTrue(admit.idle_app_child("stile-digest.service"))
+        self.assertFalse(admit.idle_app_child("herdr-x-pump.service"))
 
     @unittest.skipUnless(sys.platform == "linux", "cgroup trees are Linux only; the escaped name holds a backslash")
     def test_app_slice_children_count_except_follow_main_and_background_is_left_out(self):
