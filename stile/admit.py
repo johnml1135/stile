@@ -368,6 +368,7 @@ def gather(m: Machine, p: Placement, *, readers: AdmitReaders | None = None) -> 
         holders=tuple(counted[:_TOP_HOLDERS]), busy_pids=tuple(pid for pid, _ in counted if pid > 0))
 
 
+LEASE_FRESH_S = 90.0  # a lease with no sampler reading yet counts its declared jobs this long (one 60 s sampler run plus slack)
 LOAD_LAG_S = 120.0  # recent_grant_jobs (a log column, not gated on) counts grants this young
 RELEASE_LOAD_FACTOR = 2.0  # without PSI (no /proc/pressure) the load ceiling is the gate; --release-blocker doubles it
 # Issue 106: admission gates on pressure (PSI), a measured stall, not on the load average, which counts IO wait and lags
@@ -829,16 +830,20 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
     """`r` plus the live leases. `exclude_pid`'s own lease is left out (a holder asking again replaces it) and so are
     its busy jobs. Jobs counted: per other holder max(lease jobs, busy jobs under that holder's process tree), plus busy
     jobs under no live holder. When `used` has a holder's measured cores (the sampler's lease-cpu.json, issue 106) the lease
-    counts ceil(cores) capped at its declared jobs instead of the declared jobs, so an idle lease stops holding slots; before
-    a first reading, or when the reading predates the lease's grant (a holder asking again keeps its key but is a fresh ask),
-    the declared jobs count. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
+    counts round(cores) capped at its declared jobs instead of the declared jobs, so an idle lease (under half a core) holds
+    no slot; before a first reading, or when the reading predates the lease's grant (a holder asking again keeps its key but
+    is a fresh ask), the declared jobs count for LEASE_FRESH_S after the grant, then nothing (busy jobs under it still count);
+    with no fresh reading from anyone the sampler is down and every lease counts as declared. Where trees cannot be read (`ppid_of` None, or no busy pids known) it is max(busy, leased)."""
     others = [x for x in leases if x.pid != exclude_pid]
-    since = {promfiles.lease_key(x): max(x.time, x.asked) for x in others}
-    used = {k: u for k, u in (used or {}).items() if k in since and u[1] >= since[k]}  # a reading from before the (re)ask is not this lease's
+    born = {promfiles.lease_key(x): max(x.time, x.asked) for x in others}
+    sampling = bool(used)  # the sampler is writing readings; with none at all (stopped, stale) every lease counts as declared
+    used = {k: u for k, u in (used or {}).items() if k in born and u[1] >= born[k]}  # a reading from before the (re)ask is not this lease's
 
     def charge(x: Lease) -> int:  # what a lease counts for: its measured cores once read, never more than declared
         u = used.get(promfiles.lease_key(x))
-        return x.jobs if u is None else min(x.jobs, math.ceil(u[0]))
+        if u is None:  # no reading yet: the declared jobs for the first sampler interval (or with no sampler), then nothing
+            return x.jobs if not sampling or now - born[promfiles.lease_key(x)] < LEASE_FRESH_S else 0
+        return max(0, min(x.jobs, math.floor(u[0] + 0.5)))  # an idle lease (under half a core) holds no slot
     leased = sum(charge(x) for x in others)
     newest = max(others, key=lambda x: x.time) if others else None
     since = (now - newest.time) if newest else None
@@ -859,7 +864,7 @@ def with_leases(r: AdmitReading, leases: list[Lease], now: float, *, exclude_pid
                 free += 1
             elif h in mine:
                 under[h] = under.get(h, 0) + 1
-        committed = free + sum(charge(x) if promfiles.lease_key(x) in used else max(x.jobs, under.get(x.pid, 0)) for x in others)
+        committed = free + sum(max(charge(x), under.get(x.pid, 0)) if promfiles.lease_key(x) not in used else charge(x) for x in others)
     return dataclasses.replace(r, leased_jobs=leased, since_grant_s=since, committed_jobs=committed,
                                recent_grant_jobs=recent, last_grant_jobs=newest.jobs if newest else None)
 

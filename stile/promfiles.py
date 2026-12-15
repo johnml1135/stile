@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 from . import textfile
 
@@ -220,10 +220,11 @@ def worktree_of(cwd: str) -> str:
     return parts[-1] if parts else ""
 
 
-def tree_total_ticks(root: int, snap: Mapping) -> int | None:
+def tree_total_ticks(root: int, snap: Mapping, nested: Collection[int] = ()) -> int | None:
     """Cumulative CPU ticks of `root` and its live descendants: utime+stime plus cutime+cstime (children already waited
     for, so a short-lived child that exited under a live parent still counts). `snap` maps pid -> something with `.ppid`,
-    `.ticks` and `.cticks` (stile.load.Proc). None when the root is not in the snapshot."""
+    `.ticks` and `.cticks` (stile.load.Proc). None when the root is not in the snapshot. `nested` are other lease holders:
+    their trees are not walked, so a process tree is counted once, under the innermost holder."""
     if root not in snap:
         return None
     kids: dict[int, list[int]] = {}
@@ -236,7 +237,7 @@ def tree_total_ticks(root: int, snap: Mapping) -> int | None:
             continue
         seen.add(x)
         total += snap[x].ticks + snap[x].cticks
-        todo.extend(kids.get(x, ()))
+        todo.extend(k for k in kids.get(x, ()) if k not in nested)
     return total
 
 
@@ -251,8 +252,9 @@ def lease_use(leases: Sequence, snap: Mapping, prev: Mapping[str, Sequence[float
     sighting or when its tree is gone. Still missed: CPU of descendants reparented away from the tree (a daemonised
     child), and a tree member that exits before its parent waits for it, then is reaped by an outside parent."""
     rows, state = [], {}
+    holders = {ls.pid for ls in leases}
     for ls in leases:
-        total = tree_total_ticks(ls.pid, snap)
+        total = tree_total_ticks(ls.pid, snap, holders - {ls.pid})
         key = lease_key(ls)
         used = None
         if total is not None:

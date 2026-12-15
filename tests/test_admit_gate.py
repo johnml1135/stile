@@ -407,18 +407,42 @@ class UsedCoresTest(Base):
         leases = [admit.Lease(pid=10, start="s", jobs=14, repo="r", cwd="/w", time=100.0, asked=150.0)]  # re-asked at t=150, key kept
         old = {"10:s": (0.2, 140.0)}
         self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=old).committed_jobs, 14)
-        new = {"10:s": (0.2, 151.0)}
+        new = {"10:s": (0.7, 151.0)}
         self.assertEqual(admit.with_leases(r, leases, 200.0, ppid_of=lambda p: None, used=new).committed_jobs, 1)
 
     def test_declared_jobs_count_before_a_first_reading(self):
         self.assertEqual(self.committed({}), 30)
 
     def test_measured_cores_replace_declared_jobs_capped_at_declared(self):
-        # 14 declared / 0.4 used -> 1; 10 declared / 0.9 used -> 1; 6 declared / 9 used -> capped at 6
-        self.assertEqual(self.committed({"10:s": 0.4, "11:s": 0.9, "12:s": 9.0}), 1 + 1 + 6)
+        # 14 declared / 0.4 used -> 0; 10 declared / 0.9 used -> 1; 6 declared / 9 used -> capped at 6
+        self.assertEqual(self.committed({"10:s": 0.4, "11:s": 0.9, "12:s": 9.0}), 0 + 1 + 6)
 
-    def test_an_idle_measured_lease_counts_nothing_and_unread_ones_stay_declared(self):
-        self.assertEqual(self.committed({"10:s": 0.0}), 0 + 10 + 6)
+    def test_an_idle_measured_lease_counts_nothing(self):
+        # 10 idle -> 0; 11 under half a core -> 0; 12 at 0.6 -> 1 (round, not ceil)
+        self.assertEqual(self.committed({"10:s": 0.0, "11:s": 0.49, "12:s": 0.6}), 1)
+
+    def test_an_unread_lease_keeps_its_declared_jobs_only_for_the_fresh_interval(self):
+        r = reading(build_jobs=0)
+        leases = [self.lease(10, 14), self.lease(11, 10)]  # granted at t=100
+        used = {"11:s": (3.0, 150.0)}  # the sampler is running and has read 11, not 10
+        def at(now):
+            return admit.with_leases(r, leases, now, ppid_of=lambda p: None, used=used).committed_jobs
+        self.assertEqual(at(150.0), 14 + 3)  # 10 is 50 s old: still declared
+        self.assertEqual(at(200.0), 0 + 3)   # 100 s old with a live sampler: holds nothing
+
+    def test_no_reading_from_anyone_means_the_sampler_is_down_and_all_count_declared(self):
+        self.assertEqual(self.committed({}), 30)
+
+    def test_nested_holders_are_charged_once_by_the_sampler_measure(self):
+        from stile import promfiles
+        P = promfiles
+        class Proc:
+            def __init__(s, ppid, ticks, cticks=0): s.ppid, s.ticks, s.cticks = ppid, ticks, cticks
+        # parent holder 10 runs holder 11 which runs a 300-tick worker; parent has 100 ticks of its own
+        snap = {10: Proc(1, 100), 11: Proc(10, 0), 12: Proc(11, 300)}
+        self.assertEqual(P.tree_total_ticks(10, snap), 400)
+        self.assertEqual(P.tree_total_ticks(10, snap, {11}), 100)
+        self.assertEqual(P.tree_total_ticks(11, snap, {10}), 300)
 
 
 class CliTest(Base):
