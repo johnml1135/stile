@@ -923,8 +923,11 @@ class FollowMainStepTest(TmpCase):
             unit_path = line[len("Environment=PATH="):]
             if name == "stile-heal.service":  # a system unit: %h would be root's home, so the user's home is written out
                 self.assertNotIn("%h", unit_path)
-            unit_path = unit_path.replace("%h", home)
-            self.assertIsNotNone(shutil.which(tool, path=unit_path), (name, unit_path))
+            if name != "stile-follow-main@.service":  # the system directories come before the home bin (a bare python3 stays the system one)
+                self.assertLess(unit_path.index("/usr/bin"), unit_path.index(".local/bin"), unit_path)
+            self.assertIn(("%h" if name != "stile-heal.service" else home) + "/.local/bin", unit_path)
+            if os.name == "posix":  # the units are Linux; a Windows host cannot split their ':' PATH
+                self.assertIsNotNone(shutil.which(tool, path=unit_path.replace("%h", home)), (name, unit_path))
             self.assertNotIn("@@", by_name[name])
 
     def test_every_background_unit_runs_at_idle_priority(self):

@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -492,7 +493,7 @@ class GhPresenceDoctorTest(unittest.TestCase):
 
     def test_no_pr_repo_or_a_real_gh_is_silent(self):
         self.assertEqual(self.run_dm2(self.machine("direct", "/nonexistent/gh")), [])
-        self.assertEqual(self.run_dm2(self.machine("pr", "/bin/sh")), [])
+        self.assertEqual(self.run_dm2(self.machine("pr", sys.executable)), [])
 
 
 class MachineKeyTest(unittest.TestCase):
