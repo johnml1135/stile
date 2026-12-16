@@ -32,6 +32,8 @@ from .paths import paths_for
 
 DEFAULT_IDLE_S = 6 * 3600
 MIN_IDLE_S = 3600
+AUTO_IDLE_S = 48 * 3600  # `--auto`: a worktree this idle is trimmed whatever the disk says
+AUTO_LOW_DISK_IDLE_S = MIN_IDLE_S  # `--auto` on a repos-root disk under its warn level: the shortest idle trim allows
 ASIDE = ".stile-trim-"  # a folder renamed aside for deleting is `<name>.stile-trim-<digits>`
 _ASIDE_RX = re.compile(r"\.stile-trim-\d+\Z")
 GIT_ENV = {"GIT_LITERAL_PATHSPECS": "1"}  # a folder name is never pathspec magic
@@ -267,7 +269,7 @@ def measure(path: str) -> tuple[int, str]:
 
 def _judge(m: Machine, p: Placement, repo: RepoFacts, wt: str, *, idle_s: float, proc_root: str, admit_dir: str,
            now: float, sizer: Measure, locked: str | None = None) -> dict:
-    row: dict = {"repo": repo.name, "path": wt, "targets": [], "refused": [], "bytes": 0}
+    row: dict = {"repo": repo.name, "path": wt, "targets": [], "refused": [], "bytes": 0, "idle_s": idle_s}
 
     def skip(why: str) -> dict:
         row["status"], row["reason"] = "skipped", why
@@ -379,6 +381,7 @@ def trim_worktree(m: Machine, p: Placement, row: dict, *, apply: bool, state: st
     if not apply or row["status"] != "trim":
         return row
     wt, freed, done = row["path"], 0, []
+    idle_s = row.get("idle_s", idle_s)  # `--auto` judged this worktree at its own idle limit
     if (why := _recheck_worktree(m, p, row, idle_s=idle_s, now=time.time() if now is None else now)) is not None:
         row["refused"] += [{"path": t["rel"], "why": why} for t in row["targets"]]
         row["trimmed"], row["bytes_freed"] = [], 0
@@ -401,6 +404,17 @@ def trim_worktree(m: Machine, p: Placement, row: dict, *, apply: bool, state: st
 
 
 # ---------------------------------------------------------------- the command
+
+def auto_idle_s(m: Machine, p: Placement, free_of: Callable[[str], float | None] | None = None) -> float:
+    """The idle limit of `trim --auto`: 48 h, or 1 h while the repos-root disk is below its `warn_gb` (the level doctor and heal
+    already use). A disk that cannot be read or is not listed in `[disks]` is not low: the longer limit holds."""
+    from . import disk_reclaim
+    facts = m.placements[p]
+    root = facts.repos_root
+    d = disk_reclaim.disk_of(p, root, facts.disks)
+    free = (free_of or disk_reclaim.free_gb)(root) if d is not None else None
+    return AUTO_LOW_DISK_IDLE_S if d is not None and free is not None and free < d.warn_gb else AUTO_IDLE_S
+
 
 def plan(m: Machine, p: Placement, *, paths: list[str], repo: str | None, idle_s: float, proc_root: str = "/proc",
          state: str | None = None, now: float | None = None, sizer: Measure = measure) -> list[dict]:
@@ -440,6 +454,9 @@ def _args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--idle-for", default="6h", dest="idle_for", metavar="AGE",
                      help="a worktree is idle when nothing under it was modified or changed for this long: a number and s, m, h or d, at least 1h (default 6h)")
     sub.add_argument("--apply", action="store_true", help="delete (the default is a dry run that deletes nothing)")
+    sub.add_argument("--auto", action="store_true",
+                     help="the hourly timer's mode: only worktrees idle for 48 h, or for 1 h while the repos-root disk is below its "
+                          "warn level; each deletion and the last success are recorded (docs/worktrees.md, Automatic cleanup)")
 
 
 def _human(n: int) -> str:
@@ -452,7 +469,9 @@ def _human(n: int) -> str:
 
 
 def cmd_trim(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    idle_s = parse_idle(args.idle_for)
+    if args.auto and (args.paths or args.idle_for != "6h"):
+        raise Usage("--auto sets the idle limit itself and takes no paths and no --idle-for")
+    idle_s = auto_idle_s(m, p) if args.auto else parse_idle(args.idle_for)
     state = paths_for(p, os.environ).state
     rows = plan(m, p, paths=[worktrees_path(p, x) for x in args.paths], repo=args.repo, idle_s=idle_s, state=state)
     if args.apply:
@@ -472,6 +491,9 @@ def cmd_trim(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         lines += [f"\t{x['path']}\trefused: {x['why']}" for x in r["refused"]]
     lines.append(f"{'freed' if args.apply else 'reclaimable'}: {_human(total)}" + ("" if args.apply else " (dry run; --apply deletes)"))
     payload["text"] = "\n".join(lines) + "\n"
+    if args.auto:
+        from . import autoclean
+        autoclean.record_trim(m, p, rows, state=state, apply=bool(args.apply))
     return payload
 
 

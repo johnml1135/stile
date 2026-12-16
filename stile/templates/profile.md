@@ -32,6 +32,7 @@ $build_lines
 - Never build under `/mnt/<drive>`.
 - earlyoom kills runaway builds (`dotnet`, `cargo`, `rustc`, `testhost` first) when memory is low; agents and shells are protected.
 - File cache above $floor_gb GB is returned to Windows every $interval_s s; you never need `drop_caches`.
+- Finished worktrees are removed automatically within about an hour of merge and idleness; opt a repo out with `auto_remove = false` (docs/worktrees.md).
 @{end}
 ## Capacity
 - Run every heavy build or test as `stile run --class <urgent|normal|background> -- <cmd>` (`--memory-max SIZE` caps its memory); it waits until admitted. Limits here: $admit_line.

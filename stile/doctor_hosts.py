@@ -383,6 +383,14 @@ def check_dl19(m, p, ctx):
     return _res("D-L19", p, status, summary, None if status == "ok" else "journalctl --user -u stile-claude-update.service; stile claude update")
 
 
+def check_dl20(m, p, ctx):
+    from . import autoclean
+    pp = paths_mod.paths_for(p, ctx.env)
+    status, summary = autoclean.staleness(_text(ctx, autoclean.state_path(pp.state)), ctx.now())
+    return _res("D-L20", p, status, summary, None if status == "ok" else
+                "journalctl --user -u stile-worktree-cleanup.service (docs/worktrees.md)")
+
+
 def check_dw10(m, p, ctx):
     problems, unknown = _agent_config(m, p, ctx)
     if problems:
@@ -907,11 +915,11 @@ def check_dl10(m, p, ctx):
 def check_dl11(m, p, ctx):
     """Linger: without it the systemd user manager, and every declared wsl-user unit, stops when the last session ends.
     Required only when some enabled user unit is declared; which units those are is the declared list's business."""
-    from . import agentscope, claudeupdate, install, units
+    from . import agentscope, autoclean, claudeupdate, install, units
     user = m.placements["wsl"].user
     try:
         mine = [u for u in install.declared_units(m, p, paths_mod.paths_for("wsl", ctx.env), "user")
-                if u.enabled and u.name not in (agentscope.TIMER, claudeupdate.TIMER)]  # no linger need: the re-adopt timer matters only while herdr runs, and the Persistent update timer catches up at the next login
+                if u.enabled and u.name not in (agentscope.TIMER, claudeupdate.TIMER, autoclean.TIMER)]  # no linger need: the re-adopt timer matters only while herdr runs, and the Persistent update and cleanup timers catch up at the next login
     except units.UnitError as e:
         return _res("D-L11", p, "unknown", f"the declared units could not be read ({e})")
     if not mine:
@@ -1175,5 +1183,5 @@ CHECKS = [
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
     ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-L14", "wsl", check_dl14), ("D-L15", "wsl", check_dl15),
-    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-L19", "wsl", check_dl19), ("D-U1", "wsl", check_du1),
+    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-L19", "wsl", check_dl19), ("D-L20", "wsl", check_dl20), ("D-U1", "wsl", check_du1),
 ]

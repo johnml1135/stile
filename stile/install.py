@@ -822,6 +822,10 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
                     _template("stile-claude-update.service").replace("@@STILE@@", posixpath.join(paths.bin, "stile")),
                     enabled=False))
     out.append(Unit("stile-claude-update.timer", own, "wsl-user", _template("stile-claude-update.timer")))
+    out.append(Unit("stile-worktree-cleanup.service", own, "wsl-user",  # `stile worktree sweep --apply` then `trim --auto --apply`, run by the timer
+                    _template("stile-worktree-cleanup.service").replace("@@STILE@@", posixpath.join(paths.bin, "stile")),
+                    enabled=False))
+    out.append(Unit("stile-worktree-cleanup.timer", own, "wsl-user", _template("stile-worktree-cleanup.timer")))
     if followunits.wanted(m, p):
         out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     from . import metrics

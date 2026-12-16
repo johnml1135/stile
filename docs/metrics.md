@@ -104,6 +104,7 @@ is written when the folder does not exist (the stack is not installed).
 | | `stile_admit_wait_seconds`, `stile_admit_wait_max_seconds` | histogram `outcome` (start, gave_up) of first refusal to outcome (same buckets); gauge of the longest finished wait |
 | `stile_builds.prom`, each recorded build check | `stile_build_check_result` (value 1, `result` label), `stile_build_check_last_duration_seconds`, `stile_build_check_last_work`, `stile_build_check_last_timestamp_seconds` | gauges by `repo`, `check`: the last result per repo |
 | `stile_trim.prom`, each `stile worktree trim --apply` deletion | `stile_trim_bytes_total` | counter by `repo`, `kind` (the last folder of the glob, e.g. `incremental`): bytes freed (btrfs exclusive when it could be asked, else apparent size); kept in `<state>/worktree/trim-counters.json` |
+| `stile_worktree_auto.prom`, each hourly cleanup step that succeeds | `stile_worktree_swept_total`, `stile_worktree_trimmed_bytes_total`, `stile_worktree_auto_last_success_timestamp_seconds` | counters by `repo` (worktrees removed by the sweep; bytes freed by `trim --auto`) and a gauge by `step`; kept in `<state>/worktree/auto-cleanup.json` (docs/worktrees.md) |
 
 The `stile_textfile_last_write_timestamp_seconds{file}` gauge is in each file. `stile_admit` and `stile_builds` change only on activity, so age them in hours.
 

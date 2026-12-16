@@ -256,6 +256,7 @@ class RepoFacts(_Json):
     worktree_rules_unknown: bool = False  # the refused manifest names [worktree] rules (or is not readable TOML): keep rules are unknown
     manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its seed is unknown, not absent
     trim: tuple[str, ...] = ()  # worktree-relative globs of regenerable caches `stile worktree trim` may delete in an idle worktree (docs/worktree-trim.md)
+    auto_remove: bool = True  # false: `stile worktree sweep` never removes this repo's worktrees (docs/worktrees.md)
 
     def clone(self, m: Machine, p: Placement) -> str:
         return _join(p, m.placements[p].repos_root, self.name)
@@ -875,7 +876,7 @@ class _Validator:
             for moved, home in MOVED_REPO_KEYS.items():
                 if isinstance(t, dict) and moved in t:
                     self.fail(f"{k}.{moved}", f"moved to the repo's own manifest: declare it as {home} in .stile/manifest.toml (docs/adr/0007)")
-            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim"},
+            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim", "auto_remove"},
                            ("name", "merge", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
             if name in seen:
@@ -900,6 +901,7 @@ class _Validator:
             note = self.get(t, "note", k, lambda v, key: self.str_(v, key, _NOTE, "one line of text, at most 300 characters"), "")
             main = self.get(t, "main", k, lambda v, key: self.str_(v, key, _BRANCH, "a branch name"), "main")
             trim = self.get(t, "trim", k, lambda v, key: self.strlist(v, key, self.trim_glob), ())
+            auto_remove = self.get(t, "auto_remove", k, self.bool_, True)
             wt = self.table(t.get("worktrees", {}), f"{k}.worktrees", set(PLACEMENTS))
             worktrees = {}
             for pl in listed:
@@ -911,7 +913,7 @@ class _Validator:
                 if pl not in listed:
                     self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
             out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
-                                 worktrees=MappingProxyType(worktrees), note=note, trim=trim))
+                                 worktrees=MappingProxyType(worktrees), note=note, trim=trim, auto_remove=auto_remove))
         return tuple(out)
 
     def trim_glob(self, v, key: str) -> str:

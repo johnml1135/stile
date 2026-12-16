@@ -1387,7 +1387,8 @@ class Survey:
 
     def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
                  base: str | None = None, deep: bool = False, landed: dict | None = None, merged: bool = False,
-                 cache_path: str | None = None, now: float | None = None, budget_s: float | None = None):
+                 cache_path: str | None = None, now: float | None = None, budget_s: float | None = None,
+                 gh: dict | None = None):
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
@@ -1400,7 +1401,7 @@ class Survey:
         self._diff_began: dict[str, float] = {}
         self._default: dict[str, str | None] = {}
         self._locks: dict[str, threading.Lock] = {}
-        self._gh: dict = {}  # per clone: gh's merged pull requests, asked once per run
+        self._gh: dict = {} if gh is None else gh  # per clone: gh's merged pull requests, asked once per run (a caller may seed it)
         self._deadline = None if budget_s is None else time.monotonic() + budget_s
         global _HARD_DEADLINE
         _HARD_DEADLINE = self._deadline
@@ -1903,10 +1904,10 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
            deep: bool = False, landed: dict | None = None, merged: bool = False,
-           rescue_check: bool = False) -> WorktreeState:
+           rescue_check: bool = False, gh: dict | None = None) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged).state(
+    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged, gh=gh).state(
         path, work=work, holders_waited_s=holders_waited_s, rescue_check=rescue_check)
 
 
@@ -2199,7 +2200,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
            deep: bool = False, allow: frozenset[str] = frozenset(), rescue_work: bool = False,
-           delete_data: frozenset[str] = frozenset()) -> Removed:
+           delete_data: frozenset[str] = frozenset(), gh: dict | None = None) -> Removed:
     """Remove the worktree at `path` if its verdict allows (`allow`: blocker codes the caller accepts, see `verdict`).
     Facts are read again after any wait for holders; then the
     worktree is locked with git so nothing new can be added by git, and read once more (HEAD must be unchanged and
@@ -2217,7 +2218,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-    kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True)  # one cache: gh is asked once
+    kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True, gh=gh)  # one cache: gh is asked once (a caller's own `gh` seeds it)
     delete_data = frozenset(x.replace(os.sep, "/") for x in delete_data)
     vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work, delete_data=delete_data)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)
