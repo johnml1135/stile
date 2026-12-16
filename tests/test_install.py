@@ -912,15 +912,18 @@ class FollowMainStepTest(TmpCase):
         home = paths.home
         bindir = os.path.join(home, ".local", "bin")
         os.makedirs(bindir)
-        for tool in ("gh", "herdr-x"):
+        for tool in ("gh", "uv", "herdr-x"):
             with open(os.path.join(bindir, tool), "w") as f:
                 f.write("#!/bin/sh\n")
             os.chmod(os.path.join(bindir, tool), 0o755)
         by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", paths)}
         for name, tool in (("stile-worktree-cleanup.service", "gh"), ("stile-heal.service", "herdr-x"),
-                           ("stile-follow-main@.service", "gh")):
+                           ("stile-heal.service", "uv"), ("stile-heal.service", "gh"), ("stile-follow-main@.service", "gh")):
             (line,) = [x for x in by_name[name].splitlines() if x.startswith("Environment=PATH=")]
-            unit_path = line[len("Environment=PATH="):].replace("%h", home)
+            unit_path = line[len("Environment=PATH="):]
+            if name == "stile-heal.service":  # a system unit: %h would be root's home, so the user's home is written out
+                self.assertNotIn("%h", unit_path)
+            unit_path = unit_path.replace("%h", home)
             self.assertIsNotNone(shutil.which(tool, path=unit_path), (name, unit_path))
             self.assertNotIn("@@", by_name[name])
 

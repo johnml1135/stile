@@ -545,6 +545,30 @@ def _plain_shell_env(ctx) -> dict:
 
 
 def _sccache_check(id: str, m, p, ctx):
+    res = _sccache_probe_check(id, m, p, ctx)
+    if res.status != "ok":
+        return res
+    stuck = _caps_not_enforced(m, p)
+    if stuck:
+        return _res(id, p, "warn", "; ".join(stuck), "fix the cause named above (a tool missing from the heal unit's PATH: stile install "
+                    "--user, then stile heal), or raise the cap in machine.toml build.caches")
+    return res
+
+
+def _caps_not_enforced(m, p) -> list[str]:
+    """Declared caches that are over their cap now and whose last heal action (last 24 h) failed or was skipped."""
+    import time
+    from . import cache_cap, heal
+    latest = {a["repo"]: a for a in heal.digest(p, time.time())["problems"] if a.get("kind") == "cache-cap"}
+    out = []
+    for c in m.placements[p].build.caches:
+        a = latest.get(c.name)
+        if a is not None and os.path.isdir(c.path) and (size := cache_cap.tree_size(c.path)) > c.cap_bytes:
+            out.append(f"cache {c.name} is {size / 1e9:.1f} GB, over its {c.cap} cap, and the last heal could not bring it down: {a['detail']}")
+    return out
+
+
+def _sccache_probe_check(id: str, m, p, ctx):
     fix = "stile heal (runs sccache --stop-server, then --start-server)"
     from . import cache_cap
     bad = [f"cache {c.name}: {why}" for c in m.placements[p].build.caches if (why := cache_cap.refusal(m, p, c))]

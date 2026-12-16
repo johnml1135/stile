@@ -291,6 +291,27 @@ class RefusalTest(unittest.TestCase):
         self.assertEqual("fail", r.status if hasattr(r, "status") else r["status"])
 
 
+    def test_doctor_warns_when_a_cache_is_over_its_cap_and_the_last_heal_could_not_prune_it(self):
+        from stile import doctor_hosts
+        path = os.path.join(self.base, "uvx", "uv")
+        os.makedirs(path)
+        Path(path, "blob").write_bytes(b"x" * 5000)
+        m, c = self.machine("uv", path)
+        problem = {"problems": [{"repo": "uv", "kind": "cache-cap", "status": "skipped", "detail": "uv is not found, so its cache cannot be pruned"}]}
+        with mock.patch.object(heal, "digest", return_value=problem):
+            (msg,) = doctor_hosts._caps_not_enforced(m, "wsl")
+            self.assertIn("over its 1K cap", msg)
+            self.assertIn("uv is not found", msg)
+            r = mock.Mock(status="ok")
+            with mock.patch.object(doctor_hosts, "_sccache_probe_check", return_value=r):
+                self.assertEqual("warn", doctor_hosts._sccache_check("D-L12", m, "wsl", mock.Mock()).status)
+            Path(path, "blob").write_bytes(b"x")  # under the cap now: nothing to say
+            self.assertEqual([], doctor_hosts._caps_not_enforced(m, "wsl"))
+        with mock.patch.object(heal, "digest", return_value={"problems": []}):
+            Path(path, "blob").write_bytes(b"x" * 5000)
+            self.assertEqual([], doctor_hosts._caps_not_enforced(m, "wsl"))  # heal has not failed: no warning
+
+
 class GuardAndLimitsTest(CapCase):
     kind = "nuget"
 
