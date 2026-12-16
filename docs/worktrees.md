@@ -29,7 +29,9 @@ hold, and a fact stile could not learn counts as "no":
     HEAD equals that pull request's head commit. Extra commits after the merge, or the same branch name reused for a new
     pull request, keep the worktree. A closed, unmerged pull request never counts. One `gh pr list -R <repo> --state merged
     --search "merged:>=<date>" --limit 100` call per repo per run; the removal reuses its answer and asks gh nothing more.
-    When gh cannot answer, the repo is not swept and the run exits non-zero.
+    The gh it runs is the placement's `gh` in machine.toml (`stile install` gives the cleanup unit a PATH with `~/.local/bin`
+    too). When gh cannot answer, the repo is not swept and the run exits non-zero, and the error says which way it failed:
+    could not start (with the PATH it had), timed out, or exit code and first line of stderr.
   - `direct` and `wsl` repos: HEAD is an ancestor of `origin/<main>` after `git fetch origin <main>`.
   - `windows` repos (main merged on the other placement) are not swept from WSL.
 - **Idle for 2 hours:** nothing under the worktree and none of its git admin files (HEAD, index, HEAD reflog) changed (mtime or
