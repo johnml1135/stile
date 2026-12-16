@@ -492,12 +492,11 @@ class NestedRunTests(unittest.TestCase):
             code, info = runclass.run_classed(M, "wsl", klass, ["echo", "hi"], state_dir=self.state, textfile_dir=self.tmp.name + "/t",
                                               cwd="/tmp", environ=env, popen=P, available=True, suffix="def456",
                                               admit_wait_fn=lambda *a, **k: waits.append(a),
-                                              grant_fn=lambda *a, **k: waits.append("grant"), release_fn=lambda *a: waits.append("rel"),
                                               **kw)
         return code, info, popped, waits, "".join(str(c.args[0]) for c in err.write.call_args_list)
 
     def assert_in_place(self, popped, waits):
-        self.assertEqual(waits, [])  # no admission, lease or release
+        self.assertEqual(waits, [])  # no admission
         self.assertEqual([a for a, _ in popped], [["echo", "hi"]])  # the command itself, no systemd-run or wrapper
         self.assertFalse(os.path.exists(self.state))  # no record
         self.assertFalse(os.path.exists(self.tmp.name + "/t"))
@@ -669,8 +668,7 @@ class WindowsPathTests(unittest.TestCase):
             f.write(json.dumps({"pid": 2 ** 22 + 12345, "start": 5}))
         with mock.patch.object(runclass, "is_windows", return_value=True):
             runclass.run_classed(M, "wsl", "normal", ["tool"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
-                                 environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
-                                 release_fn=lambda p, pid: None)
+                                 environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob())
         self.assertEqual([(e, a) for _, e, a in seen], [(True, True)])
         self.assertEqual(os.listdir(live), [])
 
@@ -691,8 +689,7 @@ class WindowsPathTests(unittest.TestCase):
             with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch.object(runclass, "INTERRUPT_GRACE_S", 0.01):
                 try:
                     runclass.run_classed(M, "wsl", "normal", ["tool"], state_dir=d + "/s", textfile_dir=d + "/t", cwd=os.getcwd(),
-                                         environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob(),
-                                         release_fn=lambda p, pid: None)
+                                         environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, job_factory=lambda: FakeJob())
                 except RuntimeError:
                     pass
             self.assertEqual(os.listdir(d + "/s/live"), [], how)
