@@ -493,7 +493,8 @@ class GhPresenceDoctorTest(unittest.TestCase):
 
     def test_no_pr_repo_or_a_real_gh_is_silent(self):
         self.assertEqual(self.run_dm2(self.machine("direct", "/nonexistent/gh")), [])
-        self.assertEqual(self.run_dm2(self.machine("pr", sys.executable)), [])
+        if os.name == "posix":  # the wsl placement takes only a posix path, and a Windows host has no executable at one
+            self.assertEqual(self.run_dm2(self.machine("pr", sys.executable)), [])
 
 
 class MachineKeyTest(unittest.TestCase):
