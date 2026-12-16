@@ -183,3 +183,70 @@ class NugetContentTest(NoLossCase):
         self.put(r, f"{BUILD}/Foo.Sqlite.dll", b"not a dll")
         self.put(r, f"{BUILD}/Foo.Sqlite.xml", b"<doc/>")
         self.assertIn("project-data", self.blockers(r))
+
+
+class RegenerableTreeTest(NugetContentTest):
+    """`.vscode-test/` (issues 92 and 120) is disposable build output, data files and all; only while git ignores it and it holds no tracked file."""
+    DBS = ("user-data/User/globalStorage/session.db", "user-data/agent-host.db-journal", "user-data/User/x.fwdata")
+
+    def seeded(self, where="packages/vscode/.vscode-test"):
+        r = self.built(ignore=".vscode-test/\ntest-results/\n")
+        self.commit(r.path, "packages/vscode/package.json", "{}\n")
+        for rel in self.DBS:
+            self.put(r, f"{where}/{rel}")
+        self.put(r, f"{where}/vscode-linux-x64/code", b"bin")
+        return r
+
+    def test_data_files_inside_it_do_not_block_and_the_worktree_is_removed(self):
+        r = self.seeded()
+        self.assertEqual(self.blockers(r), [])
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_it_counts_at_the_worktree_root_too(self):
+        r = self.seeded(".vscode-test")
+        self.assertEqual(self.blockers(r), [])
+
+    def test_a_symlink_in_it_is_never_followed_out_of_the_worktree(self):
+        r = self.seeded()
+        outside = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        Path(outside, "precious.db").write_bytes(b"keep me")
+        link = Path(r.path, "packages/vscode/.vscode-test/user-data/linked")
+        link.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.blockers(r), [])
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(Path(outside, "precious.db").read_bytes(), b"keep me")
+
+    def test_a_symlink_named_vscode_test_is_not_the_tree(self):
+        r = self.built(ignore=".vscode-test\n")
+        outside = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        Path(outside, "x.db").write_bytes(b"1")
+        Path(r.path, ".vscode-test").symlink_to(outside, target_is_directory=True)
+        self.assertNotEqual(self.blockers(r), [])
+
+    def test_the_same_files_outside_it_still_block(self):
+        for rel in self.DBS:
+            r = self.built(ignore=".vscode-test/\nuser-data/\n", tag=f"# {rel}\n")
+            self.put(r, rel)
+            self.assertIn("project-data", self.blockers(r), rel)
+            code, out = self.remove(r.path)
+            self.assertRefused(code, out)
+            self.assertTrue(os.path.exists(os.path.join(r.path, rel)))
+
+    def test_a_tracked_file_in_it_still_blocks(self):
+        r = self.seeded()
+        self.commit(r.path, "packages/vscode/.vscode-test/user-data/tracked.db", "committed\n")
+        self.assertIn("project-data", self.blockers(r))
+        Path(r.path, "packages/vscode/.vscode-test/user-data/tracked.db").write_text("edited\n")
+        self.assertNotEqual(self.blockers(r), [])
+        code, out = self.remove(r.path)
+        self.assertRefused(code, out)
+
+    def test_test_results_still_block(self):
+        r = self.seeded()
+        self.put(r, "packages/vscode/test-results/integration-timings.txt")
+        self.assertIn("ignored-files", self.blockers(r))

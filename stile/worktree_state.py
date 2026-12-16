@@ -38,6 +38,11 @@ DEFAULT_SEED_WORKTREE = "seed-main"  # the manifest's default `[seed] worktree`
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
+# Directories that are regenerable whole (issues 92, 120): a downloaded VS Code and its test profile, whose user-data holds
+# SQLite and journal files. Like a package tree nothing in one is project data, work or rescued, but only while the directory
+# is a real directory, git-ignored and holds no tracked file (project_data asks git; the ignored scan already has git's word).
+# Tracked files in it, and data files anywhere else, still block.
+REGENERABLE_TREES = frozenset({".vscode-test"})
 # Ignored content that is reproducible and so may go with the worktree. A directory counts only when git reports it as
 # wholly ignored and its own name is one of DISPOSABLE_DIRS (or it sits below such a directory); a file counts by its own
 # name or suffix. A parent that is not wholly ignored never makes its children disposable (`packages/web/.env.local` is
@@ -562,6 +567,16 @@ def _skip_tree(parent: str, name: str) -> bool:
     return name in PACKAGE_TREES
 
 
+def _regenerable_tree(m: Machine, p: Placement, top: str, full: str) -> bool:
+    """Is `full` (a directory in the worktree `top`) a REGENERABLE_TREES directory that git ignores and holds no tracked file in?
+    A symlink never is. Any doubt (git could not say) is no."""
+    if os.path.basename(full) not in REGENERABLE_TREES or os.path.islink(full):
+        return False
+    rel = os.path.relpath(full, top).replace(os.sep, "/") + "/"
+    tracked = _git(m, p, top, "ls-files", "-z", "--", rel, raw=True)
+    return tracked is not None and not tracked.raw and _git(m, p, top, "check-ignore", "-q", "--", rel) is not None
+
+
 _INDEX_CAP = 500_000  # entries listed per cache; past it the list is incomplete and a file not found is simply not package content
 _USER_INDEX: list = []  # one slot: [root, index] for the user's cache, built once per process
 _Entry = tuple  # (nupkg path, entry name, size, crc32)
@@ -1008,7 +1023,7 @@ def project_data(m: Machine, p: Placement, path: str, data: tuple[str, ...] = ()
             return None
         if root == path and ".git" in dirs:
             dirs.remove(".git")
-        dirs[:] = [d for d in dirs if not _skip_tree(root, d)]
+        dirs[:] = [d for d in dirs if not _skip_tree(root, d) and not _regenerable_tree(m, p, path, os.path.join(root, d))]
         for f in files:
             if _is_data(f, data):
                 full = os.path.join(root, f)
@@ -1224,6 +1239,8 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
             hits.append(RuleHit(rel, "keep", kpat, "blocks"))
             return
         cpat = clean.match(rel, True)
+        if name in REGENERABLE_TREES and not os.path.islink(full):  # git lists it as one wholly ignored, untracked directory
+            return
         if _skip_tree(os.path.dirname(full), name):  # fetched packages: their file names say nothing about the person's secrets
             return
         if covered or cpat or _build_dir_here(path, x, outputs, pcache):
@@ -1283,6 +1300,8 @@ def _build_dirs(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str]
         name = rel.rsplit("/", 1)[-1]
         if _build_dir_here(path, rel, outputs, pcache) or _covered_by_ancestor(path, x, cache):
             out[rel] = None if name in PACKAGE_TREES else (name in outputs and name not in DISPOSABLE_DIRS)
+        elif name in REGENERABLE_TREES and not os.path.islink(os.path.join(path, rel)):
+            out[rel] = None
     return out
 
 
