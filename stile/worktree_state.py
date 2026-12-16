@@ -567,10 +567,26 @@ def _skip_tree(parent: str, name: str) -> bool:
     return name in PACKAGE_TREES
 
 
+def _nested_git(top: str) -> bool:
+    """Is there a `.git` (folder or file: a clone or worktree) at any depth below `top`, symlinks not followed? Unreadable counts as yes."""
+    stack = [top]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    if e.name == ".git":
+                        return True
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+        except OSError:
+            return True
+    return False
+
+
 def _regenerable_tree(m: Machine, p: Placement, top: str, full: str) -> bool:
     """Is `full` (a directory in the worktree `top`) a REGENERABLE_TREES directory that git ignores and holds no tracked file in?
     A symlink never is. Any doubt (git could not say) is no."""
-    if os.path.basename(full) not in REGENERABLE_TREES or os.path.islink(full):
+    if os.path.basename(full) not in REGENERABLE_TREES or os.path.islink(full) or _nested_git(full):
         return False
     rel = os.path.relpath(full, top).replace(os.sep, "/") + "/"
     tracked = _git(m, p, top, "ls-files", "-z", "--", rel, raw=True)
@@ -1240,6 +1256,8 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
             return
         cpat = clean.match(rel, True)
         if name in REGENERABLE_TREES and not os.path.islink(full):  # git lists it as one wholly ignored, untracked directory
+            if _nested_git(full):  # a clone or worktree at any depth is work, as in trim.content_refusal
+                work.append(x)
             return
         if _skip_tree(os.path.dirname(full), name):  # fetched packages: their file names say nothing about the person's secrets
             return
@@ -1300,7 +1318,7 @@ def _build_dirs(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str]
         name = rel.rsplit("/", 1)[-1]
         if _build_dir_here(path, rel, outputs, pcache) or _covered_by_ancestor(path, x, cache):
             out[rel] = None if name in PACKAGE_TREES else (name in outputs and name not in DISPOSABLE_DIRS)
-        elif name in REGENERABLE_TREES and not os.path.islink(os.path.join(path, rel)):
+        elif name in REGENERABLE_TREES and not os.path.islink(os.path.join(path, rel)) and not _nested_git(os.path.join(path, rel)):
             out[rel] = None
     return out
 

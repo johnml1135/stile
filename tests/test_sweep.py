@@ -471,6 +471,30 @@ class GhCallTest(unittest.TestCase):
         self.assertIn("not a GitHub remote", str(cm.exception))
 
 
+class GhPresenceDoctorTest(unittest.TestCase):
+    """D-M2 warns, naming the machine.toml key, when the configured gh is missing and a repo merges by pull request."""
+
+    def machine(self, merge, gh):
+        raw = min_raw()
+        raw["repos"][0]["merge"] = merge
+        raw["placements"]["wsl"]["gh"] = gh
+        return machine_from_raw(raw)
+
+    def run_dm2(self, m):
+        from stile import doctor
+        return [r for r in doctor.check_dm2(m, "wsl", mock.Mock(which=lambda n: None)) if r.detail.get("tool") == "gh"]
+
+    def test_missing_gh_with_a_pr_repo_warns_and_names_the_key(self):
+        (r,) = self.run_dm2(self.machine("pr", "/nonexistent/gh"))
+        self.assertEqual(r.status, "warn")
+        self.assertIn("placements.wsl.gh", r.summary)
+        self.assertIn("/nonexistent/gh", r.summary)
+
+    def test_no_pr_repo_or_a_real_gh_is_silent(self):
+        self.assertEqual(self.run_dm2(self.machine("direct", "/nonexistent/gh")), [])
+        self.assertEqual(self.run_dm2(self.machine("pr", "/bin/sh")), [])
+
+
 class MachineKeyTest(unittest.TestCase):
     def raw(self, **extra):
         raw = min_raw()

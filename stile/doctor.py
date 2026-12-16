@@ -960,6 +960,12 @@ def check_dm2(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
                 out.append(_res("D-M2", p, "ok", f"{repo.name}: {tool.name} is on PATH{why}", path=found, **base))
             else:
                 out.append(_res("D-M2", p, "fail", f"{repo.name}: {tool.name} is not on PATH{why}", tool.fix or f"install {tool.name}", **base))
+    gh = m.placements[p].gh
+    pr_repos = [r.name for r in _repos_here(m, p) if r.merge == "pr"]
+    if pr_repos and p == "wsl" and not (os.path.isfile(gh) and os.access(gh, os.X_OK)):  # sweep and the landing check run exactly this gh
+        out.append(_res("D-M2", p, "warn", f"gh is not an executable file at {gh!r} (placements.{p}.gh in machine.toml), but {', '.join(pr_repos)} "
+                        "merge by pull request: worktree sweep cannot tell what was merged, and a pull-request landing reads as unmerged",
+                        f"set placements.{p}.gh in machine.toml to the real gh path", tool="gh"))
     return out
 
 

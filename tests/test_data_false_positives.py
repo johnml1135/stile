@@ -189,9 +189,9 @@ class RegenerableTreeTest(NugetContentTest):
     """`.vscode-test/` (issues 92 and 120) is disposable build output, data files and all; only while git ignores it and it holds no tracked file."""
     DBS = ("user-data/User/globalStorage/session.db", "user-data/agent-host.db-journal", "user-data/User/x.fwdata")
 
-    def seeded(self, where="packages/vscode/.vscode-test"):
-        r = self.built(ignore=".vscode-test/\ntest-results/\n")
-        self.commit(r.path, "packages/vscode/package.json", "{}\n")
+    def seeded(self, where="packages/vscode/.vscode-test", tag=""):
+        r = self.built(ignore=".vscode-test/\ntest-results/\n", tag=tag)
+        self.commit(r.path, "packages/vscode/package.json", "{}\n" + tag)
         for rel in self.DBS:
             self.put(r, f"{where}/{rel}")
         self.put(r, f"{where}/vscode-linux-x64/code", b"bin")
@@ -245,6 +245,20 @@ class RegenerableTreeTest(NugetContentTest):
         self.assertNotEqual(self.blockers(r), [])
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
+
+    def test_a_nested_repo_at_any_depth_inside_it_blocks(self):
+        for depth in ("user-data/a/clone", "user-data/a/b/c/clone"):
+            r = self.seeded(tag=f"# {depth}\n")
+            for kind in ("dir", "file"):
+                d = Path(r.path, "packages/vscode/.vscode-test", depth)
+                d.mkdir(parents=True, exist_ok=True)
+                g = d / ".git"
+                g.mkdir(exist_ok=True) if kind == "dir" else g.write_text("gitdir: /elsewhere\n")
+                self.assertNotEqual(self.blockers(r), [], (depth, kind))
+                code, out = self.remove(r.path)
+                self.assertRefused(code, out)
+                self.assertTrue(d.exists())
+                (g.rmdir() if kind == "dir" else g.unlink())
 
     def test_test_results_still_block(self):
         r = self.seeded()
