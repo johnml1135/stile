@@ -82,8 +82,7 @@ job also carries the class's priority, so a grandchild gets the same priority as
 only IDLE and BELOW_NORMAL, and an urgent grandchild would run at Normal). The first word is resolved through `PATH` and
 `PATHEXT`, so `stile run --class normal -- code --version` finds `code.cmd`. On Ctrl-C the command gets a few seconds to
 stop (the console delivers the Ctrl-C to it as well), the exit record is written and stile exits 130. If stile itself is
-killed the command keeps running, as a systemd scope outlives its wrapper on Linux, but with no exit record and, because
-the lease belongs to the stile process, no admission lease.
+killed the command keeps running, as a systemd scope outlives its wrapper on Linux, but with no exit record.
 
 ## Memory cap
 
@@ -96,8 +95,7 @@ job's peak at the limit, the exit record carries `exit_reason` `memory-max` (`la
 ## Nested runs
 
 A `stile run --class X` started inside an admitted `stile run --class` (a gate that wraps each stage, a build that calls a
-wrapped tool) runs its command in place: no admission, no new scope or Job Object, no second exit record or metric row, and no
-second lease. The command's exit code and output pass through unchanged. The outer run's class governs.
+wrapped tool) runs its command in place: no admission, no new scope or Job Object, and no second exit record or metric row. The command's exit code and output pass through unchanged. The outer run's class governs.
 
 The outer run puts `STILE_RUN_SCOPE=<class>:<run id>:<1 if it has --memory-max, else 0>` in its command's environment (Linux only
 when the run really got a scope). The marker alone is not trusted, because a daemon started from inside a run inherits it:
