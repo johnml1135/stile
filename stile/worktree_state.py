@@ -1586,7 +1586,7 @@ class Survey:
                 return None
             if mine and mine <= theirs:  # every patch is in the base, byte for byte: rebased, then merged
                 return "patch-merged", unique
-        if self.deep and branch and base_branch and _pr_merged(clone, branch, head, base_branch, self._gh):
+        if self.deep and branch and base_branch and _pr_merged(self.m.placements[self.p].gh, clone, branch, head, base_branch, self._gh):
             return "pr-merged", unique
         pushed = _git(m, p, clone, "branch", "-r", "--contains", head)
         if pushed is None:
@@ -1857,10 +1857,7 @@ _GH_LOCK = threading.Lock()  # guards only the per-clone gh locks
 _LOCKS_LOCK = threading.Lock()  # guards only the lock dicts
 
 
-def _gh_run(clone: str, *args: str):
-    gh = shutil.which("gh")
-    if gh is None:
-        return None
+def _gh_run(gh: str, clone: str, *args: str):
     try:
         r = subprocess.run([gh, "pr", "list", *args], cwd=clone, capture_output=True, text=True, timeout=_GH_TIMEOUT_S,
                            check=False, **spawn.kw())
@@ -1873,13 +1870,13 @@ def _is_pr_of(x, head: str, base_branch: str) -> bool:
     return x.get("headRefOid") == head and x.get("baseRefName") == base_branch and x.get("isCrossRepository") is False
 
 
-def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict | None = None) -> bool:
+def _pr_merged(gh: str, clone: str, branch: str, head: str, base_branch: str, cache: dict | None = None) -> bool:
     """True when gh says a merged pull request in this repo, from this branch at exactly this commit, went into
-    `base_branch`. Optional: any failure (no gh, no network, no GitHub remote, not logged in) is False, never an error.
+    `base_branch`, asked of `gh` (the placement's configured gh). Optional: any failure (no gh, no network, no GitHub remote, not logged in) is False, never an error.
     With a `cache` (one per run) gh is asked once per repo for its recent merged pull requests, not once per branch; a
     branch not among them is asked about singly only when that list was cut off at the limit."""
     if cache is None:
-        rows = _gh_run(clone, "--head", branch, "--state", "merged", "--json", "headRefOid,baseRefName,isCrossRepository")
+        rows = _gh_run(gh, clone, "--head", branch, "--state", "merged", "--json", "headRefOid,baseRefName,isCrossRepository")
         return bool(rows) and any(_is_pr_of(x, head, base_branch) for x in rows)
     with _GH_LOCK:
         lock = cache.setdefault(("lock", clone), threading.Lock())
@@ -1887,7 +1884,7 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict
         with _GH_LOCK:
             known = clone in cache
         if not known:
-            rows = _gh_run(clone, "--state", "merged", "--limit", str(GH_PR_LIMIT), "--json",
+            rows = _gh_run(gh, clone, "--state", "merged", "--limit", str(GH_PR_LIMIT), "--json",
                            "headRefName,headRefOid,baseRefName,isCrossRepository")
             with _GH_LOCK:
                 cache[clone] = None if rows is None else (rows, len(rows) >= GH_PR_LIMIT)
@@ -1898,7 +1895,7 @@ def _pr_merged(clone: str, branch: str, head: str, base_branch: str, cache: dict
     rows, cut = got
     if any(x.get("headRefName") == branch and _is_pr_of(x, head, base_branch) for x in rows):
         return True
-    return _pr_merged(clone, branch, head, base_branch) if cut else False
+    return _pr_merged(gh, clone, branch, head, base_branch) if cut else False
 
 
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,

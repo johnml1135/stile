@@ -42,26 +42,40 @@ FETCH_TIMEOUT_S = 180
 GH_FIELDS = "headRefName,headRefOid,mergedAt,number,baseRefName,isCrossRepository"
 _SLUG = re.compile(r"github\.com[/:]([^/]+/[^/]+?)(?:\.git)?/?$")
 
-GhMerged = Callable[..., "list[dict] | None"]  # (repo, clone, since, head=None) -> rows, or None when gh could not say
+GhMerged = Callable[..., "list[dict] | None"]  # (repo, clone, since, head=None) -> rows; raises Refused (or returns None) when gh could not say
 Fetch = Callable[[Machine, Placement, RepoFacts, str], None]
 
 
-def gh_merged(repo: RepoFacts, clone: str, since: float, head: str | None = None) -> list[dict] | None:
-    """The pull requests of `repo` merged since `since`, one gh call (with `head`, only those from that branch: asked when the
-    list of the whole repo was cut off at the limit and does not mention the branch); None when gh could not say."""
-    gh = shutil.which("gh")
+_TOKEN = re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+")
+
+
+def gh_merged(exe: str, repo: RepoFacts, clone: str, since: float, head: str | None = None) -> list[dict]:
+    """The pull requests of `repo` merged since `since`, one call of the configured gh (`exe`, machine.toml `gh`; with `head`,
+    only those from that branch: asked when the list of the whole repo was cut off at the limit). Raises Refused saying
+    which way gh failed: could not start (with the PATH), timed out, exited non-zero (code and first stderr line), or garbled."""
     mo = _SLUG.search(repo.origin)
-    if gh is None or mo is None:
-        return None
+    if mo is None:
+        raise Refused(f"origin {repo.origin!r} is not a GitHub remote")
     day = datetime.datetime.fromtimestamp(since, datetime.timezone.utc).strftime("%Y-%m-%d")
     try:
-        r = subprocess.run([gh, "pr", "list", "-R", mo.group(1), "--state", "merged", "--search", f"merged:>={day}",
+        r = subprocess.run([exe, "pr", "list", "-R", mo.group(1), "--state", "merged", "--search", f"merged:>={day}",
                             "--limit", str(GH_LIMIT), "--json", GH_FIELDS, *(["--head", head] if head else [])], cwd=clone, capture_output=True, text=True,
                            timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL, check=False, **spawn.kw())
-        rows = json.loads(r.stdout or "[]") if r.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    return rows if isinstance(rows, list) else None
+    except OSError as e:
+        raise Refused(f"gh could not be run: {exe!r}: {e.strerror or e}; PATH={os.environ.get('PATH', '')} "
+                      "(set gh for this placement in machine.toml, or put it on the PATH of the unit)") from e
+    except subprocess.TimeoutExpired as e:
+        raise Refused(f"gh timed out after {GH_TIMEOUT_S}s") from e
+    if r.returncode != 0:
+        first = _TOKEN.sub("<token>", ((r.stderr or "").strip().splitlines() or [""])[0])[:200]
+        raise Refused(f"gh exited {r.returncode}: {first}")
+    try:
+        rows = json.loads(r.stdout or "[]")
+    except ValueError as e:
+        raise Refused("gh printed something that is not JSON") from e
+    if not isinstance(rows, list):
+        raise Refused("gh printed JSON that is not a list")
+    return rows
 
 
 def fetch_main(m: Machine, p: Placement, repo: RepoFacts, clone: str) -> None:
@@ -151,7 +165,7 @@ def _sweep_repo(m: Machine, p: Placement, r: RepoFacts, *, apply: bool, now: flo
         if r.merge == "pr":
             prs = gh(r, clone_path, since)
             if prs is None:
-                raise Refused("gh could not list the merged pull requests (not installed, not logged in, or no network)")
+                raise Refused("gh could not list the merged pull requests")
         else:
             fetch(m, p, r, clone_path)
             base = main_ref
@@ -169,7 +183,10 @@ def _sweep_repo(m: Machine, p: Placement, r: RepoFacts, *, apply: bool, now: flo
         def more(branch: str) -> bool:  # noqa: F811
             if not cut or any(y.get("headRefName") == branch for y in prs):
                 return True
-            got = gh(r, clone_path, since, head=branch)
+            try:
+                got = gh(r, clone_path, since, head=branch)
+            except Refused:
+                return False
             if got is None:
                 return False
             prs.extend(got)
@@ -254,13 +271,15 @@ def _one(m: Machine, p: Placement, r: RepoFacts, x, *, root: str, since: float, 
 
 def sweep(m: Machine, p: Placement, *, repo: str | None = None, apply: bool = False, state: str | None = None,
           now: float | None = None, idle_s: float = SWEEP_IDLE_S, proc_root: str = "/proc", fetch: Fetch = fetch_main,
-          gh: GhMerged = gh_merged) -> dict:
+          gh: GhMerged | None = None) -> dict:
     if p != "wsl":
         raise Refused("worktree sweep runs on the wsl placement only (it reads /proc; the Windows placement has no equivalent idle check yet)")
     if repo and repo not in {r.name for r in m.repos}:
         raise Usage(f"unknown repo {repo!r}")
     state = state or paths_for(p, os.environ).state
     now = time.time() if now is None else now
+    exe = m.placements[p].gh
+    gh = gh or (lambda r, clone, since, head=None: gh_merged(exe, r, clone, since, head))
     procs = worktree_state.ProcSnapshot(proc_root, once=True)
     errors: list[str] = []
     rows: list[dict] = []

@@ -7,6 +7,8 @@ Description=stile worktree cleanup: remove merged, idle worktrees, then trim idl
 [Service]
 Type=oneshot
 Slice=stile-background.slice
+# The user manager's PATH has no ~/.local/bin, where gh may live; sweep also uses the machine file's gh, trim the tools below.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=-@@STILE@@ worktree sweep --apply
 ExecStart=@@STILE@@ worktree trim --auto --apply
 Nice=19
