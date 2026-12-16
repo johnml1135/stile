@@ -310,6 +310,45 @@ class SweepTest(unittest.TestCase):
         self.assertFalse(os.path.exists(wt))
         self.assertNotIn("feat", self.branches())
 
+    def test_a_fresh_worktree_at_origin_main_with_no_commits_is_kept(self):
+        self.set_repo(merge="direct")
+        r = worktrees.new_worktree(self.m, "wsl", "r", "planned", start=None, path=None, detach=None)
+        self.assert_kept(r.path, "planned", "no-commits-yet", "no commits yet")
+
+    def test_one_worktree_failing_unexpectedly_is_kept_and_the_run_goes_on(self):
+        a, b = self.merged("a"), self.merged("b")
+        real = worktree_state.survey
+
+        def flaky(m, p, path, **kw):
+            if path == a:
+                raise RuntimeError("boom")
+            return real(m, p, path, **kw)
+        with mock.patch.object(worktree_state, "survey", flaky):
+            out = self.run_sweep(apply=True)
+        self.assertEqual((self.one(out, a)["status"], self.one(out, b)["status"]), ("kept", "removed"))
+        self.assertIn("error RuntimeError: boom", self.one(out, a)["reason"])
+        self.assertEqual(len(out["errors"]), 1)
+
+    def test_a_repo_failing_unexpectedly_does_not_stop_the_next(self):
+        wt = self.merged()
+        with mock.patch.object(sweep, "_sweep_repo", side_effect=RuntimeError("boom")):
+            out = self.run_sweep(apply=True)
+        self.assertIn("boom", out["errors"][0])
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_each_removal_is_logged_before_the_run_ends(self):
+        a, b = self.merged("a"), self.merged("b")
+        seen = []
+        real = autoclean.log_entry
+
+        def spy(state, step, entry, **kw):
+            seen.append(Path(state, "worktree", autoclean.LOG_FILE).exists() and len(Path(state, "worktree", autoclean.LOG_FILE).read_text().splitlines()))
+            real(state, step, entry, **kw)
+        with mock.patch.object(autoclean, "log_entry", spy):
+            self.run_sweep(apply=True)
+        self.assertEqual(seen, [False, 1])  # the second record is written while the first is already on disk
+        self.assertEqual(len(Path(self.state, "worktree", autoclean.LOG_FILE).read_text().splitlines()), 2)
+
     def test_a_wsl_merge_repo_is_swept_like_a_direct_one(self):
         self.set_repo(merge="wsl")
         wt = self.feature(push=False)

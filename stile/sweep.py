@@ -104,6 +104,15 @@ def _finished_pr(reg, prs: list[dict], since: float) -> tuple[dict | None, str, 
     return None, "not-finished", f"no pull request from this branch was merged in the last {PR_DAYS} days"
 
 
+def _has_own_work(m: Machine, p: Placement, r: RepoFacts, branch: str) -> bool:
+    """False when the branch's reflog holds only its creation: a worktree made at origin/main for planned work is an ancestor of
+    main too, but nothing finished. An empty or unreadable reflog is "no": it cannot show the branch ever had a commit."""
+    out = gitx.run_git(m, p, r.clone(m, p), "reflog", "show", "--format=%gs", f"refs/heads/{branch}", check=False)
+    if out.code != 0:
+        return False
+    return any(line.strip() and not line.startswith("branch: Created") for line in out.out.splitlines())
+
+
 def _idle_refusal(wt: str, now: float, idle_s: float, proc_root: str) -> str | None:
     if (why := trim.busy_reason(wt, proc_root=proc_root)) is not None:
         return f"busy: {why}"
@@ -116,7 +125,7 @@ def _idle_refusal(wt: str, now: float, idle_s: float, proc_root: str) -> str | N
 
 
 def _sweep_repo(m: Machine, p: Placement, r: RepoFacts, *, apply: bool, now: float, idle_s: float, proc_root: str, procs,
-                fetch: Fetch, gh: GhMerged, errors: list[str]) -> list[dict]:
+                fetch: Fetch, gh: GhMerged, errors: list[str], state: str) -> list[dict]:
     clone = worktrees._norm(r.clone(m, p))
     try:
         regs = worktrees.registrations(m, p, r)
@@ -167,8 +176,16 @@ def _sweep_repo(m: Machine, p: Placement, r: RepoFacts, *, apply: bool, now: flo
             return True
     other = placement.other(p)
     for x in linked:
-        rows.append(_one(m, p, r, x, root=root, since=since, now=now, idle_s=idle_s, proc_root=proc_root, procs=procs, prs=prs,
-                   base=base, gh_cache=gh_cache, other=other, apply=apply, errors=errors, more=more))
+        try:
+            row = _one(m, p, r, x, root=root, since=since, now=now, idle_s=idle_s, proc_root=proc_root, procs=procs, prs=prs,
+                       base=base, gh_cache=gh_cache, other=other, apply=apply, errors=errors, more=more)
+        except Exception as e:  # noqa: BLE001 - one worktree's surprise never stops the run
+            errors.append(f"{r.name}: {x.path}: {type(e).__name__}: {e}")
+            row = _kept(r.name, x, "error", f"error {type(e).__name__}: {e}")
+        if row["status"] == "removed":  # logged now, not at the end: a crash later cannot lose the record
+            autoclean.log_entry(state, "sweep", {"kind": "sweep", "repo": row["repo"], "path": row["path"], "branch": row["branch"],
+                                                 "pr": row["pr"], "bytes": row["bytes"]}, now=now)
+        rows.append(row)
     return rows
 
 
@@ -199,6 +216,8 @@ def _one(m: Machine, p: Placement, r: RepoFacts, x, *, root: str, since: float, 
             return _kept(r.name, x, "not-finished", f"HEAD is not in origin/{r.main}")
         if anc.code != 0:
             return _kept(r.name, x, "not-finished", f"git could not say whether HEAD is in origin/{r.main}")
+        if not _has_own_work(m, p, r, x.branch):
+            return _kept(r.name, x, "no-commits-yet", "no commits yet: the branch's reflog shows only its creation (a fresh worktree is not finished work)")
     if (why := _idle_refusal(wt, now, idle_s, proc_root)) is not None:
         return _kept(r.name, x, "busy" if why.startswith("busy") else "not-idle", why)
     number = pr.get("number") if pr else None
@@ -248,12 +267,15 @@ def sweep(m: Machine, p: Placement, *, repo: str | None = None, apply: bool = Fa
     for r in m.repos:
         if (repo and r.name != repo) or p not in r.placements or not os.path.isdir(r.clone(m, p)):
             continue
-        rows += _sweep_repo(m, p, r, apply=apply, now=now, idle_s=idle_s, proc_root=proc_root, procs=procs, fetch=fetch, gh=gh,
-                            errors=errors)
+        try:
+            rows += _sweep_repo(m, p, r, apply=apply, now=now, idle_s=idle_s, proc_root=proc_root, procs=procs, fetch=fetch, gh=gh,
+                                errors=errors, state=state)
+        except Exception as e:  # noqa: BLE001 - one repo's surprise never stops the others
+            errors.append(f"{r.name}: {type(e).__name__}: {e}")
     if apply:
         done = [{"kind": "sweep", "repo": x["repo"], "path": x["path"], "branch": x["branch"], "pr": x["pr"], "bytes": x["bytes"]}
                 for x in rows if x["status"] == "removed"]
-        autoclean.record(state, "sweep", done, now=now, stamp=not errors)
+        autoclean.record(state, "sweep", done, now=now, stamp=not errors, logged=True)
     return {"schema": 1, "apply": apply, "worktrees": rows, "errors": errors}
 
 
