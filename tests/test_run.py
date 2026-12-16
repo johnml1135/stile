@@ -79,7 +79,7 @@ class RunTests(unittest.TestCase):
             run.run_on(self.m, "wsl", "windows", ["x"], runner=self.runner(done()), interop=self.interop, exists=self.exists)
 
     def test_memory_max_without_class_is_a_usage_error(self):
-        args = argparse.Namespace(klass=None, placement="windows", timeout=None, cwd=None, name=None, json=False, jobs=1,
+        args = argparse.Namespace(klass=None, placement="windows", timeout=None, cwd=None, name=None, json=False,
                                   memory_max="1G", cmd=["x"])
         with self.assertRaises(Usage):
             run.cmd_run(None, "wsl", args)
