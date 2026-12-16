@@ -1,0 +1,13 @@
+# managed by stile: `stile worktree sweep --apply`, then `stile worktree trim --auto --apply` (docs/worktrees.md, Automatic cleanup).
+# Background class: it never takes CPU or disk bandwidth from real work. The sweep's failure (no gh, no network) does not stop
+# the trim; doctor D-L20 warns when either step has not succeeded for 3 h.
+[Unit]
+Description=stile worktree cleanup: remove merged, idle worktrees, then trim idle caches
+
+[Service]
+Type=oneshot
+Slice=stile-background.slice
+ExecStart=-@@STILE@@ worktree sweep --apply
+ExecStart=@@STILE@@ worktree trim --auto --apply
+Nice=19
+IOSchedulingClass=idle

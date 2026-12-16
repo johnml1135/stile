@@ -1,0 +1,12 @@
+# managed by stile
+[Unit]
+Description=Clean up finished worktrees and idle caches every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

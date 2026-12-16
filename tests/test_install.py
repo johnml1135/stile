@@ -199,6 +199,7 @@ class DryRunTest(TmpCase):
             "home/.config/systemd/user/stile-agents-adopt.service", "home/.config/systemd/user/stile-agents-adopt.timer",
         "home/.config/systemd/user/stile-normal.slice", "home/.config/systemd/user/stile-background.slice",
     "home/.config/systemd/user/stile-claude-update.service", "home/.config/systemd/user/stile-claude-update.timer",
+    "home/.config/systemd/user/stile-worktree-cleanup.service", "home/.config/systemd/user/stile-worktree-cleanup.timer",
             "home/.local/state/stile/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])
 

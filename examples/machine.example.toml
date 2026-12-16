@@ -102,6 +102,8 @@ origin = "https://github.com/example-org/example-lib.git"
 # `stile worktree trim` may delete these regenerable cache folders from idle worktrees (docs/worktree-trim.md). Globs are
 # relative to the worktree root, `*` matches one folder level, the last folder is named in full. Nothing undeclared is touched.
 trim = ["rust/target/*/incremental", ".vscode-test"]
+# The hourly `stile worktree sweep` removes finished, idle worktrees (docs/worktrees.md). `auto_remove = false` opts a repo out; default true.
+auto_remove = true
 
 [guardrails]
 agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"]

@@ -385,13 +385,13 @@ class TrimTest(unittest.TestCase):
         wt = self.worktree()
         inc = os.path.join(wt, "rust/target/debug/incremental")
         with mock.patch.dict(os.environ, {"HOME": self.tmp.name}), mock.patch("stile.trim.time.time", return_value=self.later):
-            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="6h", apply=False))
+            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="6h", apply=False, auto=False))
             self.assertTrue(os.path.isdir(inc))
             self.assertIn("dry run", out["text"])
             with self.assertRaises(Usage):
-                trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="30m", apply=True))
+                trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[], repo=None, idle_for="30m", apply=True, auto=False))
             self.assertTrue(os.path.isdir(inc))
-            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[wt], repo=None, idle_for="6h", apply=True))
+            out = trim.cmd_trim(self.m, "wsl", argparse.Namespace(paths=[wt], repo=None, idle_for="6h", apply=True, auto=False))
         self.assertFalse(os.path.exists(inc))
         self.assertIn("freed", out["text"])
 

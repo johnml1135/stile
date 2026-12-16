@@ -237,6 +237,8 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 
 `stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, the seed, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
 
+`stile worktree sweep [--repo R] [--apply]` removes finished, idle worktrees and their local branches (a dry run unless `--apply`; WSL only): a merged pull request whose head commit is the worktree's HEAD (`pr` repos) or a HEAD that reached `origin/main` (`direct` and `wsl` repos), idle for 2 hours, and every refusal of `worktree remove` passing; a repo opts out with `auto_remove = false`. `stile worktree trim --auto` trims only worktrees idle for 48 hours, or 1 hour under the disk warn level. An hourly timer runs both; doctor D-L20 warns when it stops succeeding. See [docs/worktrees.md](docs/worktrees.md).
+
 ### Following main (warm build seeds)
 
 Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `[seed]` keys: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`, `producer_admits`.

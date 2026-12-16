@@ -208,7 +208,7 @@ class HealTest(unittest.TestCase):
         acts = self.heal(sd)
         self.assertEqual([a["status"] for a in acts], ["fixed"])
         enabled = [c[-1] for c in sd.calls if "enable" in c]  # the declared timers the units step brings up with it
-        self.assertEqual(enabled, ["stile-agents-adopt.timer", "stile-claude-update.timer"])
+        self.assertEqual(enabled, ["stile-agents-adopt.timer", "stile-claude-update.timer", "stile-worktree-cleanup.timer"])
         self.assertTrue(os.path.exists(os.path.join(self.home, ".config/systemd/user/stile-follow-main@.service")))
 
     def test_failed_unit_is_reset_and_restarted_once(self):
