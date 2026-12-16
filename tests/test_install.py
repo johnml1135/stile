@@ -906,6 +906,24 @@ class FollowMainStepTest(TmpCase):
         self.assertEqual(set(), {r.name for r in followunits.wanted(bare, "wsl")})
         self.assertNotIn("stile-follow-main@.service", {u.name for u in install.builtin_units(bare, "wsl", paths)})
 
+    def test_units_that_run_tools_from_the_home_bin_can_find_them(self):
+        """The units' own PATH (the systemd manager's has no ~/.local/bin): gh for the cleanup sweep, the notify command for heal."""
+        paths = wsl_paths(self.tmp)
+        home = paths.home
+        bindir = os.path.join(home, ".local", "bin")
+        os.makedirs(bindir)
+        for tool in ("gh", "herdr-x"):
+            with open(os.path.join(bindir, tool), "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(os.path.join(bindir, tool), 0o755)
+        by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", paths)}
+        for name, tool in (("stile-worktree-cleanup.service", "gh"), ("stile-heal.service", "herdr-x"),
+                           ("stile-follow-main@.service", "gh")):
+            (line,) = [x for x in by_name[name].splitlines() if x.startswith("Environment=PATH=")]
+            unit_path = line[len("Environment=PATH="):].replace("%h", home)
+            self.assertIsNotNone(shutil.which(tool, path=unit_path), (name, unit_path))
+            self.assertNotIn("@@", by_name[name])
+
     def test_every_background_unit_runs_at_idle_priority(self):
         by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", wsl_paths(self.tmp))}
         for name in ("stile-follow-main@.service", "stile-heal.service", "stile-load.service", "wsl-cache-trim.service"):

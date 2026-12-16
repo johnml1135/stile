@@ -5,6 +5,8 @@ Description=stile heal: apply lossless repairs (diverged main, stale locks, drif
 [Service]
 Type=oneshot
 User=@@USER@@
+# A system unit's PATH has no ~/.local/bin, where the [agents] notify command (herdr-x) lives.
+Environment=PATH=@@HOME@@/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@@STILE@@ heal --json
 Nice=19
 IOSchedulingClass=idle

@@ -185,11 +185,10 @@ class LandingTest(unittest.TestCase):
             self.assertEqual(self.row(r.path)["landing"], "unpushed")
             pr.assert_not_called()
             self.assertEqual(self.row(r.path, "--deep")["landing"], "pr-merged")
-            self.assertEqual(pr.call_args.args[1:4], ("a", self.row(r.path)["head"], "main"))  # then the per-run gh cache
+            self.assertEqual(pr.call_args.args[2:5], ("a", self.row(r.path)["head"], "main"))  # then the per-run gh cache
 
     def test_pr_lookup_without_gh_is_just_false(self):
-        with mock.patch.object(ws.shutil, "which", return_value=None):
-            self.assertFalse(ws._pr_merged(self.win, "a", "0" * 40, "main"))
+        self.assertFalse(ws._pr_merged(os.path.join(self.win, "no-such-gh"), self.win, "a", "0" * 40, "main"))
 
     def test_landing_is_cached_by_head_and_base(self):
         r = self.new("a")
@@ -205,23 +204,22 @@ class LandingTest(unittest.TestCase):
         def gh(rows):
             return mock.Mock(returncode=0, stdout=json.dumps(rows))
         ok = {"headRefOid": "h", "baseRefName": "main", "isCrossRepository": False}
-        with mock.patch.object(ws.shutil, "which", return_value="gh"):
-            for row, want in ((ok, True), ({**ok, "baseRefName": "release"}, False),
-                              ({**ok, "isCrossRepository": True}, False), ({**ok, "headRefOid": "x"}, False)):
-                with mock.patch.object(ws.subprocess, "run", return_value=gh([row])):
-                    self.assertEqual(ws._pr_merged(self.win, "a", "h", "main"), want)
+        for row, want in ((ok, True), ({**ok, "baseRefName": "release"}, False),
+                          ({**ok, "isCrossRepository": True}, False), ({**ok, "headRefOid": "x"}, False)):
+            with mock.patch.object(ws.subprocess, "run", return_value=gh([row])):
+                self.assertEqual(ws._pr_merged("gh", self.win, "a", "h", "main"), want)
 
     def test_gh_is_asked_once_per_repo_and_still_matches_branch_head_and_base(self):
         rows = [{"headRefName": "a", "headRefOid": "h1", "baseRefName": "main", "isCrossRepository": False},
                 {"headRefName": "b", "headRefOid": "h2", "baseRefName": "main", "isCrossRepository": False}]
         cache = {}
-        with mock.patch.object(ws.shutil, "which", return_value="gh"), mock.patch.object(
+        with mock.patch.object(
                 ws.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(rows))) as run:
-            self.assertTrue(ws._pr_merged(self.win, "a", "h1", "main", cache))
-            self.assertTrue(ws._pr_merged(self.win, "b", "h2", "main", cache))
-            self.assertFalse(ws._pr_merged(self.win, "a", "h2", "main", cache))  # another branch's commit
-            self.assertFalse(ws._pr_merged(self.win, "a", "h1", "release", cache))
-            self.assertFalse(ws._pr_merged(self.win, "c", "h1", "main", cache))
+            self.assertTrue(ws._pr_merged("gh", self.win, "a", "h1", "main", cache))
+            self.assertTrue(ws._pr_merged("gh", self.win, "b", "h2", "main", cache))
+            self.assertFalse(ws._pr_merged("gh", self.win, "a", "h2", "main", cache))  # another branch's commit
+            self.assertFalse(ws._pr_merged("gh", self.win, "a", "h1", "release", cache))
+            self.assertFalse(ws._pr_merged("gh", self.win, "c", "h1", "main", cache))
             self.assertEqual(run.call_count, 1)
 
     def test_a_cut_off_gh_list_falls_back_to_asking_about_the_branch(self):
@@ -229,9 +227,9 @@ class LandingTest(unittest.TestCase):
                 for i in range(ws.GH_PR_LIMIT)]
         mine = [{"headRefOid": "h9", "baseRefName": "main", "isCrossRepository": False}]
         answers = iter([mock.Mock(returncode=0, stdout=json.dumps(full)), mock.Mock(returncode=0, stdout=json.dumps(mine))])
-        with mock.patch.object(ws.shutil, "which", return_value="gh"), mock.patch.object(
+        with mock.patch.object(
                 ws.subprocess, "run", side_effect=lambda *a, **k: next(answers)):
-            self.assertTrue(ws._pr_merged(self.win, "old", "h9", "main", {}))
+            self.assertTrue(ws._pr_merged("gh", self.win, "old", "h9", "main", {}))
 
     def test_patch_ids_are_computed_once_per_commit_and_kept_between_runs(self):
         r = self.new("a")

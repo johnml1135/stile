@@ -810,7 +810,8 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
         out.append(Unit("wsl-cache-trim.service", own, "wsl-system", _template("wsl-cache-trim.service"), enabled=False, extra=extra))
         out.append(Unit("wsl-cache-trim.timer", own, "wsl-system",
                         _template("wsl-cache-trim.timer").replace("@@INTERVAL@@", str(rec.interval_s))))
-    service = (_template("stile-heal.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))
+    service = (_template("stile-heal.service").replace("@@USER@@", pf.user or "").replace("@@HOME@@", paths.home)
+               .replace("@@STILE@@", _wsl_bin(m)))
     out.append(Unit("stile-heal.service", own, "wsl-system", service, enabled=False))
     out.append(Unit("stile-heal.timer", own, "wsl-system", _template("stile-heal.timer")))
     load = (_template("stile-load.service").replace("@@USER@@", pf.user or "").replace("@@STILE@@", _wsl_bin(m)))

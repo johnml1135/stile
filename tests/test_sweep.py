@@ -405,7 +405,7 @@ class SweepTest(unittest.TestCase):
         self.merged()
         self.prs = None
         args = argparse.Namespace(repo=None, apply=True)
-        with mock.patch.object(sweep, "gh_merged", self.gh), \
+        with mock.patch.object(sweep, "gh_merged", lambda exe, *a, **k: self.gh(*a, **k)), \
                 mock.patch.dict(os.environ, {"HOME": self.tmp.name}), mock.patch("stile.sweep.time.time", return_value=self.now):
             payload = sweep.cmd_sweep(self.m, "wsl", args)
         self.assertFalse(payload["ok"])
@@ -433,9 +433,12 @@ class GhCallTest(unittest.TestCase):
         Path(path).write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{self.log}'\n{body}\nexit {code}\n")
         os.chmod(path, 0o755)
 
+    def gh(self, *a, **k):
+        return sweep.gh_merged(os.path.join(self.bin, "gh"), self.repo, self.tmp.name, *a, **k)
+
     def test_one_search_for_recent_merged_pull_requests(self):
         self.fake_gh("""echo '[{"headRefName":"x","headRefOid":"abc","mergedAt":"2026-12-15T00:00:00Z","number":3}]'""")
-        rows = sweep.gh_merged(self.repo, self.tmp.name, time.mktime((2026, 12, 9, 0, 0, 0, 0, 0, 0)))
+        rows = self.gh(time.mktime((2026, 12, 9, 0, 0, 0, 0, 0, 0)))
         self.assertEqual(rows[0]["number"], 3)
         (call,) = Path(self.log).read_text().splitlines()
         self.assertTrue(call.startswith("pr list -R example/r --state merged --search merged:>=2026-12-0"), call)
@@ -444,16 +447,28 @@ class GhCallTest(unittest.TestCase):
 
     def test_a_branch_query_adds_head(self):
         self.fake_gh("echo '[]'")
-        self.assertEqual(sweep.gh_merged(self.repo, self.tmp.name, time.time(), head="feat"), [])
+        self.assertEqual(self.gh(time.time(), head="feat"), [])
         self.assertIn("--head feat", Path(self.log).read_text())
 
-    def test_a_failing_gh_is_no_answer_not_an_empty_list(self):
-        self.fake_gh("echo 'not logged in' >&2", code=1)
-        self.assertIsNone(sweep.gh_merged(self.repo, self.tmp.name, time.time()))
+    def test_a_failing_gh_says_its_exit_code_and_first_stderr_line_without_a_token(self):
+        self.fake_gh("echo 'HTTP 401: bad token ghp_abcDEF123456 for api' >&2; echo second >&2", code=4)
+        with self.assertRaises(Refused) as cm:
+            self.gh(time.time())
+        msg = str(cm.exception)
+        self.assertIn("gh exited 4: HTTP 401", msg)
+        self.assertNotIn("ghp_abcDEF123456", msg)
+        self.assertNotIn("second", msg)
 
-    def test_no_gh_is_no_answer(self):
-        with mock.patch.dict(os.environ, {"PATH": os.path.join(self.tmp.name, "empty")}):
-            self.assertIsNone(sweep.gh_merged(self.repo, self.tmp.name, time.time()))
+    def test_a_gh_that_cannot_start_says_so_with_the_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/the/unit/path"}), self.assertRaises(Refused) as cm:
+            sweep.gh_merged(os.path.join(self.tmp.name, "no-gh"), self.repo, self.tmp.name, time.time())
+        self.assertIn("gh could not be run", str(cm.exception))
+        self.assertIn("PATH=/the/unit/path", str(cm.exception))
+
+    def test_a_non_github_origin_is_named(self):
+        with self.assertRaises(Refused) as cm:
+            sweep.gh_merged("gh", dataclasses.replace(self.repo, origin="/srv/git/r.git"), self.tmp.name, time.time())
+        self.assertIn("not a GitHub remote", str(cm.exception))
 
 
 class MachineKeyTest(unittest.TestCase):
