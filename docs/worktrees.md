@@ -78,5 +78,6 @@ that is not listed or cannot be read counts as not low.
 ### Limits
 
 - WSL only. The idle check reads `/proc`, which the Windows placement does not have, so `sweep` refuses there.
-- A `direct` repo's brand-new worktree whose HEAD is still at `origin/<main>` counts as finished once it has been idle for 2 hours.
-  Put a `.stile-keep` file in a worktree you want to leave alone, or set `auto_remove = false` for the repo.
+- A `direct` or `wsl` repo's worktree whose branch never had a commit of its own (its reflog holds only its creation, as for a worktree made at `origin/<main>` for planned work) is kept: "no commits yet".
+- Put a `.stile-keep` file in a worktree you want to leave alone, or set `auto_remove = false` for the repo.
+- An unexpected error on one worktree or repo is reported as `kept: error ...` and the run goes on; each removal is logged (and flushed) as it happens.

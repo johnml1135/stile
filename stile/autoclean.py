@@ -50,14 +50,32 @@ def _metric_lines(doc: dict) -> list[str]:
                              [({"step": s}, int(t)) for s, t in sorted((doc.get("last_success") or {}).items())])]
 
 
-def record(state: str, step: str, entries: list[dict], *, now: float | None = None, stamp: bool = True) -> None:
+def log_entry(state: str, step: str, entry: dict, *, now: float | None = None) -> None:
+    """Append one record to the log now and flush it to disk, so a crash later in the run cannot lose the record of a deletion."""
+    now = time.time() if now is None else now
+    try:
+        d = _dir(state)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, LOG_FILE)
+        if jsonlog.append(path, {"time": int(now), "step": step, **entry}):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def record(state: str, step: str, entries: list[dict], *, now: float | None = None, stamp: bool = True, logged: bool = False) -> None:
     """One successful run of `step`: log each entry (kind, repo, path, branch, pr, bytes), add it to the totals, stamp the success (unless `stamp` is False: the run found a repo it could not look at)."""
     now = time.time() if now is None else now
     try:
         d = _dir(state)
         os.makedirs(d, exist_ok=True)
         for e in entries:
-            jsonlog.append(os.path.join(d, LOG_FILE), {"time": int(now), "step": step, **e})
+            if not logged:  # a sweep logged each removal as it happened (log_entry)
+                jsonlog.append(os.path.join(d, LOG_FILE), {"time": int(now), "step": step, **e})
         with admit._flock(d, "auto-cleanup.lock", 10):
             doc = _load(state)
             for e in entries:
