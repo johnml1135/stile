@@ -27,8 +27,7 @@ from .errors import Refused, Usage
 CLASSES = ("urgent", "normal", "background")
 POLL_S = 5.0
 WARN_EVERY_S = 60.0
-MAX_KEYS = 200  # aggregate keys (class, repo, kind) kept; more fold into kind "other"
-OTHER_KEYS = 20  # room for those "other" keys (one per class and repo); past MAX_KEYS + OTHER_KEYS all fold into one key
+MAX_KEYS = 200  # aggregate keys (class, repo, kind) kept; when full, the least recently used key is dropped
 BACKGROUND_SPACING_S = 10.0  # one background start per this many seconds, so the next memory reading includes the last start
 TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
@@ -116,10 +115,18 @@ def part(s: str) -> str:
     return out or "x"
 
 
+def strip_counter(kind: str) -> str:
+    """Drop a trailing run of digits and separators, so `review_1785` and `review-1786` are both `review`. A name made only
+    of digits and separators has nothing left and becomes `x`."""
+    return re.sub(r"[\W\d_]+$", "", kind) or "x"
+
+
 def kind_of(label: str | None, cmd: list[str]) -> str:
+    """The run's kind: the label or the program name, without a trailing counter (an agent's `review_1785` would make a
+    new aggregate key per run)."""
     if label:
-        return part(label)
-    return part(os.path.basename(cmd[0])) if cmd else "x"
+        return part(strip_counter(label))
+    return part(strip_counter(os.path.basename(cmd[0]))) if cmd else "x"
 
 
 def unit_name(klass: str, repo: str, worktree: str, pane: str | None, kind: str, suffix: str) -> str:
@@ -252,15 +259,49 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
     return lines
 
 
+_SUMS = ("runs", "failed", "unscoped", "cpu_usec", "read_bytes", "write_bytes", "io_estimated")
+
+
+def _merge_into(dst: dict, src: Mapping) -> None:
+    """Add src's totals to dst. Counters add, the peak takes the larger, the `last_*` fields come from the later run."""
+    for f in _SUMS:
+        if f in src:
+            dst[f] = dst.get(f, 0) + src[f]
+    if "mem_peak_max" in src:
+        dst["mem_peak_max"] = max(dst.get("mem_peak_max", 0), src["mem_peak_max"])
+    for r, n in src.get("exit_reasons", {}).items():
+        er = dst.setdefault("exit_reasons", {})
+        er[r] = er.get(r, 0) + n
+    if src.get("last_end", 0) >= dst.get("last_end", 0) or "last_end" not in dst:
+        for f in ("last_exit", "last_end", "last_exit_reason", "last_cpu_usec", "last_mem_peak"):
+            if f in src:
+                dst[f] = src[f]
+
+
+def normalize_aggregate(agg: dict) -> dict:
+    """Merge keys whose kind still ends in a counter (written before kinds were normalised) into their normalised kind,
+    adding the totals. Keys already normal are untouched, so a second pass changes nothing."""
+    out: dict = {}
+    for k in sorted(agg):
+        klass, repo, kind = k.split("|", 2)
+        nk = f"{klass}|{repo}|{strip_counter(kind)}"
+        if nk in out:
+            _merge_into(out[nk], agg[k])
+        else:
+            out[nk] = json.loads(json.dumps(agg[k]))
+    return out
+
+
 def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
                      mem_peak: int | None, scoped: bool, end: float,
                      io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
     """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage blocks x 512."""
     key = f"{klass}|{repo}|{kind}"
     if key not in agg and len(agg) >= MAX_KEYS:
-        key = f"{klass}|{repo}|other"
-        if key not in agg and len(agg) >= MAX_KEYS + OTHER_KEYS:
-            key = "other|other|other"  # past both budgets everything lands in one key: the total stays bounded
+        # Full: drop the least recently used key (last_end is its last-seen time). Its series disappears from the
+        # textfile; the keys that stay only ever grow. A dropped key that comes back starts again at 0, which rate()
+        # reads as a counter reset.
+        del agg[min(agg, key=lambda k: agg[k].get("last_end", 0))]
     a = agg.setdefault(key, {"runs": 0, "failed": 0, "unscoped": 0, "cpu_usec": 0, "mem_peak_max": 0})
     a["runs"] += 1
     a["failed"] += 1 if exit_code != 0 else 0
@@ -322,6 +363,7 @@ def record_exit(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: 
                 agg = json.load(f)
         except (OSError, ValueError):
             agg = {}
+        agg = normalize_aggregate(agg)
         update_aggregate(agg, klass, repo, kind, **fields)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
