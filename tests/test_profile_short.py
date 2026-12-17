@@ -46,11 +46,34 @@ class ShortProfileTest(unittest.TestCase):
         self.assertNotIn("PRs only: push branch", short("wsl", cwd="/home/you/work/example-direct"))
         self.assertIn("PRs only: push branch", short("wsl", cwd="/home/you/work/example-vendor/sub"))
 
-    def test_without_a_working_directory_notes_are_left_to_the_full_profile(self):
-        for cwd in (None, "", "/elsewhere"):
+    def test_without_a_working_directory_the_repos_with_notes_are_named(self):
+        for cwd in (None, "", "/elsewhere", "/home/you/work"):
             text = short("wsl", cwd=cwd)
             self.assertNotIn(DIRECT_NOTE, text)
-            self.assertIn("Per-repo notes: `stile profile`", text)
+            self.assertIn("Repos with notes (read before landing): example-vendor, example-direct, example-tool, "
+                          "example-rig;", text)
+
+    def test_repos_with_their_own_landing_note_are_starred_from_the_machine_file(self):
+        text = short("wsl")
+        self.assertIn("`pr` (example-lib, example-ui, example-vendor*)", text)
+        self.assertIn("`direct` (example-direct*, example-tool*)", text)
+        self.assertIn("* has its own landing rule: see its note or `stile profile`.", text)
+        self.assertNotIn("example-lib*", text)
+        import dataclasses
+        m = example_machine()
+        plain = dataclasses.replace(m, repos=tuple(dataclasses.replace(r, note="") for r in m.repos))
+        with mock.patch.object(profile, "__version__", "x"):
+            bare = profile.render_short(plain, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free)
+        self.assertNotRegex(bare, r"[\w-]\*[,)]")
+        self.assertNotIn("has its own landing rule", bare)
+        self.assertNotIn("Repos with notes", bare)
+
+    def test_seed_main_and_kill_rules_always_shown(self):
+        for p in ("windows", "wsl"):
+            for kw in ({}, {"cwd": "/home/you/work"}, {"source": "compact"}):
+                text = short(p, **kw)
+                self.assertIn("Never work or commit in a `seed-main` worktree", text, (p, kw))
+                self.assertIn("plain `kill` except for PIDs you started", text, (p, kw))
 
     def test_windows_paths_match_case_and_separator_insensitively(self):
         for cwd in ("D:\\repos\\example-direct", "d:/repos/Example-Direct.worktrees/b", "D:\\repos\\example-direct\\sub\\x"):
@@ -73,10 +96,11 @@ class ShortProfileTest(unittest.TestCase):
         for p in ("windows", "wsl"):
             text = short(p, source="compact", notice=NOTICE)
             self.assertLessEqual(len(text.splitlines()), 7)
-            self.assertLessEqual(len(text.split()), 150)
+            self.assertLessEqual(len(text.split()), 200)
             self.assertIn("stile worktree new", text)
             self.assertIn("stile run --class", text)
-            self.assertIn("`stile profile`", text)
+            self.assertIn("Landing rules per repo: `stile profile`", text)
+            self.assertIn("`STILE_ALLOW` (owner only)", text)
             self.assertNotIn("## Landing", text)
 
     def test_notice_and_heal_note_survive(self):

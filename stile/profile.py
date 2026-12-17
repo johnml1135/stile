@@ -311,6 +311,11 @@ def _low_disks(m: Machine, p: Placement, ctx: ProfileCtx) -> list[str]:
     return out
 
 
+_NEVER = ("Never: `STILE_ALLOW` (owner only), `pkill -f` (use `stile reap <pid>`), plain `kill` except for PIDs you "
+          "started, a plain `--force` push, `claude update`, commits on local main (except `direct` repos).")
+_SEED_LINE = "Never work or commit in a `seed-main` worktree (a build seed)."
+
+
 def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: GuardState, now: float,
                  free_gb: Callable = shutil.disk_usage, heal_problems: int = 0, cwd: str | None = None,
                  source: str = "startup") -> str:
@@ -329,20 +334,24 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
     ]
     if source == "compact":
         lines.append("- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`. "
-                     "Trouble: `stile heal`, then `stile doctor`. Full text: `stile profile`.")
+                     "Landing rules per repo: `stile profile`. " + _NEVER + " " + _SEED_LINE + " "
+                     "Trouble: `stile heal`, then `stile doctor`.")
         return "\n".join(lines) + "\n"
     repos = _repos(m, p)
     lines.append("## Landing")
     for route, text in _SHORT_ROUTES[p].items():
-        names = [r.name for r in repos if _route(r) == route]
+        names = [r.name + ("*" if r.note else "") for r in repos if _route(r) == route]
         if names:
             lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
+    noted = [r.name for r in repos if r.note]
+    if noted:
+        lines.append("- * has its own landing rule: see its note or `stile profile`.")
     lines += [
         "## Rules",
         "- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`; it waits until admitted. "
         "Build env: `stile build-env --shell`.",
-        "- Never: `STILE_ALLOW` (owner only), `pkill -f` (use `stile reap <pid>`), a plain `--force` push, "
-        "`claude update`, commits on local main (except `direct` repos).",
+        "- " + _NEVER,
+        "- " + _SEED_LINE,
         "- Other placement's branches appear as `" + other(p) + "/<branch>`: read them, never commit to them.",
     ]
     lines += _low_disks(m, p, ctx)
@@ -353,8 +362,8 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
         if p == "wsl" and here.follow_main:
             lines.append(f"- {here.name}: worktree `{here.follow_main.worktree}` is a build seed kept at the tip of "
                          f"{here.main}; never work or commit there.")
-    elif any(r.note or (p == "wsl" and r.follow_main) for r in repos):
-        lines.append("- Per-repo notes: `stile profile`.")
+    elif noted:
+        lines.append(f"- Repos with notes (read before landing): {', '.join(noted)}; full text: `stile profile`.")
     lines += [
         "## Trouble",
         "- `stile heal` first (repairs what it can; a refused stile command usually needs it), then "

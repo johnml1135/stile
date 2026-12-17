@@ -146,6 +146,33 @@ class SessionStartTest(Base):
         self.assertTrue(inner["additionalContext"].startswith("# stile: EXAMPLE-PC"))
 
 
+class SessionStartInputTest(Base):
+    def start(self, **data):
+        out = hook.session_start(json.dumps(data), m=M, p=P, paths=self.paths, now=1000.0)
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+    def test_cwd_selects_the_repo_note(self):
+        root = "D:\\repos" if P == "windows" else "/home/you/work"
+        sep = "\\" if P == "windows" else "/"
+        inside = self.start(cwd=f"{root}{sep}example-direct{sep}sub", source="startup")
+        self.assertIn("- example-direct: tool fixes", inside)
+        outside = self.start(cwd=root, source="startup")
+        self.assertNotIn("tool fixes", outside)
+        self.assertIn("Repos with notes", outside)
+
+    def test_source_compact_trims(self):
+        full = self.start(source="startup")
+        compact = self.start(source="compact")
+        self.assertIn("## Landing", full)
+        self.assertNotIn("## Landing", compact)
+        self.assertLess(len(compact.split()), len(full.split()) // 2)
+
+    def test_bad_input_still_gives_a_profile(self):
+        for text in ("", "not json", "[]", json.dumps({"cwd": 5, "source": None})):
+            out = hook.session_start(text, m=M, p=P, paths=self.paths, now=1000.0)
+            self.assertIn("## Landing", json.loads(out)["hookSpecificOutput"]["additionalContext"], text)
+
+
 class ShimTest(Base):
     def run_shim(self, *args, **kw):
         err = io.StringIO()

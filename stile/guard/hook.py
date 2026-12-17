@@ -20,7 +20,7 @@ from ..machine import Machine, Placement, load
 from ..paths import Paths, paths_for
 from ..placement import detect, other, other_placement_argv
 from . import polling, state
-from .decide import Call, evaluate
+from .decide import Call, Verdict, evaluate
 from .rules import GitFacts
 from .state import GuardMode
 
@@ -97,10 +97,7 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
         if not isinstance(command, str):
             raise ValueError("the hook input has no tool_input.command")
-        if tool_input.get("run_in_background") is not True and polling.polls(command):
-            return json.dumps({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": polling.MESSAGE}}), 0
+        poll = tool_input.get("run_in_background") is not True and polling.polls(command)
         m = m or load()
         guard = m.guardrails
         session = data.get("session_id")
@@ -108,7 +105,12 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
                     cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd(),
                     env=os.environ if env is None else env, session=session if isinstance(session, str) else None,
                     powershell=tool == "PowerShell")
-        verdict = evaluate(call, guard.rules, state.load(paths), facts=GitFacts(m, p), agent_env=guard.agent_env)
+        gstate = state.load(paths)
+        verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env)
+        if poll:  # same mode and the same records as the machine.toml rules, so it can be counted and turned down
+            action = "block" if gstate.mode == "block" else "warn"
+            note = "" if action == "block" else " (this will be blocked after the warn period)"
+            verdict = Verdict(polling.RULE_ID, action, polling.MESSAGE + note, (polling.RULE_ID,))
         try:  # bookkeeping never changes the verdict
             state.record_call(paths, call, now, idle_gap_s=guard.idle_gap_s, agent_env=guard.agent_env,
                               ppid=os.getppid())
