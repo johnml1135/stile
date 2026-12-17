@@ -423,6 +423,18 @@ def render_apply(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _record_agent_io(rd, state_dir: str | None) -> None:
+    proc_root = getattr(rd, "root", None)
+    if proc_root is None:
+        return
+    try:
+        from . import metrics
+        from .paths import paths_for
+        metrics.write_agent_io_metrics(state_dir or paths_for("wsl", os.environ).state, proc_root=proc_root)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bus=None, state_dir: str | None = None,
               now: float | None = None) -> dict:
     if p != "wsl":
@@ -435,6 +447,8 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
             nested = {n for s in found for n in nested_servers(rd, s)}
             found = [s for s in found if s not in nested]
             if len(found) != 1:
+                if args.apply:
+                    _record_agent_io(rd, state_dir)
                 return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": ""}
         if len(found) != 1:
             raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
@@ -449,6 +463,7 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
         return {"adopt": {"server": server, "applied": False, "plan": rows, "nested": nested},
                 "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + note}
     done = apply(rd, bus, server)
+    _record_agent_io(rd, state_dir)
     left = sum(len(r["left_behind"]) for r in done)
     if getattr(args, "auto", False):
         return _auto_result(server, done, nested, state_dir, time.time() if now is None else now)

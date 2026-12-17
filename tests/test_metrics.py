@@ -116,8 +116,27 @@ class GoldenTest(unittest.TestCase):
 
     def test_process_groups_cover_the_listed_programs(self):
         for name in ("rustc", "rustfmt", "cargo", "dotnet-testhost", "dotnet-VBCSCompiler", "dotnet-msbuild", "pwsh:",
-                     "python:", "sh-loop", "motif", "pangloss", "stile", "claude"):
+                     "python:", "sh-loop", "motif", "pangloss", "stile", "claude", "agy"):
             self.assertIn(f'name: "{name}', metrics.PROCESS_CONFIG)
+
+    def test_agy_cmdline_regex_matches_agy_and_antigravity_only(self):
+        m = re.search(r'- name: "agy"\n\s+cmdline:\s+\[\'([^\']+)\'\]', metrics.PROCESS_CONFIG)
+        self.assertIsNotNone(m)
+        pat = re.compile(m.group(1))
+        for good in ("/home/u/.local/bin/agy", "agy --mode auto", "/opt/antigravity", "/opt/antigravity/antigravity --x"):
+            self.assertIsNotNone(pat.search(good), good)
+        for bad in ("grep agy", "bash -c agy", "/usr/bin/agreements"):
+            self.assertIsNone(pat.search(bad), bad)
+
+    def test_rules_include_runaway_write_alerts(self):
+        for group, alert in (("stile-disk-writes", "StileAgentWriteRateHigh"),
+                             ("stile-disk-writes", "StileDiskWriteRateHigh"),
+                             ("stile-disk-writes", "StileRootDiskWriteVolume24hHigh")):
+            self.assertIn(f"name: {group}", metrics.RULES)
+            self.assertIn(f"alert: {alert}", metrics.RULES)
+        self.assertIn("stile_agent_own_write_bytes_total", metrics.RULES)
+        self.assertIn("{{ $labels.agent }}", metrics.RULES)
+        self.assertIn("{{ $labels.device }}", metrics.RULES)
 
     def test_the_units_are_on_the_declared_list_and_retire_with_the_table(self):
         got = {u.name for u in install.builtin_units(M, "wsl", LPATHS)}
@@ -316,7 +335,7 @@ class InstallTest(unittest.TestCase):
 
 class DoctorTest(unittest.TestCase):
     def host(self, *, installed=True, version_ok=True, active=True, up=None, samples=1, vm=True, du="1073741824\t/x",
-             store_gb=None):
+             store_gb=None, alerts=()):
         files, sysd, said = {}, {}, {}
         for c in COMPONENTS:
             if installed:
@@ -327,9 +346,11 @@ class DoctorTest(unittest.TestCase):
         up = up if up is not None else {j: "1" for j in metrics.JOB_OF.values()}
         upj = {"status": "success", "data": {"result": [{"metric": {"job": j}, "value": [0, v]} for j, v in up.items()]}}
         cnt = {"status": "success", "data": {"result": [{"metric": {}, "value": [0, str(samples)]}] if samples else []}}
+        alj = {"status": "success", "data": {"alerts": list(alerts)}}
         if vm:
             h.f.answers[f"-fsS --noproxy * -m 10 {metrics.query_url(F, 'up')}"] = ok(json.dumps(upj))
             h.f.answers[f"-fsS --noproxy * -m 10 {metrics.query_url(F, 'count(count_over_time(up[120s]))')}"] = ok(json.dumps(cnt))
+            h.f.answers[f"-fsS --noproxy * -m 10 {metrics.alerts_url(F)}"] = ok(json.dumps(alj))
         h.f.answers[f"-sb {LAY.store}"] = ok(du if store_gb is None else f"{int(store_gb * 2 ** 30)}\t{LAY.store}")
         orig = h.f.run
 
@@ -351,7 +372,7 @@ class DoctorTest(unittest.TestCase):
         fail = self.result(self.host(), "D-L14", machine(enabled=False))
         self.assertEqual(fail.status, "fail")
         self.assertIn("no reason", fail.summary)
-        for id in ("D-L15", "D-L16", "D-L17"):
+        for id in ("D-L15", "D-L16", "D-L17", "D-L21"):
             self.assertEqual(self.result(self.host(), id, machine(enabled=False, reason="r")).status, "ok", id)
 
     def test_the_fix_for_a_missing_binary_names_the_command(self):
@@ -369,7 +390,7 @@ class DoctorTest(unittest.TestCase):
 
     def test_all_good(self):
         h = self.host()
-        for id in ("D-L14", "D-L15", "D-L16", "D-L17"):
+        for id in ("D-L14", "D-L15", "D-L16", "D-L17", "D-L21"):
             self.assertEqual(self.result(h, id).status, "ok", id)
 
     def test_dl14_fails_on_missing_wrong_version_or_not_running(self):
@@ -401,6 +422,29 @@ class DoctorTest(unittest.TestCase):
         h = self.host()
         h.f.answers.pop(f"-sb {LAY.store}")
         self.assertEqual(self.result(h, "D-L17").status, "unknown")
+
+    def test_dl21_alerts_handling_and_windows_opt_out(self):
+        from stile import doctor_hosts
+        self.assertIn(("D-L21", "wsl", doctor_hosts.check_dl21), doctor_hosts.CHECKS)
+        self.assertEqual(metrics.check_alerts(M, "windows", self.host().ctx(), doctor._res).status, "ok")
+        self.assertEqual(self.result(self.host(vm=False), "D-L21").status, "unknown")
+        pending = [{"name": "StileAgentWriteRateHigh", "state": "pending", "annotations": {"summary": "warming up"}}]
+        self.assertEqual(self.result(self.host(alerts=pending), "D-L21").status, "ok")
+        firing = [
+            *pending,
+            {"name": "StileAgentWriteRateHigh", "state": "firing",
+             "labels": {"agent": "agy"}, "annotations": {"summary": "agy writing fast"}},
+        ]
+        r = self.result(self.host(alerts=firing), "D-L21")
+        self.assertEqual(r.status, "warn")
+        self.assertIn("1 vmalert alert(s) firing", r.summary)
+        self.assertIn("StileAgentWriteRateHigh", r.summary)
+        self.assertIn("agy writing fast", r.summary)
+        self.assertEqual(r.detail["alerts"][0]["name"], "StileAgentWriteRateHigh")
+        for payload in ({"status": "success", "data": None}, {"status": "success", "data": {"alerts": None}}):
+            h = self.host()
+            h.f.answers[f"-fsS --noproxy * -m 10 {metrics.alerts_url(F)}"] = ok(json.dumps(payload))
+            self.assertEqual(self.result(h, "D-L21").status, "ok", payload)
 
 
 class HealTest(unittest.TestCase):
@@ -566,6 +610,79 @@ class QueryTest(unittest.TestCase):
         self.assertIn("cadvisor: DOWN", out["text"])
         self.assertIn("newest sample: 7 s ago", out["text"])
         self.assertIn("3.0 MiB", out["text"])
+
+
+class AgentIoTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proc = os.path.join(self.tmp.name, "proc")
+        self.state = os.path.join(self.tmp.name, "state")
+        self.textfile = os.path.join(self.state, "metrics", "textfile")
+        os.makedirs(self.proc)
+        os.makedirs(self.textfile)
+
+    def add_proc(self, pid, argv, starttime, threads, comm="agy", pid_io_wb=999_999_999_999):
+        pdir = Path(self.proc) / str(pid)
+        (pdir / "task").mkdir(parents=True, exist_ok=True)
+        (pdir / "cmdline").write_bytes(("\0".join(argv) + ("\0" if argv else "")).encode("utf-8"))
+        after = ["S", "1", "1", "1", "0", "-1", "0", "0", "0", "0", "0", "0", "0", "0", "0",
+                 "20", "0", str(len(threads)), "0", str(starttime), "0"]
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(after) + "\n", encoding="utf-8")
+        # Process-level /proc/<pid>/io includes reaped children and MUST be ignored.
+        (pdir / "io").write_text(f"wchar: {pid_io_wb}\nwrite_bytes: {pid_io_wb}\n", encoding="utf-8")
+        for tid, (wb, wc) in threads.items():
+            tdir = pdir / "task" / str(tid)
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "io").write_text(f"rchar: 10\nwchar: {wc}\nwrite_bytes: {wb}\n", encoding="utf-8")
+
+    def prom(self):
+        return (Path(self.textfile) / "stile_agent_io.prom").read_text(encoding="utf-8")
+
+    def test_sums_own_threads_ignores_pid_io_and_handles_parens_in_comm(self):
+        self.add_proc(10, ["/home/u/.local/bin/agy", "--mode", "auto"], 100,
+                      {10: (1000, 2000), 11: (500, 700)}, comm="agy (helper)", pid_io_wb=888_888_888)
+        self.add_proc(20, ["/home/u/.local/share/claude/versions/2.1.0"], 200,
+                      {20: (300, 400)}, comm="claude", pid_io_wb=777_777_777)
+        self.add_proc(30, ["grep", "agy"], 300, {30: (50000, 50000)}, comm="grep")
+        self.add_proc(31, ["bash", "-c", "claude"], 301, {31: (50000, 50000)}, comm="bash")
+        self.add_proc(32, [], 302, {32: (50000, 50000)}, comm="kworker")
+        self.assertTrue(metrics.write_agent_io_metrics(self.state, proc_root=self.proc))
+        txt = self.prom()
+        self.assertIn('stile_agent_own_write_bytes_total{agent="agy"} 1500', txt)
+        self.assertIn('stile_agent_own_write_bytes_total{agent="claude"} 300', txt)
+        self.assertIn('stile_agent_own_wchar_bytes_total{agent="agy"} 2700', txt)
+        self.assertIn('stile_agent_own_wchar_bytes_total{agent="claude"} 400', txt)
+        self.assertIn('stile_agent_own_processes{agent="agy"} 1', txt)
+        self.assertIn('stile_agent_own_processes{agent="claude"} 1', txt)
+
+    def test_pid_reuse_and_exit_keep_totals_monotonic_and_prune_state(self):
+        import shutil
+        self.add_proc(10, ["agy"], 100, {10: (1000, 2000)})
+        metrics.write_agent_io_metrics(self.state, proc_root=self.proc)
+        # Same PID, same starttime grows; then PID 10 exits and is replaced by PID 10 with new starttime=500.
+        self.add_proc(10, ["agy"], 100, {10: (1600, 2500)})
+        metrics.write_agent_io_metrics(self.state, proc_root=self.proc)
+        shutil.rmtree(Path(self.proc) / "10")
+        self.add_proc(10, ["/opt/antigravity"], 500, {10: (400, 800)})
+        metrics.write_agent_io_metrics(self.state, proc_root=self.proc)
+        # Now PID 10 exits completely -> 0 live processes, both labels still emitted, totals preserved.
+        shutil.rmtree(Path(self.proc) / "10")
+        metrics.write_agent_io_metrics(self.state, proc_root=self.proc)
+        txt = self.prom()
+        self.assertIn('stile_agent_own_write_bytes_total{agent="agy"} 2000', txt)
+        self.assertIn('stile_agent_own_wchar_bytes_total{agent="agy"} 3300', txt)
+        self.assertIn('stile_agent_own_write_bytes_total{agent="claude"} 0', txt)
+        self.assertIn('stile_agent_own_processes{agent="agy"} 0', txt)
+        self.assertIn('stile_agent_own_processes{agent="claude"} 0', txt)
+        state = json.loads((Path(self.state) / "metrics" / "agent-io-state.json").read_text())
+        self.assertEqual(state["pids"], {})
+
+    def test_missing_proc_or_textfile_never_raises(self):
+        self.assertFalse(metrics.write_agent_io_metrics(self.state, proc_root=os.path.join(self.tmp.name, "nope")))
+        no_state = os.path.join(self.tmp.name, "no-state")
+        self.assertFalse(metrics.write_agent_io_metrics(no_state, proc_root=self.proc))
+        self.assertFalse(os.path.exists(os.path.join(no_state, "metrics", "agent-io-state.json")))
 
 
 if __name__ == "__main__":
