@@ -164,8 +164,8 @@ working directory is in; low disk space appears only below the warning level. Af
 `AGENTS.md` carries it too.
 
 `stile hook pre-tool-use` refuses a foreground Bash or PowerShell command that waits by polling: a `while`, `until`
-or `for` loop containing `sleep`, or a `sleep` of 60 s or more. The refusal says to run one command that ends when the
-work ends with `run_in_background` and end the turn. It allows `run_in_background`, scripts written to a file (heredocs
+or `for` loop containing `sleep`, or a `sleep` of 60 s or more. The refusal says this is not a blocker: start the command that
+ends when the work ends with `run_in_background` (not `&` or `nohup`) and end the turn. It allows `run_in_background`, scripts written to a file (heredocs
 and quoted text), and short sleeps, and fails open on anything it cannot read.
 
 ### Rate-limit usage

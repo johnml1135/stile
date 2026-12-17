@@ -111,6 +111,14 @@ class PollingHookTest(Base):
         self.assertEqual(self.run_hook("until [ -f done ]; do sleep 10; done", background=True), ("", 0))
         self.assertEqual(self.run_hook("sleep 300; cat log", background=True), ("", 0))
 
+    def test_message_says_not_a_blocker_and_to_start_it_in_the_background(self):
+        m = polling.MESSAGE
+        self.assertIn("[G-POLL] Not a blocker", m)
+        self.assertIn("run_in_background", m)
+        self.assertIn("not `&` or `nohup`", m)
+        self.assertIn("`stile run ...`", m)
+        self.assertIn("`gh pr checks <n> --watch`", m)
+
     def test_warn_mode_warns_and_both_modes_record_the_event(self):
         out, code = self.run_hook("sleep 300")
         obj = json.loads(out)
