@@ -12,10 +12,10 @@ import re
 LONG_SLEEP_S = 60.0
 
 RULE_ID = "G-POLL"
-MESSAGE = ("stile: [G-POLL] a foreground command that waits by polling (a loop with `sleep`, or `sleep` of "
-           f"{LONG_SLEEP_S:g} s or more) costs a model turn per check. Use: run one command that ends when the work "
-           "ends (for example `stile run ...`, `gh pr checks <n> --watch`, or a script that waits itself) with "
-           "run_in_background, then end your turn; its exit wakes you.")
+MESSAGE = ("stile: [G-POLL] Not a blocker: go on with the work. Polling in the foreground (a `sleep` loop, or "
+           f"`sleep` of {LONG_SLEEP_S:g} s or more) costs a turn per check. Start the command that ends when the work "
+           "ends (for example `stile run ...`, `gh pr checks <n> --watch`) with run_in_background, not `&` or "
+           "`nohup`, then end your turn; its exit wakes you.")
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w]*)\1[^\n]*\n.*?^\s*\2[ \t]*$", re.S | re.M)
 _HERESTRING_PS = re.compile(r"@(['\"]).*?^\1@", re.S | re.M)
