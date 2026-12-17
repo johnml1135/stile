@@ -239,42 +239,6 @@ class AggregateTests(unittest.TestCase):
             self._run(agg, "r", f"k{i}", end=float(i))
         self.assertEqual(len(agg), runclass.MAX_KEYS)
 
-    def test_migration_merges_counter_suffixed_keys_by_adding_totals(self):
-        agg = {}
-        for i, n in enumerate(("review_1", "review_22", "review-333", "review")):
-            self._run(agg, "r", n, end=float(i + 1), cpu=10)
-        self._run(agg, "r", "1785", end=9.0)
-        self._run(agg, "s", "review_5", end=2.0)
-        agg["normal|r|review_1"]["exit_reasons"] = {"oom": 2}
-        agg["normal|r|review_22"]["exit_reasons"] = {"oom": 1, "timeout": 1}
-        agg["normal|r|review_22"]["mem_peak_max"] = 77
-        once = runclass.normalize_aggregate(agg)
-        self.assertEqual(sorted(once), ["normal|r|review", "normal|r|x", "normal|s|review"])
-        r = once["normal|r|review"]
-        self.assertEqual((r["runs"], r["cpu_usec"], r["mem_peak_max"], r["last_end"]), (4, 40, 77, 4.0))
-        self.assertEqual(r["exit_reasons"], {"oom": 3, "timeout": 1})
-        self.assertEqual(sum(a["runs"] for a in once.values()), sum(a["runs"] for a in agg.values()))
-        self.assertEqual(runclass.normalize_aggregate(once), once)  # idempotent
-
-    def test_record_exit_migrates_an_existing_file_once(self):
-        with tempfile.TemporaryDirectory() as d:
-            state, text = os.path.join(d, "state"), os.path.join(d, "text")
-            os.makedirs(state)
-            old = {}
-            for i in range(60):
-                self._run(old, "r", f"review_{i}", end=float(i))
-            with open(os.path.join(state, "run-class.json"), "w", encoding="utf-8") as f:
-                json.dump(old, f)
-            kw = dict(exit_code=0, cpu_usec=1, mem_peak=1, scoped=True, end=100.0)
-            runclass.record_exit(state, text, "normal", "r", "review", **kw)
-            with open(os.path.join(state, "run-class.json"), encoding="utf-8") as f:
-                agg = json.load(f)
-            self.assertEqual(list(agg), ["normal|r|review"])
-            self.assertEqual(agg["normal|r|review"]["runs"], 61)
-            runclass.record_exit(state, text, "normal", "r", "review", **kw)
-            with open(os.path.join(state, "run-class.json"), encoding="utf-8") as f:
-                self.assertEqual(json.load(f)["normal|r|review"]["runs"], 62)  # no second merge, nothing doubled
-
     def test_render_lines(self):
         agg = {}
         runclass.update_aggregate(agg, "background", "r", "probe", exit_code=3, cpu_usec=2_500_000, mem_peak=4096, scoped=False, end=5.0)

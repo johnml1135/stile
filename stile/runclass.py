@@ -259,39 +259,6 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
     return lines
 
 
-_SUMS = ("runs", "failed", "unscoped", "cpu_usec", "read_bytes", "write_bytes", "io_estimated")
-
-
-def _merge_into(dst: dict, src: Mapping) -> None:
-    """Add src's totals to dst. Counters add, the peak takes the larger, the `last_*` fields come from the later run."""
-    for f in _SUMS:
-        if f in src:
-            dst[f] = dst.get(f, 0) + src[f]
-    if "mem_peak_max" in src:
-        dst["mem_peak_max"] = max(dst.get("mem_peak_max", 0), src["mem_peak_max"])
-    for r, n in src.get("exit_reasons", {}).items():
-        er = dst.setdefault("exit_reasons", {})
-        er[r] = er.get(r, 0) + n
-    if src.get("last_end", 0) >= dst.get("last_end", 0) or "last_end" not in dst:
-        for f in ("last_exit", "last_end", "last_exit_reason", "last_cpu_usec", "last_mem_peak"):
-            if f in src:
-                dst[f] = src[f]
-
-
-def normalize_aggregate(agg: dict) -> dict:
-    """Merge keys whose kind still ends in a counter (written before kinds were normalised) into their normalised kind,
-    adding the totals. Keys already normal are untouched, so a second pass changes nothing."""
-    out: dict = {}
-    for k in sorted(agg):
-        klass, repo, kind = k.split("|", 2)
-        nk = f"{klass}|{repo}|{strip_counter(kind)}"
-        if nk in out:
-            _merge_into(out[nk], agg[k])
-        else:
-            out[nk] = json.loads(json.dumps(agg[k]))
-    return out
-
-
 def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
                      mem_peak: int | None, scoped: bool, end: float,
                      io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
@@ -363,7 +330,6 @@ def record_exit(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: 
                 agg = json.load(f)
         except (OSError, ValueError):
             agg = {}
-        agg = normalize_aggregate(agg)
         update_aggregate(agg, klass, repo, kind, **fields)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
