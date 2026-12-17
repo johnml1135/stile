@@ -291,7 +291,9 @@ class RepoChecks(unittest.TestCase):
         if behind is not None:
             answers[f"rev-list --count {head}..{remote}"] = behind if isinstance(behind, Proc) else ok(f"{behind}\n")
         if status is not None:
-            answers["status --porcelain"] = status if isinstance(status, Proc) else ok(status)
+            answers["--no-optional-locks status --porcelain --untracked-files=normal"] = (
+                status if isinstance(status, Proc) else ok(status)
+            )
         return Fake(answers=answers, dirs={clone: []} if exists else {})
 
     def test_dr10_on_main_is_ok(self):
@@ -320,8 +322,8 @@ class RepoChecks(unittest.TestCase):
 
     def test_dr10_clean_over_threshold_warns(self):
         limit = doctor.ROOT_BEHIND_MAX_COMMITS
-        # linked worktree on main does not mask a stale root checkout
-        extra = f"worktree {CLONE_W}.worktrees\\other\nHEAD bbb\nbranch refs/heads/main\n"
+        # linked worktree on another branch leaves root free to switch directly to main
+        extra = f"worktree {CLONE_W}.worktrees\\other\nHEAD ccc\nbranch refs/heads/feat/other\n"
         fake = self.dr10_fake("windows", branch="feat/old", behind=limit + 1, status="", extra_wt=extra)
         r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
         self.assertEqual(r.status, "warn")
@@ -330,6 +332,16 @@ class RepoChecks(unittest.TestCase):
         self.assertIn("origin/main", r.summary)
         self.assertEqual(r.fix, f"git -C {CLONE_W} switch main")
         self.assertEqual((r.detail["branch"], r.detail["behind"]), ("feat/old", limit + 1))
+
+    def test_dr10_warns_with_holder_hint_when_linked_worktree_holds_main(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        holder = f"{CLONE_W}.worktrees\\other"
+        extra = f"worktree {holder}\nHEAD bbb\nbranch refs/heads/main\n"
+        fake = self.dr10_fake("windows", branch="feat/old", behind=limit + 1, status="", extra_wt=extra)
+        r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "warn")
+        self.assertIn(holder, r.fix)
+        self.assertIn(f"git -C {CLONE_W} switch main", r.fix)
 
     def test_dr10_detached_head_clean_over_threshold_warns(self):
         limit = doctor.ROOT_BEHIND_MAX_COMMITS

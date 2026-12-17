@@ -659,6 +659,20 @@ def _root_worktree(listing: str) -> tuple[str | None, str | None, bool]:
     return head, branch, bare
 
 
+def _linked_branch_holder(listing: str, branch: str) -> str | None:
+    """Path of the first linked worktree (after the root stanza) holding refs/heads/<branch>, or None."""
+    want = f"branch refs/heads/{branch}"
+    stanza = 0
+    cur = None
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            stanza += 1
+            cur = line[len("worktree "):]
+        elif stanza >= 2 and line == want and cur is not None:
+            return cur
+    return None
+
+
 def check_dr10(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     """Warn when a clone's clean root checkout is off main and far behind the remote's main branch. Report only."""
     out = []
@@ -694,7 +708,7 @@ def check_dr10(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
                             f"{repo.name}: root checkout is on {where}, {behind} commit(s) behind {source}/{main}",
                             branch=branch, behind=behind, **base))
             continue
-        st = _git(ctx, m, p, clone, "status", "--porcelain")
+        st = _git(ctx, m, p, clone, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")
         if st.code != 0:
             continue
         if st.out.strip():
@@ -702,10 +716,14 @@ def check_dr10(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
                             f"{repo.name}: root checkout is on {where} ({behind} commit(s) behind {source}/{main}) with local changes",
                             branch=branch, behind=behind, dirty=True, **base))
             continue
+        holder = _linked_branch_holder(wt.out, main)
+        if holder:
+            fix = f"{main} is checked out in {holder}; detach or switch it first, then run git -C {clone} switch {main}"
+        else:
+            fix = f"git -C {clone} switch {main}"
         out.append(_res("D-R10", p, "warn",
                         f"{repo.name}: clean root checkout is on {where}, {behind} commits behind {source}/{main}",
-                        f"git -C {clone} switch {main}",
-                        branch=branch, behind=behind, threshold=ROOT_BEHIND_MAX_COMMITS, **base))
+                        fix, branch=branch, behind=behind, threshold=ROOT_BEHIND_MAX_COMMITS, **base))
     return out
 
 
