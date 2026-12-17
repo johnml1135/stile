@@ -666,7 +666,8 @@ def collect_agent_io(state_dir: str, proc_root: str = "/proc") -> dict:
 def write_agent_io_metrics(state_dir: str, proc_root: str = "/proc") -> bool:
     """Collect own-thread agent write counters and write stile_agent_io.prom; never raises."""
     try:
-        if not os.path.isdir(proc_root):
+        tdir = textfile.dir_for(state_dir)
+        if not os.path.isdir(proc_root) or not os.path.isdir(tdir):
             return False
         got = collect_agent_io(state_dir, proc_root=proc_root)
         lines = [
@@ -686,7 +687,7 @@ def write_agent_io_metrics(state_dir: str, proc_root: str = "/proc") -> bool:
                 [({"agent": a}, got["processes"][a]) for a in _AGENT_NAMES],
             ),
         ]
-        return textfile.write_metrics(AGENT_IO_METRICS, lines, directory=textfile.dir_for(state_dir))
+        return textfile.write_metrics(AGENT_IO_METRICS, lines, directory=tdir)
     except Exception:  # noqa: BLE001
         return False
 
@@ -823,7 +824,9 @@ def check_alerts(m, p, ctx, res):
     got = _curl_json(ctx, alerts_url(f))
     if got is None:
         return res("D-L21", p, "unknown", f"vmalert does not answer on 127.0.0.1:{f.vmalert_port}")
-    raw_alerts = got.get("data", {}).get("alerts", [])
+    data = got.get("data") if isinstance(got, dict) else None
+    alerts = data.get("alerts") if isinstance(data, dict) else None
+    raw_alerts = alerts if isinstance(alerts, list) else []
     firing = [a for a in raw_alerts if isinstance(a, dict) and a.get("state") == "firing"]
     if firing:
         items, summaries = [], []

@@ -123,7 +123,7 @@ class GoldenTest(unittest.TestCase):
         m = re.search(r'- name: "agy"\n\s+cmdline:\s+\[\'([^\']+)\'\]', metrics.PROCESS_CONFIG)
         self.assertIsNotNone(m)
         pat = re.compile(m.group(1))
-        for good in ("/home/johnm/.local/bin/agy", "agy --mode auto", "/opt/antigravity", "/opt/antigravity/antigravity --x"):
+        for good in ("/home/u/.local/bin/agy", "agy --mode auto", "/opt/antigravity", "/opt/antigravity/antigravity --x"):
             self.assertIsNotNone(pat.search(good), good)
         for bad in ("grep agy", "bash -c agy", "/usr/bin/agreements"):
             self.assertIsNone(pat.search(bad), bad)
@@ -441,6 +441,10 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("StileAgentWriteRateHigh", r.summary)
         self.assertIn("agy writing fast", r.summary)
         self.assertEqual(r.detail["alerts"][0]["name"], "StileAgentWriteRateHigh")
+        for payload in ({"status": "success", "data": None}, {"status": "success", "data": {"alerts": None}}):
+            h = self.host()
+            h.f.answers[f"-fsS --noproxy * -m 10 {metrics.alerts_url(F)}"] = ok(json.dumps(payload))
+            self.assertEqual(self.result(h, "D-L21").status, "ok", payload)
 
 
 class HealTest(unittest.TestCase):
@@ -636,7 +640,7 @@ class AgentIoTest(unittest.TestCase):
         return (Path(self.textfile) / "stile_agent_io.prom").read_text(encoding="utf-8")
 
     def test_sums_own_threads_ignores_pid_io_and_handles_parens_in_comm(self):
-        self.add_proc(10, ["/home/johnm/.local/bin/agy", "--mode", "auto"], 100,
+        self.add_proc(10, ["/home/u/.local/bin/agy", "--mode", "auto"], 100,
                       {10: (1000, 2000), 11: (500, 700)}, comm="agy (helper)", pid_io_wb=888_888_888)
         self.add_proc(20, ["/home/u/.local/share/claude/versions/2.1.0"], 200,
                       {20: (300, 400)}, comm="claude", pid_io_wb=777_777_777)
@@ -676,7 +680,9 @@ class AgentIoTest(unittest.TestCase):
 
     def test_missing_proc_or_textfile_never_raises(self):
         self.assertFalse(metrics.write_agent_io_metrics(self.state, proc_root=os.path.join(self.tmp.name, "nope")))
-        self.assertFalse(metrics.write_agent_io_metrics(os.path.join(self.tmp.name, "no-state"), proc_root=self.proc))
+        no_state = os.path.join(self.tmp.name, "no-state")
+        self.assertFalse(metrics.write_agent_io_metrics(no_state, proc_root=self.proc))
+        self.assertFalse(os.path.exists(os.path.join(no_state, "metrics", "agent-io-state.json")))
 
 
 if __name__ == "__main__":
