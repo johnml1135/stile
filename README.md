@@ -135,7 +135,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 
 | Command | What it does |
 |---|---|
-| `profile` | Render the machine profile (`--hook` for the session-start hook). |
+| `profile` | Render the full machine profile (`--hook`: the short SessionStart text). |
 | `doctor` | Check both placements. |
 | `worktree new\|list\|remove\|adopt` | Create, list, remove and adopt worktrees. |
 | `fetch-other` | Fetch refs from the other placement's bridge. |
@@ -154,6 +154,19 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 | `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
 | `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
+
+### Session profile and the polling refusal
+The SessionStart hook injects a short profile (under 450 words): placement and the other side being off limits, the
+repos root and worktree commands, how each repo lands, `stile run --class` for heavy work, the few things never to do,
+and where to look when something is wrong. A per-repo note from the machine file appears only for the repo the session's
+working directory is in; low disk space appears only below the warning level. After a compaction (hook source
+`compact`) only the placement, worktree and trouble lines are injected. `stile profile` prints the full text; Codex's
+`AGENTS.md` carries it too.
+
+`stile hook pre-tool-use` refuses a foreground Bash or PowerShell command that waits by polling: a `while`, `until`
+or `for` loop containing `sleep`, or a `sleep` of 60 s or more. The refusal says to run one command that ends when the
+work ends with `run_in_background` and end the turn. It allows `run_in_background`, scripts written to a file (heredocs
+and quoted text), and short sleeps, and fails open on anything it cannot read.
 
 ### Rate-limit usage
 
