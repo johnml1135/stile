@@ -143,7 +143,7 @@ class SessionStartTest(Base):
         obj = json.loads(out)
         inner = obj["hookSpecificOutput"]
         self.assertEqual(inner["hookEventName"], "SessionStart")
-        self.assertTrue(inner["additionalContext"].startswith("# Machine profile: EXAMPLE-PC"))
+        self.assertTrue(inner["additionalContext"].startswith("# stile: EXAMPLE-PC"))
 
 
 class ShimTest(Base):

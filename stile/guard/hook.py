@@ -19,7 +19,7 @@ from ..errors import Refused, StileError, Unreachable, Usage
 from ..machine import Machine, Placement, load
 from ..paths import Paths, paths_for
 from ..placement import detect, other, other_placement_argv
-from . import state
+from . import polling, state
 from .decide import Call, evaluate
 from .rules import GitFacts
 from .state import GuardMode
@@ -62,7 +62,16 @@ def session_start(stdin: str, *, m: Machine | None = None, p: Placement | None =
         from ..notice import read as read_notice
         now = time.time() if now is None else now
         m = m or load()
-        text = profile.render_profile(m, p, notice=read_notice(paths, now), guard=state.load(paths), now=now)
+        cwd, source = None, "startup"
+        try:  # the hook input is optional: without it the short profile still renders
+            data = json.loads(stdin)
+            if isinstance(data, dict):
+                cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
+                source = data.get("source") if isinstance(data.get("source"), str) else "startup"
+        except ValueError:
+            pass
+        text = profile.render_short(m, p, notice=read_notice(paths, now), guard=state.load(paths), now=now,
+                                    cwd=cwd, source=source)
         return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
     except Exception as e:  # noqa: BLE001 - fail open
         state.log_error(paths, f"hook session-start: {type(e).__name__}: {e}")
@@ -88,6 +97,10 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
         if not isinstance(command, str):
             raise ValueError("the hook input has no tool_input.command")
+        if tool_input.get("run_in_background") is not True and polling.polls(command):
+            return json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": polling.MESSAGE}}), 0
         m = m or load()
         guard = m.guardrails
         session = data.get("session_id")

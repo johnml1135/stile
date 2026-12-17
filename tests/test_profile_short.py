@@ -1,0 +1,94 @@
+import unittest
+from unittest import mock
+
+from stile import profile
+from stile.profile import GuardState
+from tests.test_profile import FREE_GB, GIB, NOTICE, NOW, Usage, example_machine, free
+
+DIRECT_NOTE = "tool fixes: commit to main, push origin, then run the installer so every session uses it"
+
+
+def short(p, **kw):
+    with mock.patch.object(profile, "__version__", "3f2a9c1"):
+        return profile.render_short(example_machine(), p, notice=kw.pop("notice", None), guard=GuardState("warn"),
+                                    now=NOW, free_gb=kw.pop("free_gb", free), **kw)
+
+
+class ShortProfileTest(unittest.TestCase):
+    def test_at_most_450_words_on_both_placements(self):
+        for p in ("windows", "wsl"):
+            for notice in (None, NOTICE):
+                words = len(short(p, notice=notice).split())
+                self.assertLessEqual(words, 450, (p, words))
+                self.assertGreater(words, 100)
+
+    def test_keeps_placement_roots_worktree_landing_run_and_trouble(self):
+        for p, root in (("windows", "D:\\repos"), ("wsl", "/home/you/work")):
+            text = short(p)
+            for needle in (f"You are on **{p}**", "off limits", root, "stile worktree new <repo> <branch>",
+                           "stile worktree remove <path>", "`stile run --class <urgent|normal|background> -- <cmd>`",
+                           "`stile heal`", "`stile doctor", "`stile profile`", "`direct` (", "`pr` ("):
+                self.assertIn(needle, text, (p, needle))
+
+    def test_drops_the_long_explanations(self):
+        for p in ("windows", "wsl"):
+            text = short(p)
+            for gone in ("updater", "earlyoom", "drop_caches", "Queue work as GitHub Issues", "measured now", "412 GB",
+                         "| repo |"):
+                self.assertNotIn(gone, text)
+        self.assertNotIn("$", short("wsl"))
+
+    def test_repo_note_only_for_the_repo_the_session_is_in(self):
+        self.assertIn("- example-direct: " + DIRECT_NOTE, short("wsl", cwd="/home/you/work/example-direct.worktrees/x"))
+        self.assertIn("- example-direct: " + DIRECT_NOTE, short("wsl", cwd="/home/you/work/example-direct"))
+        other_repo = short("wsl", cwd="/home/you/work/example-lib.worktrees/x")
+        self.assertNotIn(DIRECT_NOTE, other_repo)
+        self.assertNotIn("PRs only: push branch", short("wsl", cwd="/home/you/work/example-direct"))
+        self.assertIn("PRs only: push branch", short("wsl", cwd="/home/you/work/example-vendor/sub"))
+
+    def test_without_a_working_directory_notes_are_left_to_the_full_profile(self):
+        for cwd in (None, "", "/elsewhere"):
+            text = short("wsl", cwd=cwd)
+            self.assertNotIn(DIRECT_NOTE, text)
+            self.assertIn("Per-repo notes: `stile profile`", text)
+
+    def test_windows_paths_match_case_and_separator_insensitively(self):
+        for cwd in ("D:\\repos\\example-direct", "d:/repos/Example-Direct.worktrees/b", "D:\\repos\\example-direct\\sub\\x"):
+            self.assertIn(DIRECT_NOTE, short("windows", cwd=cwd), cwd)
+        self.assertNotIn(DIRECT_NOTE, short("windows", cwd="D:\\repos\\example-directory"))
+
+    def test_disk_shown_only_below_the_warning_level(self):
+        self.assertNotIn("Low disk", short("wsl"))
+        low = lambda path: Usage(1000 * GIB, 0, 3 * GIB)
+        text = short("wsl", free_gb=low)
+        self.assertIn("Low disk: ", text)
+        self.assertIn("3 GB free", text)
+
+    def test_disk_failure_is_silent(self):
+        def boom(path):
+            raise OSError("gone")
+        self.assertNotIn("Low disk", short("wsl", free_gb=boom))
+
+    def test_compact_keeps_only_a_few_lines(self):
+        for p in ("windows", "wsl"):
+            text = short(p, source="compact", notice=NOTICE)
+            self.assertLessEqual(len(text.splitlines()), 7)
+            self.assertLessEqual(len(text.split()), 150)
+            self.assertIn("stile worktree new", text)
+            self.assertIn("stile run --class", text)
+            self.assertIn("`stile profile`", text)
+            self.assertNotIn("## Landing", text)
+
+    def test_notice_and_heal_note_survive(self):
+        text = short("wsl", notice=NOTICE, heal_problems=2)
+        self.assertIn("**Notice (until 14:30):**", text)
+        self.assertIn("**stile heal:** 2 problem(s)", text)
+
+    def test_the_full_profile_is_still_there(self):
+        full = profile.render_profile(example_machine(), "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free)
+        self.assertGreater(len(full.split()), 1000)
+        self.assertIn("earlyoom", full)
+
+
+if __name__ == "__main__":
+    unittest.main()

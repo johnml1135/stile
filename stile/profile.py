@@ -262,6 +262,108 @@ def render_profile(m: Machine, p: Placement, *, notice: Notice | None, guard: Gu
     return "\n".join(out) + "\n"
 
 
+# ---------------------------------------------------------------- the short profile (SessionStart hook)
+
+_SHORT_ROUTES: dict[Placement, dict[str, str]] = {
+    "windows": {
+        "windows": "the director lands them here (`stile land`); to ask, file a GitHub issue",
+        "wsl": "landed on WSL; your Windows branch is fetched from there, never pushed",
+        "pr": "push your branch (`--force-with-lease` after a rebase, never `--force`), open a draft PR, never merge",
+        "direct": "commit on main, `git push origin main`, never force-push",
+    },
+    "wsl": {
+        "windows": "the director lands them on Windows; to ask, file a GitHub issue; never push your branch there",
+        "wsl": "`stile land <repo> <branch>` here (the lead's call)",
+        "pr": "push your branch (`--force-with-lease` after a rebase, never `--force`), open a draft PR, never merge",
+        "direct": "commit on main, `git push origin main`, never force-push",
+    },
+}
+
+
+def _norm(path: str, p: Placement) -> str:
+    path = path.replace("\\", "/").rstrip("/")
+    return path.lower() if p == "windows" else path
+
+
+def repo_for_cwd(m: Machine, p: Placement, cwd: str | None) -> RepoFacts | None:
+    """The repo whose clone or worktree folder holds `cwd`; None when unknown."""
+    if not cwd or not isinstance(cwd, str):
+        return None
+    here = _norm(cwd, p) + "/"
+    root = _norm(m.placements[p].repos_root, p)
+    for r in _repos(m, p):
+        for base in (f"{root}/{r.name}", f"{root}/{r.name}.worktrees"):
+            if here == base + "/" or here.startswith(base + "/"):
+                return r
+    return None
+
+
+def _low_disks(m: Machine, p: Placement, ctx: ProfileCtx) -> list[str]:
+    out = []
+    for d in m.placements[p].disks:
+        try:
+            free = ctx.free_gb(d.path).free / 1024 ** 3
+        except (OSError, ValueError, AttributeError):
+            continue
+        if free < d.warn_gb:
+            out.append(f"- Low disk: {d.path} has {round(free)} GB free (warn under {_g(d.warn_gb)} GB, block under "
+                       f"{_g(d.block_gb)} GB).")
+    return out
+
+
+def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: GuardState, now: float,
+                 free_gb: Callable = shutil.disk_usage, heal_problems: int = 0, cwd: str | None = None,
+                 source: str = "startup") -> str:
+    """The SessionStart hook text: only what an agent would get wrong. `stile profile` prints the full text."""
+    ctx = ProfileCtx(notice, guard, now, free_gb, True, __version__, heal_problems)
+    root, sep = m.placements[p].repos_root, "\\" if p == "windows" else "/"
+    lines = [f"# stile: {m.machine} ({p})"]
+    for extra in (f_notice(m, p, ctx), f_heal_note(m, p, ctx)):
+        if extra:
+            lines.append(extra)
+    lines += [
+        f"- You are on **{p}**; **{other(p)}** is off limits (never work on or `cd` into its filesystem). "
+        f"Repos root: `{root}`; clones `{root}{sep}<repo>`, worktrees `{root}{sep}<repo>.worktrees{sep}<branch>`.",
+        "- Work in a worktree, never a clone's root checkout: `stile worktree new <repo> <branch>` (path printed last), "
+        "`stile worktree remove <path>`, `stile worktree list <repo>`.",
+    ]
+    if source == "compact":
+        lines.append("- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`. "
+                     "Trouble: `stile heal`, then `stile doctor`. Full text: `stile profile`.")
+        return "\n".join(lines) + "\n"
+    repos = _repos(m, p)
+    lines.append("## Landing")
+    for route, text in _SHORT_ROUTES[p].items():
+        names = [r.name for r in repos if _route(r) == route]
+        if names:
+            lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
+    lines += [
+        "## Rules",
+        "- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`; it waits until admitted. "
+        "Build env: `stile build-env --shell`.",
+        "- Never: `STILE_ALLOW` (owner only), `pkill -f` (use `stile reap <pid>`), a plain `--force` push, "
+        "`claude update`, commits on local main (except `direct` repos).",
+        "- Other placement's branches appear as `" + other(p) + "/<branch>`: read them, never commit to them.",
+    ]
+    lines += _low_disks(m, p, ctx)
+    here = repo_for_cwd(m, p, cwd)
+    if here is not None:
+        if here.note:
+            lines.append(f"- {here.name}: {here.note}")
+        if p == "wsl" and here.follow_main:
+            lines.append(f"- {here.name}: worktree `{here.follow_main.worktree}` is a build seed kept at the tip of "
+                         f"{here.main}; never work or commit there.")
+    elif any(r.note or (p == "wsl" and r.follow_main) for r in repos):
+        lines.append("- Per-repo notes: `stile profile`.")
+    lines += [
+        "## Trouble",
+        "- `stile heal` first (repairs what it can; a refused stile command usually needs it), then "
+        "`stile doctor --placement " + p + "`; report what still fails and never work around a refusal by hand.",
+        "- Full profile on demand: `stile profile`.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------- command
 
 def _args(sub: argparse.ArgumentParser) -> None:
@@ -279,6 +381,8 @@ def cmd_profile(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     text = render_profile(m, p, notice=read_notice(paths, now), guard=read_guard_state(paths), now=now,
                           heal_problems=problems)
     if args.hook:
+        text = render_short(m, p, notice=read_notice(paths, now), guard=read_guard_state(paths), now=now,
+                            heal_problems=problems)
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
     return {"text": text, "lines": len(text.splitlines()), "digest": "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()}
 

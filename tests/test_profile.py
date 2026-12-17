@@ -176,7 +176,7 @@ class ProfileCliTest(unittest.TestCase):
         inner = obj["hookSpecificOutput"]
         self.assertEqual(set(inner), {"hookEventName", "additionalContext"})
         self.assertEqual(inner["hookEventName"], "SessionStart")
-        self.assertTrue(inner["additionalContext"].startswith("# Machine profile: EXAMPLE-PC (wsl placement)"))
+        self.assertTrue(inner["additionalContext"].startswith("# stile: EXAMPLE-PC (wsl)"))
 
     def test_hook_error_prints_empty_object_exit_0(self):
         with mock.patch.object(profile, "render_profile", side_effect=RuntimeError("boom")):
