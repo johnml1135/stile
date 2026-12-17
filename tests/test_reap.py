@@ -310,6 +310,7 @@ class ReapTest(unittest.TestCase):
             fake(801, cwd=inside_cwd, comm="herdr", argv=["/home/u/.local/bin/herdr", "serve"]),
             fake(802, cwd=inside_cwd, comm="node", argv=["node", "/x/bin/claude", "-p"]),
             fake(803, cwd=inside_cwd, comm="codex", argv=["codex"]),
+            fake(807, cwd=inside_cwd, comm="agy", argv=["/home/u/.local/bin/agy"]),
             fake(804, cwd=inside_cwd, comm="systemd", argv=["/lib/systemd/systemd-logind"]),
             fake(805, cwd=inside_cwd, uid=os.getuid() + 1, user="other"),
             fake(806, cwd=inside_cwd, argv=[], comm="kworker"),

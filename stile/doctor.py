@@ -683,7 +683,9 @@ def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
         return _res("D-X12", p, "unknown", f"no shipped skills found at {skills.source_dir()}")
     j = _mod(p).join
     bad, foreign = [], []
-    for root in paths_mod.paths_for(p, ctx.env).claude_skills:
+    pp = paths_mod.paths_for(p, ctx.env)
+    roots = (*pp.claude_skills, *((pp.agy_skills,) if pp.agy_skills else ()))
+    for root in roots:
         for name, files in shipped.items():
             base = j(root, name)
             st = skills.state(files, lambda rel, base=base: ctx.read_file(j(base, *rel.split("/"))),

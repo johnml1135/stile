@@ -152,6 +152,8 @@ process_names:
     comm: [stile]
   - name: "claude"
     cmdline: ['^(\S*/)?claude(\s|$)|/claude/versions/']
+  - name: "agy"
+    comm: [agy]
   - name: "herdr"
     comm: [herdr]
   - name: "bash"

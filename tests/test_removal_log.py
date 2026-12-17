@@ -42,7 +42,8 @@ class RemovalLogTest(unittest.TestCase):
         r = self.new()
         tip = git("rev-parse", "a", cwd=self.win)
         code, out, _ = self.cli("worktree", "remove", r.path, "--delete-branch", "--json",
-                                env={"HERDR_PANE_ID": "w1:p9", "CLAUDE_CODE_SESSION_ID": "sess-1"})
+                                env={"HERDR_PANE_ID": "w1:p9", "CLAUDE_CODE_SESSION_ID": "sess-1",
+                                     "ANTIGRAVITY_CONVERSATION_ID": "conv-1"})
         self.assertEqual(code, 0, out)
         recs = self.records()
         wt = [x for x in recs if x["kind"] == "worktree"]
@@ -56,7 +57,8 @@ class RemovalLogTest(unittest.TestCase):
         self.assertTrue(intent["flags"]["delete_branch"])
         self.assertFalse(intent["flags"]["force"])
         self.assertEqual(intent["caller"]["pid"], os.getpid())
-        self.assertEqual(intent["caller"]["env"], {"CLAUDE_CODE_SESSION_ID": "sess-1", "HERDR_PANE_ID": "w1:p9"})
+        self.assertEqual(intent["caller"]["env"], {"CLAUDE_CODE_SESSION_ID": "sess-1",
+                                                   "ANTIGRAVITY_CONVERSATION_ID": "conv-1", "HERDR_PANE_ID": "w1:p9"})
         self.assertIn("cwd", intent["caller"])
         self.assertLessEqual(len(intent["caller"]["chain"]), 4)
         self.assertEqual(result["outcome"], "removed")

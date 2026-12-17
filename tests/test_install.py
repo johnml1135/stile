@@ -28,9 +28,9 @@ ON_NT = os.name == "nt"
 
 
 def skill_files():
-    """Every file `stile install` writes for the shipped skills, under both Claude config dirs."""
-    return {f"home/{d}/skills/{n}/{rel}" for d in (".claude", ".claude-personal") for n, fs in skills.shipped().items()
-            for rel in [*fs, skills.MARKER]}
+    """Every file `stile install` writes for the shipped skills, under Claude and Antigravity config dirs."""
+    return {f"home/{d}/skills/{n}/{rel}" for d in (".claude", ".claude-personal", ".gemini/config")
+            for n, fs in skills.shipped().items() for rel in [*fs, skills.MARKER]}
 
 
 def wsl_paths(tmp: str) -> Paths:
@@ -179,7 +179,8 @@ class DryRunTest(TmpCase):
             "lad/stile/state/guard/state.json", "lad/stile/bin/stile.cmd", "home/bin/stile.exe", "home/bin/stile.exe.stile", "home/bin/git.exe",
             "home/bin/git.exe.stile",
             "home/Documents/PowerShell/profile.ps1", "home/.claude/settings.json",
-            "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
+            "home/.claude-personal/settings.json", "home/.gemini/config/hooks.json",
+            "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.wslconfig", "lad/stile/state/stile-bridge.xml",
             "lad/stile/state/stile-heal.xml", "lad/stile/state/units.json"} | skill_files())
         self.assertEqual(self.run_.mutating(), [])  # the task query is read-only; no /Create in a dry run
@@ -193,7 +194,8 @@ class DryRunTest(TmpCase):
             "home/.local/state/stile/guard/state.json", "home/.local/state/stile/" + install.RECORD,
             "home/.local/share/stile/bin/stile",
             "home/.local/share/stile/bin/git-guard", "home/.local/share/stile/bin/pane-guard.sh", "home/.claude/settings.json",
-            "home/.claude-personal/settings.json", "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
+            "home/.claude-personal/settings.json", "home/.gemini/config/hooks.json",
+            "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
             "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service",
             "home/.config/systemd/user/stile-agents.slice", "home/.config/systemd/user/stile-urgent.slice",
             "home/.config/systemd/user/stile-agents-adopt.service", "home/.config/systemd/user/stile-agents-adopt.timer",
@@ -374,6 +376,22 @@ class IdempotenceTest(TmpCase):
         cmds = [h["command"] for g in doc["hooks"]["PreToolUse"] for h in g["hooks"]]
         self.assertEqual(cmds, ["other-tool", "/usr/local/bin/stile hook pre-tool-use"])
         self.assertTrue(os.path.exists(paths.claude_settings[0] + ".stile-bak"))
+
+    def test_agy_hooks_keep_foreign_bundles(self):
+        paths = wsl_paths(self.tmp)
+        os.makedirs(os.path.dirname(paths.agy_hooks))
+        with open(paths.agy_hooks, "w", encoding="utf-8") as f:
+            json.dump({"herdr": {"PreInvocation": [{"type": "command", "command": "herdr-state", "timeout": 10}]},
+                       "herdr-inbox": {"Stop": [{"type": "command", "command": "inbox", "timeout": 10}]}}, f)
+        install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
+        with open(paths.agy_hooks, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertIn("herdr", doc)
+        self.assertIn("herdr-inbox", doc)
+        self.assertEqual(doc["stile"]["PreToolUse"][0]["matcher"], "run_command")
+        self.assertEqual(doc["stile"]["PreToolUse"][0]["hooks"][0]["command"],
+                         "/usr/local/bin/stile hook pre-tool-use --format agy")
+        self.assertTrue(os.path.exists(paths.agy_hooks + ".stile-bak"))
 
 
 @unittest.skipIf(ON_NT, "POSIX modes and symlinks")

@@ -31,6 +31,8 @@ class Paths:
     git_bash_bin: str | None
     root: str  # prefix for /usr/local/bin, /etc and /usr/local/sbin on L; "/" live
     units_dir: str = ""  # the drop-in folder of contributed unit declarations (*.toml), next to the machine file
+    agy_hooks: str = ""  # Antigravity CLI global hooks.json (~/.gemini/config/hooks.json)
+    agy_skills: str = ""  # Antigravity CLI global skills folder (~/.gemini/config/skills)
 
 
 def _need(env: Mapping[str, str], name: str) -> str:
@@ -53,7 +55,9 @@ def paths_for(p: Placement, env: Mapping[str, str], root: str = "/") -> Paths:
             codex_home=j(home, ".codex"), wslconfig=j(home, ".wslconfig"),
             pwsh_profile=j(home, "Documents", "PowerShell", "profile.ps1"),
             git_bash_bin=j(home, "bin"), root=root,
-            units_dir=j(_need(env, "APPDATA"), "stile", "units.d"))
+            units_dir=j(_need(env, "APPDATA"), "stile", "units.d"),
+            agy_hooks=j(home, ".gemini", "config", "hooks.json"),
+            agy_skills=j(home, ".gemini", "config", "skills"))
     j = posixpath.join
     home = _need(env, "HOME")
     share = j(home, ".local", "share", "stile")
@@ -63,4 +67,6 @@ def paths_for(p: Placement, env: Mapping[str, str], root: str = "/") -> Paths:
         claude_settings=(j(home, ".claude", "settings.json"), j(home, ".claude-personal", "settings.json")),
         claude_skills=(j(home, ".claude", "skills"), j(home, ".claude-personal", "skills")),
         codex_home=j(home, ".codex"), wslconfig=None, pwsh_profile=None, git_bash_bin=None, root=root,
-        units_dir=j(home, ".config", "stile", "units.d"))
+        units_dir=j(home, ".config", "stile", "units.d"),
+        agy_hooks=j(home, ".gemini", "config", "hooks.json"),
+        agy_skills=j(home, ".gemini", "config", "skills"))

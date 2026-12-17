@@ -12,7 +12,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from stile.guard import gen_claude, gen_codex, gen_shim, hook
+from stile.guard import gen_agy, gen_claude, gen_codex, gen_shim, hook
 from tests.fixtures import validate
 from stile.paths import paths_for
 
@@ -388,6 +388,59 @@ class ClaudeTest(unittest.TestCase):
                 gen_claude.merge(bad, self.entries())
             with open(bad) as fh:
                 self.assertEqual(fh.read(), "{nope")
+
+
+class AgyMergeTest(unittest.TestCase):
+    def spec(self, p=P):
+        return gen_agy.hook_spec(p, paths_for(p, {"HOME": "/h", "USERPROFILE": "C:\\u",
+                                                  "LOCALAPPDATA": "C:\\u\\AppData\\Local", "APPDATA": "C:\\a"}))
+
+    def test_hook_spec_commands_for_windows_and_wsl(self):
+        w = self.spec("windows")
+        self.assertEqual(w["SessionStart"][0]["command"], '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook session-start --format agy')
+        self.assertEqual(w["PreToolUse"][0]["matcher"], "run_command")
+        self.assertEqual(w["PreToolUse"][0]["hooks"][0]["command"], '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook pre-tool-use --format agy')
+        l = self.spec("wsl")
+        self.assertEqual(l["SessionStart"][0]["command"], "/usr/local/bin/stile hook session-start --format agy")
+        self.assertEqual(l["PreToolUse"][0]["hooks"][0]["command"], "/usr/local/bin/stile hook pre-tool-use --format agy")
+
+    def test_merge_is_idempotent_keeps_foreign_bundles_and_backs_up_once(self):
+        original = {
+            "herdr": {"PreInvocation": [{"type": "command", "command": "herdr-agent-state.sh", "timeout": 10}]},
+            "herdr-inbox": {"Stop": [{"type": "command", "command": "herdr-inbox.py", "timeout": 10}]},
+            "stile": {"SessionStart": [{"type": "command", "command": "/old/stile hook session-start --format agy"}]},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "hooks.json")
+            with open(f, "w") as fh:
+                json.dump(original, fh)
+            spec = self.spec()
+            self.assertTrue(gen_agy.merge(f, spec))
+            with open(f + ".stile-bak") as fh:
+                self.assertEqual(json.load(fh), original)
+            with open(f) as fh:
+                first = fh.read()
+            doc = json.loads(first)
+            self.assertEqual(doc["herdr"], original["herdr"])
+            self.assertEqual(doc["herdr-inbox"], original["herdr-inbox"])
+            self.assertEqual(doc["stile"], spec)
+            self.assertFalse(gen_agy.merge(f, spec))
+            with open(f) as fh:
+                self.assertEqual(fh.read(), first)
+
+    def test_merge_creates_missing_file_and_refuses_broken_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "sub", "hooks.json")
+            self.assertTrue(gen_agy.merge(f, self.spec()))
+            self.assertFalse(os.path.exists(f + ".stile-bak"))
+            bad = os.path.join(d, "bad.json")
+            with open(bad, "w") as fh:
+                fh.write("[1, 2]")
+            from stile.errors import StileError
+            with self.assertRaises(StileError):
+                gen_agy.merge(bad, self.spec())
+            with open(bad) as fh:
+                self.assertEqual(fh.read(), "[1, 2]")
 
 
 if __name__ == "__main__":

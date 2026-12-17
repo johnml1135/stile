@@ -251,7 +251,15 @@ class WindowsChecks(unittest.TestCase):
             "PreToolUse": [{"matcher": match, "hooks": [{"type": "command", "command": pre}]},
                            {"matcher": "x", "hooks": [{"type": "command", "command": "herdr thing"}]}],
             "SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": [{"type": "command", "command": sess}]}]}})
+        agy_hooks = json.dumps({
+            "herdr": {"PreInvocation": [{"type": "command", "command": "herdr-state", "timeout": 10}]},
+            "stile": {
+                "SessionStart": [{"type": "command", "command": sess + " --format agy", "timeout": 10}],
+                "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": pre + " --format agy", "timeout": 10}]}],
+            },
+        })
         files = {base + ".claude" + sep + "settings.json": settings, base + ".claude-personal" + sep + "settings.json": settings,
+                 base + ".gemini" + sep + "config" + sep + "hooks.json": agy_hooks,
                  codex + "AGENTS.md": f"<!-- generated from machine.toml {D8} -->\n",
                  codex + "rules" + sep + "default.rules": f"# BEGIN stile (generated from machine.toml {D8}; do not edit)\nprefix_rule()\n# END stile\n"}
         files.update(over)
@@ -271,6 +279,8 @@ class WindowsChecks(unittest.TestCase):
         self.assertEqual(result(Host(W_ENV, files=stale, run=ok_run), "windows", "D-W10").status, "fail")
         old, _ = self.agent_files("windows", **{"C:\\Users\\you\\.claude\\settings.json": json.dumps({"hooks": {}})})
         self.assertEqual(result(Host(W_ENV, files=old, run=ok_run), "windows", "D-W10").status, "fail")
+        bad_agy, _ = self.agent_files("windows", **{"C:\\Users\\you\\.gemini\\config\\hooks.json": json.dumps({"herdr": {}})})
+        self.assertEqual(result(Host(W_ENV, files=bad_agy, run=ok_run), "windows", "D-W10").status, "fail")
 
     def test_dw10_codex_not_found_is_unknown_not_fail(self):
         files, rules = self.agent_files("windows")
@@ -455,6 +465,10 @@ class WslChecks(unittest.TestCase):
 
     def test_dl10_ok(self):
         self.assertEqual(result(self.l10(), "wsl", "D-L10").status, "ok")
+
+    def test_dl10_fails_on_missing_or_stale_agy_hooks(self):
+        bad = self.l10(**{"/home/you/.gemini/config/hooks.json": json.dumps({"herdr": {}})})
+        self.assertEqual(result(bad, "wsl", "D-L10").status, "fail")
 
     def test_dl10_reads_the_permission_profile_table_stile_writes(self):
         from stile import install

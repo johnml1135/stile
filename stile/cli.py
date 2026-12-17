@@ -134,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     # Hook output follows Claude Code's contract: on any error exit 0 and print {} (profile --hook, hook
     # session-start) or nothing (hook pre-tool-use, spec 4.4.16).
     hook = argv[:1] == ["hook"]
-    silent = argv[:2] == ["hook", "pre-tool-use"]
+    agy_fmt = "--format=agy" in argv or any(a == "--format" and b == "agy" for a, b in zip(argv, argv[1:]))
+    silent = argv[:2] == ["hook", "pre-tool-use"] and not agy_fmt
     try:
         args = build_parser().parse_args(argv)
         if not hasattr(args, "_cmd"):
@@ -161,8 +162,10 @@ def main(argv: list[str] | None = None) -> int:
         emit(payload, p=p, json_mode=json_mode, raw=hook)
         return 0 if hook else code  # Claude Code reads the object, not the code
     except SystemExit as e:  # --help and --version
-        if silent:
-            return 0  # Claude Code reads exit 2 as a blocking error
+        if hook:
+            if not silent and e.code not in (0, None):
+                print("{}")
+            return 0  # Claude Code reads exit 2 as a blocking error; agy expects a JSON object
         return e.code if isinstance(e.code, int) else 0
     except StileError as e:
         return _hook_empty(silent) if hook else _fail(e, p, json_mode)
@@ -181,7 +184,7 @@ def _run_hook(args: argparse.Namespace) -> int:
     try:
         out = str(COMMANDS[args._cmd](None, None, args).get("_stdout") or "")  # type: ignore[arg-type]
     except Exception:  # noqa: BLE001 - the handlers log; a failure past them still must not reach Claude Code
-        out = "" if args._cmd == "hook pre-tool-use" else "{}"
+        out = "" if args._cmd == "hook pre-tool-use" and getattr(args, "format", "claude") != "agy" else "{}"
     if out:
         print(out)
     return 0

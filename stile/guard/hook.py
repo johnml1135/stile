@@ -51,7 +51,7 @@ def _where(p: Placement | None, paths: Paths | None) -> tuple[Placement, Paths]:
 
 
 def session_start(stdin: str, *, m: Machine | None = None, p: Placement | None = None, paths: Paths | None = None,
-                  now: float | None = None) -> str:
+                  now: float | None = None, fmt: str = "claude") -> str:
     """The profile in SessionStart hook form; `{}` (and a log line) on any error."""
     try:
         p, paths = _where(p, paths)
@@ -72,6 +72,8 @@ def session_start(stdin: str, *, m: Machine | None = None, p: Placement | None =
             pass
         text = profile.render_short(m, p, notice=read_notice(paths, now), guard=state.load(paths), now=now,
                                     cwd=cwd, source=source)
+        if fmt == "agy":
+            return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
         return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
     except Exception as e:  # noqa: BLE001 - fail open
         state.log_error(paths, f"hook session-start: {type(e).__name__}: {e}")
@@ -79,38 +81,54 @@ def session_start(stdin: str, *, m: Machine | None = None, p: Placement | None =
 
 
 def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = None, paths: Paths | None = None,
-                 now: float | None = None, env: Mapping[str, str] | None = None) -> tuple[str, int]:
-    """(stdout, exit code) for one PreToolUse event. Always exit 0; any internal error gives no output."""
+                 now: float | None = None, env: Mapping[str, str] | None = None, fmt: str = "claude") -> tuple[str, int]:
+    """(stdout, exit code) for one PreToolUse event. Always exit 0; any internal error gives empty output."""
+    empty = "{}" if fmt == "agy" else ""
     try:
         p, paths = _where(p, paths)
     except Exception:  # noqa: BLE001 - nowhere to log
-        return "", 0
+        return empty, 0
     try:
         now = time.time() if now is None else now
         data = json.loads(stdin)
         if not isinstance(data, dict):
             raise ValueError("the hook input is not a JSON object")
-        tool = data.get("tool_name")
-        if tool not in HOOK_TOOLS:
-            return "", 0
-        tool_input = data.get("tool_input")
-        command = tool_input.get("command") if isinstance(tool_input, dict) else None
-        if not isinstance(command, str):
-            raise ValueError("the hook input has no tool_input.command")
-        poll = tool_input.get("run_in_background") is not True and polling.polls(command)
+        if fmt == "agy":
+            tool_call = data.get("toolCall")
+            if not isinstance(tool_call, dict):
+                raise ValueError("the hook input has no toolCall")
+            if tool_call.get("name") != "run_command":
+                return empty, 0
+            tool_args = tool_call.get("args")
+            command = tool_args.get("CommandLine") if isinstance(tool_args, dict) else None
+            if not isinstance(command, str):
+                raise ValueError("the hook input has no toolCall.args.CommandLine")
+            poll = tool_args.get("IsDaemon") is not True and polling.polls(command)
+            session = data.get("conversationId")
+            powershell = p == "windows"
+        else:
+            tool = data.get("tool_name")
+            if tool not in HOOK_TOOLS:
+                return empty, 0
+            tool_input = data.get("tool_input")
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            if not isinstance(command, str):
+                raise ValueError("the hook input has no tool_input.command")
+            poll = tool_input.get("run_in_background") is not True and polling.polls(command)
+            session = data.get("session_id")
+            powershell = tool == "PowerShell"
         m = m or load()
         guard = m.guardrails
-        session = data.get("session_id")
         call = Call(enforcer="claude", placement=p, argv=None, command=command,
                     cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd(),
                     env=os.environ if env is None else env, session=session if isinstance(session, str) else None,
-                    powershell=tool == "PowerShell")
+                    powershell=powershell)
         gstate = state.load(paths)
         verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env)
         if poll:  # same mode and the same records as the machine.toml rules, so it can be counted and turned down
             action = "block" if gstate.mode == "block" else "warn"
             note = "" if action == "block" else " (this will be blocked after the warn period)"
-            verdict = Verdict(polling.RULE_ID, action, polling.MESSAGE + note, (polling.RULE_ID,))
+            verdict = Verdict(polling.RULE_ID, action, polling.message(fmt) + note, (polling.RULE_ID,))
         try:  # bookkeeping never changes the verdict
             state.record_call(paths, call, now, idle_gap_s=guard.idle_gap_s, agent_env=guard.agent_env,
                               ppid=os.getppid())
@@ -118,16 +136,21 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
                 state.record_verdict(paths, call, verdict, now, agent_env=guard.agent_env)
         except Exception as e:  # noqa: BLE001
             state.log_error(paths, f"hook pre-tool-use bookkeeping: {type(e).__name__}: {e}")
+        if fmt == "agy":
+            # In agy, returning {"decision": "allow"} can auto-approve risky commands (ADR 0004), so warn logs only.
+            if verdict.action == "block":
+                return json.dumps({"decision": "deny", "reason": verdict.message}), 0
+            return empty, 0
         if verdict.action == "warn":
             return json.dumps({"systemMessage": verdict.message}), 0
         if verdict.action == "block":
             return json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": verdict.message}}), 0
-        return "", 0
+        return empty, 0
     except Exception as e:  # noqa: BLE001 - fail open
         state.log_error(paths, f"hook pre-tool-use: {type(e).__name__}: {e}")
-        return "", 0
+        return empty, 0
 
 
 def _read_logged(what: str) -> str | None:
@@ -144,14 +167,16 @@ def _read_logged(what: str) -> str | None:
 
 def cmd_hook_session_start(m, p, args) -> dict:
     text = _read_logged("session-start")
-    return {"_stdout": "{}" if text is None else session_start(text)}
+    fmt = getattr(args, "format", "claude")
+    return {"_stdout": "{}" if text is None else session_start(text, fmt=fmt)}
 
 
 def cmd_hook_pre_tool_use(m, p, args) -> dict:
+    fmt = getattr(args, "format", "claude")
     text = _read_logged("pre-tool-use")
     if text is None:
-        return {"_stdout": ""}
-    out, code = pre_tool_use(text)
+        return {"_stdout": "{}" if fmt == "agy" else ""}
+    out, code = pre_tool_use(text, fmt=fmt)
     return {"_stdout": out, "_exit": code}
 
 
@@ -413,6 +438,11 @@ def _shim_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("args", nargs="*", help="git's arguments (after --)")
 
 
+def _hook_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--format", choices=("claude", "agy"), default="claude",
+                     help="hook payload format (default: claude)")
+
+
 cli.register("guard shim", _shim_args, cmd_guard_shim)
-cli.register("hook session-start", lambda sub: None, cmd_hook_session_start)
-cli.register("hook pre-tool-use", lambda sub: None, cmd_hook_pre_tool_use)
+cli.register("hook session-start", _hook_args, cmd_hook_session_start)
+cli.register("hook pre-tool-use", _hook_args, cmd_hook_pre_tool_use)

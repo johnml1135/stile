@@ -335,6 +335,15 @@ def _agent_config(m, p, ctx) -> tuple[list[str], list[str]]:
             if len(groups) != 1 or groups[0].get("matcher") != matcher or \
                     [h.get("command") for h in groups[0]["hooks"]] != [command]:
                 problems.append(f"{path}: the {event} group is missing or not the current command")
+    if pp.agy_hooks:
+        from .guard import gen_agy
+        agy_text = _text(ctx, pp.agy_hooks)
+        try:
+            agy_doc = json.loads(agy_text) if agy_text else None
+        except (ValueError, TypeError):
+            agy_doc = None
+        if not isinstance(agy_doc, dict) or agy_doc.get(gen_agy.HOOK_NAME) != gen_agy.hook_spec(p, pp):
+            problems.append(f"{pp.agy_hooks}: the {gen_agy.HOOK_NAME} hook bundle is missing or not the current command")
     agents = _text(ctx, j(pp.codex_home, "AGENTS.md"))
     found = _DIGEST.search(agents) if agents is not None else None
     if not found or found.group(1) != d8:
@@ -397,7 +406,7 @@ def check_dw10(m, p, ctx):
         return _res("D-W10", p, "fail", "; ".join(problems), "stile install --user")
     if unknown:
         return _res("D-W10", p, "unknown", "; ".join(unknown), "install codex or put it on PATH")
-    return _res("D-W10", p, "ok", "Claude hooks, Codex AGENTS.md and the rules block are current")
+    return _res("D-W10", p, "ok", "Claude hooks, Antigravity hooks, Codex AGENTS.md and the rules block are current")
 
 
 def check_dw11(m, p, ctx):
@@ -933,7 +942,7 @@ def check_dl10(m, p, ctx):
         return _res("D-L10", p, "fail", "; ".join(problems), "stile install --user", roots=roots)
     if unknown:
         return _res("D-L10", p, "unknown", "; ".join(unknown), "install codex or put it on PATH", roots=roots)
-    return _res("D-L10", p, "ok", "Claude hooks, Codex files and workspace roots are current", roots=roots)
+    return _res("D-L10", p, "ok", "Claude hooks, Antigravity hooks, Codex files and workspace roots are current", roots=roots)
 
 
 def check_dl11(m, p, ctx):

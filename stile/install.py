@@ -30,7 +30,7 @@ from xml.sax.saxutils import escape
 
 from . import __version__, agentscope, cli, followunits, manifest, skills, slices, spawn, units
 from .errors import Refused, StileError, Usage
-from .guard import gen_claude, gen_codex, gen_shim
+from .guard import gen_agy, gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
 from .machine import Machine, Placement
 from .paths import Paths, paths_for
@@ -395,6 +395,34 @@ def step_claude(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
     return _step("claude", changed, lines)
 
 
+def step_agy(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Install stile's named bundle in Antigravity CLI's ~/.gemini/config/hooks.json."""
+    if not paths.agy_hooks:
+        return _step("agy", False, [])
+    spec = gen_agy.hook_spec(p, paths)
+    path = paths.agy_hooks
+    changed, lines = False, []
+    if dry:
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = os.path.join(tmp, "hooks.json")
+            old = _read(path)
+            if old is not None:
+                with open(probe, "wb") as f:
+                    f.write(old)
+            moved = gen_agy.merge(probe, spec)  # on the copy only
+            new = _read(probe) or b""
+        if moved:
+            changed = True
+            lines.append(f"write {path}")
+            d = _diff(Out(path, new.decode("utf-8")), old)
+            if d:
+                lines.append(d)
+    elif gen_agy.merge(path, spec):
+        changed = True
+        lines.append(f"wrote {path}")
+    return _step("agy", changed, lines)
+
+
 def step_claude_env(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
     """env.DISABLE_AUTOUPDATER = "1" in every Claude settings.json (stile/claudeupdate.py, issue 130)."""
     from . import claudeupdate
@@ -445,7 +473,8 @@ def step_skills(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = su
         raise Refused(f"no skills found at {skills.source_dir()}; run install.sh or install.ps1 from a full checkout")
     todo: list[tuple[str, str, dict[str, bytes], str]] = []
     lines: list[str] = []
-    for root in paths.claude_skills:
+    roots = (*paths.claude_skills, *((paths.agy_skills,) if paths.agy_skills else ()))
+    for root in roots:
         for name, files in shipped.items():
             base = j(root, name)
             if os.path.lexists(base) and (os.path.islink(base) or not os.path.isdir(base)):
@@ -1116,10 +1145,10 @@ def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run
 # ---------------------------------------------------------------- orchestration
 
 STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
-    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_claude_env, step_skills, step_codex,
+    ("windows", "user"): (step_state, step_launcher, step_shim, step_pwsh, step_claude, step_claude_env, step_agy, step_skills, step_codex,
                           step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
-    ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_claude_env, step_skills, step_codex,
+    ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_claude_env, step_agy, step_skills, step_codex,
                       step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_follow_main),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }

@@ -544,7 +544,7 @@ def pull_back(piles: dict, util: dict, units_all: list[dict], owner=lambda id_: 
         rows.append({"name": u["name"], "id": u["id"], "core_hours": u["core_hours"], "share_pct": u["share_pct"],
                      "source": "unit", **({"owner": o} if o else {})})
     if len(rows) < 3:
-        skip = ("claude", "herdr", "stile", "bash", "2.1.")
+        skip = ("claude", "agy", "herdr", "stile", "bash", "2.1.")
         rows += [{**g, "source": "process group (lower bound)"} for g in piles.get("process_groups", {}).get("rows", [])
                  if not g["name"].startswith(skip)][: 3 - len(rows)]
     ok_ = util.get("status") == "ok"

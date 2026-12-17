@@ -52,6 +52,9 @@ class SkillsTest(unittest.TestCase):
             for name in self.names:
                 self.assertTrue(os.path.isfile(os.path.join(self.skill_dir(i, name), "SKILL.md")))
                 self.assertTrue(os.path.isfile(os.path.join(self.skill_dir(i, name), skills.MARKER)))
+        for name in self.names:
+            self.assertTrue(os.path.isfile(os.path.join(self.paths.agy_skills, name, "SKILL.md")))
+            self.assertTrue(os.path.isfile(os.path.join(self.paths.agy_skills, name, skills.MARKER)))
 
     def test_a_second_run_changes_nothing(self):
         self.run_step()
@@ -146,6 +149,11 @@ class SkillsTest(unittest.TestCase):
             return DoctorCtx(run=None, read_file=read, now=lambda: 0.0, other_doctor=None, env=env, listdir=os.listdir,
                              find_clones=lambda *a: [], mtime=lambda p: None, exists=os.path.exists)
 
+        self.assertEqual(check_dx12(M, "wsl", ctx()).status, "warn")
+        self.run_step()
+        self.assertEqual(check_dx12(M, "wsl", ctx()).status, "ok")
+        with open(os.path.join(self.paths.agy_skills, "operating-stile", skills.MARKER), "w", encoding="utf-8") as f:
+            f.write("owned by stile; digest 0\n")
         self.assertEqual(check_dx12(M, "wsl", ctx()).status, "warn")
         self.run_step()
         self.assertEqual(check_dx12(M, "wsl", ctx()).status, "ok")

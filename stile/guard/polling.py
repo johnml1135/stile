@@ -16,6 +16,14 @@ MESSAGE = ("stile: [G-POLL] Not a blocker: go on with the work. Polling in the f
            f"`sleep` of {LONG_SLEEP_S:g} s or more) costs a turn per check. Start the command that ends when the work "
            "ends (for example `stile run ...`, `gh pr checks <n> --watch`) with run_in_background, not `&` or "
            "`nohup`, then end your turn; its exit wakes you.")
+AGY_MESSAGE = ("stile: [G-POLL] Not a blocker: go on with the work. Polling in the foreground (a `sleep` loop, or "
+               f"`sleep` of {LONG_SLEEP_S:g} s or more) costs a turn per check. Start the command that ends when the work "
+               "ends (for example `stile run ...`, `gh pr checks <n> --watch`) with WaitMsBeforeAsync: 500 (or use "
+               "`schedule` for a timer), not `&` or `nohup`, then end your turn; its exit wakes you.")
+
+
+def message(fmt: str = "claude") -> str:
+    return AGY_MESSAGE if fmt == "agy" else MESSAGE
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w]*)\1[^\n]*\n.*?^\s*\2[ \t]*$", re.S | re.M)
 _HERESTRING_PS = re.compile(r"@(['\"]).*?^\1@", re.S | re.M)

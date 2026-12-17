@@ -29,7 +29,7 @@ from .paths import paths_for
 START_SLACK_S = 2.0  # clock ticks are 10 ms and mtime is coarser; a process may start in the same second
 PROTECTED = frozenset({
     "systemd", "init", "systemd-journald", "systemd-logind", "dbus-daemon", "sshd", "cron", "earlyoom", "herdr",
-    "herdr-x", "claude", "codex", "wslservice", "wsl-pro-service", "login", "agetty", "snapd", "containerd", "dockerd",
+    "herdr-x", "claude", "codex", "agy", "wslservice", "wsl-pro-service", "login", "agetty", "snapd", "containerd", "dockerd",
 })
 _HOSTS = frozenset({"node", "python", "python3", "bash", "sh", "env", "dotnet", "bun", "deno"})
 # SIGKILL does not exist on Windows; the name stays selectable so the CLI imports, and reap() refuses it there.

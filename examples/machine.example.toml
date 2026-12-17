@@ -106,7 +106,7 @@ trim = ["rust/target/*/incremental", ".vscode-test"]
 auto_remove = true
 
 [guardrails]
-agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT"]
+agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT"]
 warn_hours = 1.0
 idle_gap_s = 300
 

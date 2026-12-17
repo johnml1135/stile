@@ -259,6 +259,81 @@ class ShimTest(Base):
         self.assertEqual(cm.exception.argv, ["/real/git", "status"])
         self.assertIn("RuntimeError", self.errors())
 
+    def test_shim_recognizes_antigravity_agent_env(self):
+        self.set_block()
+        e, err = self.run_shim("worktree", "prune", env={"ANTIGRAVITY_AGENT": "1"})
+        self.assertIsInstance(e, SystemExit)
+        self.assertEqual(e.code, 1)
+        self.assertIn("blocked [G-PRUNE]", err)
+
+
+def agy_hook_json(command, tool="run_command", **extra_args):
+    args = {"CommandLine": command, **extra_args}
+    return json.dumps({
+        "hookEventName": "PreToolUse",
+        "toolCall": {"id": "toolu_1", "name": tool, "args": args},
+        "cwd": CWD,
+        "conversationId": "conv-123",
+    })
+
+
+class AgyHookTest(Base):
+    def run_hook(self, stdin, **kw):
+        return hook.pre_tool_use(stdin, m=M, p=P, paths=self.paths, now=1000.0, fmt="agy", **kw)
+
+    def test_session_start_emits_inject_steps_system_message(self):
+        out = hook.session_start(json.dumps({"cwd": CWD, "conversationId": "conv-1"}),
+                                 m=M, p=P, paths=self.paths, now=1000.0, fmt="agy")
+        obj = json.loads(out)
+        self.assertEqual(set(obj), {"injectSteps"})
+        steps = obj["injectSteps"]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("## Landing", steps[0]["systemMessage"]["systemMessage"])
+
+    def test_pre_tool_use_pass_warn_block_and_other_tools(self):
+        self.assertEqual(self.run_hook(agy_hook_json("git status")), ("{}", 0))
+        self.assertEqual(self.run_hook(agy_hook_json("x", tool="read_file")), ("{}", 0))
+        # warn mode logs to events.jsonl and emits "{}" (never "decision": "allow")
+        out, code = self.run_hook(agy_hook_json("git worktree prune"))
+        self.assertEqual((out, code), ("{}", 0))
+        self.set_block()
+        out, code = self.run_hook(agy_hook_json("git worktree prune"))
+        self.assertEqual(code, 0)
+        obj = json.loads(out)
+        self.assertEqual(set(obj), {"decision", "reason"})
+        self.assertEqual(obj["decision"], "deny")
+        self.assertIn("[G-PRUNE]", obj["reason"])
+        events = state.read_jsonl(os.path.join(self.paths.state, "guard", "events.jsonl"))
+        self.assertEqual([e["action"] for e in events], ["warn", "block"])
+        self.assertEqual(events[0]["session"], "conv-123")
+
+    def test_polling_respects_is_daemon_and_uses_agy_hint(self):
+        self.set_block()
+        out, code = self.run_hook(agy_hook_json("sleep 120"))
+        self.assertEqual(code, 0)
+        obj = json.loads(out)
+        self.assertEqual(obj["decision"], "deny")
+        self.assertIn("[G-POLL]", obj["reason"])
+        self.assertIn("WaitMsBeforeAsync", obj["reason"])
+        self.assertIn("schedule", obj["reason"])
+        self.assertNotIn("run_in_background", obj["reason"])
+        # IsDaemon: true bypasses foreground polling check
+        self.assertEqual(self.run_hook(agy_hook_json("sleep 120", IsDaemon=True)), ("{}", 0))
+
+    def test_cli_format_agy_fails_open_with_empty_json_object(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", io.StringIO("junk")), \
+                mock.patch("sys.stdout", out), mock.patch("stile.guard.hook.detect", return_value=P), \
+                mock.patch("stile.guard.hook.load", side_effect=MachineError("machine", "load", "gone")):
+            code = cli.main(["hook", "pre-tool-use", "--format", "agy"])
+        self.assertEqual((code, out.getvalue().strip()), (0, "{}"))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", io.StringIO("{}")), \
+                mock.patch("sys.stdout", out), mock.patch("stile.guard.hook.detect", return_value=P), \
+                mock.patch("stile.guard.hook.load", side_effect=MachineError("machine", "load", "gone")):
+            code = cli.main(["hook", "session-start", "--format", "agy"])
+        self.assertEqual((code, out.getvalue().strip()), (0, "{}"))
+
 
 if __name__ == "__main__":
     unittest.main()

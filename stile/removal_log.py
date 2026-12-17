@@ -20,7 +20,7 @@ FILE = "removals.jsonl"
 SCHEMA = 1
 CHAIN_LEVELS = 4
 ARGS_MAX = 200
-ENV_MARKERS = ("CLAUDE_CODE_SESSION_ID", "HERDR_PANE_ID", "HERDR_LANE_NAME", "INVOCATION_ID")
+ENV_MARKERS = ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "HERDR_PANE_ID", "HERDR_LANE_NAME", "INVOCATION_ID")
 
 
 _SECRET_KEY = r"[\w.-]*(?:token|secret|pass(?:w(?:or)?d)?|pwd|key|auth|bearer|credential)[\w.-]*"
