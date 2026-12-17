@@ -45,7 +45,8 @@ class NameTests(unittest.TestCase):
 
     def test_kind_drops_a_trailing_counter(self):
         for label, kind in (("review_1785", "review"), ("review-1786", "review"), ("review 12 ", "review"),
-                            ("a_b_7_", "a_b"), ("python3", "python"), ("review", "review"), ("1785", "x"), ("_-9", "x")):
+                            ("a_b_7_", "a_b"), ("python3", "python3"), ("pangloss_linux_x64", "pangloss_linux_x64"), ("motif_build_1621", "motif_build"),
+                            ("a.7.8", "a"), ("x86", "x86"), ("review", "review"), ("1785", "x"), ("_-9", "x")):
             self.assertEqual(runclass.kind_of(label, ["c"]), kind, label)
         self.assertEqual(runclass.kind_of(None, ["/usr/bin/build_42", "x"]), "build")
 
@@ -232,6 +233,16 @@ class AggregateTests(unittest.TestCase):
         a = agg["normal|r|cargo"]
         self.assertEqual((a["runs"], a["failed"], a["cpu_usec"], a["mem_peak_max"]), (50, 25, 50_000_000, 149))
         self.assertEqual(len(runclass.render(agg)), len(runclass.render({"normal|r|cargo": a})))
+
+    def test_table_over_the_limit_shrinks_back(self):
+        agg = {}
+        for i in range(runclass.MAX_KEYS + 21):
+            agg[f"normal|r|k{i}"] = {"runs": 1, "last_end": float(i)}
+        self._run(agg, "r", "fresh", end=1e6)
+        self.assertEqual(len(agg), runclass.MAX_KEYS)
+        self.assertIn("normal|r|fresh", agg)
+        self.assertNotIn("normal|r|k21", agg)
+        self.assertIn("normal|r|k22", agg)
 
     def test_key_count_is_capped(self):
         agg = {}

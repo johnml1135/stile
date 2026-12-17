@@ -116,9 +116,11 @@ def part(s: str) -> str:
 
 
 def strip_counter(kind: str) -> str:
-    """Drop a trailing run of digits and separators, so `review_1785` and `review-1786` are both `review`. A name made only
-    of digits and separators has nothing left and becomes `x`."""
-    return re.sub(r"[\W\d_]+$", "", kind) or "x"
+    """Drop a counter that follows a separator (`_`, `-`, `.`, space), once or repeated: `review_1785` and `review-1786`
+    are both `review`. Digits joined to letters stay (`python3`, `pangloss_linux_x64`). A name with no letter left
+    (all digits and separators) becomes `x`."""
+    out = re.sub(r"(?:[\W_]+\d+)+[\W_]*$", "", kind)
+    return out if re.search(r"[^\W\d_]", out) else "x"
 
 
 def kind_of(label: str | None, cmd: list[str]) -> str:
@@ -264,8 +266,8 @@ def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: 
                      io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
     """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage blocks x 512."""
     key = f"{klass}|{repo}|{kind}"
-    if key not in agg and len(agg) >= MAX_KEYS:
-        # Full: drop the least recently used key (last_end is its last-seen time). Its series disappears from the
+    while key not in agg and len(agg) >= MAX_KEYS:
+        # Full (or over, from an older file): drop the least recently used key (last_end is its last-seen time). Its series disappears from the
         # textfile; the keys that stay only ever grow. A dropped key that comes back starts again at 0, which rate()
         # reads as a counter reset.
         del agg[min(agg, key=lambda k: agg[k].get("last_end", 0))]
