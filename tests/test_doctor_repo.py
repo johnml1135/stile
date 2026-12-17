@@ -274,6 +274,99 @@ class RepoChecks(unittest.TestCase):
         self.assertEqual("ok", self.dr9("wsl", "", code=1).status)  # no match
         self.assertEqual("warn", self.dr9("wsl", "", code=128).status)
 
+    # D-R10
+    def dr10_fake(self, p="windows", *, branch="old-pr", head="aaa", remote="bbb", source="origin", main="main",
+                  behind=None, status="", detached=False, bare=False, exists=True, extra_wt=""):
+        clone = CLONE_W if p == "windows" else CLONE_L
+        if bare:
+            listing = f"worktree {clone}\nbare\n"
+        else:
+            ref_line = "detached" if detached else f"branch refs/heads/{branch}"
+            listing = f"worktree {clone}\nHEAD {head}\n{ref_line}\n"
+        if extra_wt:
+            listing += "\n" + extra_wt
+        answers = {"worktree list --porcelain": ok(listing)}
+        if remote is not None:
+            answers[f"rev-parse --verify --quiet refs/remotes/{source}/{main}^{{commit}}"] = ok(f"{remote}\n")
+        if behind is not None:
+            answers[f"rev-list --count {head}..{remote}"] = behind if isinstance(behind, Proc) else ok(f"{behind}\n")
+        if status is not None:
+            answers["status --porcelain"] = status if isinstance(status, Proc) else ok(status)
+        return Fake(answers=answers, dirs={clone: []} if exists else {})
+
+    def test_dr10_on_main_is_ok(self):
+        fake = self.dr10_fake("windows", branch="main")
+        r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "ok")
+        self.assertFalse(any("rev-list" in c or "status" in c for c in fake.calls))
+        # custom repo.main is honoured
+        fake_trunk = self.dr10_fake("wsl", branch="trunk", main="trunk")
+        r = one(self.run_id(machine(merge="pr", main="trunk"), "wsl", fake_trunk, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "ok")
+
+    def test_dr10_within_threshold_is_ok(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        for behind in (0, limit):
+            fake = self.dr10_fake("windows", behind=behind)
+            r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
+            self.assertEqual(r.status, "ok", behind)
+            self.assertEqual(r.detail["behind"], behind)
+            self.assertFalse(any("status" in c for c in fake.calls))
+        # same commit as remote skips rev-list too
+        same = self.dr10_fake("windows", head="bbb", remote="bbb")
+        r = one(self.run_id(machine(merge="pr"), "windows", same, "D-R10"), "D-R10")
+        self.assertEqual((r.status, r.detail["behind"]), ("ok", 0))
+        self.assertFalse(any("rev-list" in c for c in same.calls))
+
+    def test_dr10_clean_over_threshold_warns(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        # linked worktree on main does not mask a stale root checkout
+        extra = f"worktree {CLONE_W}.worktrees\\other\nHEAD bbb\nbranch refs/heads/main\n"
+        fake = self.dr10_fake("windows", branch="feat/old", behind=limit + 1, status="", extra_wt=extra)
+        r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "warn")
+        self.assertIn("feat/old", r.summary)
+        self.assertIn(str(limit + 1), r.summary)
+        self.assertIn("origin/main", r.summary)
+        self.assertEqual(r.fix, f"git -C {CLONE_W} switch main")
+        self.assertEqual((r.detail["branch"], r.detail["behind"]), ("feat/old", limit + 1))
+
+    def test_dr10_detached_head_clean_over_threshold_warns(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        fake = self.dr10_fake("wsl", detached=True, behind=limit + 50, status="")
+        r = one(self.run_id(machine(merge="pr"), "wsl", fake, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "warn")
+        self.assertIn("detached HEAD", r.summary)
+        self.assertIn(str(limit + 50), r.summary)
+        self.assertEqual(r.fix, f"git -C {CLONE_L} switch main")
+        self.assertIsNone(r.detail["branch"])
+
+    def test_dr10_dirty_over_threshold_is_ok(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        for dirty in (" M file.py\n", "?? note.txt\n"):
+            fake = self.dr10_fake("windows", behind=limit + 10, status=dirty)
+            r = one(self.run_id(machine(merge="pr"), "windows", fake, "D-R10"), "D-R10")
+            self.assertEqual(r.status, "ok", dirty)
+            self.assertTrue(r.detail["dirty"])
+
+    def test_dr10_missing_clone_or_ref_or_errors_do_not_crash_or_warn(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        m = machine(merge="pr")
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(exists=False), "D-R10"), [])
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(remote=None), "D-R10"), [])
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(bare=True), "D-R10"), [])
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(head="0" * 40), "D-R10"), [])
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(behind=Proc(128, "", "bad")), "D-R10"), [])
+        self.assertEqual(self.run_id(m, "windows", self.dr10_fake(behind=limit + 1, status=Proc(128, "", "err")), "D-R10"), [])
+
+    def test_dr10_uses_main_source_on_non_merge_placement(self):
+        limit = doctor.ROOT_BEHIND_MAX_COMMITS
+        # on wsl, a windows-merged repo follows windows/main (matching D-R5)
+        fake = self.dr10_fake("wsl", source="windows", behind=limit + 1, status="")
+        r = one(self.run_id(machine(merge="windows"), "wsl", fake, "D-R10"), "D-R10")
+        self.assertEqual(r.status, "warn")
+        self.assertIn("windows/main", r.summary)
+
 
 class MachineChecks(unittest.TestCase):
     def test_dx1_machine_name(self):

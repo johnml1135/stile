@@ -31,6 +31,7 @@ from .machine import PLACEMENTS, Machine, Placement, RepoFacts, digest_of
 
 STATUSES = ("ok", "warn", "fail", "unknown")
 TWIN_MAX_AGE_S = 3 * 86400
+ROOT_BEHIND_MAX_COMMITS = 50
 NO_PUSH = "NO_PUSH"
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "obj"}
 _MAX_DEPTH = 5
@@ -104,7 +105,8 @@ _FACT_ARGS = {"config": ("config", "--list", "-z", "--includes"),
               "worktrees": ("worktree", "list", "--porcelain")}
 # which shared git read each repo check needs, so run_checks can start them together before the checks need them
 _FACTS_NEEDED = {"D-R2": ("config",), "D-R4": ("config",), "D-R5": ("config", "refs"),
-                 "D-R6": ("config", "worktrees"), "D-R7": ("worktrees",), "D-R8": ("refs",)}
+                 "D-R6": ("config", "worktrees"), "D-R7": ("worktrees",), "D-R8": ("refs",),
+                 "D-R10": ("refs", "worktrees")}
 _GIT_POOL = {"windows": 8, "wsl": 4}  # process start dominates on Windows; WSL honours the load
 
 
@@ -635,6 +637,78 @@ def check_dr9(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     return out
 
 
+def _root_worktree(listing: str) -> tuple[str | None, str | None, bool]:
+    """(head_sha, short_branch_or_None, is_bare) for the clone's main worktree (first stanza of `worktree list --porcelain`)."""
+    head = branch = None
+    bare = seen = False
+    for line in listing.splitlines():
+        if not line:
+            if seen:
+                break
+            continue
+        if line.startswith("worktree "):
+            if seen:
+                break
+            seen = True
+        elif line.startswith("HEAD "):
+            head = line[len("HEAD "):].strip()
+        elif line.startswith("branch refs/heads/"):
+            branch = line[len("branch refs/heads/"):].strip()
+        elif line == "bare":
+            bare = True
+    return head, branch, bare
+
+
+def check_dr10(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """Warn when a clone's clean root checkout is off main and far behind the remote's main branch. Report only."""
+    out = []
+    for repo in _repos_here(m, p):
+        clone, main, source = repo.clone(m, p), repo.main, repo.main_source(p)
+        if not ctx.exists(clone):
+            continue
+        wt = _fact(ctx, m, p, clone, "worktrees")
+        if wt.code != 0:
+            continue
+        head, branch, bare = _root_worktree(wt.out)
+        if bare:
+            continue
+        base = {"repo": repo.name, "clone": clone, "source": source}
+        if branch == main:
+            out.append(_res("D-R10", p, "ok", f"{repo.name}: root checkout is on {main}", branch=branch, **base))
+            continue
+        if not head or set(head) == {"0"}:
+            continue
+        remote = _refs(ctx, m, p, clone).get(f"refs/remotes/{source}/{main}")
+        if remote is None:
+            continue
+        if head == remote:
+            behind = 0
+        else:
+            cnt = _git(ctx, m, p, clone, "rev-list", "--count", f"{head}..{remote}")
+            if cnt.code != 0 or not cnt.out.strip().isdigit():
+                continue
+            behind = int(cnt.out.strip())
+        where = f"branch {branch}" if branch else "detached HEAD"
+        if behind <= ROOT_BEHIND_MAX_COMMITS:
+            out.append(_res("D-R10", p, "ok",
+                            f"{repo.name}: root checkout is on {where}, {behind} commit(s) behind {source}/{main}",
+                            branch=branch, behind=behind, **base))
+            continue
+        st = _git(ctx, m, p, clone, "status", "--porcelain")
+        if st.code != 0:
+            continue
+        if st.out.strip():
+            out.append(_res("D-R10", p, "ok",
+                            f"{repo.name}: root checkout is on {where} ({behind} commit(s) behind {source}/{main}) with local changes",
+                            branch=branch, behind=behind, dirty=True, **base))
+            continue
+        out.append(_res("D-R10", p, "warn",
+                        f"{repo.name}: clean root checkout is on {where}, {behind} commits behind {source}/{main}",
+                        f"git -C {clone} switch {main}",
+                        branch=branch, behind=behind, threshold=ROOT_BEHIND_MAX_COMMITS, **base))
+    return out
+
+
 def check_dx9(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     """sccache is installed on WSL and runs (a Rust-build cache): builds that set RUSTC_WRAPPER use it."""
     from .install import SCCACHE_VERSION
@@ -980,6 +1054,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8), ("D-R9", "repo", check_dr9),
+    ("D-R10", "repo", check_dr10),
     ("D-A1", "wsl", check_da1), ("D-A2", "wsl", check_da2), ("D-M1", "each", check_dm1), ("D-M2", "each", check_dm2),
 ]
 
