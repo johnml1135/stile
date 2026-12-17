@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import socket
 import subprocess
@@ -23,7 +24,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import cli, spawn
+from . import cli, spawn, textfile
 from .errors import Refused, StileError, Usage
 from .guard import gen_shim
 from .machine import Machine, MetricsFacts, Placement
@@ -153,7 +154,7 @@ process_names:
   - name: "claude"
     cmdline: ['^(\S*/)?claude(\s|$)|/claude/versions/']
   - name: "agy"
-    comm: [agy]
+    cmdline: ['^(\S*/)?(agy|antigravity)(\s|$)']
   - name: "herdr"
     comm: [herdr]
   - name: "bash"
@@ -178,6 +179,24 @@ groups:
         for: 1h
         annotations:
           summary: "no successful claude update for over 3 days; the self-updater is off, so Claude is frozen (doctor D-L19)"
+  - name: stile-disk-writes
+    interval: 1m
+    rules:
+      - alert: StileAgentWriteRateHigh
+        expr: rate(stile_agent_own_write_bytes_total[10m]) > 10 * 1024 * 1024
+        for: 10m
+        annotations:
+          summary: "agent {{ $labels.agent }} own-thread write rate exceeds 10 MiB/s over 10m; inspect running {{ $labels.agent }} sessions and /proc/<pid>/task/*/io"
+      - alert: StileDiskWriteRateHigh
+        expr: sum by (device) (rate(node_disk_written_bytes_total{device=~"sd[a-z]+"}[5m])) > 50 * 1024 * 1024
+        for: 15m
+        annotations:
+          summary: "disk {{ $labels.device }} write rate exceeds 50 MiB/s over 15m; inspect active builds or runaway writers"
+      - alert: StileRootDiskWriteVolume24hHigh
+        expr: increase(node_disk_written_bytes_total{device="sdd"}[24h]) > 500 * 1024 * 1024 * 1024
+        for: 15m
+        annotations:
+          summary: "root disk / (sdd) wrote over 500 GiB in 24h; inspect runaway writers"
 """
 
 
@@ -427,6 +446,10 @@ def query_url(f: MetricsFacts, promql: str, at: str | None = None) -> str:
     return f"http://127.0.0.1:{f.vm_port}/api/v1/query?{urllib.parse.urlencode(q)}"
 
 
+def alerts_url(f: MetricsFacts) -> str:
+    return f"http://127.0.0.1:{f.vmalert_port}/api/v1/alerts"
+
+
 def run_query(f: MetricsFacts, promql: str, at: str | None = None, get: Get = http_json) -> dict:
     got = get(query_url(f, promql, at))
     if got.get("status") != "success":
@@ -500,7 +523,175 @@ cli.register("metrics query", _query_args, cmd_query, read_only=True)
 cli.register("metrics status", lambda sub: None, cmd_status, read_only=True)
 
 
-# ---------------------------------------------------------------- doctor (D-L14 .. D-L17) and heal
+# ---------------------------------------------------------------- own-thread agent I/O counters
+
+AGENT_IO_METRICS = "stile_agent_io"
+_AGENT_NAMES = ("agy", "claude")
+_AGENT_PATTERNS = (
+    ("claude", re.compile(r"^(\S*/)?claude(\s|$)|/claude/versions/")),
+    ("agy", re.compile(r"^(\S*/)?(agy|antigravity)(\s|$)")),
+)
+
+
+def _classify_agent(cmdline: str) -> str | None:
+    for agent, pat in _AGENT_PATTERNS:
+        if pat.search(cmdline):
+            return agent
+    return None
+
+
+def _proc_starttime(stat_text: str) -> str | None:
+    if ")" not in stat_text:
+        return None
+    fields = stat_text.rsplit(")", 1)[1].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _read_thread_io(path: str) -> tuple[int, int] | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    wb = wc = 0
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        if k == "write_bytes":
+            try:
+                wb = int(v.strip())
+            except ValueError:
+                pass
+        elif k == "wchar":
+            try:
+                wc = int(v.strip())
+            except ValueError:
+                pass
+    return wb, wc
+
+
+def _read_own_threads_io(task_dir: str) -> tuple[int, int] | None:
+    """Sum write_bytes and wchar across /proc/<pid>/task/*/io ONLY (never /proc/<pid>/io)."""
+    try:
+        tids = os.listdir(task_dir)
+    except OSError:
+        return None
+    wb = wc = 0
+    for tid in tids:
+        got = _read_thread_io(os.path.join(task_dir, tid, "io"))
+        if got is not None:
+            wb += got[0]
+            wc += got[1]
+    return wb, wc
+
+
+def _nonneg_int(val: object) -> int:
+    try:
+        return max(0, int(val))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_agent_io_state(state_path: str) -> tuple[dict[str, dict[str, int]], dict]:
+    totals = {a: {"write_bytes": 0, "wchar": 0} for a in _AGENT_NAMES}
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return totals, {}
+    if not isinstance(doc, dict):
+        return totals, {}
+    raw_totals = doc.get("totals")
+    if isinstance(raw_totals, dict):
+        for a in _AGENT_NAMES:
+            row = raw_totals.get(a)
+            if isinstance(row, dict):
+                totals[a] = {"write_bytes": _nonneg_int(row.get("write_bytes")),
+                             "wchar": _nonneg_int(row.get("wchar"))}
+    raw_pids = doc.get("pids")
+    return totals, raw_pids if isinstance(raw_pids, dict) else {}
+
+
+def collect_agent_io(state_dir: str, proc_root: str = "/proc") -> dict:
+    """Accumulate monotonic own-thread agent write counters from /proc/<pid>/task/*/io per (pid, starttime)."""
+    state_path = os.path.join(state_dir, "metrics", "agent-io-state.json")
+    totals, prev_pids = _load_agent_io_state(state_path)
+    counts = {a: 0 for a in _AGENT_NAMES}
+    live_pids: dict[str, dict] = {}
+    try:
+        entries = sorted((n for n in os.listdir(proc_root) if n.isdigit()), key=int)
+    except OSError:
+        entries = []
+    for entry in entries:
+        pdir = os.path.join(proc_root, entry)
+        try:
+            with open(os.path.join(pdir, "cmdline"), "rb") as fh:
+                raw_cmd = fh.read()
+        except OSError:
+            continue
+        args = [a for a in raw_cmd.decode("utf-8", "replace").split("\0") if a]
+        if not args:
+            continue
+        agent = _classify_agent(" ".join(args))
+        if agent is None:
+            continue
+        try:
+            with open(os.path.join(pdir, "stat"), encoding="utf-8", errors="replace") as fh:
+                starttime = _proc_starttime(fh.read())
+        except OSError:
+            continue
+        if starttime is None:
+            continue
+        io_sums = _read_own_threads_io(os.path.join(pdir, "task"))
+        if io_sums is None:
+            continue
+        wb, wc = io_sums
+        key = f"{entry}:{starttime}"
+        counts[agent] += 1
+        live_pids[key] = {"agent": agent, "write_bytes": wb, "wchar": wc}
+        prev = prev_pids.get(key)
+        if isinstance(prev, dict):
+            totals[agent]["write_bytes"] += max(0, wb - _nonneg_int(prev.get("write_bytes")))
+            totals[agent]["wchar"] += max(0, wc - _nonneg_int(prev.get("wchar")))
+        else:
+            totals[agent]["write_bytes"] += wb
+            totals[agent]["wchar"] += wc
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    tmp = f"{state_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"totals": totals, "pids": live_pids}, fh)
+    os.replace(tmp, state_path)
+    return {"totals": totals, "processes": counts, "pids": live_pids}
+
+
+def write_agent_io_metrics(state_dir: str, proc_root: str = "/proc") -> bool:
+    """Collect own-thread agent write counters and write stile_agent_io.prom; never raises."""
+    try:
+        if not os.path.isdir(proc_root):
+            return False
+        got = collect_agent_io(state_dir, proc_root=proc_root)
+        lines = [
+            *textfile.family(
+                "stile_agent_own_write_bytes_total", "counter",
+                "Monotonic cumulative own-thread storage bytes written (/proc/<pid>/task/*/io write_bytes) by agent.",
+                [({"agent": a}, got["totals"][a]["write_bytes"]) for a in _AGENT_NAMES],
+            ),
+            *textfile.family(
+                "stile_agent_own_wchar_bytes_total", "counter",
+                "Monotonic cumulative own-thread wchar bytes written (/proc/<pid>/task/*/io wchar) by agent.",
+                [({"agent": a}, got["totals"][a]["wchar"]) for a in _AGENT_NAMES],
+            ),
+            *textfile.family(
+                "stile_agent_own_processes", "gauge",
+                "Currently live agent processes counted for own-thread I/O.",
+                [({"agent": a}, got["processes"][a]) for a in _AGENT_NAMES],
+            ),
+        ]
+        return textfile.write_metrics(AGENT_IO_METRICS, lines, directory=textfile.dir_for(state_dir))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------- doctor (D-L14 .. D-L17, D-L21) and heal
 
 def _expected(name: str) -> Component:
     return by_name(name)
@@ -623,6 +814,27 @@ def check_store(m, p, ctx, res):
         return res("D-L17", p, "warn", f"the metrics store is {gb:.1f} GiB, over the {f.store_warn_gb:g} GiB threshold "
                    f"(retention {f.retention})", "shorten retention in [placements.wsl.metrics] or raise store_warn_gb")
     return res("D-L17", p, "ok", f"the metrics store is {gb:.2f} GiB (warns above {f.store_warn_gb:g})")
+
+
+def check_alerts(m, p, ctx, res):
+    if (r := _opt_out(m, p, "D-L21", res)) is not None:
+        return r
+    f = facts(m, p)
+    got = _curl_json(ctx, alerts_url(f))
+    if got is None:
+        return res("D-L21", p, "unknown", f"vmalert does not answer on 127.0.0.1:{f.vmalert_port}")
+    raw_alerts = got.get("data", {}).get("alerts", [])
+    firing = [a for a in raw_alerts if isinstance(a, dict) and a.get("state") == "firing"]
+    if firing:
+        items, summaries = [], []
+        for a in firing:
+            name = a.get("name") or (a.get("labels") or {}).get("alertname") or "alert"
+            summary = (a.get("annotations") or {}).get("summary") or ""
+            items.append({"name": name, "summary": summary, "labels": a.get("labels") or {}})
+            summaries.append(f"{name}: {summary}" if summary else name)
+        return res("D-L21", p, "warn", f"{len(firing)} vmalert alert(s) firing: " + "; ".join(summaries),
+                   f"inspect {alerts_url(f)} and run `stile cpu report --since 1h`", alerts=items)
+    return res("D-L21", p, "ok", "no vmalert alerts firing")
 
 
 def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | None = None,

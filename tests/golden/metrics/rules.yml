@@ -14,3 +14,21 @@ groups:
         for: 1h
         annotations:
           summary: "no successful claude update for over 3 days; the self-updater is off, so Claude is frozen (doctor D-L19)"
+  - name: stile-disk-writes
+    interval: 1m
+    rules:
+      - alert: StileAgentWriteRateHigh
+        expr: rate(stile_agent_own_write_bytes_total[10m]) > 10 * 1024 * 1024
+        for: 10m
+        annotations:
+          summary: "agent {{ $labels.agent }} own-thread write rate exceeds 10 MiB/s over 10m; inspect running {{ $labels.agent }} sessions and /proc/<pid>/task/*/io"
+      - alert: StileDiskWriteRateHigh
+        expr: sum by (device) (rate(node_disk_written_bytes_total{device=~"sd[a-z]+"}[5m])) > 50 * 1024 * 1024
+        for: 15m
+        annotations:
+          summary: "disk {{ $labels.device }} write rate exceeds 50 MiB/s over 15m; inspect active builds or runaway writers"
+      - alert: StileRootDiskWriteVolume24hHigh
+        expr: increase(node_disk_written_bytes_total{device="sdd"}[24h]) > 500 * 1024 * 1024 * 1024
+        for: 15m
+        annotations:
+          summary: "root disk / (sdd) wrote over 500 GiB in 24h; inspect runaway writers"

@@ -683,6 +683,11 @@ def check_dl17(m, p, ctx):
     return metrics.check_store(m, p, ctx, _res)
 
 
+def check_dl21(m, p, ctx):
+    from . import metrics
+    return metrics.check_alerts(m, p, ctx, _res)
+
+
 def check_dl12(m, p, ctx):
     return _sccache_check("D-L12", m, p, ctx)
 
@@ -1216,5 +1221,5 @@ CHECKS = [
     ("D-L5", "wsl", check_dl5), ("D-L6", "wsl", check_dl6), ("D-L7", "wsl", check_dl7), ("D-L8", "wsl", check_dl8),
     ("D-L9", "wsl", check_dl9), ("D-L10", "wsl", check_dl10), ("D-L11", "wsl", check_dl11),
     ("D-L12", "wsl", check_dl12), ("D-L13", "wsl", check_dl13), ("D-L14", "wsl", check_dl14), ("D-L15", "wsl", check_dl15),
-    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-L19", "wsl", check_dl19), ("D-L20", "wsl", check_dl20), ("D-U1", "wsl", check_du1),
+    ("D-L16", "wsl", check_dl16), ("D-L17", "wsl", check_dl17), ("D-L18", "wsl", check_dl18), ("D-L19", "wsl", check_dl19), ("D-L20", "wsl", check_dl20), ("D-L21", "wsl", check_dl21), ("D-U1", "wsl", check_du1),
 ]

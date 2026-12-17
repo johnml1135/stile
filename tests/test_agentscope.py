@@ -285,6 +285,24 @@ class AdoptTimerTest(unittest.TestCase):
         self.assertEqual(len(bus.calls), n)
         self.assertNotIn("stop", [c[0] for c in bus.calls])
 
+    def test_auto_records_agent_io_metrics_even_with_no_herdr_server(self):
+        import os
+        from pathlib import Path
+        d = self.tmp()
+        proc = Path(d) / "proc"
+        tdir = Path(d) / "state" / "metrics" / "textfile"
+        pdir = proc / "42" / "task" / "42"
+        pdir.mkdir(parents=True)
+        tdir.mkdir(parents=True)
+        (proc / "42" / "cmdline").write_bytes(b"/home/u/.local/bin/agy\x00--mode\x00auto\x00")
+        (proc / "42" / "stat").write_text("42 (agy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0\n")
+        (pdir / "io").write_text("wchar: 250\nwrite_bytes: 125\n")
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=ProcReader(str(proc)), state_dir=os.path.join(d, "state"))
+        self.assertFalse(out["adopt"]["applied"])
+        prom = (tdir / "stile_agent_io.prom").read_text(encoding="utf-8")
+        self.assertIn('stile_agent_own_write_bytes_total{agent="agy"} 125', prom)
+        self.assertIn('stile_agent_own_processes{agent="agy"} 1', prom)
+
 
 class SiblingScopeTest(unittest.TestCase):
     """A pane scope created without Delegate=yes refuses attaches; the left-behind pids go to pane-<id>-<n>.scope."""

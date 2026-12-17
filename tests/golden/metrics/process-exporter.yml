@@ -45,7 +45,7 @@ process_names:
   - name: "claude"
     cmdline: ['^(\S*/)?claude(\s|$)|/claude/versions/']
   - name: "agy"
-    comm: [agy]
+    cmdline: ['^(\S*/)?(agy|antigravity)(\s|$)']
   - name: "herdr"
     comm: [herdr]
   - name: "bash"
