@@ -34,7 +34,7 @@ from `bridge_port` and from `build.sccache_port`; when another program already l
 | vmalert | v1.158.0 | evaluates `rules.yml` against the store (a placeholder recording rule today, no notifier) |
 | node_exporter | 1.13.1 | only the cpu, meminfo, diskstats, filesystem, pressure (PSI), loadavg and textfile collectors |
 | cAdvisor | v0.61.1 | CPU, memory and pressure per cgroup, so per `stile run` scope and per unit; whitelisted to `stile.slice` and `app.slice` of the user manager, plus `/non-systemd` (agent panes) and `/system.slice`, so the CPU report can split the CPU no unit accounts for |
-| process-exporter | 0.8.7 | CPU, memory and I/O per process group (rustc, cargo, dotnet, testhost, VBCSCompiler, msbuild, pwsh and python by script, sh loops, motif, pangloss, stile, claude) |
+| process-exporter | 0.8.7 | CPU, memory and I/O per process group (rustc, cargo, dotnet, testhost, VBCSCompiler, msbuild, pwsh and python by script, sh loops, motif, pangloss, stile, claude). Restarted daily: it keeps every group it has seen |
 
 Versions, URLs and sha256 digests are one table, `stile/metrics_manifest.py`. The binaries go to
 `~/.local/share/stile/metrics-bin/<name>-<version>/`; the store to `~/.local/share/stile/metrics`; the rendered configs
@@ -65,6 +65,10 @@ the last scrape interval of a scope that ends. There is no per-cgroup I/O (the u
 | D-L15 | FAIL when a scrape target (`up`) is down or missing, or VictoriaMetrics does not answer |
 | D-L16 | FAIL when no series has a sample in the last 2 minutes |
 | D-L17 | WARN when the store is larger than `store_warn_gb` |
+
+VictoriaMetrics drops a target whose reply is over 16 MiB. The `StileScrapeReplyNearLimit` alert fires at 8 MiB
+(`scrape_response_size_bytes`), and D-L21 reports it. `stile-metrics-process.service` has `RuntimeMaxSec=1d`, because
+process-exporter never forgets a group; its counters restart from zero then, which `increase()` and `rate()` handle.
 
 `stile heal` restarts a component whose unit is not active, after `systemctl --user reset-failed` so a unit that hit its start limit recovers (a missing binary or a port held by another program is reported). D-U1 also lists the five units.
 

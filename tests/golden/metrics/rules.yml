@@ -1,5 +1,5 @@
 # managed by stile (metrics stack): a placeholder for later rules.
-# Edit this text in stile/metrics.py; stile install writes it and restarts nothing (vmalert reloads on SIGHUP).
+# Edit this text in stile/metrics.py; stile install writes it and try-restarts vmalert when it changed.
 groups:
   - name: stile-placeholder
     interval: 1m
@@ -14,6 +14,14 @@ groups:
         for: 1h
         annotations:
           summary: "no successful claude update for over 3 days; the self-updater is off, so Claude is frozen (doctor D-L19)"
+  - name: stile-scrape-size
+    interval: 1m
+    rules:
+      - alert: StileScrapeReplyNearLimit
+        expr: scrape_response_size_bytes > 8 * 1024 * 1024
+        for: 10m
+        annotations:
+          summary: "scrape reply of {{ $labels.job }} is over 8 MiB, half of VictoriaMetrics' 16 MiB limit, past which the target is dropped; restart its stile-metrics unit"
   - name: stile-disk-writes
     interval: 1m
     rules:

@@ -5,6 +5,7 @@ ConditionFileIsExecutable=/home/you/.local/share/stile/metrics-bin/process-expor
 StartLimitIntervalSec=300
 StartLimitBurst=5
 [Service]
+RuntimeMaxSec=1d
 ExecStart=/home/you/.local/share/stile/metrics-bin/process-exporter-0.8.7/process-exporter -config.path=/home/you/.local/state/stile/metrics/process-exporter.yml \
   -recheck \
   -threads=false \
