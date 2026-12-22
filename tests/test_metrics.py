@@ -145,6 +145,7 @@ class GoldenTest(unittest.TestCase):
             got = pat.search("pwsh " + args)
             self.assertEqual(got and got["s"], script, args)
         self.assertIsNone(pat.search("pwsh ./test.ps1 -Project SIL.Motif.Tests.Commands"))
+        self.assertIsNone(pat.search('pwsh -Command "{0}" -f $v; & build.ps1'))  # -f the format operator: pwsh-other
 
     def test_process_exporter_alone_restarts_daily_and_a_large_reply_alerts(self):
         text = {u.name: u.text for u in metrics.units(M, "wsl", LPATHS)}
@@ -426,6 +427,14 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("does not report 1.158.0", self.result(self.host(version_ok=False), "D-L14").summary)
         self.assertIn("stile-metrics-vm.service is failed", self.result(self.host(active=False), "D-L14").summary)
 
+    def test_dl14_passes_the_daily_restart_and_reports_a_crash_loop(self):
+        unit = metrics.UNIT_OF["process-exporter"]
+        for result, want in (("timeout", "ok"), ("exit-code", "fail")):
+            h = self.host()
+            h.sysd[f"--user is-active {unit}"] = "activating\n"
+            h.sysd[f"--user show -p Result --value {unit}"] = result + "\n"
+            self.assertEqual(self.result(h, "D-L14").status, want, result)
+
     def test_dl15_fails_when_a_target_is_down_missing_or_the_store_is_silent(self):
         every = {j: "1" for j in metrics.JOB_OF.values()}
         down = self.result(self.host(up={**every, "cadvisor": "0"}), "D-L15")
@@ -479,9 +488,11 @@ class HealTest(unittest.TestCase):
         self.lay = metrics.layout(paths_mod.paths_for("wsl", self.env))
         self.calls = []
 
-    def run_(self, state):
+    def run_(self, state, result="success"):
         def run(argv, **kw):
             self.calls.append(argv)
+            if argv[2] == "show":
+                return SimpleNamespace(returncode=0, stdout=result + "\n", stderr="")
             if argv[2] == "is-active":
                 return SimpleNamespace(returncode=0, stdout=state.get(argv[3], "active") + "\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -499,6 +510,21 @@ class HealTest(unittest.TestCase):
         acts = metrics.heal_metrics(M, "wsl", False, run=self.run_({"stile-metrics-node.service": "failed"}), env=self.env, probe=lambda port: False)
         self.assertEqual([(a["repo"], a["status"]) for a in acts], [("stile-metrics-node.service", "fixed")])
         self.assertIn(["systemctl", "--user", "restart", "stile-metrics-node.service"], self.calls)
+
+    def test_the_daily_restart_is_left_alone_and_a_crash_loop_is_restarted(self):
+        self.place("process-exporter")
+        unit = metrics.UNIT_OF["process-exporter"]
+        process = next(u for u in metrics.units(M, "wsl", paths_mod.paths_for("wsl", self.env)) if u.name == unit)
+        for result, want in (("timeout", []), ("exit-code", [unit])):
+            run = self.run_({unit: "activating"}, result)
+            acts = metrics.heal_metrics(M, "wsl", False, run=run, env=self.env, probe=lambda port: False)
+            self.assertEqual([a["repo"] for a in acts if a["repo"] == unit], want, result)
+
+            def declared(argv, **kw):  # the declared-unit repair asks the same question by exit code
+                got = run(argv, **kw)
+                return SimpleNamespace(returncode=3 if argv[2] == "is-active" else 0, stdout=got.stdout, stderr="")
+            with mock.patch.object(install, "unit_outs", return_value=[]):
+                self.assertEqual(install.unit_drift(process, None, declared), None if result == "timeout" else "it is not active")
 
     def test_a_start_limit_hit_unit_is_reset_before_it_is_restarted(self):
         self.place("node_exporter")
