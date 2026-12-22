@@ -91,6 +91,12 @@ until it is under the cap (last use is the newest of the unit's own marker files
 `stile heal --dry-run` lists without deleting. The sccache cap is exported as `SCCACHE_CACHE_SIZE` by `stile build-env` (WSL) and the
 persistent user environment on Windows (`stile install --user`), and doctor D-W12 / D-L12 check it.
 
+On WSL, `stile install` also writes and enables `stile-sccache.service`, which runs the sccache server in the foreground in
+`stile-normal.slice`, so cache-miss compiles run at normal weight (background builds included) and outlive agent panes. If
+another server holds the port, it is replaced only once no build is running (by a later `stile install` or `stile heal`);
+a changed unit file takes effect at the next server restart. The cache trim and heal restart the server through the unit,
+and doctor D-L12 warns when the unit is down.
+
 ## Disk reclaim
 
 `stile heal` frees space beyond the caps only while a `[disks]` entry is below its `warn_gb`, and only items on that disk

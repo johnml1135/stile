@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, agentscope, cli, followunits, manifest, skills, slices, spawn, units
+from . import __version__, agentscope, cli, followunits, manifest, sccacheunit, skills, slices, spawn, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_agy, gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -847,6 +847,7 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     out.append(Unit("stile-load.service", own, "wsl-system", load, enabled=False))  # `stile load sample`, run by the timer
     out.append(Unit("stile-load.timer", own, "wsl-system", _template("stile-load.timer")))
     out.extend(slices.units())  # the priority-class slices (ADR 0012)
+    out.extend(sccacheunit.units(m, p, paths.home))
     out.extend(agentscope.units(posixpath.join(paths.bin, "stile")))  # the 2-minute re-adopt timer
     out.append(Unit("stile-claude-update.service", own, "wsl-user",  # `stile claude update`, run by the timer (issue 130)
                     _template("stile-claude-update.service").replace("@@STILE@@", posixpath.join(paths.bin, "stile")),
@@ -1078,6 +1079,36 @@ step_units_user = step_units("user")
 step_units_system = step_units("system")
 
 
+# ---------------------------------------------------------------- the sccache server unit (issue 157)
+
+def step_sccache_unit(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Enable stile-sccache.service and take the port over when no build is running. The units step wrote the file."""
+    from .doctor import Proc
+    lines: list[str] = []
+    if not sccacheunit.units(m, p, paths.home):
+        return _step("sccache_unit", False, lines)
+    if dry and not os.path.isfile(sccacheunit.unit_path(paths.home)):
+        return _step("sccache_unit", True, [f"run systemctl --user enable {sccacheunit.NAME}; start it when no server "
+                                            "outside it holds the port, or no build is running"])
+
+    def sh(argv, timeout_s=60.0, env=None):
+        r = run(argv, capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL, **spawn.kw(),
+                **({"env": {**os.environ, **env}} if env else {}))
+        return Proc(r.returncode, r.stdout or "", r.stderr or "")
+    if not loadable(run, Unit(sccacheunit.NAME, units.BUILTIN_OWNER, "wsl-user", ""), sccacheunit.unit_path(paths.home),
+                    dry, lines):
+        return _step("sccache_unit", False, lines)
+    if _command(run, ["systemctl", "--user", "is-enabled", sccacheunit.NAME], check=False).returncode != 0:
+        if dry:
+            lines.append(f"run systemctl --user enable {sccacheunit.NAME}")
+        else:
+            _command(run, ["systemctl", "--user", "enable", sccacheunit.NAME])
+            lines.append(f"systemctl --user enable {sccacheunit.NAME}")
+    if (got := sccacheunit.takeover(m, sh, None, paths.home, dry)):
+        lines.append(got[1])
+    return _step("sccache_unit", bool(lines), lines)
+
+
 # ---------------------------------------------------------------- follow-main user units
 
 def follow_unit_text(paths: Paths) -> str:
@@ -1149,7 +1180,8 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
                           step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_claude_env, step_agy, step_skills, step_codex,
-                      step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_follow_main),
+                      step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_sccache_unit,
+                      step_follow_main),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }
 

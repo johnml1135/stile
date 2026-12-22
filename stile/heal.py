@@ -355,31 +355,46 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
     `--show-stats` again. A healthy server is never restarted, since that would kill the compiles in flight, and neither
     is one while cargo, rustc or an sccache client runs on this placement ("deferred: builds running"). A server of the
     other placement on this port is reported, never stopped. A timeout is confirmed once more before acting, as a busy
-    server is slow."""
-    from . import doctor, doctor_hosts as dh
+    server is slow. With stile-sccache.service installed (stile/sccacheunit.py), a server outside it is first moved
+    into it, and the restart goes through it."""
+    from . import doctor, doctor_hosts as dh, sccacheunit
     run, env = run or doctor._run, os.environ if env is None else env
+    acts: list[dict] = []
+    unit = sccacheunit.installed(p, env)
+    uenv = user_env(dict(env)) if unit else None
+    if unit and os.access(sccacheunit.exe_path(env["HOME"]), os.X_OK):
+        # first, so a server outside the unit (issue 157) is moved into it, or started there when none runs
+        if (got := sccacheunit.takeover(m, run, uenv, env["HOME"], dry)):
+            acts.append(_act("sccache", "server", *got))
+            if got[0] != "fixed":
+                return acts
     state, detail, exe = dh.sccache_probe(m, p, run, env)
     if state == "broken" and "timed out" in detail:
         state, detail, exe = dh.sccache_probe(m, p, run, env)
     if state == "wrong-placement":
-        return [_act("sccache", "server", "failed", f"{detail}; not stopped, set a distinct build.sccache_port per placement")]
+        return acts + [_act("sccache", "server", "failed", f"{detail}; not stopped, set a distinct build.sccache_port per placement")]
     if state not in ("broken", "wrong-dir", "wrong-size"):
-        return []
+        return acts
     busy = sccache_builds(p, run)
     if busy is None:
-        return [_act("sccache", "server", "skipped", f"deferred: cannot tell whether builds are running ({detail})")]
+        return acts + [_act("sccache", "server", "skipped", f"deferred: cannot tell whether builds are running ({detail})")]
     if busy:
-        return [_act("sccache", "server", "skipped", f"deferred: builds running ({len(busy)} compile processes) ({detail})")]
+        return acts + [_act("sccache", "server", "skipped", f"deferred: builds running ({len(busy)} compile processes) ({detail})")]
     if dry:
-        return [_act("sccache", "server", "would", f"restart: {detail}")]
+        return acts + [_act("sccache", "server", "would", f"restart: {detail}")]
     cenv = dh.sccache_client_env(m, p)
-    run([exe, "--stop-server"], 60.0, env=cenv)
-    started = run([exe, "--start-server"], 60.0, env=cenv)
+    if unit:
+        port = m.placements[p].build.sccache_port
+        sccacheunit.stop(run, uenv, exe, cenv, port)
+        how = sccacheunit.start(run, uenv, port) or "unit started"
+    else:
+        run([exe, "--stop-server"], 60.0, env=cenv)
+        how = f"--start-server exit {run([exe, '--start-server'], 60.0, env=cenv).code}"
     state, after, _ = dh.sccache_probe(m, p, run, env)
     if state == "ok":
-        return [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]
-    return [_act("sccache", "server", "failed",
-                 f"restart did not help ({after}; --start-server exit {started.code})")]
+        return acts + [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]
+    return acts + [_act("sccache", "server", "failed",
+                 f"restart did not help ({after}; {how})")]
 
 
 def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
@@ -473,7 +488,7 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
 
 
 def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]:
-    from . import cache_cap, doctor_hosts as dh
+    from . import cache_cap, doctor_hosts as dh, sccacheunit
     over = f"{c.path} is {disk_reclaim.gb(total)}, over its {c.cap} cap"
 
     def skip(why: str) -> list[dict]:
@@ -501,16 +516,21 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
     if dry:
         return _cache_log(c, what + (" (report-only on Windows until live-tested)" if p == "windows" else ""), drop, "would", "would delete",
                           detail_dir, p, now, True, env, [])
-    exe = cenv = None
+    exe = cenv = uenv = None
+    port = m.placements[p].build.sccache_port
     if c.kind == "sccache":
         _, _, exe = dh.sccache_probe(m, p, run, env)
         if not exe:
             return skip("sccache is not found, so its server cannot be stopped before entries are deleted")
         cenv = dh.sccache_client_env(m, p)
-        run([exe, "--stop-server"], 60.0, env=cenv)
+        if sccacheunit.installed(p, env):
+            uenv = user_env(dict(env))
+            sccacheunit.stop(run, uenv, exe, cenv, port)
+        else:
+            run([exe, "--stop-server"], 60.0, env=cenv)
         if (why := active()):  # something started while the server was stopping: give it its server back, evict nothing
             out = skip(f"{why} appeared after the server was stopped; it was started again, nothing deleted")
-            out += _start_server(run, exe, cenv, c)
+            out += _start_server(run, exe, cenv, c, uenv, port)
             return out
     n, errors, done, stopped = cache_cap.evict(drop, c.path, active)
     out = _cache_log(c, what.replace(disk_reclaim.gb(freed), disk_reclaim.gb(n)), done, "failed" if errors else "fixed", "deleted",
@@ -518,11 +538,18 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
     if stopped:
         out.append(_act(c.name, "cache-cap", "skipped", f"stopped after {len(done)} of {len(drop)} units: {stopped}"))
     if exe:
-        out += _start_server(run, exe, cenv, c)
+        out += _start_server(run, exe, cenv, c, uenv, port)
     return out
 
 
-def _start_server(run, exe, cenv, c) -> list[dict]:
+def _start_server(run, exe, cenv, c, uenv=None, port: int = 0) -> list[dict]:
+    """Start the server again after a trim: through its unit (`uenv` set) when the unit is installed."""
+    if uenv is not None:
+        from . import sccacheunit
+        why = sccacheunit.start(run, uenv, port)
+        if why is None or run([exe, "--show-stats"], 60.0, env=cenv).code == 0 and sccacheunit.listening(port):
+            return []  # a client started one first: the next heal moves it into the unit
+        return [_act(c.name, "cache-cap", "failed", f"{why}, so compiles have no cache server")]
     started = run([exe, "--start-server"], 60.0, env=cenv)
     if started.code == 0 or run([exe, "--show-stats"], 60.0, env=cenv).code == 0:  # a client already started one: that is fine
         return []

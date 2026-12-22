@@ -577,6 +577,19 @@ def _caps_not_enforced(m, p) -> list[str]:
     return out
 
 
+def _outside_unit(id: str, m, p, ctx):
+    """Issue 157: stile-sccache.service is installed but down, so any server now running was started by a client."""
+    from . import sccacheunit
+    from .units import BUILTIN_OWNER, Unit
+    if p != "wsl" or ctx.read_file(sccacheunit.unit_path(ctx.env.get("HOME", ""))) is None:
+        return None
+    got = _unit_ctl(ctx, Unit(sccacheunit.NAME, BUILTIN_OWNER, "wsl-user", ""), ["is-active", sccacheunit.NAME])
+    if got is None or got.strip() in ("active", "activating"):
+        return None
+    return _res(id, p, "warn", f"{sccacheunit.NAME} is not running ({got.strip() or 'unknown'}), so compiles use a server a client "
+                "started in its own cgroup, or none", "stile heal (takes over once no build is running)")
+
+
 def _sccache_probe_check(id: str, m, p, ctx):
     fix = "stile heal (runs sccache --stop-server, then --start-server)"
     from . import cache_cap
@@ -584,6 +597,8 @@ def _sccache_probe_check(id: str, m, p, ctx):
     if bad:  # heal refuses to evict from these; a person must fix the path in machine.toml
         return _res(id, p, "fail", "; ".join(bad), "fix build.caches in machine.toml: the path must be the tool's own cache folder "
                     "(never home, a repo root or another folder); stile heal evicts nothing from it until then")
+    if (outside := _outside_unit(id, m, p, ctx)):
+        return outside
     state, detail, _ = sccache_probe(m, p, ctx.run, ctx.env)
     if state == "wrong-placement":
         port = m.placements[p].build.sccache_port
