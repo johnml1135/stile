@@ -72,7 +72,7 @@ class WorktreeStateTest(unittest.TestCase):
 
     def test_unknown_dirty_fails_closed(self):
         r = self.new("u")
-        with mock.patch.object(worktrees, "_count_dirty", return_value=None):
+        with mock.patch.object(worktrees, "_status", return_value=None):
             st = ws.survey(self.m, "windows", r.path)
         self.assertIsNone(st.dirty)
         v = ws.verdict(st)

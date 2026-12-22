@@ -354,22 +354,29 @@ def new_worktree(m: Machine, p: Placement, repo: str | RepoFacts, branch: str | 
                      hook.output if hook.failed else (), reuse, note)
 
 
-def _count_dirty(m: Machine, p: Placement, path: str) -> int | None:
+def _status(m: Machine, p: Placement, path: str) -> list[str] | None:
+    """One read of the safety status: an "XY name" record per change; None when git could not say. With -z a rename or
+    copy is followed by its bare source name, which is dropped here: it is no record, whatever it looks like."""
     try:
-        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=_DIRTY_TIMEOUT_S, check=False,
-                           env={"GIT_OPTIONAL_LOCKS": "0"})  # a read must not refresh the index (that resets the idle clock)
+        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=_DIRTY_TIMEOUT_S, check=False, raw=True,
+                         env={"GIT_OPTIONAL_LOCKS": "0"})  # a read must not refresh the index (that resets the idle clock)
     except (GitError, subprocess.TimeoutExpired):
         return None
     if r.timed_out or r.code != 0:
         return None
-    recs = [x for x in r.out.split("\0") if x]
-    count = i = 0
-    while i < len(recs):
-        count += 1
-        if "R" in recs[i][:2] or "C" in recs[i][:2]:
-            i += 1  # a rename or copy carries its source as the next record
-        i += 1
-    return count
+    records: list[str] = []
+    names = iter(os.fsdecode(r.raw).split("\0"))
+    for rec in names:
+        if rec:
+            records.append(rec)
+            if "R" in rec[:2] or "C" in rec[:2]:
+                next(names, None)
+    return records
+
+
+def _count_dirty(m: Machine, p: Placement, path: str) -> int | None:
+    records = _status(m, p, path)
+    return None if records is None else len(records)
 
 
 def list_worktrees(m: Machine, p: Placement, repo: str | None, *, dirty: bool) -> list[WorktreeRow]:

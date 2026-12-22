@@ -485,7 +485,7 @@ def _patch_ids(m: Machine, p: Placement, clone: str, rng: str, cache: "PatchIdCa
 
 
 def work_dirty(m: Machine, p: Placement, path: str) -> int | None:
-    """Uncommitted changes in the tree at `path` (None = could not tell): the one work fact, read by survey and by
+    """Uncommitted changes in the tree at `path` (None = could not tell): the count survey makes, for
     callers such as the follow-main seed sync that must not touch a tree holding work."""
     return worktrees._count_dirty(m, p, path)
 
@@ -821,24 +821,22 @@ def path_rules(m: Machine, repo: str | None, p: Placement | None = None) -> tupl
             pathglob.Matcher(mf.worktree_clean if mf else ()), err)
 
 
-def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = (), may_have_untracked: bool = True
-                    ) -> tuple[frozenset[str], tuple[RuleHit, ...]] | None:
+def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data: tuple[str, ...] = (), may_have_untracked: bool = True,
+                    records: list[str] | None = None) -> tuple[frozenset[str], tuple[RuleHit, ...]] | None:
     """(untracked files the manifest's `clean` rules make disposable, keep and data-name hits) among the untracked,
-    not ignored files; None when git could not say. Tracked changes are never touched by a rule."""
+    not ignored files; None when git could not say. Tracked changes are never touched by a rule. A caller that subtracts
+    these from a count passes the status `records` it counted."""
     keep, clean, _err = path_rules(m, repo, p)
     if not (keep or clean or may_have_untracked):  # a caller that knows nothing is untracked skips the status read
         return frozenset(), ()
-    try:
-        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
-                         env={"GIT_OPTIONAL_LOCKS": "0"})
-    except (GitError, subprocess.TimeoutExpired):
-        return None
-    if r.timed_out or r.code != 0:
+    if records is None:
+        records = worktrees._status(m, p, path)
+    if records is None:
         return None
     cleaned: set[str] = set()
     hits: list[RuleHit] = []
     tagged: dict[str, bool] = {}  # ancestor directory -> carries a valid tag (read lazily, only for candidates)
-    for rec in r.out.split("\0"):
+    for rec in records:
         if not rec.startswith("?? ") or rec.endswith("/"):
             continue
         name = rec[3:]
@@ -854,19 +852,6 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
             if not (_is_secret(os.path.join(path, name), base) or _is_data(base, data)):
                 cleaned.add(name)
     return frozenset(cleaned), tuple(hits)
-
-
-def _untracked(m: Machine, p: Placement, path: str) -> tuple[str, ...]:
-    """The untracked, not ignored files (`??` in the status the dirty count reads); empty when git could not say, so
-    nothing is taken out of that count."""
-    try:
-        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
-                         env={"GIT_OPTIONAL_LOCKS": "0"})
-    except (GitError, subprocess.TimeoutExpired):
-        return ()
-    if r.timed_out or r.code != 0:
-        return ()
-    return tuple(rec[3:] for rec in r.out.split("\0") if rec.startswith("?? "))
 
 
 def _disposable_file(name: str) -> bool:
@@ -1681,13 +1666,14 @@ class Survey:
         work = work or rescue_check  # a removal reads the work however it is forced: no force deletes unsaved work
         if work and exists:
             subs = _submodules(m, p, path)
-            dirty = work_dirty(m, p, path)
+            records = worktrees._status(m, p, path)  # one read: the count and every name taken out of it
+            dirty = None if records is None else len(records)
             got = self._ignored_of(f.name, path)
             if got is not None:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
                 hits = got[2]
             if dirty is not None:
-                unt = untracked_rules(m, p, path, f.name, build_rules(m, f.name)[1], bool(dirty))
+                unt = untracked_rules(m, p, path, f.name, build_rules(m, f.name)[1], bool(dirty), records)
                 if unt is None:
                     dirty = None  # the rules could not be applied to the untracked files: unknown, never "clean"
                 else:
@@ -1706,7 +1692,7 @@ class Survey:
             if got is not None:
                 ignored_data = tuple(x for x in got[0] if x in names)
             if dirty:
-                untracked_data = tuple(x for x in _untracked(m, p, path) if x in names)
+                untracked_data = tuple(r[3:] for r in records if r.startswith("?? ") and r[3:] in names)
         stale = None
         days = m.lanes.stale_after(f.name)
         if days and not is_main and last is not None:

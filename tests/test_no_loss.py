@@ -119,6 +119,31 @@ class NoLossCase(unittest.TestCase):
         return Path(path).read_text()
 
 
+class DeleteDataTest(NoLossCase):
+    def test_delete_data_lets_go_of_the_named_file_and_nothing_else(self):  # #155
+        r = self.new()
+        self.commit(r.path, ".gitignore", "*.fwdata\n*.log\n")
+        self.commit(r.path, "src.txt", "a\n")
+        tip = self.sha("a")
+        work = {"src.txt": "edited\n", "note.txt": "untracked\n", "run.log": "ignored\n", "stay.fwdata": "<stay/>"}
+        for name, text in {**work, "go.fwdata": "<go/>"}.items():
+            Path(r.path, name).write_text(text)
+        flags = ("--delete-data", "go.fwdata", "--delete-branch")
+        for name in ("stay.fwdata", "run.log", "note.txt", "src.txt"):  # each one blocks until it is gone
+            code, out = self.remove(r.path, *flags)
+            self.assertRefused(code, out)
+            for kept, text in work.items():
+                self.assertEqual(self.read(os.path.join(r.path, kept)), text, kept)
+            del work[name]
+            if name == "src.txt":
+                git("checkout", "--", name, cwd=r.path)
+            else:
+                os.unlink(os.path.join(r.path, name))
+        code, out = self.remove(r.path, *flags)
+        self.assertEqual(code, 0, out)
+        self.assertCommitsKept(tip)
+
+
 class CommittedWorkTest(NoLossCase):
     def test_content_only_in_a_merge_commit_after_a_squash(self):
         r = self.new()
