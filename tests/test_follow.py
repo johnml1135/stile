@@ -553,6 +553,90 @@ class RoundTest(unittest.TestCase):
         self.assertEqual((held[0], set(held[1:-1])), (True, {False}))  # held while preparing, free while waiting
         self.assertEqual(len([l for l in logs if "admit" in l]), 2)  # one for the wait, one for the grant
 
+    def slow_prepare_round(self, answers, slow_s):
+        """A round whose second and later syncs take `slow_s` on the fake clock; returns the second of each ask."""
+        asked, syncs, real = [], [], follow.reach_tip
+
+        def verdict(m, p):
+            asked.append(self.clock.t)
+            return answers.pop(0), "busy"
+
+        def reach(*a, **kw):
+            syncs.append(None)
+            if len(syncs) == 2:
+                self.clock.t += slow_s
+            return real(*a, **kw)
+
+        with mock.patch("stile.follow.reach_tip", reach):
+            self.assertEqual(self.round(d=dataclasses.replace(self.deps(), admit_verdict=verdict))["result"], "seeded")
+        self.assertEqual(len(self.builds), 1)
+        return asked
+
+    def test_a_fresh_grant_is_not_asked_again(self):
+        self.assertEqual(self.slow_prepare_round([False, True], follow.GRANT_FRESH_S), [0, 5])
+
+    def test_an_old_grant_is_asked_again_and_a_refusal_waits_without_backoff(self):
+        self.assertEqual(self.slow_prepare_round([False, True, False, True], 100), [0, 5, 105, 110])
+
+    def test_a_restart_during_the_admission_wait_takes_up_the_pending_tip(self):
+        class Killed(Exception):
+            pass
+
+        def sleep(s):
+            self.clock.sleep(s)
+            if self.clock.t > follow.TIP_RECHECK_S + 2 * follow.ADMIT_POLL_S:
+                raise Killed()
+
+        first = self.tip
+        self.land("b.txt")
+        self.admit = [False]
+        d = dataclasses.replace(self.deps(FakeGh([ok(first), ok(self.tip)])), sleep=sleep)
+        with self.assertRaises(Killed):
+            self.round(d=d)
+        st = follow.read_status(self.paths, "r")
+        self.assertEqual((st["last_tip"], st["pending_tip"]), (self.tip, self.tip))
+        self.admit = [True]
+        res = follow.run_round(self.m, "wsl", self.repo, self.paths, d=self.deps(), timeout_s=60)  # main did not move again
+        self.assertEqual((res["result"], res["sha"]), ("seeded", self.tip))
+        self.assertIsNone(follow.read_status(self.paths, "r")["pending_tip"])
+
+    def pending_round(self, d=None):
+        """A round that takes up a pending tip; returns (result or error, the pending tip left)."""
+        follow.write_status(self.paths, "r", {**follow.read_status(self.paths, "r"), "pending_tip": self.tip})
+        try:
+            res = follow.run_round(self.m, "wsl", self.repo, self.paths, d=d or self.deps(), timeout_s=60)["result"]
+        except Refused as e:
+            res = type(e).__name__
+        return res, follow.read_status(self.paths, "r")["pending_tip"]
+
+    def test_every_exit_that_settles_the_tip_clears_pending_tip(self):
+        self.with_follow(ignore_paths=("*.md",))
+        self.land("b.txt")
+        self.assertEqual(self.pending_round(), ("seeded", None))
+        self.assertEqual(self.pending_round(), ("already-seeded", None))
+        self.land("NOTES.md")
+        self.assertEqual(self.pending_round(), ("skipped-ignored", None))
+        self.land("c.txt")
+        self.code = 3
+        self.assertEqual(self.pending_round(), ("Refused", None))
+        gone = dataclasses.replace(self.repo, follow_main=None)
+        refreshed = [self.repo, gone]
+        d = dataclasses.replace(self.deps(), refresh=lambda *a: refreshed.pop(0))
+        self.assertEqual(self.pending_round(d), ("no-seed", None))
+        d = dataclasses.replace(self.deps(), refresh=lambda *a: gone)
+        self.assertEqual(self.pending_round(d), ("Refused", None))
+
+    def test_a_busy_lock_or_a_signed_out_gh_keeps_the_tip_pending(self):
+        self.land("b.txt")
+        lock = follow.Lock(os.path.join(follow.state_dir(self.paths), "r.lock"))
+        os.makedirs(follow.state_dir(self.paths), exist_ok=True)
+        self.assertTrue(lock.acquire())
+        self.assertEqual(self.pending_round(), ("skipped", self.tip))
+        lock.release()
+        self.admit = [False]
+        gh = FakeGh([ok(self.tip), cp("HTTP/2.0 401 Unauthorized\n\n{}", "", 1)])
+        self.assertEqual(self.pending_round(self.deps(gh)), ("AuthError", self.tip))
+
     def test_producer_admits_backoff_is_unchanged(self):
         m, repo = self.producer_admits_round(30)
         codes = [30, 30, 30, 0]

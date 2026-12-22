@@ -280,7 +280,7 @@ to 10 min until it reaches the tip, then seeding whatever local main is), create
 it (a dirty one is refused, alerted through a profile notice, and left alone), write the keep markers there (`.stile-keep` and the `[lanes] keep_markers`; git-ignored
 through the clone's `info/exclude`) so cleanup keeps it, and run the command under nice and ionice once
 The admission gate says start. While it says wait, follow-main asks again every 5 s, so its ticket keeps its place and
-arrival time, and re-reads the tip every 60 s; once admitted it syncs again and builds only the newest tip. (For
+arrival time, and re-reads the tip every 60 s; once admitted it syncs again and builds only the newest tip, asking once more if that took over 30 s. The tip is held as `pending_tip` until it is settled, so a restart takes it up again. (For
 `producer_admits`, whose script does its own admission, exit 30 backs off instead: 30 s doubling to 10 min.) A failed round records the tip as attempted, alerts once per distinct message and waits
 for the next move. `stile follow-main status [repo]` prints `~/.local/state/stile/follow-main/<repo>.json`. `--now` seeds the
 current tip without waiting and `--command` replaces the command (dry runs).
