@@ -384,6 +384,136 @@ class RunIoTests(unittest.TestCase):
         self.assertEqual((r % 512, w % 512), (0, 0))
 
 
+class LeftoverIoTests(unittest.TestCase):
+    SCOPE = "stile-normal-r-w-nopane-k-ab12cd.scope"
+
+    def fake(self, d, procs, ios):
+        """A scope with cgroup.procs per relative directory in `procs`, and /proc/<pid> per `ios` (None: no io file)."""
+        scope = os.path.join(d, self.SCOPE)
+        for rel, pids in procs.items():
+            os.makedirs(os.path.join(scope, rel), exist_ok=True)
+            with open(os.path.join(scope, rel, "cgroup.procs"), "w") as f:
+                f.write("".join(f"{p}\n" for p in pids))
+        for pid, io in ios.items():
+            os.makedirs(os.path.join(d, "proc", str(pid)))
+            if io:
+                with open(os.path.join(d, "proc", str(pid), "io"), "w") as f:
+                    f.write(f"read_bytes: {io[0]}\nwrite_bytes: {io[1]}\n")
+        return scope, os.path.join(d, "proc")
+
+    def test_other_processes_are_summed_with_descendant_cgroups_and_without_the_wrapper(self):
+        me = os.getpid()
+        with tempfile.TemporaryDirectory() as d:
+            scope, proc = self.fake(d, {".": [me, 11], "sub": [], "sub/deeper": [12]}, {me: (1000, 1000), 11: (1, 20), 12: (2, 300)})
+            self.assertEqual(runclass.leftover_io(scope, proc), (3, 320, False))
+
+    def test_a_gone_pid_is_skipped_and_an_unreadable_one_marks_the_figure(self):
+        with tempfile.TemporaryDirectory() as d:
+            scope, proc = self.fake(d, {".": [11, 12]}, {11: (1, 20)})
+            self.assertEqual(runclass.leftover_io(scope, proc), (1, 20, False))
+            os.makedirs(os.path.join(proc, "12"))  # still there, but its io cannot be read
+            self.assertEqual(runclass.leftover_io(scope, proc), (1, 20, True))
+
+    def test_only_the_runs_own_scope_is_read(self):
+        env = {runclass.SCOPE_ENV: "normal:ab12cd:0"}
+        own = "/cg/stile-normal.slice/" + self.SCOPE
+        self.assertEqual(runclass.own_scope(own, "normal", env), own)
+        for d, klass, e in ((None, "normal", env), ("/cg/stile-normal.slice", "normal", env), (own, "urgent", env),
+                            (own, "normal", {}), (own.replace("ab12cd", "ffffff"), "normal", env)):
+            self.assertIsNone(runclass.own_scope(d, klass, e), (d, klass, e))
+        self.assertEqual(runclass.leftover_io(None), (0, 0, False))
+
+    def record(self, d, scope, extra=()):
+        """(read, write, estimated runs) of one run whose own /proc/self/io grew by (600, 4096)."""
+        real_io, real_leftover = runclass.proc_io, runclass.leftover_io
+        own = iter([(100, 1000), (700, 5096)])
+        with mock.patch.object(runclass, "proc_io", lambda path="/proc/self/io":
+                               next(own) if path == "/proc/self/io" else real_io(path)), \
+                mock.patch.object(runclass, "leftover_io", lambda s: real_leftover(s, os.path.join(d, "proc"))), \
+                mock.patch.dict(os.environ, {runclass.SCOPE_ENV: "normal:ab12cd:0"}):
+            runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t",
+                                 *extra, "--", sys.executable, "-c", "pass"], cgroup=lambda: scope)
+        with open(os.path.join(d, "s", "run-class.json")) as f:
+            a = json.load(f)["normal|r|k"]
+        return a["read_bytes"], a["write_bytes"], a["io_estimated"]
+
+    @unittest.skipUnless(LINUX, "the wrapper is Linux only")
+    def test_the_record_adds_leftovers_unless_io_stat_or_unscoped(self):
+        for io_stat, extra, want in ((None, (), (601, 4116, 0)), (None, ("--unscoped",), (600, 4096, 0)),
+                                     ("8:0 rbytes=5 wbytes=6\n", (), (5, 6, 0))):
+            with tempfile.TemporaryDirectory() as d:
+                scope, _ = self.fake(d, {".": [11]}, {11: (1, 20)})
+                if io_stat:
+                    with open(os.path.join(scope, "io.stat"), "w") as f:
+                        f.write(io_stat)
+                self.assertEqual(self.record(d, scope, extra), want, (io_stat, extra))
+
+    @unittest.skipUnless(LINUX, "the wrapper is Linux only")
+    def test_a_leftover_that_cannot_be_read_marks_the_run_estimated(self):
+        with tempfile.TemporaryDirectory() as d:
+            scope, _ = self.fake(d, {".": [11]}, {11: None})
+            self.assertEqual(self.record(d, scope), (600, 4096, 1))
+
+
+# The command starts a detached writer, waits until its data is on disk, and exits; the writer stays alive.
+LEAVE_WRITER = """
+import os, subprocess, sys, time
+d = sys.argv[1]
+writer = '''
+import os, sys, time
+d = sys.argv[1]
+with open(d + "/data", "wb") as f:
+    for _ in range(20):
+        f.write(os.urandom(1024 * 1024))
+    f.flush()
+    os.fsync(f.fileno())
+with open("/proc/self/io") as f:
+    io = f.read()
+with open(d + "/ready.tmp", "w") as f:
+    f.write(io)
+os.rename(d + "/ready.tmp", d + "/ready")
+time.sleep(120)
+'''
+p = subprocess.Popen([sys.executable, "-c", writer, d], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(d + "/pid", "w") as f:
+    f.write(str(p.pid))
+end = time.monotonic() + 60
+while not os.path.exists(d + "/ready") and time.monotonic() < end and p.poll() is None:
+    time.sleep(0.05)
+os._exit(0)
+"""
+
+
+@unittest.skipUnless(LINUX and runclass.systemd_available() and os.path.exists(runclass.CGROUP_ROOT + "/cgroup.controllers"),
+                     "needs a systemd user manager and cgroup v2")
+class RealLeftoverIoTests(unittest.TestCase):
+    def test_writes_of_a_process_that_outlives_the_command_are_recorded(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="stile-test-leftover-") as d:  # on disk: tmpfs counts no writes
+            env = {k: v for k, v in os.environ.items() if k != runclass.SCOPE_ENV}
+            try:
+                code, _ = runclass.run_classed(M, "wsl", "normal", [sys.executable, "-c", LEAVE_WRITER, d], label="leftover",
+                                               state_dir=d + "/s", textfile_dir=d + "/t", environ=env,
+                                               admit_wait_fn=lambda *a: None, proc_cgroup=d + "/none")
+                if code != 0 and not os.path.exists(d + "/pid"):
+                    self.skipTest("the user manager refused a scope")
+                self.assertTrue(os.path.exists(d + "/ready"), "the writer did not finish")
+                if runclass.proc_io(d + "/ready")[1] < 20 * 1024 * 1024:
+                    self.skipTest("/var/tmp does not count writes")
+                with open(d + "/s/run-class.json") as f:
+                    (a,) = json.load(f).values()
+                print(f"recorded write_bytes={a['write_bytes']}", file=sys.stderr)
+                self.assertGreaterEqual(a["write_bytes"], 20 * 1024 * 1024)
+            finally:  # stop the writer this test left behind, by its own pid
+                if os.path.exists(d + "/pid"):
+                    with open(d + "/pid") as f:
+                        pid = int(f.read())
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
 class CgroupParseTests(unittest.TestCase):
     def test_cgroup_dir_reads_the_v2_line(self):
         with tempfile.TemporaryDirectory() as d:

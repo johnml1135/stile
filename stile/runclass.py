@@ -431,6 +431,38 @@ def proc_io(path: str = "/proc/self/io") -> tuple[int, int] | None:
         return None
 
 
+def own_scope(d: str | None, klass: str, environ: Mapping[str, str] = os.environ) -> str | None:
+    """`d` when it is the cgroup directory of this run's own scope (the class and run id of the run's marker), else None."""
+    parts = environ.get(SCOPE_ENV, "").split(":")
+    if not d or len(parts) != 3 or parts[0] != klass or not parts[1]:
+        return None
+    name = os.path.basename(d)
+    return d if name.startswith(f"stile-{klass}-") and name.endswith(f"-{parts[1]}.scope") else None
+
+
+def leftover_io(d: str | None, proc: str = "/proc") -> tuple[int, int, bool]:
+    """(read bytes, write bytes, missed) of the processes still in cgroup `d` and below, without this one: what has not been
+    reaped into our own /proc/self/io. missed means one that is still there could not be read, so the sums are a lower bound.
+    Read after our own io, so a child we reap in between is not counted twice."""
+    r = w = 0
+    missed = False
+    pids: set[int] = set()
+    for path, _, _ in os.walk(d) if d else ():
+        try:
+            with open(os.path.join(path, "cgroup.procs"), encoding="utf-8") as f:
+                pids.update(int(line) for line in f)
+        except (OSError, ValueError):
+            missed = missed or os.path.exists(path)
+    pids.discard(os.getpid())
+    for pid in sorted(pids):  # a parent mostly before its child, so a child it reaps meanwhile is not counted twice
+        io = proc_io(f"{proc}/{pid}/io")
+        if io:
+            r, w = r + io[0], w + io[1]
+        else:
+            missed = missed or os.path.exists(f"{proc}/{pid}")
+    return r, w, missed
+
+
 def rusage_io() -> tuple[int, int]:
     """(read bytes, write bytes) of the waited-for children, as ru_inblock/ru_oublock x 512. An estimate: it counts block
     io the kernel charged to those tasks, so buffered writes written back later by a flusher thread are not in it."""
@@ -531,7 +563,8 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
     if exact:
         io = (*exact, False)
     elif io0 and io1:  # the wrapper's own io is near zero; the delta is the reaped child's, pending writeback included
-        io = (max(0, io1[0] - io0[0]), max(0, io1[1] - io0[1]), False)
+        left = (0, 0, False) if unscoped else leftover_io(own_scope(cgroup(), opts["class"]))
+        io = (max(0, io1[0] - io0[0]) + left[0], max(0, io1[1] - io0[1]) + left[1], left[2])
     else:
         io = (*rusage_io(), True)
     try:
