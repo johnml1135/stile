@@ -8,6 +8,8 @@ gone since. A child that lived and died between two samples is in its parent's g
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 
@@ -15,7 +17,7 @@ from . import machine, metrics, profile, promfiles, textfile
 
 NAME = "stile_cwd_io"
 STATE_FILE = "cwd-io-state.json"
-FALLBACKS = ("agents", "metrics", "other", "sccache")
+FALLBACKS = ("agents", "dotnet", "metrics", "other", "sccache")
 # comm prefixes (the kernel keeps 15 characters). These are named by program, whatever folder they were started from.
 _DAEMONS = (("sccache", "sccache"), ("victoria-metric", "metrics"), ("vmalert", "metrics"), ("node_exporter", "metrics"),
             ("cadvisor", "metrics"), ("process-exporte", "metrics"))
@@ -104,15 +106,27 @@ class _Labels:
             self._agent[pid] = metrics._classify_agent(cmd) is not None
         return self._agent[pid]
 
-    def of(self, pid: int) -> str:
+    def _daemon(self, pid: int) -> str | None:
+        """The label of a process named by program. A .NET build server is reused by builds of any repo, so its cwd says
+        nothing; an MSBuild node of one build only (/nodeReuse:false) keeps its cwd."""
         comm = self.procs[pid]["comm"]
         for prefix, label in _DAEMONS:
             if comm.startswith(prefix):
                 return label
+        if comm in ("dotnet", "VBCSCompiler"):
+            cmd = (_read(f"{self.root}/{pid}/cmdline") or "").lower()
+            if "vbcscompiler" in cmd or ("msbuild.dll" in cmd and "/nodereuse:true" in cmd):
+                return "dotnet"
+        return None
+
+    def of(self, pid: int) -> str:
+        comm = self.procs[pid]["comm"]
+        if label := self._daemon(pid):
+            return label
         chain, at = [], pid
         while at in self.procs and at not in chain:
             chain.append(at)
-            if not any(self.procs[at]["comm"].startswith(d) for d, _ in _DAEMONS):
+            if not self._daemon(at):
                 repo = self._cwd_repo(at)
                 if repo:
                     return repo
@@ -144,16 +158,41 @@ def _owed_by_parents(proc_root: str, prev: dict[str, dict], live: set[str]) -> d
     return owed
 
 
-def collect(m, state_dir: str, proc_root: str = "/proc") -> dict:
-    """Take one sample: add to the per-repo totals in the state file and return them with each repo's resident bytes. A
-    first sample, or the first after a boot, only records where every counter stands."""
-    path = os.path.join(state_dir, "metrics", STATE_FILE)
+def state_path(state_dir: str) -> str:
+    """Under the user's tmpfs runtime folder, so a sample writes nothing to disk: losing it at a reboot only restarts the
+    counters. Beside the other metrics state when there is no such folder."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not os.path.isdir(runtime):
+        return os.path.join(state_dir, "metrics", STATE_FILE)
+    key = hashlib.sha256(state_dir.encode()).hexdigest()[:12]  # another state folder never shares the file
+    return os.path.join(runtime, "stile", key, STATE_FILE)
+
+
+def _counts(x: object) -> bool:
+    return isinstance(x, list) and len(x) == _N and all(type(n) is int for n in x)
+
+
+def _load(path: str) -> tuple[dict, dict, int | None, str | None]:
+    """(totals, process records, uptime ticks, boot id) of the last sample; empty when there is none or it is not of the
+    shape `collect` writes, so a damaged file costs one baseline and not every later sample."""
     try:
         with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
-        totals, prev, since, boot_was = state["totals"], state["procs"], state["at"], state["boot"]
-    except (OSError, ValueError, KeyError, TypeError):
-        totals, prev, since, boot_was = {}, {}, None, None
+        totals, procs, at, boot = state["totals"], state["procs"], state["at"], state["boot"]
+        if (type(at) is int and isinstance(boot, str) and all(_counts(t) for t in totals.values())
+                and all(k.split(":")[0].isdigit() and type(r["pp"]) is int
+                        and all(x is None or _counts(x) for x in (r.get("v"), r.get("o"))) for k, r in procs.items())):
+            return totals, procs, at, boot
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {}, {}, None, None
+
+
+def collect(m, state_dir: str, proc_root: str = "/proc") -> dict:
+    """Take one sample: add to the per-repo totals in the state file and return them with each repo's resident bytes. A
+    first sample, or the first after a boot, only records where every counter stands."""
+    path = state_path(state_dir)
+    totals, prev, since, boot_was = _load(path)
     boot = (_read(f"{proc_root}/sys/kernel/random/boot_id") or "").strip()
     now = int(float((_read(f"{proc_root}/uptime") or "").split()[0]) * os.sysconf("SC_CLK_TCK"))  # before the scan
     if boot != boot_was:
@@ -194,9 +233,14 @@ def collect(m, state_dir: str, proc_root: str = "/proc") -> dict:
         totals[label] = [t + max(0, g) for t, g in zip(total, grown)]
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"totals": totals, "procs": records, "at": now, "boot": boot}, fh)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"totals": totals, "procs": records, "at": now, "boot": boot}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
     return {"totals": totals, "rss": rss}
 
 

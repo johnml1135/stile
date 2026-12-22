@@ -123,10 +123,12 @@ reports the unit name in the `id` label.
 `/proc` once per `stile agents adopt` timer run. The `repo` label is, in order:
 
 - `sccache`, or `metrics` (the stack's own five programs), by program name, wherever it was started;
+- `dotnet` for the reused .NET build servers (VBCSCompiler, and MSBuild nodes with `/nodeReuse:true`), which work for any
+  repo;
 - the machine-file repo that holds the process's cwd (its clone, `<repo>.worktrees/`, or any worktree whose `.git` file
   points into the clone), else the repo of the nearest ancestor whose cwd is in one;
-- `agents` for an agent (claude, agy, herdr) and what it started outside every repo;
-- `other`.
+- `agents` for claude or agy and what they started outside every repo, and for herdr's own processes;
+- `other`, which includes a shell under herdr outside every repo.
 
 The kernel adds a reaped child's counters to its parent, so the sampler subtracts what it had already counted for each
 child that has gone. A child that lived and died between two samples is counted through its parent, under the parent's
@@ -139,7 +141,8 @@ sum by (repo) (increase(stile_cwd_write_bytes_total[6h])) / 1e9
 sum by (repo) (increase(stile_cwd_write_bytes_total[6h]) - increase(stile_cwd_cancelled_write_bytes_total[6h])) / 1e9
 ```
 
-What reached the disks, and the part no process explains. Put your disks in `device` (the ones that hold `/` and the
+What reached the disks, and the part these counters do not explain. That rest is the kernel's own writes, but also those of
+root's and other unreadable processes and the last intervals that are lost (both below). Put your disks in `device` (the ones that hold `/` and the
 repos; leave swap out; `lsblk` shows them, and the names can change at a boot):
 
 ```
@@ -167,7 +170,10 @@ What this cannot know:
 - **The last interval of some processes.** A process whose parent the sampler cannot read (the user's `systemd`, so the
   main process of a service or transient unit; `init`; another user) takes what it did since the last sample with it, and
   one that also started since then is not seen. The same holds when the parent ignores `SIGCHLD`.
-- **Gaps.** A first sample, and the first after a boot, is a baseline only.
+- **Reparented processes.** A process whose parent died and which itself exits before the next sample is reaped elsewhere,
+  but is subtracted from its dead parent's nearest living ancestor, whose growth then reads a little low for that interval.
+- **Gaps.** A first sample, and the first after a boot, is a baseline only. The sampler's state is in
+  `$XDG_RUNTIME_DIR/stile/` (tmpfs), so the counters start again at zero after a reboot, which `increase()` allows for.
 
 ## The CPU report and the daily digest
 
