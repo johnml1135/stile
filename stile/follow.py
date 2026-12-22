@@ -29,7 +29,11 @@ TIMEOUT_EXIT = 124
 BACKOFF_CAP_S = 600.0
 LAG_RECHECK_S = 60.0
 LAG_MAX_S = 600.0
-ADMIT_POLL_S = 30.0
+# stile's own admission is asked this often, as `stile run` asks (runclass.POLL_S): an ask is a few /proc reads, and a
+# ticket not renewed loses its place (admit.HEAD_FRESH_S) and then its arrival time (ticket.TICKET_TTL_S)
+ADMIT_POLL_S = 5.0
+TIP_RECHECK_S = 60.0  # during an admission wait, how often the tip is looked at again
+PRODUCER_BACKOFF_S = 30.0  # first retry after a producer's own admission said wait; doubles up to BACKOFF_CAP_S
 DEFER_MAX_S = 6 * 3600.0
 PRODUCER_ADMIT_DEFERRED = 30  # the producer's own admit-timeout exit code: still told to wait after its own admission timeout
 SEED_SKIP_MAX_COMMITS = 40  # restore looks back 50 commits (a typical seed-producing build); never skip once the seed is this far behind
@@ -475,6 +479,38 @@ def _noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, path
                              reason=f"the check could not run: {e}", now=d.wall())
 
 
+def await_admission(ask: Callable[[], tuple[bool, str]], reason: str, tip: str, deadline: float, d: Deps, *,
+                    probe: Callable[[], str | None], note: Callable[..., None]) -> tuple[bool, str, str]:
+    """Ask stile's admission every ADMIT_POLL_S until it says start or `deadline` (on d.clock) passes. Only the ask runs
+    on each poll; the tip is re-read every TIP_RECHECK_S (less often while that fails). `note` records the wait in the
+    status. Returns (admitted, the last refusal's reason, the newest tip seen). An admitted ask is a grant: the caller
+    builds without asking again."""
+    d.log(f"admit says wait ({reason}); asking every {int(ADMIT_POLL_S)} s, then building the newest tip")
+    note(state="deferred", last_result=f"deferred: {reason}")
+    looked, failures = d.clock(), 0
+    while d.clock() <= deadline:
+        d.sleep(ADMIT_POLL_S)
+        ok, why = ask()
+        if ok:
+            d.log("admitted; building the newest tip")
+            return True, reason, tip
+        reason = why
+        if d.clock() - looked >= min(TIP_RECHECK_S * 2 ** failures, BACKOFF_CAP_S):
+            try:
+                newer = probe()
+                failures = 0
+                if newer and newer != tip:
+                    d.log(f"main moved to {newer[:12]} while deferred; collapsing to it")
+                    tip = newer
+                    note(last_tip=tip)
+            except (RuntimeError, OSError) as e:
+                failures += 1
+                d.log(f"transient failure re-reading the tip while deferred: {e}")
+            looked = d.clock()
+            note(state="deferred", last_result=f"deferred: {reason}")  # also keeps `updated` recent for doctor D-F3
+    return False, reason, tip
+
+
 def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, command: list[str] | None = None,
               now: bool = False, timeout_s: float = 3600.0, interval_s: float = 30.0, d: Deps | None = None) -> dict:
     """One round. Returns {ok, result, ...}; a refusal raises after it is logged, alerted and written to the status file."""
@@ -539,7 +575,13 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
         # Remember the tip before building so a failure waits for the next move instead of retrying this one.
         put(state="syncing", last_tip=tip, pending_tip=None)
         started = d.clock()
-        deferrals = 0
+        deferrals, granted = 0, False
+
+        def ask() -> tuple[bool, str]:
+            return (d.admit_verdict or _admit_verdict)(m, p)
+
+        def probe() -> str | None:
+            return probe_tip(d.run, gh, slug, repo.main, None).sha
         while True:
             lock = Lock(os.path.join(state_dir(paths), f"{repo.name}.lock"))
             if not lock.acquire():
@@ -600,10 +642,10 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 put(state="admitting", worktree=path, lag=lag, hook=hook_fail or ("created" if created else "fast-forwarded"))
                 if hook_fail:
                     d.log(f".stile/on-worktree-new failed ({hook_fail}); building cold")
-                if cfg.producer_admits:
-                    ok, reason = True, ""  # the producer admits each heavy step itself
+                if cfg.producer_admits or granted:
+                    ok, reason = True, ""  # the producer admits each heavy step itself, or the wait below already did
                 else:
-                    ok, reason = (d.admit_verdict or _admit_verdict)(m, p)
+                    ok, reason = ask()
                 if ok:
                     t1 = d.clock()
                     put(state="building")
@@ -624,23 +666,30 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         break  # published: the lock is released and the check runs after it
             finally:
                 lock.release()
-            # admission (or the producer's own admission) said wait: queue nothing. Back off, then look at the tip again and build only the newest.
-            deferrals += 1
-            if d.clock() - started > DEFER_MAX_S:
-                put(state="idle", last_tip=tip, pending_tip=tip, last_result=f"deferred: admit said wait for {int(DEFER_MAX_S)} s ({reason})")
-                return {"ok": True, "result": "deferred"}
-            delay = min(ADMIT_POLL_S * 2 ** (deferrals - 1), BACKOFF_CAP_S)
-            d.log(f"admit says wait ({reason}); skipping this attempt, retrying in {int(delay)} s at the newest tip")
-            put(state="deferred", last_result=f"deferred: {reason}")
-            d.sleep(delay)
-            try:
-                newer = probe_tip(d.run, gh, slug, repo.main, None).sha
-                if newer and newer != tip:
-                    d.log(f"main moved to {newer[:12]} while deferred; collapsing to it")
-                    tip = newer
-                    put(last_tip=tip)
-            except (RuntimeError, OSError) as e:
-                d.log(f"transient failure re-reading the tip while deferred: {e}")
+            # admission said wait. The repo lock is free while waiting.
+            deadline = started + DEFER_MAX_S
+            if cfg.producer_admits:  # its own admission timed out: back off, then run it again at the newest tip
+                deferrals += 1
+                if d.clock() <= deadline:
+                    delay = min(PRODUCER_BACKOFF_S * 2 ** (deferrals - 1), BACKOFF_CAP_S)
+                    d.log(f"admit says wait ({reason}); skipping this attempt, retrying in {int(delay)} s at the newest tip")
+                    put(state="deferred", last_result=f"deferred: {reason}")
+                    d.sleep(delay)
+                    try:
+                        newer = probe()
+                        if newer and newer != tip:
+                            d.log(f"main moved to {newer[:12]} while deferred; collapsing to it")
+                            tip = newer
+                            put(last_tip=tip)
+                    except (RuntimeError, OSError) as e:
+                        d.log(f"transient failure re-reading the tip while deferred: {e}")
+                    continue
+            else:
+                granted, reason, tip = await_admission(ask, reason, tip, deadline, d, probe=probe, note=put)
+                if granted:
+                    continue  # prepare again: the worktree moves to the newest tip before the build
+            put(state="idle", last_tip=tip, pending_tip=tip, last_result=f"deferred: admit said wait for {int(DEFER_MAX_S)} s ({reason})")
+            return {"ok": True, "result": "deferred"}
         # The seed is published and the repo lock is free: judge it now, so a long check never delays the next seed or counts
         # against one round's time (doctor D-F3). Its failure never fails the round and never alerts.
         put(state="checking")
