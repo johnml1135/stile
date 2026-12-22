@@ -286,7 +286,8 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
 def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
                      mem_peak: int | None, scoped: bool, end: float,
                      io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
-    """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage blocks x 512."""
+    """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage
+    blocks x 512, or a process left in the scope that could not be read."""
     key = f"{klass}|{repo}|{kind}"
     while key not in agg and len(agg) >= MAX_KEYS:
         # Full (or over, from an older file): drop the least recently used key (last_end is its last-seen time). Its series disappears from the

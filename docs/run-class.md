@@ -58,12 +58,13 @@ most 200 keys; more fold into kind `other`):
 (children that already exited included); memory is `memory.peak`. The run's own block io is
 `stile_run_write_bytes_total` and `stile_run_read_bytes_total`: the scope's `io.stat` (`rbytes`/`wbytes` summed over devices)
 when readable, else the wrapper's `/proc/self/io` `read_bytes`/`write_bytes` delta across the run (a reaped child's counters
-fold into its parent's, and `write_bytes` counts at page-dirty time, so pending writeback is included): exact. A scoped run
+fold into its parent's, and `write_bytes` counts at page-dirty time, so pending writeback is included). A scoped run
 adds to that delta the `/proc/<pid>/io` counters of every other process still in its scope, and counts as estimated (a lower
-bound) if one of them cannot be read. Not covered: what such a process writes after the command has exited, and work done for
-this run by a process that an earlier run started (a long-lived build server or Motif Worker). Only when
-that is unreadable, or the run is unscoped without it, `getrusage(RUSAGE_CHILDREN)` `ru_inblock`/`ru_oublock` x 512, an
-estimate that misses flusher-thread writeback. `stile_run_io_estimated_total` counts the runs that used the estimate. `stile cpu report` lists the top writers by kind. A wrapper killed with SIGKILL writes nothing. The `last_*`
+bound) if one of them cannot be read. Not covered: what such a process writes after the command has exited; what a detached
+process wrote if it exits before the command does and nothing in the run reaps it; and work done for this run by a process that
+an earlier run started (a long-lived build server or Motif Worker). Only when the wrapper's own counters are unreadable, or the run is unscoped without it, `getrusage(RUSAGE_CHILDREN)` `ru_inblock`/`ru_oublock` x 512, an
+estimate that misses flusher-thread writeback. `stile_run_io_estimated_total` counts the runs that used this
+estimate or had an unreadable leftover process. `stile cpu report` lists the top writers by kind. A wrapper killed with SIGKILL writes nothing. The `last_*`
 series stay per key forever: alert on the age of `stile_run_last_end_timestamp_seconds` (for example
 `time() - stile_run_last_end_timestamp_seconds > 3600` for a job expected hourly) and read `stile_run_last_exit_code` only
 together with it. Keys past 200 fold into kind `other` (up to 20 such keys), then into one `other|other|other` key.
