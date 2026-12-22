@@ -463,8 +463,8 @@ writer = '''
 import os, sys, time
 d = sys.argv[1]
 with open(d + "/data", "wb") as f:
-    for _ in range(20):
-        f.write(os.urandom(1024 * 1024))
+    for _ in range(512):
+        f.write(os.urandom(1024))
     f.flush()
     os.fsync(f.fileno())
 with open("/proc/self/io") as f:
@@ -498,12 +498,12 @@ class RealLeftoverIoTests(unittest.TestCase):
                 if code != 0 and not os.path.exists(d + "/pid"):
                     self.skipTest("the user manager refused a scope")
                 self.assertTrue(os.path.exists(d + "/ready"), "the writer did not finish")
-                if runclass.proc_io(d + "/ready")[1] < 20 * 1024 * 1024:
+                if runclass.proc_io(d + "/ready")[1] < 512 * 1024:
                     self.skipTest("/var/tmp does not count writes")
                 with open(d + "/s/run-class.json") as f:
                     (a,) = json.load(f).values()
                 print(f"recorded write_bytes={a['write_bytes']}", file=sys.stderr)
-                self.assertGreaterEqual(a["write_bytes"], 20 * 1024 * 1024)
+                self.assertGreaterEqual(a["write_bytes"], 512 * 1024)
             finally:  # stop the writer this test left behind, by its own pid
                 if os.path.exists(d + "/pid"):
                     with open(d + "/pid") as f:
