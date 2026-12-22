@@ -872,10 +872,10 @@ class _Validator:
     def pane_memory(self, v, key: str) -> int | None:
         if v == "off":
             return None
-        what = "'off' or a size of 64M or more such as '12G' (K, M, G or T)"
+        what = "'off' or a size of 4G or more such as '12G' (K, M, G or T)"
         size = self.str_(v, key, _CACHE_SIZE, what)
         n = int(size[:-1]) * 1024 ** ("KMGT".index(size[-1]) + 1)
-        if n < 64 * 1024 ** 2:
+        if n < 4 * 1024 ** 3:  # a typo such as "120M" would kill every pane
             self.fail(key, f"must be {what}")
         return n
 

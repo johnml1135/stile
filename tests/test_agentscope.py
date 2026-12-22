@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stile import agentscope, cli
 from stile.errors import MachineError, Refused, Usage
@@ -71,6 +72,7 @@ class FakeBus:
         self.plain = set()  # units that exist without Delegate=yes (created by an older adopt)
         self.memory = {}  # unit -> (MemoryMax, MemorySwapMax) as systemd prints them
         self.sets, self.deny = [], set()  # set_memory calls; units whose set-property is refused
+        self.use = {}  # unit -> bytes held; an exception stands for unreadable figures
 
     def show_scopes(self, pattern):
         rows = []
@@ -80,6 +82,12 @@ class FakeBus:
                 rows.append({"Id": unit, "ActiveState": "active", "Slice": "stile-agents.slice", "MemoryMax": memory,
                              "MemorySwapMax": swap, "ControlGroup": f"/user.slice/stile.slice/stile-agents.slice/{unit}"})
         return rows
+
+    def memory_use(self, control_group):
+        use = self.use.get(control_group.rsplit("/", 1)[1], 2 ** 20)
+        if isinstance(use, Exception):
+            raise use
+        return use
 
     def set_memory(self, unit, memory, swap):
         if unit in self.deny:
@@ -571,6 +579,43 @@ class PaneLimitTest(unittest.TestCase):
         self.assertEqual(run(1120.0)["text"], "")
         self.assertIn("warning", run(4700.0)["text"])
 
+    def test_a_pane_over_the_limit_is_skipped_and_warned_until_its_use_drops(self):
+        t, bus = self.host()
+        bus.use["pane-w1-p2.scope"] = 15 * 2 ** 30
+        d = self.tmp()
+        run = lambda now: agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d, now=now)
+        self.assertIn("warning: no memory limit on pane-w1-p2.scope: it already holds 15.0G", run(1000.0)["text"])
+        self.assertEqual([x[0] for x in bus.sets], ["pane-w1-p1-55.scope"])
+        self.assertEqual(run(1120.0)["text"], "")
+        bus.use["pane-w1-p2.scope"] = 14 * 2 ** 30
+        self.assertIn("on 1 pane scope(s): pane-w1-p2.scope", run(1240.0)["text"])
+
+    def test_only_a_new_or_lower_limit_is_held_back(self):
+        t, bus = self.host()
+        bus.use = dict.fromkeys(bus.units, 15 * 2 ** 30)
+        bus.memory = {"pane-w1-p1-55.scope": (str(20 * 2 ** 30), self.SWAP), "pane-w1-p2.scope": (str(8 * 2 ** 30), self.SWAP)}
+        lim = agentscope.limit_panes(bus, t, 12 * 2 ** 30)
+        self.assertEqual((lim["changed"], list(lim["refused"])), (["pane-w1-p2.scope"], ["pane-w1-p1-55.scope"]))
+
+    def test_unreadable_figures_skip_the_pane(self):
+        t, bus = self.host()
+        bus.use["pane-w1-p2.scope"] = OSError("gone")
+        out = self.run_pass(t, bus)
+        self.assertEqual([x[0] for x in bus.sets], ["pane-w1-p1-55.scope"])
+        self.assertIn("pane-w1-p2.scope: its memory use cannot be read: gone", out["text"])
+
+    def test_memory_use_counts_anon_shmem_and_swap_and_not_page_cache(self):
+        root = self.tmp()
+        cg = Path(root) / "a.scope"
+        cg.mkdir()
+        (cg / "memory.stat").write_text(f"anon 100\nfile {50 * 2 ** 30}\nshmem 20\n")
+        (cg / "memory.swap.current").write_text("3\n")
+        bus = Bus(cgroup_root=root)
+        self.assertEqual(bus.memory_use("/a.scope"), 123)
+        for missing in ("", "/b.scope"):
+            with self.assertRaises((OSError, ValueError)):
+                bus.memory_use(missing)
+
     def test_an_unreadable_scope_list_warns_and_adopt_goes_on(self):
         t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
         bus = FakeBus(t)
@@ -608,9 +653,9 @@ class PaneLimitTest(unittest.TestCase):
                 raw["placements"]["wsl"]["pane_memory_max"] = value
             return validate(raw, source="t").placements["wsl"].pane_memory_max
         self.assertEqual(load(), 12 * 2 ** 30)
-        self.assertEqual(load("8G"), 8 * 2 ** 30)
+        self.assertEqual(load("4G"), 4 * 2 ** 30)
         self.assertIsNone(load("off"))
-        for bad in ("12", "1K", 12, "infinity"):
+        for bad in ("12", "120M", "4095M", 12, "infinity"):
             with self.assertRaises(MachineError):
                 load(bad)
 
@@ -630,6 +675,11 @@ class PaneLimitTest(unittest.TestCase):
         self.assertNotIn("pane-a.scope", row.summary)
         self.assertEqual(self.doctor_row(good).status, "ok")
         self.assertEqual(self.doctor_row("", machine=self.off()).status, "ok")
+        young = block("pane-b.scope", "infinity", "infinity") + "ActiveEnterTimestampMonotonic=900000000\n"
+        with mock.patch("stile.agentscope.time.monotonic", return_value=1000.0):
+            self.assertEqual(self.doctor_row(young).status, "ok")
+        with mock.patch("stile.agentscope.time.monotonic", return_value=1300.0):
+            self.assertEqual(self.doctor_row(young).status, "warn")
 
 
 def _user_manager() -> bool:

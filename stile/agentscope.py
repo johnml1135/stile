@@ -48,7 +48,8 @@ PANE_PATTERN = "pane-*.scope"
 # Swap a limited pane may use. Not unlimited, or a runaway would fill all of swap before the kill; not 0, or idle claude
 # sessions could never be paged out again. Idle panes on this machine held up to 0.6 GB of swap (2026-12-22).
 PANE_SWAP_MAX = 2 * GIB
-_SHOW = ("Id", "ActiveState", "Slice", "ControlGroup", "MemoryMax", "MemorySwapMax")
+_SHOW = ("Id", "ActiveState", "ActiveEnterTimestampMonotonic", "Slice", "ControlGroup", "MemoryMax", "MemorySwapMax")
+YOUNG_SCOPE_S = 300  # D-S3 gives the timer this long to limit a new scope
 PANE_SHOW_ARGS = ["show", PANE_PATTERN, *(x for name in _SHOW for x in ("-p", name))]
 SERVER_UNIT = "herdr-server.scope"
 NON_SYSTEMD = "/non-systemd"
@@ -214,8 +215,9 @@ class Bus:
     """The two Manager calls, through `busctl --user` (no Python D-Bus binding is needed or assumed). A fake with the
     same three methods stands in for it in the tests. Raises Refused with busctl's own message on a failed call."""
 
-    def __init__(self, run: Callable = subprocess.run) -> None:
+    def __init__(self, run: Callable = subprocess.run, cgroup_root: str = "/sys/fs/cgroup") -> None:
         self.run = run
+        self.cgroup_root = cgroup_root
 
     def _call(self, member: str, sig: str, *args: str) -> None:
         argv = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
@@ -255,6 +257,18 @@ class Bus:
             raise Refused(f"show {pattern} failed: {(r.stderr or r.stdout or '').strip()[:300]}")
         return parse_show(r.stdout)
 
+    def memory_use(self, control_group: str) -> int:
+        """Bytes of the cgroup that a limit cannot reclaim: anon, shmem and what is in swap (page cache can be dropped).
+        Raises OSError, KeyError or ValueError when the figures cannot be read."""
+        if not control_group:
+            raise ValueError("the scope has no cgroup")
+        base = self.cgroup_root + control_group
+        with open(f"{base}/memory.stat", encoding="ascii") as f:
+            stat = dict(line.split() for line in f)
+        with open(f"{base}/memory.swap.current", encoding="ascii") as f:
+            swapped = int(f.read())
+        return int(stat["anon"]) + int(stat["shmem"]) + swapped
+
     def set_memory(self, unit: str, memory: str, swap: str) -> None:
         argv = ["systemctl", "--user", "set-property", "--runtime", unit, f"MemoryMax={memory}", f"MemorySwapMax={swap}"]
         r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
@@ -288,7 +302,9 @@ def limitable(rows: list[dict[str, str]], servers: list[str], slice_: str = AGEN
 def limit_panes(bus, rd, limit: int | None, *, dry: bool = False, pattern: str = PANE_PATTERN,
                 slice_: str = AGENTS_SLICE, swap: int = PANE_SWAP_MAX) -> dict:
     """Give every pane scope MemoryMax=`limit` and MemorySwapMax=`swap`; one that has both is not touched. With no limit
-    ("off"), take away a limit stile set (told apart by its swap value). Never raises for a refusal:
+    ("off"), take away a limit stile set (told apart by its swap value). A scope that already holds more than
+    `limit` + `swap`, or whose use cannot be read, is not given a new or lower limit (the kernel would kill in it at once):
+    it is listed as refused and tried again on the next pass. Never raises for a refusal:
     {"want": [max, swap], "changed": [units], "refused": {unit: why}}."""
     want = ("infinity", "infinity") if limit is None else (str(limit), str(swap))
     out: dict = {"want": list(want), "changed": [], "refused": {}}
@@ -301,6 +317,16 @@ def limit_panes(bus, rd, limit: int | None, *, dry: bool = False, pattern: str =
         have = (r.get("MemoryMax"), r.get("MemorySwapMax"))
         if have == want or (limit is None and (have[0] == "infinity" or have[1] != str(swap))):
             continue
+        if limit is not None and (have[0] == "infinity" or limit < int(have[0] or 0) or not have[0]):
+            try:
+                used = bus.memory_use(r.get("ControlGroup", ""))
+            except (OSError, KeyError, ValueError) as e:
+                out["refused"][r["Id"]] = f"its memory use cannot be read: {e}"
+                continue
+            if used > limit + swap:
+                out["refused"][r["Id"]] = (f"it already holds {used / GIB:.1f}G (anon, shmem and swap), more than "
+                                           f"{limit / GIB:g}G + {swap / GIB:g}G of swap")
+                continue
         if not dry:
             try:
                 bus.set_memory(r["Id"], *want)
@@ -506,11 +532,17 @@ def check_ds3(m, p, ctx):
     servers = server_cgroups(ctx.proc_reader) if ctx.proc_reader is not None else []
     rows = limitable(parse_show(out), servers)
     want = (str(limit), str(PANE_SWAP_MAX))
-    bad = [r["Id"] for r in rows if (r.get("MemoryMax"), r.get("MemorySwapMax")) != want]
+    now = time.monotonic()  # the clock of ActiveEnterTimestampMonotonic on Linux
+
+    def young(r: dict[str, str]) -> bool:
+        since = int(r.get("ActiveEnterTimestampMonotonic") or 0)
+        return since > 0 and now - since / 1e6 < YOUNG_SCOPE_S
+    bad = [r["Id"] for r in rows if (r.get("MemoryMax"), r.get("MemorySwapMax")) != want and not young(r)]
     if bad:
         return _res("D-S3", p, "warn", f"{len(bad)} pane scope(s) without the {_size(want[0])} memory limit: {', '.join(bad)}",
                     "stile agents adopt --apply (stile-agents-adopt.timer does it every 2 minutes)", scopes=bad)
-    return _res("D-S3", p, "ok", f"{len(rows)} pane scope(s) have the {_size(want[0])} memory limit", scopes=[])
+    return _res("D-S3", p, "ok", f"{len(rows)} pane scope(s), none older than {YOUNG_SCOPE_S // 60} minutes without the "
+                f"{_size(want[0])} memory limit", scopes=[])
 
 
 CHECKS = [("D-S2", "wsl", check_ds2), ("D-S3", "wsl", check_ds3)]

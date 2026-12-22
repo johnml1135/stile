@@ -82,6 +82,12 @@ swap and starve every session, so every agent pane scope is limited:
   `stile-agents.slice`: adopted scopes, siblings and pane-guard scopes, with `set-property --runtime`. Nothing is restarted or
   moved, a scope that already has both values is not touched, and it runs even when the timer finds no single herdr server.
   A new pane is unlimited for up to 2 minutes. The value in the machine file overrides one set by hand.
+- A scope whose use (anon, shmem and swap; page cache does not count) is already above the limit plus 2G is left as it
+  is, with a warning naming it, and tried again on the next pass; so is one whose use cannot be read. So a hand-raised limit
+  is put back within 2 minutes unless use is above the configured one.
+- `pane_memory_max` below 4G is refused, so a typo such as `"120M"` cannot kill every pane.
+- Work sent to a build server already running in a pane (MSBuild, Roslyn, sccache) counts in that pane, wherever it was
+  asked from.
 - The herdr server's scope is never limited, nor is a pane scope that holds the server.
 - A refused `set-property` is a warning (at most hourly from the timer); the pane works and is adopted as before.
 - The dry run lists what would be set, and doctor D-S3 warns while a pane scope lacks the limit.
@@ -145,7 +151,7 @@ leave the plain shell. If `.bashrc` is not read by login shells on your machine,
 - D-S2: WARN while the herdr server or any pane process is in `/non-systemd`, naming the pane ids. After the owner-approved
   move it becomes FAIL: change `DS2_STATUS` in `stile/agentscope.py`. The herdr client (a terminal's attached UI) is not
   counted.
-- D-S3: WARN while an active pane scope lacks the memory limit above.
+- D-S3: WARN while an active pane scope older than 5 minutes lacks the memory limit above.
 
 ## The live move (owner-scheduled)
 
