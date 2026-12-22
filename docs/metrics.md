@@ -93,7 +93,7 @@ The node_exporter textfile folder takes `*.prom` files (a finished `stile run` c
 
 ## What stile publishes itself
 
-Three files in the textfile folder, each written atomically (`stile/textfile.py`) by the code that produces the data. Nothing
+Files in the textfile folder, each written atomically (`stile/textfile.py`) by the code that produces the data. Nothing
 is written when the folder does not exist (the stack is not installed).
 
 | file, written by | metric | type and labels |
@@ -105,6 +105,7 @@ is written when the folder does not exist (the stack is not installed).
 | `stile_builds.prom`, each recorded build check | `stile_build_check_result` (value 1, `result` label), `stile_build_check_last_duration_seconds`, `stile_build_check_last_work`, `stile_build_check_last_timestamp_seconds` | gauges by `repo`, `check`: the last result per repo |
 | `stile_trim.prom`, each `stile worktree trim --apply` deletion | `stile_trim_bytes_total` | counter by `repo`, `kind` (the last folder of the glob, e.g. `incremental`): bytes freed (btrfs exclusive when it could be asked, else apparent size); kept in `<state>/worktree/trim-counters.json` |
 | `stile_worktree_auto.prom`, each hourly cleanup step that succeeds | `stile_worktree_swept_total`, `stile_worktree_trimmed_bytes_total`, `stile_worktree_auto_last_success_timestamp_seconds` | counters by `repo` (worktrees removed by the sweep; bytes freed by `trim --auto`) and a gauge by `step`; kept in `<state>/worktree/auto-cleanup.json` (docs/worktrees.md) |
+| `stile_cwd_io.prom`, each `stile agents adopt` timer run (2 min) | `stile_cwd_write_bytes_total`, `stile_cwd_cancelled_write_bytes_total`, `stile_cwd_cpu_seconds_total`, `stile_cwd_rss_bytes` | counters and a gauge by `repo`: every process of the user, inside `stile run` or not (below) |
 
 The `stile_textfile_last_write_timestamp_seconds{file}` gauge is in each file. `stile_admit` and `stile_builds` change only on activity, so age them in hours.
 
@@ -115,6 +116,58 @@ cache trim) are undercounted.
 
 For attribution by repo or worktree, run work in a `systemd-run --user --scope --unit=stile-<class>-<repo>-<id>`; cAdvisor
 reports the unit name in the `id` label.
+
+## Writes, CPU and memory per repo
+
+`stile_run_*` covers only `stile run`. The sampler in `stile/cwdio.py` covers every process of the user, read from
+`/proc` once per `stile agents adopt` timer run. The `repo` label is, in order:
+
+- `sccache`, or `metrics` (the stack's own five programs), by program name, wherever it was started;
+- the machine-file repo that holds the process's cwd (its clone, `<repo>.worktrees/`, or any worktree whose `.git` file
+  points into the clone), else the repo of the nearest ancestor whose cwd is in one;
+- `agents` for an agent (claude, agy, herdr) and what it started outside every repo;
+- `other`.
+
+The kernel adds a reaped child's counters to its parent, so the sampler subtracts what it had already counted for each
+child that has gone. A child that lived and died between two samples is counted through its parent, under the parent's
+repo: a short command run by an agent whose cwd is in no repo reads as `agents`, whatever folder the command used.
+
+GB written per repo over 6 h (use `[24h]` for a day), before and after what was cancelled:
+
+```
+sum by (repo) (increase(stile_cwd_write_bytes_total[6h])) / 1e9
+sum by (repo) (increase(stile_cwd_write_bytes_total[6h]) - increase(stile_cwd_cancelled_write_bytes_total[6h])) / 1e9
+```
+
+What reached the disks, and the part no process explains. Put your disks in `device` (the ones that hold `/` and the
+repos; leave swap out; `lsblk` shows them, and the names can change at a boot):
+
+```
+sum by (device) (increase(node_disk_written_bytes_total{device=~"sd[a-z]+"}[6h])) / 1e9
+(sum(increase(node_disk_written_bytes_total{device=~"sdd|sde"}[6h]))
+  - sum(increase(stile_cwd_write_bytes_total[6h])) + sum(increase(stile_cwd_cancelled_write_bytes_total[6h]))) / 1e9
+```
+
+CPU seconds and peak resident memory per repo (the peak of the 2-minute samples; shared pages count in each process), and
+the `stile run` part of the writes, to set against the total:
+
+```
+sum by (repo) (increase(stile_cwd_cpu_seconds_total[6h]))
+max_over_time(stile_cwd_rss_bytes[6h]) / 1e9
+sum by (repo) (increase(stile_run_write_bytes_total[6h])) / 1e9
+```
+
+What this cannot know:
+
+- **Which disk.** `/proc` counts bytes per process, not per device, so only the totals can be compared.
+- **Filesystem work.** Journal, metadata and second copies of metadata are written by the kernel and belong to no process.
+- **tmpfs.** Writes to a tmpfs are not in `write_bytes`; they use memory, not the disk.
+- **Gross bytes.** `write_bytes` counts dirtied pages. Subtracting `cancelled_write_bytes` removes those dropped by a delete
+  or truncate before writeback; the cancel is charged to the process that deleted, which may have another repo.
+- **The last interval of some processes.** A process whose parent the sampler cannot read (the user's `systemd`, so the
+  main process of a service or transient unit; `init`; another user) takes what it did since the last sample with it, and
+  one that also started since then is not seen. The same holds when the parent ignores `SIGCHLD`.
+- **Gaps.** A first sample, and the first after a boot, is a baseline only.
 
 ## The CPU report and the daily digest
 
