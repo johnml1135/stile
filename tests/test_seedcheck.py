@@ -258,7 +258,7 @@ class CheckTest(unittest.TestCase):
     def test_admit_wait_is_polled_and_a_timeout_judges_nothing(self):
         self.admits = [(False, "load"), (False, "load"), (True, "ok")]
         self.assertTrue(self.check()["pass"])
-        self.assertGreater(self.clock[0], 60)  # it waited
+        self.assertTrue(2 * follow.ADMIT_POLL_S <= self.clock[0] < 30, self.clock[0])  # two short waits, each keeping the ticket
         self.admits = [(False, "load")]
         e = self.check()
         self.assertIsNone(e["pass"])

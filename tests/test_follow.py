@@ -1,5 +1,6 @@
 """stile wait-main and follow-main with a fake gh and real git in temp dirs."""
 import dataclasses
+import json
 import os
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from stile.machine import LaneFacts
@@ -472,7 +474,91 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(res["result"], "seeded")
         self.assertEqual(len(self.builds), 1)
         self.assertEqual(res["sha"], second)
-        self.assertEqual(self.clock.sleeps, [30, 60])
+        self.assertEqual(self.clock.sleeps, [follow.ADMIT_POLL_S] * 2)
+
+    def real_admission(self, state, cpu, competitors=False, gh=None):
+        """A round through admit.request on the fake clock; `cpu(t)` is the pressure at second t. With `competitors`,
+        another asker with its own key asks every 5 s. Returns (result, follow-main's ticket arrival after each ask,
+        the second of each build)."""
+        fake = SimpleNamespace(time=lambda: 1_000_000 + self.clock.t, monotonic=time.monotonic, sleep=time.sleep)
+        m, arrivals, built, asks = self.m, [], [], [0]
+        key = f"pid{os.getpid()}"
+
+        def reading(*a, **kw):
+            c = cpu(self.clock.t)
+            return admit.AdmitReading(mem_available_gb=40.0, mem_total_gb=64.0, load1=1.0, cores=8, disks_free_gb={},
+                                      readonly_root=False, cpu_some10=c, cpu_some60=c, mem_full10=0.0)
+
+        def ask_as_follow(m_, p_):
+            out = follow._admit_verdict(m_, p_)
+            path = Path(state, f"wait.{key}.json")
+            arrivals.append(json.loads(path.read_text())["time"] if path.exists() else None)
+            return out
+
+        def sleep(s):
+            self.clock.sleeps.append(s)
+            end = self.clock.t + s
+            while competitors and self.clock.t + 5 <= end:
+                self.clock.t += 5
+                asks[0] += 1
+                admit.request(m, "wsl", key=f"other{asks[0]}", pid=os.getpid(), cmd=f"other {asks[0]}")
+            self.clock.t = end
+
+        def build(argv, cwd, env):
+            built.append(self.clock.t)
+            return 0
+
+        d = dataclasses.replace(self.deps(gh), admit_verdict=ask_as_follow, sleep=sleep, build=build)
+        with mock.patch("stile.admit._admit_dir", return_value=state), mock.patch("stile.admit.gather", reading), \
+                mock.patch("stile.admit.time", fake):
+            res = follow.run_round(m, "wsl", self.repo, self.paths, now=True, d=d)
+        return res, arrivals, built
+
+    def test_a_long_admission_wait_keeps_the_tickets_arrival_time(self):
+        res, arrivals, built = self.real_admission(os.path.join(self.tmp.name, "admit"),
+                                                   lambda t: 60.0 if t < 1800 else 5.0)
+        self.assertEqual((res["result"], len(built)), ("seeded", 1))
+        self.assertEqual(set(arrivals[:-1]), {1_000_000})  # the last ask is the grant, which drops the ticket
+        self.assertLessEqual(built[0], 1800 + follow.ADMIT_POLL_S)
+        self.assertEqual(res["timings"]["admit_deferred"], built[0])
+
+    def test_the_seed_is_admitted_once_it_is_the_oldest_asker_while_newer_asks_keep_coming(self):
+        # pressure stays between calm and the gate after the opening, so grants go oldest first
+        res, _, built = self.real_admission(os.path.join(self.tmp.name, "admit"),
+                                            lambda t: 60.0 if t < 1000 else 30.0, competitors=True)
+        self.assertEqual((res["result"], len(built)), ("seeded", 1))
+        self.assertLessEqual(built[0], 1000 + 30)
+
+    def test_an_admission_poll_only_asks_and_holds_no_lock(self):
+        lock = os.path.join(follow.state_dir(self.paths), "r.lock")
+        asks = [False] * 100 + [True]
+        held = []
+
+        def verdict(m, p):
+            probe = follow.Lock(lock)
+            free = probe.acquire()
+            probe.release()
+            held.append(not free)
+            return asks.pop(0), "busy"
+
+        gh = FakeGh([ok(self.tip)])
+        d = dataclasses.replace(self.deps(gh), admit_verdict=verdict)
+        logs = []
+        d.log = logs.append
+        with mock.patch("stile.follow._fetch_origin", wraps=follow._fetch_origin) as fetch, \
+                mock.patch("stile.follow.ensure_worktree", wraps=follow.ensure_worktree) as ensure:
+            self.assertEqual(self.round(d=d)["result"], "seeded")
+        self.assertEqual((fetch.call_count, ensure.call_count), (2, 2))  # before the first ask and after the grant
+        self.assertLessEqual(len([a for a in gh.calls if a[1] == "api"]), 1 + 100 * follow.ADMIT_POLL_S / follow.TIP_RECHECK_S)
+        self.assertEqual((held[0], set(held[1:-1])), (True, {False}))  # held while preparing, free while waiting
+        self.assertEqual(len([l for l in logs if "admit" in l]), 2)  # one for the wait, one for the grant
+
+    def test_producer_admits_backoff_is_unchanged(self):
+        m, repo = self.producer_admits_round(30)
+        codes = [30, 30, 30, 0]
+        d = dataclasses.replace(self.deps(), build=lambda argv, cwd, env: codes.pop(0))
+        self.assertEqual(follow.run_round(m, "wsl", repo, self.paths, now=True, d=d)["result"], "seeded")
+        self.assertEqual(self.clock.sleeps, [30, 60, 120])
 
     def test_admit_wait_gives_up_without_alerting_or_building(self):
         self.admit = [False]
@@ -498,7 +584,8 @@ class RoundTest(unittest.TestCase):
             m = dataclasses.replace(m, placements={**m.placements, "wsl": wsl})
         reading = admit.AdmitReading(mem_available_gb=mem, mem_total_gb=64.0, load1=1.0, cores=8, disks_free_gb=disks_free,
                                      readonly_root=False, cpu_some10=cpu10, cpu_some60=cpu10, mem_full10=0.0)
-        with mock.patch("stile.admit._admit_dir", return_value=state), mock.patch("stile.admit.gather", return_value=reading):
+        with mock.patch("stile.admit._admit_dir", return_value=state), mock.patch("stile.admit.gather", return_value=reading), \
+                mock.patch.object(follow, "DEFER_MAX_S", 60.0):
             try:
                 return follow.run_round(m, "wsl", self.repo, self.paths, now=True, d=d)
             except Refused as e:

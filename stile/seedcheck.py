@@ -245,17 +245,17 @@ def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths
         return builds.record(state, repo=repo.name, seed=sha, check=CHECK, result=result, work=work,
                              duration=clock() - started, reason=reason, now=wall(), honours_hold=honours)
 
-    waited, delay = 0.0, follow.ADMIT_POLL_S
+    waited = 0.0
     while admit is not None:
         ok, why = admit()
         if ok:
             break
         if waited >= ADMIT_WAIT_MAX_S:
             return done("not_run", None, f"not run: admission said wait for {int(waited)} s ({why})")
-        log(f"check: admit says wait ({why}); retrying in {int(delay)} s")
-        sleep(delay)
-        waited += delay
-        delay = min(delay * 2, follow.BACKOFF_CAP_S)
+        if not waited:
+            log(f"check: admit says wait ({why}); asking every {int(follow.ADMIT_POLL_S)} s")
+        sleep(follow.ADMIT_POLL_S)
+        waited += follow.ADMIT_POLL_S
     path = check_path(m, p, repo, sha)
     state_box = {"made": False, "output": None}
 

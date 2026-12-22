@@ -311,7 +311,7 @@ def decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
     return AdmitVerdict(True, "; ".join(warnings) or "ok", r)
 
 
-HEAD_FRESH_S = 180.0  # a head not seen asking for this long is not waiting at this moment (its asker polls every ~2.5 min): it blocks nobody
+HEAD_FRESH_S = 180.0  # a head not seen asking for this long is not waiting at this moment (askers ask every few seconds): it blocks nobody
 
 WAITING_REASONS = ("cpu pressure", "a run was admitted")  # refusals that are a wait for room: the asker takes a ticket
 

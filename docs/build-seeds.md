@@ -57,7 +57,7 @@ re-restored 13-16 projects on every build and a 5-file change recompiled 35 of 3
 seed (status `last_seeded_sha` advanced, repo lock released), follow-main runs the check in state `checking`. It is outside the
 round, so a long check never delays the next seed and never counts against D-F3's round limit; it has its own timeout
 (`timeout_seconds`, default 1800 s):
-1. Wait for admission (unless the repo's `producer_admits` says its script admits; it polls like the producer: 30 s doubling to 10 min, gives up after 2 h and logs `not_run`). The build and the restore hook run under nice and ionice.
+1. Wait for admission (unless the repo's `producer_admits` says its script admits; it asks every 5 s like the producer, gives up after 2 h and logs `not_run`). The build and the restore hook run under nice and ionice.
 2. Create a scratch worktree `<repo>.worktrees/seed-check-<sha12>` detached at the seed's commit with the ordinary `stile worktree new` path, so `.stile/on-worktree-new` restores the seed exactly as an agent's worktree does.
 3. Run the declared build there and count work. The build is `[build.incremental] command`, else the `build` mode in `[build.modes]`; a repo with neither has no check and logs nothing. It must be the ordinary build, never the seed producer's lean mode (the check sets no `STILE_SEED_PRODUCER`). Where it can tell the flag is welcome stile adds it: `-v:d` to `dotnet build|msbuild|test|publish` for `msbuild-corecompile` (unless `-v`, `-bl` or `log` is given), `--message-format=json` to `cargo` for `cargo-fresh`. A repo script is run as declared, so it must pass the verbosity itself.
 4. Remove the scratch worktree with `stile worktree remove --force`, the one remover. Ignored files that are not build output still block it.
