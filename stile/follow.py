@@ -32,6 +32,7 @@ LAG_MAX_S = 600.0
 # stile's own admission is asked this often, as `stile run` asks (runclass.POLL_S): an ask is a few /proc reads, and a
 # ticket not renewed loses its place (admit.HEAD_FRESH_S) and then its arrival time (ticket.TICKET_TTL_S)
 ADMIT_POLL_S = 5.0
+GRANT_FRESH_S = 30.0  # a grant older than this when the build is about to start is asked for again
 TIP_RECHECK_S = 60.0  # during an admission wait, how often the tip is looked at again
 PRODUCER_BACKOFF_S = 30.0  # first retry after a producer's own admission said wait; doubles up to BACKOFF_CAP_S
 DEFER_MAX_S = 6 * 3600.0
@@ -484,7 +485,7 @@ def await_admission(ask: Callable[[], tuple[bool, str]], reason: str, tip: str, 
     """Ask stile's admission every ADMIT_POLL_S until it says start or `deadline` (on d.clock) passes. Only the ask runs
     on each poll; the tip is re-read every TIP_RECHECK_S (less often while that fails). `note` records the wait in the
     status. Returns (admitted, the last refusal's reason, the newest tip seen). An admitted ask is a grant: the caller
-    builds without asking again."""
+    builds without asking again unless it takes over GRANT_FRESH_S to get there."""
     d.log(f"admit says wait ({reason}); asking every {int(ADMIT_POLL_S)} s, then building the newest tip")
     note(state="deferred", last_result=f"deferred: {reason}")
     looked, failures = d.clock(), 0
@@ -502,7 +503,7 @@ def await_admission(ask: Callable[[], tuple[bool, str]], reason: str, tip: str, 
                 if newer and newer != tip:
                     d.log(f"main moved to {newer[:12]} while deferred; collapsing to it")
                     tip = newer
-                    note(last_tip=tip)
+                    note(last_tip=tip, pending_tip=tip)
             except (RuntimeError, OSError) as e:
                 failures += 1
                 d.log(f"transient failure re-reading the tip while deferred: {e}")
@@ -523,6 +524,9 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
     repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)  # origin/main's manifest, before any checkout exists
     cfg = repo.follow_main
     if cfg is None:
+        st = read_status(paths, repo.name)
+        if st.get("pending_tip") and not repo.manifest_error:  # nothing left to seed; a manifest that cannot be read keeps it
+            write_status(paths, repo.name, {**st, "pending_tip": None})
         raise Refused(f"{repo.name} declares no [seed] in its .stile/manifest.toml at origin/main"
                       + (f" ({repo.manifest_error})" if repo.manifest_error else "") + ", so follow-main does nothing for it")
     argv = list(command) if command else list(cfg.command)
@@ -557,7 +561,7 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 d.log(f"could not fetch before the quiet wait ({e}); using the cached manifest")
             repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)
             if repo.follow_main is None:
-                put(state="idle", last_result="skipped: the manifest at origin/main no longer declares a seed")
+                put(state="idle", pending_tip=None, last_result="skipped: the manifest at origin/main no longer declares a seed")
                 return {"ok": True, "result": "no-seed"}
             cfg = repo.follow_main
             if not command:
@@ -572,10 +576,11 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
             put(state="quiet", pending_tip=tip, quiet_started=d.wall())  # last_tip stays: a restart retries pending_tip at once
             tip = debounce(probe_now, tip, quiet_s=cfg.quiet_seconds, max_stale_s=cfg.max_stale_seconds, first_at=d.clock(),
                            sleep=d.sleep, clock=d.clock, log=d.log)
-        # Remember the tip before building so a failure waits for the next move instead of retrying this one.
-        put(state="syncing", last_tip=tip, pending_tip=None)
+        # last_tip makes a failure wait for the next move instead of retrying this one. pending_tip makes a restart take
+        # the tip up again, so every exit that settles it clears it.
+        put(state="syncing", last_tip=tip, pending_tip=tip)
         started = d.clock()
-        deferrals, granted = 0, False
+        deferrals, granted_at = 0, None
 
         def ask() -> tuple[bool, str]:
             return (d.admit_verdict or _admit_verdict)(m, p)
@@ -595,7 +600,7 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                 _fetch_origin(m, p, clone, repo.main)
                 repo = (d.refresh or manifest.refresh)(m, p, repo, paths.state)  # the fetched tip's own rules
                 if repo.follow_main is None:
-                    put(state="idle", last_result="skipped: the manifest at origin/main no longer declares a seed")
+                    put(state="idle", pending_tip=None, last_result="skipped: the manifest at origin/main no longer declares a seed")
                     return {"ok": True, "result": "no-seed"}
                 cfg = repo.follow_main
                 if not command:
@@ -628,22 +633,22 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                     except (OSError, StileError) as e:
                         d.log(f"could not write the keep markers in {seed_path}: {e}")
                 if sha == st.get("last_seeded_sha") and not now:
-                    put(state="idle", lag=lag, last_result=f"skipped: {sha[:12]} is already seeded")
+                    put(state="idle", pending_tip=None, lag=lag, last_result=f"skipped: {sha[:12]} is already seeded")
                     return {"ok": True, "result": "already-seeded", "sha": sha}
                 if not now:
                     skipped = ignorable_bump(m, p, repo, cfg, st.get("last_seeded_sha"), sha)
                     if skipped is not None:
                         msg = f"skipped: no build input changed ({skipped} files)"
                         d.log(f"{msg}; {sha[:12]} not seeded, last seeded sha stays {st['last_seeded_sha'][:12]}")
-                        put(state="idle", lag=lag, last_result=msg, skipped_sha=sha, skipped_base=st.get("last_seeded_sha"))
+                        put(state="idle", pending_tip=None, lag=lag, last_result=msg, skipped_sha=sha, skipped_base=st.get("last_seeded_sha"))
                         return {"ok": True, "result": "skipped-ignored", "sha": sha, "files": skipped}
                 path, hook_fail, created = ensure_worktree(m, p, repo, cfg, sha)
                 protect(m, p, repo, path)
                 put(state="admitting", worktree=path, lag=lag, hook=hook_fail or ("created" if created else "fast-forwarded"))
                 if hook_fail:
                     d.log(f".stile/on-worktree-new failed ({hook_fail}); building cold")
-                if cfg.producer_admits or granted:
-                    ok, reason = True, ""  # the producer admits each heavy step itself, or the wait below already did
+                if cfg.producer_admits or (granted_at is not None and d.clock() - granted_at <= GRANT_FRESH_S):
+                    ok, reason = True, ""  # the producer admits each heavy step itself, or the wait below just did
                 else:
                     ok, reason = ask()
                 if ok:
@@ -660,7 +665,7 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         timings = {"sync": round(t_sync, 1), "admit_deferred": round(t0 - started, 1), "build": round(t_build, 1)}
                         if code != 0:
                             raise Refused(f"build exited {code} at {sha[:12]} in {path} ({' '.join(argv)}); not retrying until main moves")
-                        put(state="idle", last_seeded_sha=sha, last_result=f"ok: seeded {sha[:12]}", last_error=None,
+                        put(state="idle", pending_tip=None, last_seeded_sha=sha, last_result=f"ok: seeded {sha[:12]}", last_error=None,
                             timings=timings)
                         publish = {"ok": True, "result": "seeded", "sha": sha, "path": path, "timings": timings}
                         break  # published: the lock is released and the check runs after it
@@ -680,13 +685,14 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
                         if newer and newer != tip:
                             d.log(f"main moved to {newer[:12]} while deferred; collapsing to it")
                             tip = newer
-                            put(last_tip=tip)
+                            put(last_tip=tip, pending_tip=tip)
                     except (RuntimeError, OSError) as e:
                         d.log(f"transient failure re-reading the tip while deferred: {e}")
                     continue
             else:
                 granted, reason, tip = await_admission(ask, reason, tip, deadline, d, probe=probe, note=put)
                 if granted:
+                    granted_at = d.clock()
                     continue  # prepare again: the worktree moves to the newest tip before the build
             put(state="idle", last_tip=tip, pending_tip=tip, last_result=f"deferred: admit said wait for {int(DEFER_MAX_S)} s ({reason})")
             return {"ok": True, "result": "deferred"}
@@ -702,6 +708,8 @@ def run_round(m: Machine, p: Placement, repo: RepoFacts, paths: Paths, *, comman
         return {**publish, **({"check": verdict} if verdict else {})}
     except Refused as e:
         d.log(f"FAILED: {e}")
+        if not isinstance(e, AuthError):  # signing in again settles nothing: the tip is still to be seeded
+            st["pending_tip"] = None
         put(state="failed", last_result=f"failed: {e}", last_error=str(e))
         if st.get("alerted") != str(e):  # one alert per distinct message, never a storm
             try:

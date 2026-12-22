@@ -245,17 +245,29 @@ def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths
         return builds.record(state, repo=repo.name, seed=sha, check=CHECK, result=result, work=work,
                              duration=clock() - started, reason=reason, now=wall(), honours_hold=honours)
 
-    waited = 0.0
-    while admit is not None:
-        ok, why = admit()
-        if ok:
-            break
-        if waited >= ADMIT_WAIT_MAX_S:
-            return done("not_run", None, f"not run: admission said wait for {int(waited)} s ({why})")
-        if not waited:
-            log(f"check: admit says wait ({why}); asking every {int(follow.ADMIT_POLL_S)} s")
-        sleep(follow.ADMIT_POLL_S)
-        waited += follow.ADMIT_POLL_S
+    waited, granted_at = 0.0, started
+
+    def await_grant() -> str | None:
+        """Ask until admission says start; None then, else why the check does not run. All waits share one limit."""
+        nonlocal waited, granted_at
+        logged = False
+        while admit is not None:
+            ok, why = admit()
+            if ok:
+                break
+            if waited >= ADMIT_WAIT_MAX_S:
+                return f"not run: admission said wait for {int(waited)} s ({why})"
+            if not logged:
+                log(f"check: admit says wait ({why}); asking every {int(follow.ADMIT_POLL_S)} s")
+                logged = True
+            sleep(follow.ADMIT_POLL_S)
+            waited += follow.ADMIT_POLL_S
+        granted_at = clock()
+        return None
+
+    refused = await_grant()
+    if refused:
+        return done("not_run", None, refused)
     path = check_path(m, p, repo, sha)
     state_box = {"made": False, "output": None}
 
@@ -278,6 +290,10 @@ def noop_check(m: Machine, p: Placement, repo: RepoFacts, cfg: FollowMain, paths
         before = snapshot(path, dirs)
         argv = follow.niced(m, p, list(with_flags(inc)))
         benv = dict(env) if env is not None else follow.build_environment(m, p, dict(os.environ), paths.home)
+        if clock() - granted_at > follow.GRANT_FRESH_S:  # the checkout and restore took long: the grant is old
+            late = await_grant()
+            if late:
+                return "not_run", None, late
         code, state_box["output"] = build(argv, path, benv, float(inc.timeout_seconds))
         if code == TIMEOUT_CODE:
             return "error", None, f"the build did not finish within {inc.timeout_seconds} s in the scratch worktree"

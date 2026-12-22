@@ -267,6 +267,32 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(builds.held(self.paths.state, "r"), [])
         self.assertEqual(len(self.builds), 1)
 
+    def check_after_a_slow_restore(self, slow_s, admits):
+        real, asked = follow.worktrees.new_worktree, []
+
+        def slow(*a, **kw):
+            self.clock[0] += slow_s
+            return real(*a, **kw)
+
+        def admit():
+            asked.append(None)
+            return admits.pop(0) if len(admits) > 1 else admits[0]
+
+        with mock.patch("stile.follow.worktrees.new_worktree", slow):
+            e = seedcheck.noop_check(self.m, "wsl", self.repo, self.cfg, self.paths, self.sha, admit=admit, build=self.build,
+                                     sleep=lambda s: self.clock.__setitem__(0, self.clock[0] + s), clock=lambda: self.clock[0],
+                                     wall=lambda: 1000.0, env={"X": "1"}, log=self.logs.append)
+        return e, len(asked)
+
+    def test_a_grant_gone_old_during_the_restore_is_asked_again_before_the_build(self):
+        e, asked = self.check_after_a_slow_restore(1, [(True, "ok")])
+        self.assertEqual((e["result"], asked), ("pass", 1))
+        e, asked = self.check_after_a_slow_restore(100, [(True, "ok")])
+        self.assertEqual((e["result"], asked), ("pass", 2))
+        e, asked = self.check_after_a_slow_restore(100, [(True, "ok"), (False, "load")])
+        self.assertEqual((e["result"], e["pass"], len(self.builds)), ("not_run", None, 2))
+        self.assertEqual(self.worktrees_left(), [])
+
     def test_no_evidence_is_an_error_not_a_pass_and_never_a_hold(self):
         for counter, output in (("msbuild-corecompile", "Build succeeded.\n"), ("cargo-fresh", "Finished dev profile\n")):
             inc = Incremental(("make",), counter)
