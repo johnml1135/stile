@@ -155,11 +155,33 @@ def parse_size(text: str) -> int:
     return int(float(m.group(1)) * 1024 ** ("KMGT".index(m.group(2).upper()) + 1 if m.group(2) else 0))
 
 
-def scope_argv(unit: str, klass: str, inner: list[str], memory_max: int | None = None) -> list[str]:
+def caller_service(proc_cgroup: str = "/proc/self/cgroup") -> str | None:
+    """The user-manager `.service` unit this process runs in (below user@<uid>.service), else None: a pane or other scope,
+    a system service, the manager itself, or an unreadable cgroup. Sub-cgroups below the service count as the service."""
+    try:
+        with open(proc_cgroup, encoding="utf-8") as f:
+            path = next((ln[3:].strip() for ln in f if ln.startswith("0::")), "")
+    except OSError:
+        return None
+    segs = iter(path.split("/"))
+    if not any(re.fullmatch(r"user@\d+\.service", s) for s in segs):
+        return None
+    for seg in segs:  # what is left: slices, then the unit, then the unit's own sub-cgroups
+        name = seg.removeprefix("_")  # systemd puts `_` before a cgroup name that would clash with a kernel file
+        if not name.endswith(".slice"):
+            return name if name.endswith(".service") else None
+    return None
+
+
+def scope_argv(unit: str, klass: str, inner: list[str], memory_max: int | None = None,
+               part_of: str | None = None) -> list[str]:
     # systemd-run expands dollar words in the command (found by the real check: a doubled dollar reached the command as one),
     # so every dollar sign is doubled; percent signs and backslashes pass through untouched.
+    # `part_of` stops the scope when that unit is stopped. systemd-run unquotes the value, so a backslash in an escaped unit
+    # name (`\x2d`) is doubled. A unit that is gone or stopping by then does not stop the scope from starting.
     dollar = chr(36)
     return ["systemd-run", "--user", "--scope", f"--slice=stile-{klass}.slice", f"--unit={unit}", "--collect", "--quiet",
+            *([f"--property=PartOf={part_of.replace(chr(92), chr(92) * 2)}"] if part_of else []),
             *([f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0"] if memory_max else []), "--", *(a.replace(dollar, dollar * 2) for a in inner)]
 
 
@@ -655,9 +677,10 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
                 suffix: str | None = None, job_factory: Callable | None = None,
-                memory_max: int | None = None) -> tuple[int, dict]:
+                memory_max: int | None = None, proc_cgroup: str = "/proc/self/cgroup") -> tuple[int, dict]:
     """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
-    If the caller dies mid-run the command keeps running: it still has its scope and its exit record."""
+    If the caller dies mid-run the command keeps running: it still has its scope and its exit record. Stopping a user service
+    the caller runs in stops the scope too."""
     if klass not in CLASSES:
         raise Usage(f"--class must be one of {', '.join(CLASSES)}")
     if not cmd:
@@ -695,7 +718,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     inner = [sys.executable, "-m", "stile.runclass", "--class", klass, "--repo", repo, "--kind", kind, "--state", state_dir,
              "--textfile", textfile_dir] + ([] if scoped else ["--unscoped"]) + ["--", *cmd]
-    argv = scope_argv(unit, klass, inner, memory_max) if scoped else inner
+    argv = scope_argv(unit, klass, inner, memory_max, caller_service(proc_cgroup)) if scoped else inner
     info["scoped"] = scoped
     if memory_max and not scoped:
         print("stile run: warning: --memory-max needs a systemd scope and is not applied", file=sys.stderr)

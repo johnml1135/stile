@@ -21,6 +21,11 @@ reaches the whole foreground group.
 Nothing is reserved after admission. If the caller is killed the command keeps running in its scope and still writes its exit
 record; it is never unaccounted.
 
+The exception is a deliberate stop. When the caller runs inside a user `.service` (not a pane scope, a plain shell or a system
+service), the scope is `PartOf=` that service, so `systemctl --user stop <service>` stops the run too. A service that is killed
+or ends by itself leaves the scope alone, and so does `systemctl --user restart` (systemd cannot restart a scope): stop it, then
+start it.
+
 Unit name: `stile-<class>-<repo>-<worktree>-<pane>-<kind>-<6 hex>.scope`. Each component is reduced to letters, digits and `_`
 (at most 24 characters), so it holds no dash and needs no systemd escaping. Repo is the git toplevel's repo name
 (`<repo>.worktrees/<wt>` maps to `<repo>`), worktree its directory name, pane `HERDR_PANE_ID` (`nopane` when unset), kind is
