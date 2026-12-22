@@ -733,6 +733,40 @@ class RoundTwoTest(NoLossCase):
             self.assertKept(r, code, out, f"{case}.fwdata")
             self.assertIn("uncommitted change(s)", out["error"]["message"], case)
 
+    @unittest.skipIf(os.name == "nt", "? is not allowed in a Windows file name")
+    def test_delete_data_is_not_fooled_by_a_rename_source(self):  # #155: `-z` status gives a rename's source bare
+        r = self.data_worktree()
+        self.commit(r.path, "?? go.fwdata", "a\n" * 50)
+        Path(r.path, "go.fwdata").write_bytes(b"<xml/>")
+        git("mv", "?? go.fwdata", "new.txt", cwd=r.path)
+        Path(r.path, "new.txt").write_text("a\n" * 50 + "unsaved\n")
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertKept(r, code, out, "new.txt", "go.fwdata")
+        self.assertIn("1 uncommitted change(s)", out["error"]["message"])
+
+    def test_delete_data_counts_and_names_from_one_status_read(self):  # #155
+        r = self.new()
+        self.commit(r.path, "src.py", "a\n")
+        exclude = Path(self.win, ".git", "info", "exclude")  # outside the tree, so no fingerprint sees it change
+        exclude.write_text("*.fwdata\n")
+        Path(r.path, "go.fwdata").write_bytes(b"<xml/>")
+        Path(r.path, "src.py").write_text("unsaved\n")
+        real_survey, real_data = ws.survey, ws.project_data
+
+        def ignored_when_the_survey_starts(*a, **k):
+            exclude.write_text("*.fwdata\n")
+            return real_survey(*a, **k)
+
+        def unignored_before_it_ends(*a, **k):
+            exclude.write_text("")
+            return real_data(*a, **k)
+
+        with mock.patch.object(ws, "survey", ignored_when_the_survey_starts), \
+                mock.patch.object(ws, "project_data", unignored_before_it_ends):
+            code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertKept(r, code, out, "src.py", "go.fwdata")
+        self.assertEqual(self.read(os.path.join(r.path, "src.py")), "unsaved\n")
+
     def test_delete_data_does_not_clear_a_secret_name(self):  # #155: secrets stay ignored work
         r = self.data_worktree("credentials.fwdata")
         code, out = self.remove(r.path, "--delete-data", "credentials.fwdata")
