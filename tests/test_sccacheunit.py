@@ -104,6 +104,7 @@ class UnitFileTest(Case):
                      'Environment="SCCACHE_IDLE_TIMEOUT=0"', 'Environment="SCCACHE_SERVER_PORT=4226"',
                      'Environment="HOME=/home/you"', 'Environment="CARGO_HOME=/home/you/.cargo"',
                      'Environment="RUSTUP_HOME=/home/you/.rustup"', "Restart=on-failure", "OOMPolicy=continue",
+                     "LimitNOFILE=65536", "Nice=10", "IOSchedulingClass=3",
                      "ExecCondition=/bin/bash -c '! { : </dev/tcp/127.0.0.1/4226; } 2>/dev/null'", "WantedBy=default.target"):
             self.assertIn(line + "\n", text)
         self.assertIn('Environment="PATH=/home/you/.cargo/bin:', text)
@@ -234,7 +235,7 @@ class HealTest(Case):
 
     def test_it_waits_for_builds(self):
         self.written()
-        host = Host("stray", busy="cargo cargo build\n")
+        host = Host("stray", busy="cargo cargo build\n", cache="/home/you/c")
         self.assertEqual(["skipped"], [a["status"] for a in self.heal(host)])
         self.assertEqual([], host.changes())
 
@@ -251,6 +252,19 @@ class HealTest(Case):
         self.heal(host)
         self.assertEqual(["--stop-server", "--start-server"], [c[-1] for c in host.changes()])
 
+    def test_a_failed_or_deferred_takeover_still_probes_and_repairs(self):
+        self.written()
+        host = Host("stray", cache="/elsewhere", loaded=False)  # the takeover fails
+        acts = self.heal(host)
+        self.assertEqual(["--stop-server", "--start-server"], [c[-1] for c in host.changes()])
+        self.assertIn("/elsewhere", acts[-1]["detail"])
+        host = Host("stray", cache="/elsewhere", busy="cargo cargo build\n")  # deferred: reported, never repaired
+        acts = self.heal(host)
+        self.assertEqual(["skipped", "skipped"], [a["status"] for a in acts])
+        self.assertIn("/elsewhere", acts[-1]["detail"])
+        self.assertEqual([], host.changes())
+        self.assertNotRegex(" ".join(a["detail"] for a in acts), r"\d+ (compile )?processes")
+
     def test_windows_is_unchanged_even_with_a_unit_file_around(self):
         self.written()
         host = Host("stray", cache="C:\\elsewhere")
@@ -259,17 +273,22 @@ class HealTest(Case):
         self.assertEqual(["--stop-server", "--start-server"], [c[-1] for c in host.changes()])
         self.assertFalse([c for c in host.calls if c[0] == "systemctl"])
 
-    def test_doctor_warns_when_the_installed_unit_is_down(self):
-        self.written()
-        host = Host("stray")
-        ctx = mock.Mock(env={"HOME": self.home, "XDG_RUNTIME_DIR": "/run/user/1000"}, read_file=doctor._read_file,
-                        systemctl=lambda args: host.proc(["systemctl", *args]).out)
+    def test_doctor_fails_a_broken_server_and_warns_about_the_down_unit_only_when_it_answers(self):
         from stile import doctor_hosts
-        got = doctor_hosts._outside_unit("D-L12", M, "wsl", ctx)
+        self.written()
+        host = Host("stray", cache="/home/you/c")
+        ctx = mock.Mock(env={"HOME": self.home, "XDG_RUNTIME_DIR": "/run/user/1000"}, read_file=doctor._read_file,
+                        systemctl=lambda args: host.proc(["systemctl", *args]).out, run=host.proc)
+
+        def check():
+            return doctor_hosts._sccache_probe_check("D-L12", with_dir("wsl", "/home/you/c"), "wsl", ctx)
+        got = check()
         self.assertEqual("warn", got.status)
-        host.server = "unit"
-        self.assertIsNone(doctor_hosts._outside_unit("D-L12", M, "wsl", ctx))
-        self.assertIsNone(doctor_hosts._outside_unit("D-W12", M, "windows", ctx))
+        self.assertIn(sccacheunit.NAME, got.summary)
+        host.cache = "/elsewhere"
+        self.assertEqual("fail", check().status)
+        host.cache, host.server = "/home/you/c", "unit"
+        self.assertEqual("ok", check().status)
 
 
 @posix_only

@@ -50,7 +50,10 @@ def unit_env(m, home: str) -> dict:
 
 
 def unit_text(m, home: str) -> str:
-    port = m.placements["wsl"].build.sccache_port
+    build = m.placements["wsl"].build
+    port = build.sccache_port
+    priority = ((f"Nice={build.nice}\n" if build.nice is not None else "")
+                + (f"IOSchedulingClass={build.ionice_class}\n" if build.ionice_class is not None else ""))
     exe = exe_path(home)
     environment = "".join(f"Environment={_quote(f'{k}={v}')}\n" for k, v in unit_env(m, home).items())
     return ("# managed by stile (issue 157): the sccache server, so compiles run at normal weight and outlive any pane\n"
@@ -62,6 +65,9 @@ def unit_text(m, home: str) -> str:
             "[Service]\n"
             "Type=simple\n"
             f"Slice={SLICE}\n"
+            f"{priority}"
+            "# every build's rustc runs under this one server; a user unit's default soft limit is 1024\n"
+            "LimitNOFILE=65536\n"
             f"{environment}"
             "# another server on the port: skip the start (no restart, no failure), `stile heal` takes over later\n"
             f"ExecCondition=/bin/bash -c '! {{ : </dev/tcp/127.0.0.1/{port}; }} 2>/dev/null'\n"
@@ -142,7 +148,7 @@ def takeover(m, run, uenv, home: str, dry: bool) -> tuple[str, str] | None:
     if held:
         busy = cache_cap.running("sccache", "wsl", run)
         if busy is None or busy:
-            why = "cannot tell whether builds are running" if busy is None else f"builds are running ({len(busy)} processes)"
+            why = "cannot tell whether builds are running" if busy is None else "builds are running"
             return "skipped", (f"deferred: {why}. A server outside {NAME} holds port {port}; it was not stopped and the unit "
                                "was not started. A later `stile install` or `stile heal` with no build running takes over")
     exe = exe_path(home)
