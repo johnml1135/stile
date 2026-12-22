@@ -35,6 +35,8 @@ parent that is not wholly ignored never makes its children disposable.
 
 Project data (the patterns below) blocks every removal as `project-data`, whatever the flags, unless it is a tracked file whose bytes equal its HEAD blob (the commit holds it) or sits under `node_modules`/`.venv`: `--force` and `--rescue`
 do not override it and a rescue never stores it. Name each file with `--delete-data <path>` (repeatable) to let it go.
+A file named exactly is then not counted as `ignored-files` or `dirty` either, so it needs no `--rescue --force`. Every
+other ignored or untracked path, a tracked change, and a data file with a secret name still block.
 
 Data files are never build output, whatever directory they sit in, except under `node_modules` and `.venv` (package trees, which stile does not enter), under a `.vscode-test` directory, and for package content proven below. `.vscode-test` (a downloaded VS Code and its test profile) is regenerable: its `.db`, journal and `.fwdata` copies are not project data, not rescued and not an ignored-file block. That holds only while it is a real directory (never a symlink), git-ignored, holding no tracked file and no `.git` at any depth; otherwise its files are judged like any other. `test-results/` is not covered and still blocks.
 A name is data when it contains `.sqlite`, `.sqlite3`, `.db`, `.fwdata`, `.fwbackup`, `.motif.db` or `.mdb` followed by any tail or none (`x.fwbackup.1`, `p.fwdata.2026-12-09`, `x.sqlite-wal`, `x.fwdata~`, `x.sqlite.gz`), or ends with `-wal`, `-shm`
