@@ -20,6 +20,9 @@ Goals (owner):
 
 These are priorities, not enforced caps.
 
+One exception, approved by the owner on 2026-12-22 (#163): each agent pane scope has a memory limit, so that one runaway
+cannot starve every session (docs/agent-slices.md, "The pane memory limit").
+
 ## Decision
 - **A metrics stack is required**, built from standard tools and installed, healed and checked by stile; doctor fails when it is
   missing or stale. All listen on localhost only, scrape every 15 s, and are pinned to a version and sha256-verified:

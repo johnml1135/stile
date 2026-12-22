@@ -59,6 +59,7 @@ bridge_port = 9419
 vhdx = 'D:\WSL\Ubuntu\ext4.vhdx'   # the distro's fixed root disk
 disk_gb = 150
 networking = "mirrored"
+# pane_memory_max = "12G"   # MemoryMax of every agent pane scope ("off" = none); docs/agent-slices.md
 disks = { root = { path = "/", warn_gb = 40, block_gb = 15 }, work = { path = "/home/you/work", warn_gb = 75, block_gb = 25 } }
 
 [placements.wsl.build]
