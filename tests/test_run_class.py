@@ -1,10 +1,12 @@
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace as N
 from unittest import mock
@@ -389,6 +391,98 @@ class CgroupParseTests(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("0::/user.slice/x.scope\n")
             self.assertEqual(runclass.cgroup_dir(path, "/sys/fs/cgroup"), "/sys/fs/cgroup/user.slice/x.scope")
+
+
+class CallerServiceTests(unittest.TestCase):
+    MANAGER = "/user.slice/user-1000.slice/user@1000.service"
+
+    def service_of(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cgroup")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            return runclass.caller_service(p)
+
+    def test_a_user_service_is_named_through_slices_and_sub_cgroups(self):
+        for below, unit in (("app.slice/example.service", "example.service"),
+                            ("example.service", "example.service"),
+                            ("app.slice/example.service/payload/deeper", "example.service"),
+                            ("app.slice/app-follow\\x2dmain.slice/follow-main@x.service", "follow-main@x.service"),
+                            ("app.slice/example\\x2dcheck.service", "example\\x2dcheck.service"),
+                            ("app.slice/_cpu.service", "cpu.service")):
+            self.assertEqual(self.service_of(f"0::{self.MANAGER}/{below}\n"), unit, below)
+
+    def test_a_scope_a_system_service_or_the_manager_is_no_service(self):
+        for path in (f"{self.MANAGER}", f"{self.MANAGER}/init.scope", f"{self.MANAGER}/app.slice",
+                     f"{self.MANAGER}/stile.slice/stile-agents.slice/pane-w1-p1.scope",
+                     f"{self.MANAGER}/app.slice/pane.scope/inner.service",
+                     "/user.slice/user-1000.slice/session-3.scope", "/system.slice/example.service", "/", ""):
+            self.assertIsNone(self.service_of(f"0::{path}\n"), path)
+
+    def test_an_unreadable_or_v1_cgroup_is_no_service(self):
+        self.assertIsNone(runclass.caller_service(os.path.join("no", "such", "file")))
+        self.assertIsNone(self.service_of(f"1:name=systemd:{self.MANAGER}/example.service\n"))
+
+    def test_part_of_is_added_only_for_a_service_and_keeps_backslashes(self):
+        plain = runclass.scope_argv("u.scope", "normal", ["x"])
+        self.assertFalse([a for a in plain if "PartOf" in a])
+        self.assertEqual(runclass.scope_argv("u.scope", "normal", ["x"], part_of=None), plain)
+        argv = runclass.scope_argv("u.scope", "normal", ["x"], part_of="a\\x2db.service")
+        self.assertIn("--property=PartOf=a\\\\x2db.service", argv[:argv.index("--")])
+        self.assertEqual([a for a in argv if "PartOf" not in a], plain)
+
+
+@unittest.skipUnless(LINUX and runclass.systemd_available(), "needs a systemd user manager")
+class ServiceStopTests(unittest.TestCase):
+    """Real units: a service runs `run_classed`, which starts a real scope. Only the units made here are stopped."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        # a backslash and an @ in the name: both must reach PartOf= unchanged
+        self.service = f"stiletest\\x2d{secrets.token_hex(4)}@x.service"
+
+    def systemctl(self, *args):
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=30, check=False).stdout.strip()
+
+    def until(self, check, what):
+        end = time.monotonic() + 15
+        while not check():
+            if time.monotonic() > end:
+                self.fail(f"timed out waiting for {what}")
+            time.sleep(0.1)
+
+    def start(self, script):
+        """Start the service; its run writes its cgroup to a file, then does `script`. Return the run's scope unit."""
+        seen = os.path.join(self.dir, "cgroup")
+        cmd = ["sh", "-c", f'cat /proc/self/cgroup > "{seen}.tmp" && mv "{seen}.tmp" "{seen}"; {script}']
+        driver = ("from stile import runclass\n"
+                  f"runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r},\n"
+                  f"                     textfile_dir={self.dir!r}, cwd={self.dir!r}, admit_wait_fn=lambda *a: None)\n")
+        self.addCleanup(self.systemctl, "stop", self.service)
+        r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={self.service}",
+                            f"--setenv=PYTHONPATH={os.path.dirname(os.path.dirname(os.path.abspath(runclass.__file__)))}",
+                            "--", sys.executable, "-c", driver], capture_output=True, text=True, timeout=30, check=False)
+        if r.returncode:
+            self.skipTest(f"the user manager refused a service: {r.stderr.strip()}")
+        self.until(lambda: os.path.exists(seen), "the run to start")
+        with open(seen, encoding="utf-8") as f:
+            scope = f.read().strip().rsplit("/", 1)[1]
+        self.assertTrue(scope.startswith("stile-background-") and scope.endswith(".scope"), scope)
+        self.addCleanup(self.systemctl, "stop", scope)
+        return scope
+
+    def test_stopping_the_service_stops_the_runs_scope(self):
+        scope = self.start("sleep 20")
+        self.systemctl("stop", self.service)
+        self.until(lambda: self.systemctl("is-active", scope) != "active", f"{scope} to stop")
+
+    def test_a_run_that_ends_normally_leaves_its_daemon_running(self):
+        scope = self.start("sleep 20 >/dev/null 2>&1 &")
+        self.until(lambda: self.systemctl("is-active", self.service) not in ("active", "deactivating"), "the service to end")
+        time.sleep(0.5)  # a propagated stop would have been queued by now
+        self.assertEqual(self.systemctl("is-active", scope), "active")
 
 
 class RunClassedTests(unittest.TestCase):
