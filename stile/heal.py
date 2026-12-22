@@ -366,8 +366,8 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
         # first, so a server outside the unit (issue 157) is moved into it, or started there when none runs
         if (got := sccacheunit.takeover(m, run, uenv, env["HOME"], dry)):
             acts.append(_act("sccache", "server", *got))
-            if got[0] != "fixed":
-                return acts
+            if got[0] == "failed":
+                unit = False  # the unit cannot serve: repair the server as without it
     state, detail, exe = dh.sccache_probe(m, p, run, env)
     if state == "broken" and "timed out" in detail:
         state, detail, exe = dh.sccache_probe(m, p, run, env)
@@ -379,19 +379,21 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
     if busy is None:
         return acts + [_act("sccache", "server", "skipped", f"deferred: cannot tell whether builds are running ({detail})")]
     if busy:
-        return acts + [_act("sccache", "server", "skipped", f"deferred: builds running ({len(busy)} compile processes) ({detail})")]
+        return acts + [_act("sccache", "server", "skipped", f"deferred: builds running ({detail})")]
     if dry:
         return acts + [_act("sccache", "server", "would", f"restart: {detail}")]
     cenv = dh.sccache_client_env(m, p)
+    served = True
     if unit:
         port = m.placements[p].build.sccache_port
         sccacheunit.stop(run, uenv, exe, cenv, port)
-        how = sccacheunit.start(run, uenv, port) or "unit started"
+        why = sccacheunit.start(run, uenv, port)
+        how, served = why or "unit started", why is None or sccacheunit.listening(port)  # --show-stats answers with no server
     else:
         run([exe, "--stop-server"], 60.0, env=cenv)
         how = f"--start-server exit {run([exe, '--start-server'], 60.0, env=cenv).code}"
     state, after, _ = dh.sccache_probe(m, p, run, env)
-    if state == "ok":
+    if state == "ok" and served:
         return acts + [_act("sccache", "server", "fixed", f"restarted ({detail}); --show-stats answers again")]
     return acts + [_act("sccache", "server", "failed",
                  f"restart did not help ({after}; {how})")]

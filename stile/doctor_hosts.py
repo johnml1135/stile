@@ -597,8 +597,6 @@ def _sccache_probe_check(id: str, m, p, ctx):
     if bad:  # heal refuses to evict from these; a person must fix the path in machine.toml
         return _res(id, p, "fail", "; ".join(bad), "fix build.caches in machine.toml: the path must be the tool's own cache folder "
                     "(never home, a repo root or another folder); stile heal evicts nothing from it until then")
-    if (outside := _outside_unit(id, m, p, ctx)):
-        return outside
     state, detail, _ = sccache_probe(m, p, ctx.run, ctx.env)
     if state == "wrong-placement":
         port = m.placements[p].build.sccache_port
@@ -622,7 +620,7 @@ def _sccache_probe_check(id: str, m, p, ctx):
         if pstate not in ("ok", "absent"):
             return _res(id, p, "fail", f"a plain shell (persistent environment: {', '.join(f'{k}={v}' for k, v in plain.items())}) gets: {pdetail}",
                         "stile install --user (sets the user environment variables), then open a new shell")
-    return _res(id, p, "ok", "the sccache server answers --show-stats")
+    return _outside_unit(id, m, p, ctx) or _res(id, p, "ok", "the sccache server answers --show-stats")
 
 
 def check_dw12(m, p, ctx):
