@@ -128,6 +128,30 @@ class GoldenTest(unittest.TestCase):
         for bad in ("grep agy", "bash -c agy", "/usr/bin/agreements"):
             self.assertIsNone(pat.search(bad), bad)
 
+    def test_pwsh_groups_are_named_by_the_script_file_alone(self):
+        pat = re.compile(re.search(r"comm: \[pwsh\]\n    cmdline: \['(.+)'\]", metrics.PROCESS_CONFIG)[1].replace("''", "'"))
+        wt = "/home/johnm/work/PanGloss.worktrees/dictionary-scripts-1527"
+        for args, script in (  # process-exporter matches the argv joined by spaces
+                (f"-NoProfile -File {wt}/rust/tools/pg.ps1 -Class background -Mode build -Package pg-cli", "pg.ps1"),
+                ("-NoProfile -File rust/tools/pg.ps1 -Mode build", "pg.ps1"),
+                ("-NoProfile -File ./build.ps1 -Configuration Release", "build.ps1"),
+                ("-NoProfile -File test.ps1 -SkipBuild -Project SIL.Motif.Tests.LibLcm", "test.ps1"),
+                ("-f /dev/shm/motif-run-1235952/cc1fbac9/hold.ps1", "hold.ps1"),
+                (r"-File C:\Users\johnm\work\stile\preland.ps1 -x", "preland.ps1"),
+                ("-File /mnt/c/Program Files/My Tools/run all.ps1 -x", "run all.ps1"),
+                ('-File "/tmp/a b/preland.ps1"', "preland.ps1"),
+                ("-File 'preland.ps1' -Path /tmp/other.ps1", "preland.ps1"),
+                ("-File preland.ps1 -Path /tmp/other.ps1", "preland.ps1")):
+            got = pat.search("pwsh " + args)
+            self.assertEqual(got and got["s"], script, args)
+        self.assertIsNone(pat.search("pwsh ./test.ps1 -Project SIL.Motif.Tests.Commands"))
+
+    def test_process_exporter_alone_restarts_daily_and_a_large_reply_alerts(self):
+        text = {u.name: u.text for u in metrics.units(M, "wsl", LPATHS)}
+        self.assertEqual([n for n, t in text.items() if "RuntimeMaxSec=1d" in t], ["stile-metrics-process.service"])
+        self.assertIn("Restart=on-failure", text["stile-metrics-process.service"])
+        self.assertIn("expr: scrape_response_size_bytes > 8 * 1024 * 1024", metrics.RULES)
+
     def test_rules_include_runaway_write_alerts(self):
         for group, alert in (("stile-disk-writes", "StileAgentWriteRateHigh"),
                              ("stile-disk-writes", "StileDiskWriteRateHigh"),

@@ -135,7 +135,7 @@ process_names:
     comm: [csc]
   - name: "pwsh:{{.Matches.s}}"
     comm: [pwsh]
-    cmdline: ['(?:-File\s+|-f\s+)(?P<s>\S*?[^/\\\s]+\.ps1)']
+    cmdline: ['\s(?:-File|-f)\s+["'']?(?:.*?[/\\])??(?P<s>[^/\\"'']+?\.ps1)(?:["'']|\s|$)']
   - name: "pwsh-other"
     comm: [pwsh]
   - name: "python:{{.Matches.s}}"
@@ -164,7 +164,7 @@ process_names:
 """
 
 RULES = """# managed by stile (metrics stack): a placeholder for later rules.
-# Edit this text in stile/metrics.py; stile install writes it and restarts nothing (vmalert reloads on SIGHUP).
+# Edit this text in stile/metrics.py; stile install writes it and try-restarts vmalert when it changed.
 groups:
   - name: stile-placeholder
     interval: 1m
@@ -179,6 +179,14 @@ groups:
         for: 1h
         annotations:
           summary: "no successful claude update for over 3 days; the self-updater is off, so Claude is frozen (doctor D-L19)"
+  - name: stile-scrape-size
+    interval: 1m
+    rules:
+      - alert: StileScrapeReplyNearLimit
+        expr: scrape_response_size_bytes > 8 * 1024 * 1024
+        for: 10m
+        annotations:
+          summary: "scrape reply of {{ $labels.job }} is over 8 MiB, half of VictoriaMetrics' 16 MiB limit, past which the target is dropped; restart its stile-metrics unit"
   - name: stile-disk-writes
     interval: 1m
     rules:
@@ -250,8 +258,10 @@ _DESC = {"victoria-metrics": "stile metrics: VictoriaMetrics store", "node_expor
 def render_unit(c: Component, f: MetricsFacts, lay: Layout) -> str:
     pre = f"ExecStartPre=/usr/bin/mkdir -p {lay.textfile}\n" if c.name == "node_exporter" else ""
     after = "After=" + UNIT_OF["victoria-metrics"] + "\n" if c.name == "vmalert" else ""
+    # process-exporter keeps every group it has ever seen, and script and program names never end: a daily restart is the bound.
+    life = "RuntimeMaxSec=1d\n" if c.name == "process-exporter" else ""
     text = gen_shim.template("stile-metrics.service")
-    for key, val in (("DESC", _DESC[c.name]), ("EXE", lay.exe(c)), ("AFTER", after), ("PRE", pre),
+    for key, val in (("DESC", _DESC[c.name]), ("EXE", lay.exe(c)), ("AFTER", after), ("PRE", pre + life),
                      ("ARGS", _args(component_args(c.name, f, lay)))):
         text = text.replace(f"@@{key}@@", val)
     return text.replace("\n\n[Service]", "\n[Service]")
