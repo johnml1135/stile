@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import agentscope, cli
+from stile import agentscope, cli, metrics
 from stile.errors import MachineError, Refused, Usage
 from stile.machine import validate
 from stile.agentscope import Bus, ProcReader, apply, plan, scan
@@ -255,7 +255,7 @@ class AdoptTimerTest(unittest.TestCase):
         from tests.test_cpureport import LPATHS
         got = {u.name: u for u in install.builtin_units(M, "wsl", LPATHS)}
         svc, tmr = got["stile-agents-adopt.service"], got["stile-agents-adopt.timer"]
-        for line in ("Nice=10", "IOSchedulingClass=best-effort", "Slice=app.slice", "Type=oneshot",
+        for line in ("Nice=10", "IOSchedulingClass=best-effort", "Slice=app.slice", "Type=oneshot", "TimeoutStartSec=60",
                      f"ExecStart={LPATHS.bin}/stile agents adopt --apply --auto"):
             self.assertIn(line, svc.text)
         self.assertNotIn("stile-background", svc.text)
@@ -560,6 +560,23 @@ class PaneLimitTest(unittest.TestCase):
             out = self.run_pass(t, bus)
             self.assertEqual([x[0] for x in bus.sets], ["pane-w9-p9.scope"])
             self.assertIn("on 1 pane scope(s)", out["text"])
+
+    def test_the_limits_are_set_before_the_io_sample_and_a_sampler_that_raises_fails_nothing(self):
+        for t, bus in ((FakeProcs().add(5, 1, ["bash"]), None), self.host()):  # no server, and one
+            t.root = "/nonexistent"  # what makes the pass sample at all
+            bus = bus or FakeBus(t)
+            bus.units.add("pane-w9-p9.scope")
+            before = []
+
+            def sampler(*a, **kw):
+                before.append(len(bus.sets))
+                raise RuntimeError("sampler")
+
+            with mock.patch.object(metrics, "write_agent_io_metrics", sampler):
+                out = self.run_pass(t, bus)
+            self.assertEqual(before, [len(bus.sets)])
+            self.assertTrue(bus.sets)
+            self.assertIn("pane scope(s)", out["text"])
 
     def test_off_takes_away_stiles_limit_and_no_other(self):
         t, bus = self.host()

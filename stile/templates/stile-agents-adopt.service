@@ -6,6 +6,9 @@ Description=stile agents: move herdr pane processes that started outside the age
 [Service]
 Type=oneshot
 Slice=app.slice
+# A pass takes a few seconds at most; a hung one must not hold back later timer runs. A timeout kills only this service's
+# own processes: the pane scopes are separate units.
+TimeoutStartSec=60
 ExecStart=@@STILE@@ agents adopt --apply --auto
 Nice=10
 IOSchedulingClass=best-effort
