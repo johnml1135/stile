@@ -20,6 +20,11 @@ scope is not escalated to the whole scope). Remaining risks, also in docs/agent-
 (`systemctl stop user@<uid>`, a logout without linger, a WSL shutdown) kills every scope's processes; and
 `systemctl --user kill pane-*.scope` still signals. stile install and heal never stop, restart or reset a scope (they
 manage unit FILES only; install does `daemon-reload`, which leaves running scopes alone).
+
+Memory limit (issue 163). Every `--apply` pass also sets MemoryMax (the machine file's `pane_memory_max`, 12G by default) and
+MemorySwapMax on each active `pane-*.scope` under stile-agents.slice that does not have them, guard scopes included, with
+`set-property --runtime`: nothing is restarted or moved. It is set on live scopes only, never at creation, so a refusal can
+never stop a pane from starting. The herdr server's scope is never limited.
 """
 from __future__ import annotations
 
@@ -35,9 +40,16 @@ from dataclasses import dataclass, field
 from . import spawn
 from .errors import Refused, Usage
 from .machine import Machine, Placement
-from .slices import AGENTS_SLICE
+from .slices import AGENTS_SLICE, GIB
+from .units import BUILTIN_OWNER, Unit
 
 MAX_PASSES = 5
+PANE_PATTERN = "pane-*.scope"
+# Swap a limited pane may use. Not unlimited, or a runaway would fill all of swap before the kill; not 0, or idle claude
+# sessions could never be paged out again. Idle panes on this machine held up to 0.6 GB of swap (2026-12-22).
+PANE_SWAP_MAX = 2 * GIB
+_SHOW = ("Id", "ActiveState", "Slice", "ControlGroup", "MemoryMax", "MemorySwapMax")
+PANE_SHOW_ARGS = ["show", PANE_PATTERN, *(x for name in _SHOW for x in ("-p", name))]
 SERVER_UNIT = "herdr-server.scope"
 NON_SYSTEMD = "/non-systemd"
 _UNIT_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
@@ -236,6 +248,86 @@ class Bus:
         return r.returncode == 0
 
 
+    def show_scopes(self, pattern: str) -> list[dict[str, str]]:
+        argv = ["systemctl", "--user", "show", pattern, *(x for name in _SHOW for x in ("-p", name))]
+        r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        if r.returncode != 0:
+            raise Refused(f"show {pattern} failed: {(r.stderr or r.stdout or '').strip()[:300]}")
+        return parse_show(r.stdout)
+
+    def set_memory(self, unit: str, memory: str, swap: str) -> None:
+        argv = ["systemctl", "--user", "set-property", "--runtime", unit, f"MemoryMax={memory}", f"MemorySwapMax={swap}"]
+        r = self.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw())
+        if r.returncode != 0:
+            raise Refused(f"set-property failed: {(r.stderr or r.stdout or '').strip()[:300]}")
+
+
+def parse_show(text: str) -> list[dict[str, str]]:
+    """`systemctl show` of several units: one block of Key=Value lines per unit, a blank line between."""
+    blocks = [dict(line.split("=", 1) for line in b.splitlines() if "=" in line) for b in text.split("\n\n")]
+    return [b for b in blocks if b.get("Id")]
+
+
+# ---- the memory limit ----------------------------------------------------------------------------------------
+
+def server_cgroups(rd) -> list[str]:
+    """The cgroups of the root herdr servers (a session nested in a pane is part of that pane)."""
+    found = find_servers(rd)
+    nested = {n for s in found for n in nested_servers(rd, s)}
+    return [cg for s in found if s not in nested and (cg := rd.cgroup(s))]
+
+
+def limitable(rows: list[dict[str, str]], servers: list[str], slice_: str = AGENTS_SLICE) -> list[dict[str, str]]:
+    """The active scopes of `slice_` that hold no herdr server."""
+    def holds_server(cg: str) -> bool:
+        return bool(cg) and any(s == cg or s.startswith(cg + "/") for s in servers)
+    return [r for r in rows if r.get("ActiveState") == "active" and r.get("Slice") == slice_
+            and not holds_server(r.get("ControlGroup", ""))]
+
+
+def limit_panes(bus, rd, limit: int | None, *, dry: bool = False, pattern: str = PANE_PATTERN,
+                slice_: str = AGENTS_SLICE, swap: int = PANE_SWAP_MAX) -> dict:
+    """Give every pane scope MemoryMax=`limit` and MemorySwapMax=`swap`; one that has both is not touched. With no limit
+    ("off"), take away a limit stile set (told apart by its swap value). Never raises for a refusal:
+    {"want": [max, swap], "changed": [units], "refused": {unit: why}}."""
+    want = ("infinity", "infinity") if limit is None else (str(limit), str(swap))
+    out: dict = {"want": list(want), "changed": [], "refused": {}}
+    try:
+        rows = limitable(bus.show_scopes(pattern), server_cgroups(rd), slice_)
+    except (Refused, OSError, subprocess.SubprocessError) as e:
+        out["refused"][pattern] = str(e)
+        return out
+    for r in rows:
+        have = (r.get("MemoryMax"), r.get("MemorySwapMax"))
+        if have == want or (limit is None and (have[0] == "infinity" or have[1] != str(swap))):
+            continue
+        if not dry:
+            try:
+                bus.set_memory(r["Id"], *want)
+            except (Refused, OSError, subprocess.SubprocessError) as e:
+                out["refused"][r["Id"]] = str(e)
+                continue
+        out["changed"].append(r["Id"])
+    return out
+
+
+def _size(value: str) -> str:
+    return value if value == "infinity" else f"{int(value) / GIB:g}G"
+
+
+def render_limits(lim: dict, *, dry: bool = False, refused: list[str] | None = None) -> str:
+    """One line for the scopes changed and one warning per refusal; empty when there is nothing to say."""
+    lines = []
+    if lim["changed"]:
+        memory, swap = map(_size, lim["want"])
+        verb = "would set" if dry else "set"
+        lines.append(f"{verb} MemoryMax={memory} MemorySwapMax={swap} on {len(lim['changed'])} pane scope(s): "
+                     + ", ".join(lim["changed"]))
+    for unit in lim["refused"] if refused is None else refused:
+        lines.append(f"warning: no memory limit on {unit}: {lim['refused'][unit]}")
+    return "".join(line + "\n" for line in lines)
+
+
 # ---- plan and apply ------------------------------------------------------------------------------------------
 
 def in_scope(rd, pid: int, unit: str) -> bool:
@@ -398,7 +490,30 @@ def check_ds2(m, p, ctx):
 
 
 DS2_STATUS = "warn"  # becomes "fail" once the owner-approved move is done
-CHECKS = [("D-S2", "wsl", check_ds2)]
+
+
+def check_ds3(m, p, ctx):
+    """D-S3: WARN while an active pane scope lacks the memory limit the machine file asks for (issue 163)."""
+    from .doctor import _res
+    from .doctor_hosts import _unit_ctl
+    limit = m.placements[p].pane_memory_max
+    if limit is None:
+        return _res("D-S3", p, "ok", "the pane memory limit is off (pane_memory_max)")
+    out = _unit_ctl(ctx, Unit(PANE_PATTERN, BUILTIN_OWNER, "wsl-user", ""), PANE_SHOW_ARGS)
+    if out is None:
+        return _res("D-S3", p, "unknown", "the systemd user manager could not be reached (no user bus)",
+                    "run stile doctor from a WSL shell")
+    servers = server_cgroups(ctx.proc_reader) if ctx.proc_reader is not None else []
+    rows = limitable(parse_show(out), servers)
+    want = (str(limit), str(PANE_SWAP_MAX))
+    bad = [r["Id"] for r in rows if (r.get("MemoryMax"), r.get("MemorySwapMax")) != want]
+    if bad:
+        return _res("D-S3", p, "warn", f"{len(bad)} pane scope(s) without the {_size(want[0])} memory limit: {', '.join(bad)}",
+                    "stile agents adopt --apply (stile-agents-adopt.timer does it every 2 minutes)", scopes=bad)
+    return _res("D-S3", p, "ok", f"{len(rows)} pane scope(s) have the {_size(want[0])} memory limit", scopes=[])
+
+
+CHECKS = [("D-S2", "wsl", check_ds2), ("D-S3", "wsl", check_ds3)]
 
 
 # ---- the command ---------------------------------------------------------------------------------------------
@@ -440,6 +555,7 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
     if p != "wsl":
         raise Usage("stile agents adopt works on WSL only (it moves processes between cgroups)")
     rd = rd or ProcReader()
+    limit = m.placements[p].pane_memory_max
     server = args.herdr_pid
     if server is None:
         found = find_servers(rd)
@@ -447,9 +563,12 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
             nested = {n for s in found for n in nested_servers(rd, s)}
             found = [s for s in found if s not in nested]
             if len(found) != 1:
-                if args.apply:
+                text = ""
+                if args.apply:  # the pane scopes are limited whether or not a server can be picked
                     _record_agent_io(rd, state_dir)
-                return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": ""}
+                    text = _auto_limit_text(limit_panes(bus or Bus(), rd, limit), state_dir,
+                                            time.time() if now is None else now)
+                return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": text}
         if len(found) != 1:
             raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
         server = found[0]
@@ -460,50 +579,63 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
     nested = nested_servers(rd, server)
     note = f"nested herdr server(s) {nested} and their panes are not adopted (name one with --herdr-pid)\n" if nested else ""
     if not args.apply:
-        return {"adopt": {"server": server, "applied": False, "plan": rows, "nested": nested},
-                "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + note}
+        lim = limit_panes(bus, rd, limit, dry=True)
+        return {"adopt": {"server": server, "applied": False, "plan": rows, "nested": nested, "limits": lim},
+                "text": "dry run (use --apply to move):\n" + render_plan(rows, server) + render_limits(lim, dry=True) + note}
     done = apply(rd, bus, server)
+    lim = limit_panes(bus, rd, limit)  # after the move, so a scope started by this pass is limited too
     _record_agent_io(rd, state_dir)
     left = sum(len(r["left_behind"]) for r in done)
     if getattr(args, "auto", False):
-        return _auto_result(server, done, nested, state_dir, time.time() if now is None else now)
-    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested}, "ok": left == 0,
+        return _auto_result(server, done, nested, lim, state_dir, time.time() if now is None else now)
+    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested, "limits": lim}, "ok": left == 0,
             **({"error": {"message": f"{left} pid(s) were left behind"}} if left else {}),
-            "text": f"adopted herdr server {server}:\n" + render_apply(done) + note}
+            "text": f"adopted herdr server {server}:\n" + render_apply(done) + render_limits(lim) + note}
 
 
 WARN_EVERY_S = 3600
 
 
-def _auto_result(server: int, done: list[dict], nested: list[int], state_dir: str | None, now: float) -> dict:
-    """The timer's answer: silent when nothing moved, one summary line when pids moved, and never a failure. A pid that
-    cannot be moved is warned about at most once an hour (a small state file), so a chronic one does not fill the journal."""
+def _not_warned(keys: list[str], name: str, state_dir: str | None, now: float) -> list[str]:
+    """The `keys` not warned about in the last hour (a small state file), so a chronic one does not fill the journal."""
     import json
     from .paths import paths_for
+    path = os.path.join(state_dir or paths_for("wsl", os.environ).state, name)
+    try:
+        with open(path, encoding="utf-8") as f:
+            seen = {k: float(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError, AttributeError):
+        seen = {}
+    seen = {k: v for k, v in seen.items() if now - v < WARN_EVERY_S and k in keys}  # a gone one is forgotten
+    fresh = [k for k in keys if k not in seen]
+    seen.update(dict.fromkeys(fresh, now))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(seen, f)
+    except OSError:
+        pass
+    return fresh
+
+
+def _auto_limit_text(lim: dict, state_dir: str | None, now: float) -> str:
+    refused = _not_warned(sorted(lim["refused"]), "agents-limit-warned.json", state_dir, now) if lim["refused"] else []
+    return render_limits(lim, refused=refused)
+
+
+def _auto_result(server: int, done: list[dict], nested: list[int], lim: dict, state_dir: str | None, now: float) -> dict:
+    """The timer's answer: silent when nothing changed, one summary line when pids moved or limits were set, and never a
+    failure. A pid that cannot be moved, or a refused limit, is warned about at most once an hour."""
     moved = sum(len(r["moved"]) for r in done)
     left = sorted({pid for r in done for pid in r["left_behind"]})
     lines = [f"adopted {moved} pid(s) into {AGENTS_SLICE} (herdr server {server})"] if moved else []
     if left:
-        path = os.path.join(state_dir or paths_for("wsl", os.environ).state, "agents-adopt-warned.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                seen = {int(k): float(v) for k, v in json.load(f).items()}
-        except (OSError, ValueError, AttributeError):
-            seen = {}
-        seen = {k: v for k, v in seen.items() if now - v < WARN_EVERY_S and k in left}  # a gone pid is forgotten
-        fresh = [pid for pid in left if pid not in seen]
-        for pid in fresh:
-            seen[pid] = now
+        fresh = _not_warned([str(pid) for pid in left], "agents-adopt-warned.json", state_dir, now)
         if fresh:
-            lines.append(f"warning: {len(fresh)} pid(s) could not be moved: {fresh}")
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({str(k): v for k, v in seen.items()}, f)
-        except OSError:
-            pass
-    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested, "left_behind": left},
-            "text": "\n".join(lines) + ("\n" if lines else "")}
+            lines.append(f"warning: {len(fresh)} pid(s) could not be moved: [{', '.join(fresh)}]")
+    text = "".join(line + "\n" for line in lines) + _auto_limit_text(lim, state_dir, now)
+    return {"adopt": {"server": server, "applied": True, "targets": done, "nested": nested, "left_behind": left,
+                      "limits": lim}, "text": text}
 
 
 def configure_adopt(sub: argparse.ArgumentParser) -> None:
@@ -523,6 +655,5 @@ def units(stile_bin: str) -> list:
     """The re-adopt timer as declared user units, next to the slices it needs (enabled with them; the service is started
     by the timer, never enabled)."""
     from .guard import gen_shim
-    from .units import BUILTIN_OWNER, Unit
     return [Unit(TIMER_SERVICE, BUILTIN_OWNER, "wsl-user", gen_shim.template(TIMER_SERVICE).replace("@@STILE@@", stile_bin), enabled=False),
             Unit(TIMER, BUILTIN_OWNER, "wsl-user", gen_shim.template(TIMER))]

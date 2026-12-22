@@ -1,11 +1,22 @@
 """stile agents adopt (agentscope.py): the /proc scan, the plan, the move through a fake bus, stragglers, idempotence,
-the D-S2 doctor row, and the busctl argument encoding. No real process or cgroup is touched."""
+the D-S2 doctor row, and the busctl argument encoding. Only the last test uses a real
+process and cgroup: a scope of its own."""
 import argparse
+import dataclasses
+import fnmatch
+import os
+import shutil
+import signal
 import subprocess
+import sys
+import tempfile
+import tomllib
 import unittest
+from pathlib import Path
 
 from stile import agentscope, cli
-from stile.errors import Refused, Usage
+from stile.errors import MachineError, Refused, Usage
+from stile.machine import validate
 from stile.agentscope import Bus, ProcReader, apply, plan, scan
 from tests.test_doctor_hosts import M, L_BUS, Host
 from tests.test_doctor_repo import Fake
@@ -58,6 +69,23 @@ class FakeBus:
         self.p, self.units, self.calls, self.refuse = procs, set(), [], set(refuse)
         self.fork_after = fork_after
         self.plain = set()  # units that exist without Delegate=yes (created by an older adopt)
+        self.memory = {}  # unit -> (MemoryMax, MemorySwapMax) as systemd prints them
+        self.sets, self.deny = [], set()  # set_memory calls; units whose set-property is refused
+
+    def show_scopes(self, pattern):
+        rows = []
+        for unit in sorted(self.units):
+            if fnmatch.fnmatch(unit, pattern):
+                memory, swap = self.memory.get(unit, ("infinity", "infinity"))
+                rows.append({"Id": unit, "ActiveState": "active", "Slice": "stile-agents.slice", "MemoryMax": memory,
+                             "MemorySwapMax": swap, "ControlGroup": f"/user.slice/stile.slice/stile-agents.slice/{unit}"})
+        return rows
+
+    def set_memory(self, unit, memory, swap):
+        if unit in self.deny:
+            raise Refused("set-property failed: Access denied")
+        self.sets.append((unit, memory, swap))
+        self.memory[unit] = (memory, swap)
 
     def unit_exists(self, unit): return unit in self.units
 
@@ -259,7 +287,7 @@ class AdoptTimerTest(unittest.TestCase):
         t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
         d, bus = self.tmp(), FakeBus(t)
         first = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d)
-        self.assertEqual(first["text"].count("\n"), 1)
+        self.assertEqual(first["text"].count("\n"), 2)  # the pids moved, and the new pane scope got its memory limit
         self.assertIn("adopted 2 pid(s)", first["text"])
         again = agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d)
         self.assertEqual(again["text"], "")
@@ -297,7 +325,8 @@ class AdoptTimerTest(unittest.TestCase):
         (proc / "42" / "cmdline").write_bytes(b"/home/u/.local/bin/agy\x00--mode\x00auto\x00")
         (proc / "42" / "stat").write_text("42 (agy) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0\n")
         (pdir / "io").write_text("wchar: 250\nwrite_bytes: 125\n")
-        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=ProcReader(str(proc)), state_dir=os.path.join(d, "state"))
+        out = agentscope.cmd_adopt(M, "wsl", self.args(), rd=ProcReader(str(proc)), bus=FakeBus(FakeProcs()),
+                                   state_dir=os.path.join(d, "state"))
         self.assertFalse(out["adopt"]["applied"])
         prom = (tdir / "stile_agent_io.prom").read_text(encoding="utf-8")
         self.assertIn('stile_agent_own_write_bytes_total{agent="agy"} 125', prom)
@@ -468,6 +497,191 @@ class DoctorTest(unittest.TestCase):
         from stile import doctor
         h = Host(L_BUS)
         self.assertEqual(doctor.run_checks(M, "wsl", h.f.ctx(env=h.env), {"D-S2"}), [])
+
+
+class PaneLimitTest(unittest.TestCase):
+    """Issue 163: MemoryMax on every pane scope, set by the adopt pass."""
+
+    MAX, SWAP = str(12 * 2 ** 30), str(2 * 2 ** 30)
+
+    def args(self, **kw):
+        return argparse.Namespace(**{"apply": True, "herdr_pid": None, "auto": True, **kw})
+
+    def tmp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return d.name
+
+    def host(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"], cg="/user.slice/stile.slice/stile-agents.slice/herdr-server.scope")
+        bus = FakeBus(t)
+        bus.units |= {"pane-w1-p1-55.scope", "pane-w1-p2.scope", "herdr-server.scope"}
+        return t, bus
+
+    def run_pass(self, t, bus, machine=M, **kw):
+        return agentscope.cmd_adopt(machine, "wsl", self.args(**kw), rd=t, bus=bus, state_dir=self.tmp())
+
+    def off(self):
+        wsl = dataclasses.replace(M.placements["wsl"], pane_memory_max=None)
+        return dataclasses.replace(M, placements={**M.placements, "wsl": wsl})
+
+    def test_every_pane_scope_is_limited_once_and_the_server_scope_never(self):
+        t, bus = self.host()
+        out = self.run_pass(t, bus)
+        self.assertEqual(bus.sets, [("pane-w1-p1-55.scope", self.MAX, self.SWAP), ("pane-w1-p2.scope", self.MAX, self.SWAP)])
+        self.assertEqual(out["text"], "set MemoryMax=12G MemorySwapMax=2G on 2 pane scope(s): pane-w1-p1-55.scope, pane-w1-p2.scope\n")
+        self.assertEqual(self.run_pass(t, bus)["text"], "")
+        self.assertEqual(len(bus.sets), 2)
+
+    def test_a_scope_started_by_this_pass_is_limited_in_it(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        bus = FakeBus(t)
+        self.run_pass(t, bus)
+        self.assertEqual([x[0] for x in bus.sets], ["pane-w1-p1.scope"])
+
+    def test_a_pane_scope_that_holds_the_herdr_server_is_left_alone(self):
+        t, bus = self.host()
+        t.p[100]["cg"] = "/user.slice/stile.slice/stile-agents.slice/pane-w1-p2.scope"
+        agentscope.limit_panes(bus, t, 2 ** 30)
+        self.assertEqual([x[0] for x in bus.sets], ["pane-w1-p1-55.scope"])
+
+    def test_panes_are_limited_with_no_server_and_with_two(self):
+        for t in (FakeProcs().add(5, 1, ["bash"]), table()):
+            bus = FakeBus(t)
+            bus.units.add("pane-w9-p9.scope")
+            out = self.run_pass(t, bus)
+            self.assertEqual([x[0] for x in bus.sets], ["pane-w9-p9.scope"])
+            self.assertIn("on 1 pane scope(s)", out["text"])
+
+    def test_off_takes_away_stiles_limit_and_no_other(self):
+        t, bus = self.host()
+        bus.memory = {"pane-w1-p1-55.scope": (self.MAX, self.SWAP), "pane-w1-p2.scope": (self.MAX, "0")}
+        self.run_pass(t, bus, machine=self.off())
+        self.assertEqual(bus.sets, [("pane-w1-p1-55.scope", "infinity", "infinity")])
+
+    def test_a_refusal_warns_once_an_hour_and_the_other_panes_are_still_limited(self):
+        t, bus = self.host()
+        bus.deny = {"pane-w1-p1-55.scope"}
+        d = self.tmp()
+        run = lambda now: agentscope.cmd_adopt(M, "wsl", self.args(), rd=t, bus=bus, state_dir=d, now=now)
+        a = run(1000.0)
+        self.assertIn("warning: no memory limit on pane-w1-p1-55.scope: set-property failed: Access denied", a["text"])
+        self.assertTrue(a.get("ok", True))
+        self.assertEqual([x[0] for x in bus.sets], ["pane-w1-p2.scope"])
+        self.assertEqual(run(1120.0)["text"], "")
+        self.assertIn("warning", run(4700.0)["text"])
+
+    def test_an_unreadable_scope_list_warns_and_adopt_goes_on(self):
+        t = FakeProcs().add(100, 90, ["herdr", "server"]).add(101, 100, ["bash"], pane_env("w1:p1"))
+        bus = FakeBus(t)
+
+        def fail(pattern):
+            raise subprocess.TimeoutExpired("systemctl", 30)
+        bus.show_scopes = fail
+        out = self.run_pass(t, bus)
+        self.assertIn("adopted 2 pid(s)", out["text"])
+        self.assertIn("warning: no memory limit on pane-*.scope", out["text"])
+
+    def test_dry_run_names_the_scopes_and_sets_nothing(self):
+        t, bus = self.host()
+        out = self.run_pass(t, bus, auto=False, apply=False, herdr_pid=100)
+        self.assertIn("would set MemoryMax=12G", out["text"])
+        self.assertEqual(bus.sets, [])
+
+    def test_systemctl_calls(self):
+        seen = []
+        shown = ("Id=pane-a.scope\nMemoryMax=infinity\n\nId=pane-b.scope\nMemoryMax=5\n")
+        bus = Bus(lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, shown, ""))
+        self.assertEqual([r["Id"] for r in bus.show_scopes("pane-*.scope")], ["pane-a.scope", "pane-b.scope"])
+        bus.set_memory("pane-a.scope", "7", "3")
+        self.assertEqual(seen[0][:4], ["systemctl", "--user", "show", "pane-*.scope"])
+        self.assertEqual(seen[1], ["systemctl", "--user", "set-property", "--runtime", "pane-a.scope", "MemoryMax=7",
+                                   "MemorySwapMax=3"])
+        with self.assertRaises(Refused):
+            Bus(lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "no")).set_memory("x.scope", "1", "1")
+
+    def test_the_machine_file_value(self):
+        raw = tomllib.loads((Path(__file__).parent / "data" / "machine.toml").read_text(encoding="utf-8"))
+
+        def load(value=None):
+            if value is not None:
+                raw["placements"]["wsl"]["pane_memory_max"] = value
+            return validate(raw, source="t").placements["wsl"].pane_memory_max
+        self.assertEqual(load(), 12 * 2 ** 30)
+        self.assertEqual(load("8G"), 8 * 2 ** 30)
+        self.assertIsNone(load("off"))
+        for bad in ("12", "1K", 12, "infinity"):
+            with self.assertRaises(MachineError):
+                load(bad)
+
+    def doctor_row(self, shown, machine=M):
+        from stile import doctor
+        h = Host(L_BUS, sysd={"--user " + " ".join(agentscope.PANE_SHOW_ARGS): shown})
+        return doctor.run_checks(machine, "wsl", h.f.ctx(env=h.env, systemctl=h.systemctl), {"D-S3"})[0]
+
+    def test_doctor_names_the_pane_scopes_without_the_limit(self):
+        def block(unit, memory, swap):
+            return (f"Id={unit}\nActiveState=active\nSlice=stile-agents.slice\nControlGroup=/x/{unit}\n"
+                    f"MemoryMax={memory}\nMemorySwapMax={swap}\n")
+        good = block("pane-a.scope", self.MAX, self.SWAP)
+        row = self.doctor_row(good + "\n" + block("pane-b.scope", "infinity", "infinity"))
+        self.assertEqual(row.status, "warn")
+        self.assertIn("pane-b.scope", row.summary)
+        self.assertNotIn("pane-a.scope", row.summary)
+        self.assertEqual(self.doctor_row(good).status, "ok")
+        self.assertEqual(self.doctor_row("", machine=self.off()).status, "ok")
+
+
+def _user_manager() -> bool:
+    if not (sys.platform == "linux" and shutil.which("systemd-run") and shutil.which("systemctl")):
+        return False
+    try:
+        return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], capture_output=True,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class RealScopeLimitTest(unittest.TestCase):
+    """A real scope of this test's own (never a pane-*.scope), with a pane's properties and a 64M limit: the hungry child
+    is killed, its parent shell and a small sibling live on. Allocates at most 100 MB."""
+
+    def test_the_big_child_dies_and_the_shell_and_sibling_survive(self):
+        if not _user_manager():
+            self.skipTest("no systemd user manager")
+        unit = f"stile-test-panelimit-{os.getpid()}.scope"
+        hog = "h = []\nfor _ in range(100): h.append(bytearray(b'x') * 1048576)"
+        script = ('sleep 60 & sib=$!; echo "ready $sib"; read go; "$0" -c "$1"; echo "child $?"; '
+                  'kill -0 $sib && echo "sibling alive"; cg=$(sed -n s/^0:://p /proc/self/cgroup); '
+                  'grep "^oom_kill " "/sys/fs/cgroup$cg/memory.events"; kill $sib')
+        argv = ["bash", "-c", script, os.readlink("/proc/self/exe"), hog]  # the interpreter itself, not a launcher
+        proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
+                                 "--slice=app.slice", "-p", "KillMode=none", "-p", "OOMPolicy=continue", "-p", "Delegate=yes",
+                                 "--", *(a.replace("$", "$$") for a in argv)],  # systemd-run expands "$" in its arguments
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        sibling = None
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                if sibling:
+                    os.kill(sibling, signal.SIGKILL)
+            proc.communicate()
+        self.addCleanup(cleanup)
+        ready = proc.stdout.readline().split()
+        self.assertEqual(ready[:1], ["ready"], ready)
+        sibling = int(ready[1])
+        lim = agentscope.limit_panes(Bus(), FakeProcs(), 64 * 2 ** 20, pattern=unit, slice_="app.slice", swap=0)
+        self.assertEqual((lim["changed"], lim["refused"]), ([unit], {}))
+        cg = Path("/sys/fs/cgroup" + ProcReader().cgroup(proc.pid))
+        if not (cg / "memory.max").is_file() or (cg / "memory.max").read_text().strip() != str(64 * 2 ** 20):
+            self.skipTest("the user manager has no memory controller")
+        self.assertEqual((cg / "memory.oom.group").read_text().strip(), "0")
+        again = agentscope.limit_panes(Bus(), FakeProcs(), 64 * 2 ** 20, pattern=unit, slice_="app.slice", swap=0)
+        self.assertEqual(again["changed"], [])  # idempotent against what systemd prints
+        out, err = proc.communicate("go\n", timeout=60)
+        self.assertEqual(out.splitlines(), ["child 137", "sibling alive", "oom_kill 1"], err)
+        self.assertEqual(proc.returncode, 0, err)
 
 
 if __name__ == "__main__":

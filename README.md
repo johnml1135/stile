@@ -191,7 +191,7 @@ account to refresh it. JSON keys per account: `account`, `config_dir`, `found`, 
 
 `stile install --user` writes `stile-agents.slice`, `stile-urgent.slice`, `stile-normal.slice` and `stile-background.slice`
 (weights only, no CPU quota) and `stile agents adopt [--dry-run | --apply] [--herdr-pid P]` moves a live herdr server and
-its panes into them. Doctor D-S1 checks the slices, D-S2 warns while herdr or a pane is still in `/non-systemd`. Design,
+its panes into them. Each pane scope is limited to 12G of memory (D-S3). Doctor D-S1 checks the slices, D-S2 warns while herdr or a pane is still in `/non-systemd`. Design,
 risks and the exact commands: [docs/agent-slices.md](docs/agent-slices.md); decision: ADR 0012.
 
 ### Surveying agents

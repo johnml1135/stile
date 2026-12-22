@@ -19,6 +19,7 @@ from .placement import detect, other
 Placement = Literal["windows", "wsl"]
 Merge = Literal["pr", "windows", "wsl", "direct"]
 PLACEMENTS: tuple[Placement, ...] = ("windows", "wsl")
+PANE_MEMORY_MAX = 12 * 1024 ** 3
 ENFORCERS = ("shim", "claude", "codex")
 
 
@@ -185,6 +186,7 @@ class PlacementFacts(_Json):
     networking: Literal["mirrored"] | None = None
     reclaim: ReclaimFacts | None = None
     metrics: MetricsFacts = MetricsFacts()  # wsl only; the stack is on unless the machine file opts out
+    pane_memory_max: int | None = PANE_MEMORY_MAX  # wsl only: MemoryMax of every agent pane scope; None ("off") = no limit
 
 
 def _join(p: Placement, *parts: str) -> str:
@@ -440,7 +442,7 @@ MOVED_REPO_KEYS = {"follow_main": "the `[seed]` table (and its build command und
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit", "disk_reclaim"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "disk_reclaim", "metrics"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "disk_reclaim", "metrics", "pane_memory_max"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -864,7 +866,18 @@ class _Validator:
                                                     build.sccache_port: "build.sccache_port"})
                      if "metrics" in t else MetricsFacts()),
             audit_script=self.get(t, "audit_script", k, posix, None),
+            pane_memory_max=self.get(t, "pane_memory_max", k, self.pane_memory, PANE_MEMORY_MAX),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
+
+    def pane_memory(self, v, key: str) -> int | None:
+        if v == "off":
+            return None
+        what = "'off' or a size of 64M or more such as '12G' (K, M, G or T)"
+        size = self.str_(v, key, _CACHE_SIZE, what)
+        n = int(size[:-1]) * 1024 ** ("KMGT".index(size[-1]) + 1)
+        if n < 64 * 1024 ** 2:
+            self.fail(key, f"must be {what}")
+        return n
 
     # -- repos
     def repos(self, v, placements: Mapping[str, PlacementFacts]) -> tuple[RepoFacts, ...]:
