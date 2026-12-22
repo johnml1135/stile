@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stile import cwdio, metrics
 from tests.fixtures import min_raw, validate
@@ -24,6 +25,11 @@ class CwdIoTest(unittest.TestCase):
         self.proc = Path(self.tmp.name) / "proc"
         self.state = os.path.join(self.tmp.name, "state")
         os.makedirs(os.path.join(self.state, "metrics", "textfile"))
+        self.runtime = os.path.join(self.tmp.name, "run")
+        os.makedirs(self.runtime)
+        env = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime})
+        env.start()
+        self.addCleanup(env.stop)
         (self.proc / "sys" / "kernel" / "random").mkdir(parents=True)
         self.m = validate(min_raw())
         self.boot("a")
@@ -175,7 +181,7 @@ class CwdIoTest(unittest.TestCase):
         self.assertEqual(self.written(), {"r": 10})
         self.add(10, REPO, wb=5001, start=1)
         self.assertEqual(self.written(), {"r": 11})
-        state = json.loads((Path(self.state) / "metrics" / cwdio.STATE_FILE).read_text())
+        state = json.loads(Path(cwdio.state_path(self.state)).read_text())
         self.assertEqual(list(state["procs"]), [f"10:{HZ}"])
 
     def test_labels_are_the_repos_and_a_fixed_set(self):
@@ -191,9 +197,53 @@ class CwdIoTest(unittest.TestCase):
         self.add(15, TREE, rss=6)
         self.add(16, "/tmp/y", ppid=15, rss=7)  # takes its ancestor's repo
         self.add(17, "/var/tmp", rss=8)
+        self.add(18, "/home/you", comm="herdr", rss=9)
+        self.add(19, "/tmp/z", ppid=18, rss=10)  # a shell under herdr outside every repo is not an agent's
         got = self.sample()
         self.assertEqual({r: v // PAGE for r, v in got["rss"].items()},
-                         {"agents": 7, "metrics": 2, "other": 8, "r": 18, "sccache": 1})
+                         {"agents": 16, "dotnet": 0, "metrics": 2, "other": 18, "r": 18, "sccache": 1})
+
+    def test_dotnet_build_servers_have_their_own_label(self):
+        node = ["dotnet", "/sdk/MSBuild.dll", "/nodemode:1", "/nodeReuse:true"]
+        self.add(1, "/")
+        self.add(10, TREE, ppid=1, comm="dotnet", argv=node, rss=1)  # wherever it was started
+        self.add(11, "/home/you/.dotnet", ppid=1, comm="VBCSCompiler", rss=2)
+        self.add(12, "/home/you/.dotnet", ppid=1, comm="dotnet", argv=["dotnet", "/sdk/VBCSCompiler.dll"], rss=4)
+        self.add(13, TREE, comm="dotnet", argv=[*node[:3], "/nodeReuse:false"], rss=8)  # a node of one build
+        self.add(14, TREE, comm="dotnet", argv=["dotnet", "test"], rss=16)
+        got = self.sample()
+        self.assertEqual({r: v // PAGE for r, v in got["rss"].items() if v}, {"dotnet": 7, "r": 24})
+
+    def test_a_state_of_the_wrong_shape_starts_again(self):
+        self.add(10, REPO)
+        self.sample()
+        path = Path(cwdio.state_path(self.state))
+        good = json.loads(path.read_text())
+        for bad in ({**good, "totals": []}, {**good, "totals": {"r": 1}}, {**good, "procs": []},
+                    {**good, "procs": {"x": {}}}, {**good, "at": "1"}, []):
+            with self.subTest(bad=bad):
+                path.write_text(json.dumps(bad))
+                self.assertEqual(self.written(), {})
+                self.add(10, REPO, wb=5)
+                self.assertEqual(self.written(), {"r": 5})
+                self.add(10, REPO, wb=0)
+
+    def test_a_failed_state_write_leaves_no_temporary_file(self):
+        self.add(10, REPO)
+        self.sample()
+        path = Path(cwdio.state_path(self.state))
+        with mock.patch.object(cwdio.os, "replace", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.sample()
+        self.assertEqual(os.listdir(path.parent), [path.name])
+
+    def test_the_state_is_in_the_runtime_folder_and_else_with_the_metrics(self):
+        self.add(10, REPO)
+        self.sample()
+        self.assertTrue(cwdio.state_path(self.state).startswith(self.runtime))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "metrics", cwdio.STATE_FILE)))
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": os.path.join(self.tmp.name, "none")}):
+            self.sample()
+        self.assertTrue(os.path.isfile(os.path.join(self.state, "metrics", cwdio.STATE_FILE)))
 
     def test_the_agent_sampler_writes_it_and_a_failure_never_raises(self):
         self.add(10, REPO)
