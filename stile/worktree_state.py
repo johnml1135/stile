@@ -311,6 +311,10 @@ class WorktreeState:
     project_data: tuple[tuple[str, int], ...] | None = ()  # (path, size) of every data file in the tree; None = could not tell
     rule_hits: tuple[RuleHit, ...] = ()  # paths the manifest's [worktree] keep/clean rules decided against removal
     manifest_error: str = ""  # the repo's manifest failed validation: its keep rules are unknown, so nothing may go
+    # The ignored work and untracked files that are also in project_data: all of them, never cut short. `--delete-data`
+    # of one takes it out of the `ignored_count` or `dirty` it was counted in.
+    ignored_data: tuple[str, ...] = ()
+    untracked_data: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -321,6 +325,8 @@ class WorktreeState:
         d.pop("hidden_changes")
         d.pop("project_data")
         d.pop("unsaveable")  # a removal fact, shown through the verdict's rescue-incomplete blocker
+        d.pop("ignored_data")
+        d.pop("untracked_data")
         return d
 
 
@@ -848,6 +854,19 @@ def untracked_rules(m: Machine, p: Placement, path: str, repo: str | None, data:
             if not (_is_secret(os.path.join(path, name), base) or _is_data(base, data)):
                 cleaned.add(name)
     return frozenset(cleaned), tuple(hits)
+
+
+def _untracked(m: Machine, p: Placement, path: str) -> tuple[str, ...]:
+    """The untracked, not ignored files (`??` in the status the dirty count reads); empty when git could not say, so
+    nothing is taken out of that count."""
+    try:
+        r = gitx.run_git(m, p, path, *gitx.STATUS_ALL, timeout_s=worktrees._DIRTY_TIMEOUT_S, check=False,
+                         env={"GIT_OPTIONAL_LOCKS": "0"})
+    except (GitError, subprocess.TimeoutExpired):
+        return ()
+    if r.timed_out or r.code != 0:
+        return ()
+    return tuple(rec[3:] for rec in r.out.split("\0") if rec.startswith("?? "))
 
 
 def _disposable_file(name: str) -> bool:
@@ -1680,6 +1699,14 @@ class Survey:
         if rescue_check and exists and not is_main:
             unsave, embedded, hid, pdata = self.at_risk(f.name, path, got)
             nested = tuple(dict.fromkeys(nested + embedded))
+        ignored_data: tuple[str, ...] = ()
+        untracked_data: tuple[str, ...] = ()
+        if pdata:  # a secret name stays work even when it is a data name too
+            names = {f for f, _ in pdata if not _is_secret(os.path.join(path, f), f.rsplit("/", 1)[-1])}
+            if got is not None:
+                ignored_data = tuple(x for x in got[0] if x in names)
+            if dirty:
+                untracked_data = tuple(x for x in _untracked(m, p, path) if x in names)
         stale = None
         days = m.lanes.stale_after(f.name)
         if days and not is_main and last is not None:
@@ -1705,7 +1732,7 @@ class Survey:
             self.procs.holders(path) if self.procs is not None else (), holders_waited_s,
             keep_reason(m, p, f, path, exists), last, detached,
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
-            merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name, p)[2])
+            merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name, p)[2], ignored_data, untracked_data)
 
     def _ignored_of(self, repo: str | None, path: str):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
@@ -1958,7 +1985,8 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     else). `allow` names blocker codes a caller with its own policy accepts (a twin's build output): it overrides only
     blockers that `--force` could override too, never busy, keep, locked, refs or any branch blocker. Uncommitted and
     ignored work (dirty, ignored-files) is overridable only when the removal saves it first: `rescue`, or `rescue_work`
-    (the files alone, for a caller such as the twin remover that wants no commit rescue)."""
+    (the files alone, for a caller such as the twin remover that wants no commit rescue). An ignored or untracked
+    project-data file named exactly in `delete_data` is not counted in `ignored-files` or `dirty`."""
     if action not in ("remove", "remove-branch"):
         raise ValueError(f"unknown action {action!r}")
     path = state.path
@@ -2051,16 +2079,18 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
         add("hidden-changes", f"{path} has {state.hidden_changes} tracked file(s) marked assume-unchanged or "
             "skip-worktree whose content differs from the index (git status does not show them); --rescue --force saves "
             "them first", saves)
-    if state.dirty is not None and state.dirty:
-        add("dirty", f"{path} has {state.dirty} uncommitted change(s); --rescue --force saves them first (--force alone "
+    dirty = None if state.dirty is None else state.dirty - len(delete_data.intersection(state.untracked_data))
+    if dirty:
+        add("dirty", f"{path} has {dirty} uncommitted change(s); --rescue --force saves them first (--force alone "
             "never deletes them)", saves)
     if state.ignored_count is None:
         add("unknown-ignored", f"{path}: could not list its ignored files; use --rescue --force to save what is there and "
             "remove it", saves)
-    elif state.ignored_count:
-        n = state.ignored_count
-        shown = ", ".join(rescue_files._show(x) for x in state.ignored[:5]) + (f" and {n - 5} more" if n > 5 else "")
-        add("ignored-files", f"{path} has {n} ignored path(s) that are not build output ({shown}); "
+    elif n := state.ignored_count - len(named := delete_data.intersection(state.ignored_data)):
+        listed = [x for x in state.ignored if x not in named][:5]  # `ignored` is cut short, so it may name none of them
+        shown = ", ".join(rescue_files._show(x) for x in listed) + (f" and {n - len(listed)} more" if n > len(listed) else "")
+        add("ignored-files", f"{path} has {n} ignored path(s) that are not build output"
+            + (f" ({shown})" if listed else "") + "; "
             "git would delete them: move them out, or --rescue --force saves them first (--force alone never deletes them)",
             saves)
     for rel, kind in state.nested_repos:

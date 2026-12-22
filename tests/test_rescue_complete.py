@@ -656,6 +656,88 @@ class RoundTwoTest(NoLossCase):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(r.path))
 
+    def data_worktree(self, *names, ignore="*.fwdata\n"):
+        r = self.new()
+        self.commit(r.path, ".gitignore", ignore)
+        for n in names:
+            Path(r.path, n).parent.mkdir(parents=True, exist_ok=True)
+            Path(r.path, n).write_bytes(b"<xml/>")
+        return r
+
+    def assertKept(self, r, code, out, *names):
+        self.assertRefused(code, out)
+        for n in names:
+            self.assertTrue(os.path.exists(os.path.join(r.path, n)), n)
+
+    def test_delete_data_alone_removes_an_ignored_data_file(self):  # #155
+        r = self.data_worktree("go.fwdata")
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_delete_data_leaves_the_other_ignored_data_file_blocking(self):  # #155
+        r = self.data_worktree("go.fwdata", "stay.fwdata")
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertKept(r, code, out, "go.fwdata", "stay.fwdata")
+        self.assertIn("stay.fwdata", out["error"]["message"])
+        self.assertNotIn("go.fwdata", out["error"]["message"])
+
+    def test_delete_data_leaves_ordinary_ignored_work_blocking(self):  # #155
+        r = self.data_worktree("go.fwdata", "notes.log", ignore="*.fwdata\n*.log\n")
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertKept(r, code, out, "go.fwdata", "notes.log")
+        self.assertIn("1 ignored path(s)", out["error"]["message"])
+        self.assertIn("notes.log", out["error"]["message"])
+
+    def test_delete_data_does_not_clear_an_ignored_directory(self):  # #155
+        r = self.data_worktree("MyProject/go.fwdata", "MyProject/notes.txt", ignore="MyProject/\n")
+        for named in ("MyProject/", "MyProject", "MyProject/go.fwdata"):
+            code, out = self.remove(r.path, "--delete-data", named)
+            self.assertKept(r, code, out, "MyProject/go.fwdata", "MyProject/notes.txt")
+        self.assertIn("MyProject/notes.txt", out["error"]["message"])
+
+    def test_delete_data_counts_past_the_listed_ignored_paths(self):  # #155: `ignored` is cut at MAX_LISTED
+        names = [f"p{i:02}.fwdata" for i in range(ws.MAX_LISTED + 3)]
+        r = self.data_worktree(*names, "zz.log", ignore="*.fwdata\n*.log\n")
+        flags = [x for n in names for x in ("--delete-data", n)]
+        code, out = self.remove(r.path, *flags)
+        self.assertKept(r, code, out, "zz.log", *names)
+        self.assertIn("1 ignored path(s)", out["error"]["message"])
+        os.unlink(os.path.join(r.path, "zz.log"))
+        code, out = self.remove(r.path, *flags)
+        self.assertEqual(code, 0, out)
+
+    def test_delete_data_alone_removes_an_untracked_data_file(self):  # #155
+        r = self.new()
+        Path(r.path, "go.fwdata").write_bytes(b"<xml/>")
+        Path(r.path, "notes.txt").write_text("n\n")
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertKept(r, code, out, "go.fwdata", "notes.txt")
+        self.assertIn("1 uncommitted change(s)", out["error"]["message"])
+        os.unlink(os.path.join(r.path, "notes.txt"))
+        code, out = self.remove(r.path, "--delete-data", "go.fwdata")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(r.path))
+
+    def test_delete_data_does_not_clear_a_tracked_change(self):  # #155
+        for case in ("modified", "staged", "uncached"):
+            r = self.new(case)
+            if case != "staged":
+                self.commit(r.path, f"{case}.fwdata", "<xml/>")
+            Path(r.path, f"{case}.fwdata").write_text("<changed/>")
+            if case == "staged":
+                git("add", "staged.fwdata", cwd=r.path)
+            elif case == "uncached":
+                git("rm", "-q", "--cached", "-f", "uncached.fwdata", cwd=r.path)
+            code, out = self.remove(r.path, "--delete-data", f"{case}.fwdata")
+            self.assertKept(r, code, out, f"{case}.fwdata")
+            self.assertIn("uncommitted change(s)", out["error"]["message"], case)
+
+    def test_delete_data_does_not_clear_a_secret_name(self):  # #155: secrets stay ignored work
+        r = self.data_worktree("credentials.fwdata")
+        code, out = self.remove(r.path, "--delete-data", "credentials.fwdata")
+        self.assertKept(r, code, out, "credentials.fwdata")
+
     def test_delete_data_with_other_work_saves_the_work_but_never_the_data(self):
         r = self.new()
         Path(r.path, "go.motif.db").write_bytes(b"2")
