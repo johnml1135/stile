@@ -664,7 +664,10 @@ def collect_agent_io(state_dir: str, proc_root: str = "/proc") -> dict:
 
 
 def write_agent_io_metrics(state_dir: str, proc_root: str = "/proc") -> bool:
-    """Collect own-thread agent write counters and write stile_agent_io.prom; never raises."""
+    """Collect own-thread agent write counters and write stile_agent_io.prom; never raises. The same call takes the
+    per-repo sample of every process (stile/cwdio.py)."""
+    from . import cwdio
+    cwdio.write_metrics(state_dir, proc_root=proc_root)
     try:
         tdir = textfile.dir_for(state_dir)
         if not os.path.isdir(proc_root) or not os.path.isdir(tdir):
