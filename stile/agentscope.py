@@ -597,9 +597,9 @@ def cmd_adopt(m: Machine, p: Placement, args: argparse.Namespace, *, rd=None, bu
             if len(found) != 1:
                 text = ""
                 if args.apply:  # the pane scopes are limited whether or not a server can be picked
-                    _record_agent_io(rd, state_dir)
                     text = _auto_limit_text(limit_panes(bus or Bus(), rd, limit), state_dir,
                                             time.time() if now is None else now)
+                    _record_agent_io(rd, state_dir)  # last: a sampler that hangs must not stop the limits
                 return {"adopt": {"server": None, "applied": False, "skipped": len(found)}, "text": text}
         if len(found) != 1:
             raise Usage(f"{len(found)} herdr servers are running ({found}); name the one to adopt with --herdr-pid")
