@@ -30,7 +30,7 @@ from .guard import gen_shim
 from .machine import Machine, MetricsFacts, Placement
 from .metrics_manifest import COMPONENTS, Component, by_name
 from .paths import Paths
-from .units import BUILTIN_OWNER, Unit
+from .units import BUILTIN_OWNER, Unit, restarting_for_age
 
 QUERY_TIMEOUT_S = 15.0
 FRESH_S = 120  # D-L16: a sample must be this recent
@@ -135,7 +135,7 @@ process_names:
     comm: [csc]
   - name: "pwsh:{{.Matches.s}}"
     comm: [pwsh]
-    cmdline: ['\s(?:-File|-f)\s+["'']?(?:.*?[/\\])??(?P<s>[^/\\"'']+?\.ps1)(?:["'']|\s|$)']
+    cmdline: ['\s(?:-File|-f)\s+["'']?(?:.*?[/\\])??(?P<s>[^/\\"'';|&$]+?\.ps1)(?:["'']|\s|$)']
   - name: "pwsh-other"
     comm: [pwsh]
   - name: "python:{{.Matches.s}}"
@@ -733,7 +733,8 @@ def doctor_components(m: Machine, p: Placement, ctx) -> dict:
         if active is None:
             problems.append("the systemd user manager could not be reached (no user bus)")
             break
-        if active.strip() != "active":
+        if active.strip() != "active" and not restarting_for_age(
+                active, lambda: _unit_ctl(ctx, un, ["show", "-p", "Result", "--value", un.name]) or ""):
             why = f"{un.name} is {active.strip() or 'not running'}"
             if f and ctx.probe("127.0.0.1", f.ports[c.name]):
                 why += f"; 127.0.0.1:{f.ports[c.name]} is held by another process"
@@ -875,7 +876,7 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, *, run=None, env: dict | N
     for c in COMPONENTS:
         unit = UNIT_OF[c.name]
         state = (sc("is-active", unit).stdout or "").strip()
-        if state == "active":
+        if state == "active" or restarting_for_age(state, lambda: sc("show", "-p", "Result", "--value", unit).stdout or ""):
             continue
         if not os.access(lay.exe(c), os.X_OK):
             acts.append(_act(unit, "metrics", "failed", f"{c.name} {c.version} is not installed; run `stile install --user` online"))

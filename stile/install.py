@@ -1017,8 +1017,10 @@ def unit_drift(u: Unit, paths: Paths, run: Run) -> str | None:
     sc = _sc(u)
     if u.how in ("enabled", "active") and _command(run, [*sc, "is-enabled", u.name], check=False).returncode != 0:
         return "it is not enabled"
-    if u.how == "active" and _command(run, [*sc, "is-active", u.name], check=False).returncode != 0:
-        return "it is not active"
+    if u.how == "active" and (got := _command(run, [*sc, "is-active", u.name], check=False)).returncode != 0:
+        if not ("RuntimeMaxSec=" in u.text and units.restarting_for_age(str(got.stdout or ""), lambda: str(
+                _command(run, [*sc, "show", "-p", "Result", "--value", u.name], check=False).stdout or ""))):
+            return "it is not active"
     return None
 
 

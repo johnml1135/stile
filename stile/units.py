@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .errors import StileError
@@ -220,6 +221,12 @@ def check_unique(units: list[Unit]) -> list[Unit]:
 # LastTaskResult values that are not failures: 0 success; 0x41300 ready; 0x41301 the task is running now;
 # 0x41303 the task has not run yet.
 TASK_OK = {0: "succeeded", 0x41300: "ready", 0x41301: "running now", 0x41303: "ready, never run"}
+
+
+def restarting_for_age(state: str, result: Callable[[], str]) -> bool:
+    """A unit in the seconds of its `RuntimeMaxSec` restart: `activating` with Result `timeout`. A crash loop is `activating`
+    too, with another result, and is still down. `result` asks `systemctl show -p Result --value`, only when needed."""
+    return state.strip() == "activating" and result().strip() == "timeout"
 
 
 def task_result_ok(code: int) -> bool:

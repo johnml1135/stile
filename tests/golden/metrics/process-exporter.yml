@@ -26,7 +26,7 @@ process_names:
     comm: [csc]
   - name: "pwsh:{{.Matches.s}}"
     comm: [pwsh]
-    cmdline: ['\s(?:-File|-f)\s+["'']?(?:.*?[/\\])??(?P<s>[^/\\"'']+?\.ps1)(?:["'']|\s|$)']
+    cmdline: ['\s(?:-File|-f)\s+["'']?(?:.*?[/\\])??(?P<s>[^/\\"'';|&$]+?\.ps1)(?:["'']|\s|$)']
   - name: "pwsh-other"
     comm: [pwsh]
   - name: "python:{{.Matches.s}}"
