@@ -42,7 +42,7 @@ started through a lane runner or any agent CLI that honours the hooks stile inst
 
 A required local metrics stack on WSL (VictoriaMetrics, node_exporter, cAdvisor, process-exporter, vmalert; pinned,
 sha256-verified, localhost only, [ADR 0012](docs/adr/0012-required-metrics-and-priority-classes.md)) is installed by default; `[placements.wsl.metrics]` in the machine file tunes it, and `enabled = false` with a `reason` opts out (doctor warns). `stile metrics status` and
-`stile metrics query '<promql>'` read it; `stile cpu report [--since 24h] [--json] [--write]` says where the CPU went (and a daily timer writes it); doctor D-L14..D-L17 check it. `stile claude update` is the one daily Claude Code update (the timer runs it; the self-updater is off, doctor D-L18/D-W14): [docs/claude-updates.md](docs/claude-updates.md). Ports, retention, costs and queries are in
+`stile metrics query '<promql>'` read it; `stile cpu report [--since 24h] [--json] [--write]` says where the CPU went (and a daily timer writes it); doctor D-L14..D-L17 check it. `stile claude update` is the one daily Claude Code update (the timer runs it; the self-updater is off, doctor D-L18/D-W14; install also lowers the idle-compaction threshold to 100k): [docs/claude-updates.md](docs/claude-updates.md). Ports, retention, costs and queries are in
 [docs/metrics.md](docs/metrics.md). `stile install --skip-online` downloads nothing (the pinned binaries then stay absent
 and D-L14 fails until an online install).
 

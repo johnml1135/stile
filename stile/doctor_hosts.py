@@ -368,13 +368,15 @@ def _agent_config(m, p, ctx) -> tuple[list[str], list[str]]:
 
 def _claude_env_check(id_: str, p, ctx):
     from . import claudeupdate
-    if p == "windows":
-        return _res(id_, p, "ok", "not managed yet (#131): no Windows daily update task, so the self-updater stays on")
+    want = claudeupdate.wanted(p)
     pp = paths_mod.paths_for(p, ctx.env)
-    problems, seen = claudeupdate.check_settings({path: _text(ctx, path) for path in pp.claude_settings})
+    problems, seen = claudeupdate.check_settings({path: _text(ctx, path) for path in pp.claude_settings}, want)
     if problems:
         return _res(id_, p, "fail", "; ".join(problems), "stile install --user")
-    return _res(id_, p, "ok", f"{claudeupdate.VAR}=1 in {len(seen)} Claude settings file(s)")
+    ok = f"{', '.join(f'{k}={v}' for k, v in want.items())} in {len(seen)} Claude settings file(s)"
+    if claudeupdate.UPDATER not in want:
+        ok += "; updater not managed yet (#131): no Windows daily update task, so it stays on"
+    return _res(id_, p, "ok", ok)
 
 
 def check_dw14(m, p, ctx):

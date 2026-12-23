@@ -432,7 +432,7 @@ def step_agy(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subpr
 
 
 def step_claude_env(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    """env.DISABLE_AUTOUPDATER = "1" in every Claude settings.json (stile/claudeupdate.py, issue 130)."""
+    """The env values of claudeupdate.ENV in every Claude settings.json (stile/claudeupdate.py, issue 130)."""
     from . import claudeupdate
     return claudeupdate.step_settings(m, p, dry, paths, run)
 

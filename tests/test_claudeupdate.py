@@ -9,33 +9,36 @@ import unittest
 from stile import claudeupdate as cu
 from stile import install
 from stile.errors import Refused
-from tests.test_install import M, wsl_paths
+from tests.test_install import M, win_paths, wsl_paths
+
+WSL, WIN = cu.wanted("wsl"), cu.wanted("windows")
+COMPACT = "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
 
 
 class MergeTest(unittest.TestCase):
     def test_keeps_every_key_and_the_order(self):
         old = json.dumps({"model": "x", "env": {"A": "1"}, "hooks": {"Stop": []}, "z": 1}, indent=2)
-        new = cu.with_autoupdater_off(old)
+        new = cu.with_env(old, WSL)
         doc = json.loads(new)
         self.assertEqual(list(doc), ["model", "env", "hooks", "z"])
-        self.assertEqual(doc["env"], {"A": "1", "DISABLE_AUTOUPDATER": "1"})
+        self.assertEqual(doc["env"], {"A": "1", "DISABLE_AUTOUPDATER": "1", COMPACT: "100000"})
 
     def test_adds_env_at_the_end_when_absent(self):
-        doc = json.loads(cu.with_autoupdater_off('{"a": 1, "b": 2}'))
+        doc = json.loads(cu.with_env('{"a": 1, "b": 2}', WSL))
         self.assertEqual(list(doc), ["a", "b", "env"])
 
     def test_wrong_value_is_replaced_in_place(self):
-        doc = json.loads(cu.with_autoupdater_off('{"env": {"DISABLE_AUTOUPDATER": "0", "B": "2"}}'))
-        self.assertEqual(doc["env"], {"DISABLE_AUTOUPDATER": "1", "B": "2"})
+        doc = json.loads(cu.with_env('{"env": {"DISABLE_AUTOUPDATER": "0", "B": "2"}}', WSL))
+        self.assertEqual(doc["env"], {"DISABLE_AUTOUPDATER": "1", "B": "2", COMPACT: "100000"})
 
     def test_idempotent(self):
-        once = cu.with_autoupdater_off('{"a": 1}')
-        self.assertIsNone(cu.with_autoupdater_off(once))
+        once = cu.with_env('{"a": 1}', WSL)
+        self.assertIsNone(cu.with_env(once, WSL))
 
     def test_bad_json_is_refused(self):
         for bad in ("{nope", "[1]", '{"env": 3}'):
             with self.assertRaises(Refused):
-                cu.with_autoupdater_off(bad)
+                cu.with_env(bad, WSL)
 
 
 class FileTest(unittest.TestCase):
@@ -46,7 +49,7 @@ class FileTest(unittest.TestCase):
         self.paths = wsl_paths(self.tmp)
 
     def test_missing_config_dir_is_not_created(self):
-        changed, _ = cu.converge_file(self.paths.claude_settings[0], dry=False)
+        changed, _ = cu.converge_file(self.paths.claude_settings[0], WSL, dry=False)
         self.assertFalse(changed)
         self.assertFalse(os.path.exists(os.path.dirname(self.paths.claude_settings[0])))
 
@@ -55,12 +58,12 @@ class FileTest(unittest.TestCase):
         os.makedirs(os.path.dirname(path))
         with open(path, "w") as f:
             f.write('{"a": 1}')
-        self.assertTrue(cu.converge_file(path, dry=True)[0])
+        self.assertTrue(cu.converge_file(path, WSL, dry=True)[0])
         self.assertEqual(open(path).read(), '{"a": 1}')  # dry run changed nothing
-        self.assertTrue(cu.converge_file(path, dry=False)[0])
+        self.assertTrue(cu.converge_file(path, WSL, dry=False)[0])
         self.assertEqual(open(path + cu.BACKUP).read(), '{"a": 1}')
         before = os.stat(path).st_mtime_ns
-        self.assertFalse(cu.converge_file(path, dry=False)[0])
+        self.assertFalse(cu.converge_file(path, WSL, dry=False)[0])
         self.assertEqual(os.stat(path).st_mtime_ns, before)
         self.assertEqual(json.loads(open(path).read())["env"]["DISABLE_AUTOUPDATER"], "1")
 
@@ -78,7 +81,7 @@ class FileTest(unittest.TestCase):
         with open(path, "w") as f:
             f.write('{"a": 1}')
         os.chmod(path, 0o600)
-        cu.converge_file(path, dry=False)
+        cu.converge_file(path, WSL, dry=False)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(path + cu.BACKUP).st_mode & 0o777, 0o600)
 
@@ -96,7 +99,7 @@ class FileTest(unittest.TestCase):
                     f.write('{"a": 1, "b": 2}')
         orig, cu._guard_hook = cu._guard_hook, racer
         self.addCleanup(setattr, cu, "_guard_hook", orig)
-        self.assertTrue(cu.converge_file(path, dry=False)[0])
+        self.assertTrue(cu.converge_file(path, WSL, dry=False)[0])
         with open(path) as f:
             doc = json.load(f)
         self.assertEqual((doc["b"], doc["env"]["DISABLE_AUTOUPDATER"]), (2, "1"))
@@ -114,27 +117,30 @@ class FileTest(unittest.TestCase):
                 f.write('{"x": %d}' % len(n))
         orig, cu._guard_hook = cu._guard_hook, racer
         self.addCleanup(setattr, cu, "_guard_hook", orig)
-        changed, line = cu.converge_file(path, dry=False)
+        changed, line = cu.converge_file(path, WSL, dry=False)
         self.assertFalse(changed)
         self.assertIn("WARNING", line)
         with open(path) as f:
             self.assertNotIn("env", json.load(f))
 
-    def test_windows_is_not_converged_until_a_task_exists(self):
-        from tests.test_install import win_paths
+    def test_windows_gets_only_the_compact_threshold(self):
         wp = win_paths(self.tmp)
         os.makedirs(os.path.dirname(wp.claude_settings[0]), exist_ok=True)
         with open(wp.claude_settings[0], "w") as f:
-            f.write("{}")
-        step = cu.step_settings(M, "windows", False, wp)
-        self.assertFalse(step["changed"])
-        self.assertEqual(open(wp.claude_settings[0]).read(), "{}")
+            f.write('{"env": {"DISABLE_AUTOUPDATER": "0"}}')
+        self.assertTrue(cu.step_settings(M, "windows", False, wp)["changed"])
+        with open(wp.claude_settings[0]) as f:
+            self.assertEqual(json.load(f)["env"], {"DISABLE_AUTOUPDATER": "0", COMPACT: "100000"})
 
-    def test_check_flags_missing_and_wrong_not_absent_accounts(self):
-        problems, seen = cu.check_settings({"a": None, "b": '{"env": {"DISABLE_AUTOUPDATER": "1"}}', "c": "{}",
-                                            "d": '{"env": {"DISABLE_AUTOUPDATER": "0"}}'})
+    def test_check_names_each_wrong_value_and_skips_absent_accounts(self):
+        good = json.dumps({"env": WSL})
+        updater_only = '{"env": {"DISABLE_AUTOUPDATER": "1"}}'
+        wrong = json.dumps({"env": {**WSL, "DISABLE_AUTOUPDATER": "0"}})
+        problems, seen = cu.check_settings({"a": None, "b": good, "c": updater_only, "d": wrong}, WSL)
         self.assertEqual(seen, ["b", "c", "d"])
-        self.assertEqual(len(problems), 2)
+        self.assertEqual(problems, [f"c: env.{COMPACT} is None, want '100000'",
+                                    "d: env.DISABLE_AUTOUPDATER is '0', want '1'"])
+        self.assertEqual(cu.check_settings({"w": json.dumps({"env": WIN})}, WIN)[0], [])
 
 
 class PruneTest(unittest.TestCase):
@@ -264,6 +270,17 @@ class DoctorTest(unittest.TestCase):
             files = {state: json.dumps({"last_success": 100 * 86400 - ago * 86400}).encode()}
             ctx = SimpleNamespace(env={"HOME": "/h"}, read_file=files.get, now=lambda: 100 * 86400)
             self.assertEqual(doctor_hosts.check_dl19(M, "wsl", ctx).status, want)
+
+
+    def test_d_w14_checks_the_threshold_and_not_the_updater(self):
+        from types import SimpleNamespace
+        from stile import doctor_hosts
+        for env, want in ((WIN, "ok"), ({}, "fail")):
+            text = json.dumps({"env": env}).encode()
+            ctx = SimpleNamespace(env={"USERPROFILE": "/h", "LOCALAPPDATA": "/h/l", "APPDATA": "/h/a"}, read_file=lambda _: text)
+            got = doctor_hosts.check_dw14(M, "windows", ctx)
+            self.assertEqual(got.status, want)
+            self.assertIn("#131" if want == "ok" else COMPACT, got.summary)
 
 
 class UnitTest(unittest.TestCase):

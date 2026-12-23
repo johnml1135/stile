@@ -6,14 +6,31 @@ per release, and releases come almost daily. stile turns the self-updater off an
 
 ## Settings
 
-`stile install` (user scope, both placements) converges `env.DISABLE_AUTOUPDATER = "1"` into every file in `paths.claude_settings`:
-`~/.claude/settings.json` and `~/.claude-personal/settings.json` on WSL (not Windows yet, see below).
+`stile install` (user scope, both placements) converges these `env` values into every file in `paths.claude_settings`
+(`~/.claude/settings.json` and `~/.claude-personal/settings.json`):
+
+| Value | Placements |
+|---|---|
+| `DISABLE_AUTOUPDATER = "1"` | WSL (not Windows yet, see below) |
+| `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS = "100000"` | WSL and Windows |
 
 - The file is merged: every other key and the key order stay. It is written atomically, and only when the content changes.
 - An account whose config dir does not exist is skipped; stile never creates one.
 - A change leaves one backup, `settings.json.stile-env-bak`, replaced by the next change.
 - Unreadable JSON, or an `env` that is not an object, is refused and left alone.
-- Doctor D-L18 (WSL) fails when an existing settings file lacks the value or has another one. Fix: `stile install --user`.
+- Doctor D-L18 (WSL) and D-W14 (Windows) fail when an existing settings file lacks one of its placement's values or has
+  another one, and name it. Fix: `stile install --user`.
+
+## Idle compaction threshold
+
+Claude Code compacts an idle session by itself about 55 minutes after its last request, just before the one-hour prompt
+cache expires, but by default only from 200k tokens. A smaller session that is prompted again later reads its whole context
+at the full cache-write price. `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` lowers the threshold to 100k; below that a re-read
+costs about as much as the compaction. The variable is not in the official Claude Code docs, so a release may change or drop
+it.
+
+To undo: remove its entry from `ENV` in `stile/claudeupdate.py` and delete the `env` key from each settings file (deleting
+only the key lasts until the next `stile install`).
 
 ## Daily update (WSL)
 
@@ -36,6 +53,6 @@ other units and heal repairs them. `stile claude update` can also be run by hand
 
 ## Windows
 
-Nothing is managed on Windows yet: install leaves the Windows settings alone (turning the updater off with no update task would freeze Claude there) and D-W14 reports "not managed yet (#131)" as ok. `stile claude update` refuses on Windows. The task
+The updater is not managed on Windows yet: install sets only the compaction threshold there (turning the updater off with no update task would freeze Claude) and D-W14 says the updater is "not managed yet (#131)". `stile claude update` refuses on Windows. The task
 (`\stile\claude-update`, a daily trigger like `\stile\heal`) needs its own prune rule, because the Windows launcher
 `%USERPROFILE%\.local\bin\claude.exe` is a copy, not a link, and in-use detection is by file lock. It is a follow-up: issue 131.
