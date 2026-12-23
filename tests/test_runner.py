@@ -1,3 +1,6 @@
+import os
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -21,8 +24,9 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(run.select(["tests/test_other.py", "stile/templates/heal.timer", "tests/test_gone.py"], TESTS),
                          (["test_install", "test_other"], ["tests/test_gone.py"]))
 
-    def test_an_unmapped_file_is_reported_and_docs_are_not(self):
-        self.assertEqual(run.select(["native/x.c", "docs/x.md"], TESTS), ([], ["native/x.c"]))
+    def test_every_unmapped_file_is_reported_a_template_too(self):
+        changed = ["native/x.c", "stile/templates/profile.md"]
+        self.assertEqual(run.select(changed, TESTS), ([], changed))
 
 
 class MemoryTests(unittest.TestCase):
@@ -42,6 +46,24 @@ class MemoryTests(unittest.TestCase):
     def test_only_a_listed_test_gets_a_disk_dir(self):
         with self.assertRaisesRegex(AssertionError, "DISK_TESTS"):
             fixtures.disk_tmp(self)
+
+
+class RunFolderTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_a_sweep_removes_only_the_folders_of_runners_that_are_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            mine = f"stile-test-{os.getpid()}-{run.start_time(os.getpid())}-a"
+            reused_pid = f"stile-test-{os.getpid()}-1-b"
+            for name in (mine, reused_pid, "stile-test-999999999-1-c", "stile-test-runner-d", "other-1-1-e"):
+                os.mkdir(os.path.join(d, name))
+            run.sweep(d)
+            self.assertEqual(sorted(os.listdir(d)), sorted(["other-1-1-e", mine, "stile-test-runner-d"]))
+
+    def test_linux_without_a_usable_ram_dir_fails_at_once(self):
+        with mock.patch("sys.platform", "linux"), mock.patch("sys.argv", ["run.py", "test_rules"]), \
+                mock.patch.object(run, "RAM_DIR", "/no/such/dir"), mock.patch("sys.stderr"), \
+                mock.patch.object(run, "run_module", side_effect=AssertionError("ran")):
+            self.assertTrue(run.main())
 
 
 if __name__ == "__main__":

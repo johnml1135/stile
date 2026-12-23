@@ -2,7 +2,7 @@
 """Run the stile test modules concurrently: run.py [-j N] [--changed | module ...].
 
 On Linux every temporary file goes under /dev/shm: the runner waits while memory is short, then stops, and never falls
-back to the disk. Tests that need a real disk are listed in tests.fixtures.DISK_TESTS."""
+back to the disk. Without a usable /dev/shm it fails at once. Tests that need a real disk are listed in tests.fixtures.DISK_TESTS."""
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -52,14 +52,42 @@ def wait_for_memory(short=short_of_memory, wait_s=MEMORY_WAIT_S, sleep=time.slee
     return why
 
 
-def run_module(module):
+def start_time(pid):
+    """The kernel's start stamp of a running process, or None; with the pid it names one process."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[1].split()[19]
+    except OSError:
+        return None
+
+
+def sweep(ram_dir):
+    """Remove the run folders of runners that are gone (killed before they could clean up)."""
+    for entry in os.scandir(ram_dir):
+        owner = re.match(r'stile-test-(\d+)-(\d+)-', entry.name)
+        if owner and entry.is_dir(follow_symlinks=False) and start_time(owner[1]) != owner[2]:
+            shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def unusable_ram_dir():
+    """Why temporary files cannot go to RAM_DIR on this machine at all, or None."""
+    try:
+        size = shutil.disk_usage(RAM_DIR).total
+    except OSError as e:
+        return f'no {RAM_DIR}: {e}'
+    if size < NEED_SHM_FREE or not os.access(RAM_DIR, os.W_OK):
+        return f'{RAM_DIR} is read-only or smaller than {NEED_SHM_FREE >> 20} MiB'
+    return None
+
+
+def run_module(module, run_dir=None):
     in_ram = sys.platform == 'linux'
     if in_ram:
         why = wait_for_memory()
         if why:
             return module, 0.0, 1, f'not run, and no fall-back to disk: {why}'
     # Every user-file location points at a fresh temp dir, so no test can touch a real file.
-    with tempfile.TemporaryDirectory(prefix='stile-test-runner-', dir=RAM_DIR if in_ram else None) as tmp:
+    with tempfile.TemporaryDirectory(prefix='stile-test-runner-', dir=run_dir) as tmp:
         env = dict(os.environ)
         for name in HOME_VARS:
             env[name] = tmp
@@ -108,7 +136,7 @@ def select(changed, tests):
             names = {f'test_{parts[-1]}', 'test_' + '_'.join(parts[1:])}
             found = {n for n in tests if n in names or module in imports[n]}
         chosen |= found
-        if not found and not path.endswith('.md'):
+        if not found:
             unmapped.append(path)
     return sorted(chosen), unmapped
 
@@ -148,21 +176,30 @@ def main():
         tests = {p.stem: p.read_text(encoding='utf-8') for p in (ROOT / 'tests').glob('test_*.py')}
         modules, unmapped = select(changed_paths(), tests)
         if unmapped:
-            print('no test maps to (CI runs them all):', ' '.join(unmapped))
+            print('NOT tested here, no test maps to them (CI runs the whole suite):', ' '.join(unmapped))
         if not modules:
-            print('no changed module has a test to run')
+            print('no test selected, nothing was run')
             return False
     modules = modules or sorted(p.stem for p in (ROOT / 'tests').glob('test_*.py'))
+    in_ram = sys.platform == 'linux'
+    if in_ram:
+        why = unusable_ram_dir()
+        if why:
+            print(f'not run, and no fall-back to disk: {why}', file=sys.stderr)
+            return True
+        sweep(RAM_DIR)
     written_before = disk_written()
     started = time.monotonic()
     count = skipped = 0
     failures = []
-    in_ram = sys.platform == 'linux' and os.path.isdir(RAM_DIR)
-    with ThreadPoolExecutor(max_workers=args.jobs) as executor, \
-            tempfile.TemporaryDirectory(prefix='stile-test-pycache-', dir=RAM_DIR) if in_ram else nullcontext() as pycache:
-        if pycache:  # compiled files are writes too, about 5 MB of them in a fresh checkout
-            os.environ['PYTHONPYCACHEPREFIX'] = pycache
-        futures = [executor.submit(run_module, module) for module in modules]
+    # One folder holds everything the run leaves in RAM, so removing it also removes what tests put beside their own
+    # temp dir (a test acting as Windows makes `<dir>\\stile\\state`). Its name says which process owns it (sweep).
+    run_folder = tempfile.TemporaryDirectory(
+        prefix=f'stile-test-{os.getpid()}-{start_time(os.getpid())}-', dir=RAM_DIR) if in_ram else nullcontext()
+    with run_folder as run_dir, ThreadPoolExecutor(max_workers=args.jobs) as executor:
+        if run_dir:  # compiled files are writes too, about 5 MB of them in a fresh checkout
+            os.environ['PYTHONPYCACHEPREFIX'] = os.path.join(run_dir, 'pycache')
+        futures = [executor.submit(run_module, module, run_dir) for module in modules]
         for future in as_completed(futures):
             module, elapsed, returncode, output = future.result()
             match = re.search(r'^Ran (\d+) tests? in ', output, re.MULTILINE)
