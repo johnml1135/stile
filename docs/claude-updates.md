@@ -29,8 +29,8 @@ at the full cache-write price. `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` lowers the 
 costs about as much as the compaction. The variable is not in the official Claude Code docs, so a release may change or drop
 it.
 
-To undo: remove its entry from `ENV` in `stile/claudeupdate.py` and delete the `env` key from each settings file (deleting
-only the key lasts until the next `stile install`).
+To undo: remove its entry from `ENV` in `stile/claudeupdate.py` and delete that one entry, not the whole
+`env` object, from each settings file (deleting only that entry lasts until the next `stile install`).
 
 ## Daily update (WSL)
 

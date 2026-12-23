@@ -34,8 +34,7 @@ stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to
 ## Builds and processes
 - Build env: `stile build-env --shell` (max_build_jobs=12).
 - Wrap long builds: `nice -n 10 ionice -c 3 <cmd>`.
-- Claude Code's own updater is off (`DISABLE_AUTOUPDATER=1` in every Claude `settings.json`). On WSL stile updates it once a day (`stile-claude-update.timer`) and prunes old versions. Do not run `claude update` by hand or turn the updater back on (docs/claude-updates.md).
-- stile also sets `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=100000` on both placements, so an idle session is compacted from 100k tokens (docs/claude-updates.md).
+- On WSL Claude Code's own updater is off (`DISABLE_AUTOUPDATER=1` in every Claude `settings.json`); stile updates it once a day (`stile-claude-update.timer`) and prunes old versions. Do not run `claude update` by hand or turn the updater back on (docs/claude-updates.md).
 - Kill with `stile reap <pid>` (`pgrep -a <name>` finds the PID); plain `kill` only for PIDs you started in this shell; never `pkill -f`.
 - Linux work runs here: `/` is ext4 (OS, home, caches, `/tmp`); repos and builds live under `/home/you/work`, btrfs (copy-on-write, reflink-capable) on its own 550 GiB disk. Much faster than `/mnt/<drive>`. The .NET SDK is at `~/.dotnet`.
 - Never build under `/mnt/<drive>`.

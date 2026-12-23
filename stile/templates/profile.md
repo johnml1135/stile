@@ -20,8 +20,7 @@ $landing_lines
 - Same commit on both placements (for example a gate on each): `stile twin new <repo> <ref>`.
 ## Builds and processes
 $build_lines
-- Claude Code's own updater is off (`DISABLE_AUTOUPDATER=1` in every Claude `settings.json`). On WSL stile updates it once a day (`stile-claude-update.timer`) and prunes old versions. Do not run `claude update` by hand or turn the updater back on (docs/claude-updates.md).
-- stile also sets `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=100000` on both placements, so an idle session is compacted from 100k tokens (docs/claude-updates.md).
+- On WSL Claude Code's own updater is off (`DISABLE_AUTOUPDATER=1` in every Claude `settings.json`); stile updates it once a day (`stile-claude-update.timer`) and prunes old versions. Do not run `claude update` by hand or turn the updater back on (docs/claude-updates.md).
 - Kill with `stile reap <pid>` (`pgrep -a <name>` finds the PID); plain `kill` only for PIDs you started in this shell; never `pkill -f`.
 @{windows}
 - Windows-only work runs here (for example desktop UI toolkit builds). Use `MSBUILDDISABLENODEREUSE=1` and `UseSharedCompilation=false` (`stile build-env`).
