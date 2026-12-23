@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace as N
 from unittest import mock
 
+from tests.fixtures import disk_tmp
 from stile import admit, runclass
 from stile.admit import AdmitReading
 from stile.errors import Usage
@@ -355,12 +356,12 @@ class RunIoTests(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "real /proc/self/io")
     def test_a_child_that_writes_shows_in_the_proc_io_delta(self):
-        with tempfile.TemporaryDirectory() as d:
+        with disk_tmp(self) as d:
             runclass.scope_main(["--class", "normal", "--repo", "r", "--kind", "k", "--state", d + "/s", "--textfile", d + "/t", "--unscoped",
-                                 "--", sys.executable, "-c", f"open({d!r}+'/x','wb').write(b'x'*(4<<20))"])
+                                 "--", sys.executable, "-c", f"open({d!r}+'/x','wb').write(b'x'*(1<<20))"])
             body = open(d + "/t/stile_run.prom").read()
             w = [float(l.split()[-1]) for l in body.splitlines() if l.startswith("stile_run_write_bytes_total")][0]
-            self.assertGreaterEqual(w, 4 << 20)
+            self.assertGreaterEqual(w, 1 << 20)
 
     def test_without_proc_io_the_record_falls_back_to_rusage_and_says_estimated(self):
         with tempfile.TemporaryDirectory() as cg, tempfile.TemporaryDirectory() as d:
@@ -489,7 +490,7 @@ os._exit(0)
                      "needs a systemd user manager and cgroup v2")
 class RealLeftoverIoTests(unittest.TestCase):
     def test_writes_of_a_process_that_outlives_the_command_are_recorded(self):
-        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="stile-test-leftover-") as d:  # on disk: tmpfs counts no writes
+        with disk_tmp(self) as d:
             env = {k: v for k, v in os.environ.items() if k != runclass.SCOPE_ENV}
             try:
                 code, _ = runclass.run_classed(M, "wsl", "normal", [sys.executable, "-c", LEAVE_WRITER, d], label="leftover",

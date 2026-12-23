@@ -21,7 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: python tests/run.py
+      # Linux also fails when the suite writes over 10 MB (the kernel's per-process count, tests/run.py disk_written).
+      # Windows keeps its temporary files on disk and has no limit.
+      - run: python tests/run.py ${{ runner.os == 'Linux' && '--max-write-mb 10' || '' }}
   install-smoke:
     runs-on: ubuntu-latest
     steps:

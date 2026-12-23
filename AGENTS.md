@@ -3,10 +3,14 @@
 Pointers for agents working on stile itself. The command reference is in [README.md](README.md).
 
 ## Tests
-- Run `python3 tests/run.py` from the repo root, in the foreground. It takes about 3 minutes.
-- Report its exit code (`python3 tests/run.py; echo $?`). `-j N` sets concurrency; module names run only those.
-- Enable the pre-push hook once per clone: `git config core.hooksPath scripts/hooks`. It runs the suite (about
-  3 minutes) and refuses a push on failure. CI runs the same suite on Ubuntu and Windows.
+- Run `python3 tests/run.py --changed` from the repo root, in the foreground: the tests of the files changed since
+  origin/main, chosen by file name and direct imports. CI runs the whole suite (`python3 tests/run.py`), so a break in a
+  module that only imports yours indirectly shows up there.
+- Report its exit code (`python3 tests/run.py --changed; echo $?`). `-j N` sets concurrency; module names run only those.
+- On Linux all temporary files are in `/dev/shm`; with memory short the runner waits, then stops. A test that needs a real
+  disk goes on `DISK_TESTS` in `tests/fixtures.py`. CI fails a Linux run that writes over 10 MB.
+- Enable the pre-push hook once per clone: `git config core.hooksPath scripts/hooks`. It runs `--changed` and refuses a
+  push on failure.
 - Never run `scripts/install-smoke.sh`, `install.sh` or `stile install` on a machine you use: they write system files.
   The smoke script runs only in GitHub Actions.
 - Tests use `tests/data/machine.toml`, a fictional machine, and point every home directory at a temp dir.
