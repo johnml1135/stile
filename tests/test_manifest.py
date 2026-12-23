@@ -227,7 +227,7 @@ class FailureIsNotAbsenceTest(unittest.TestCase):
             self.assertEqual(manifest.read_cache(state, "r"), tool_text("t6"), p)
         state = os.path.join(self.tmp.name, "st-heal")
         with mock.patch.dict(os.environ, {"HOME": os.path.join(self.tmp.name, "hh")}), \
-                mock.patch("stile.heal.heal_work_disk", lambda *a: []), mock.patch("stile.heal.heal_strays", lambda *a: []), \
+                mock.patch("stile.heal.heal_work_disk", lambda *a: []), \
                 mock.patch("stile.heal.paths_for", lambda p, env: dataclasses.replace(paths_for("wsl", {"HOME": "/h"}), state=state)):
             heal.heal(self.m, "wsl", dry=False, only={"nothing"})
         self.assertEqual(manifest.read_cache(state, "r"), tool_text("t6"))

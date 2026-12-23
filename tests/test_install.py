@@ -214,7 +214,6 @@ class DryRunTest(TmpCase):
             "root/usr/local/sbin/wsl-cache-trim", "root/etc/default/wsl-cache-trim",
             "root/etc/systemd/system/wsl-cache-trim.service", "root/etc/systemd/system/wsl-cache-trim.timer",
             "root/etc/systemd/system/stile-heal.service", "root/etc/systemd/system/stile-heal.timer",
-            "root/etc/systemd/system/stile-load.service", "root/etc/systemd/system/stile-load.timer",
             "root/etc/systemd/system/work-attach.service", "root/etc/stile/units.json"})
         self.assertEqual(self.run_.mutating(), [])  # no systemctl change in a dry run
 
@@ -287,7 +286,6 @@ class IdempotenceTest(TmpCase):
         self.assertIn(["systemctl", "enable", "--now", "stile-bridge.service"], self.run_.calls)
         self.assertIn(["systemctl", "enable", "--now", "wsl-cache-trim.timer"], self.run_.calls)
         self.assertIn(["systemctl", "enable", "--now", "stile-heal.timer"], self.run_.calls)
-        self.assertIn(["systemctl", "enable", "--now", "stile-load.timer"], self.run_.calls)
         self.assertIn(["systemctl", "daemon-reload"], self.run_.calls)
 
     @unittest.skipUnless(ON_NT, "the Windows placement's paths are Windows paths")
@@ -922,7 +920,7 @@ class UnitTextTest(TmpCase):
 
     def test_every_background_unit_runs_at_idle_priority(self):
         by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", wsl_paths(self.tmp))}
-        for name in ("stile-heal.service", "stile-load.service", "wsl-cache-trim.service"):
+        for name in ("stile-heal.service", "wsl-cache-trim.service"):
             for line in ("Nice=19", "IOSchedulingClass=idle", "CPUWeight=idle"):
                 self.assertIn(line + "\n", by_name[name], (name, line))
         self.assertNotIn("CPUWeight", install.render_bridge_unit(M))  # the bridge serves callers: not background

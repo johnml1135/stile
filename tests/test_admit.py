@@ -20,6 +20,15 @@ FACTS = AdmitFacts(reserve_mem_gb=6.0, load_per_core=2.5)
 DISKS = (DiskFact("root", "/", warn_gb=75, block_gb=25),)
 
 
+def pending_entries(d):
+    """The refusal runs not yet written to the decision log."""
+    out = []
+    for name in admit._pending_files(d):
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            out.append(json.load(f)["entry"])
+    return out
+
+
 def reading(**kw):
     base = dict(mem_available_gb=40.0, mem_total_gb=64.0, load1=1.0, cores=8,
                 disks_free_gb={"root": 200.0}, readonly_root=False, cpu_some10=5.0, cpu_some60=5.0, mem_full10=0.0)
@@ -234,7 +243,7 @@ class DecisionLogTest(unittest.TestCase):
         self.assertEqual(self.run_main(load1=3.0, load5=2.0, load15=1.0), 0)
         self.assertEqual(self.run_main(load1=3.0, load5=2.5, load15=1.5, mem_available_gb=4.1), 10)
         (ok,) = self.lines()  # the refusal is still being counted for its caller
-        (no,) = admit.pending_entries(self.state.name)
+        (no,) = pending_entries(self.state.name)
         self.assertEqual((ok["start"], ok["reason"], ok["kind"]), (True, "ok", "plain"))
         self.assertEqual((ok["load1"], ok["load5"], ok["load15"]), (3.0, 2.0, 1.0))
         self.assertNotIn("jobs", ok)
@@ -268,13 +277,13 @@ class DecisionLogTest(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(self.run_main(mem_available_gb=4.1), 10)
         self.assertFalse(os.path.exists(os.path.join(self.state.name, admit.DECISIONS_FILE)))
-        (pend,) = admit.pending_entries(self.state.name)
+        (pend,) = pending_entries(self.state.name)
         self.assertEqual(pend["count"], 5)
         self.assertLessEqual(pend["time"], pend["last_time"])
         self.assertEqual(self.run_main(), 0)
         no, ok = self.lines()
         self.assertEqual((no["count"], no["start"], ok["start"]), (5, False, True))
-        self.assertEqual(admit.pending_entries(self.state.name), [])
+        self.assertEqual(pending_entries(self.state.name), [])
 
     def test_another_reason_or_another_caller_starts_a_new_row(self):
         self.run_main(mem_available_gb=4.1)
@@ -282,7 +291,7 @@ class DecisionLogTest(unittest.TestCase):
         self.run_main(readonly_root=True)  # another reason flushes the first run
         (first,) = self.lines()
         self.assertEqual(first["count"], 2)
-        (second,) = admit.pending_entries(self.state.name)
+        (second,) = pending_entries(self.state.name)
         self.assertEqual(second["count"], 1)
 
     def test_a_quiet_run_is_flushed_by_the_next_admit(self):
@@ -312,7 +321,7 @@ class DecisionLogTest(unittest.TestCase):
     def test_another_command_or_directory_is_another_run(self):
         for kw in ({}, {"caller_cmd": "bash other.sh"}, {"cwd": "/v"}):
             admit.record_decision(self.state.name, self.entry(**kw))
-        self.assertEqual(len(admit.pending_entries(self.state.name)), 3)
+        self.assertEqual(len(pending_entries(self.state.name)), 3)
 
     def test_parallel_admits_lose_no_count_and_flush_a_run_once(self):
         import threading
@@ -330,7 +339,7 @@ class DecisionLogTest(unittest.TestCase):
             t.start()
         for t in ts:
             t.join()
-        (run,) = [e for e in admit.pending_entries(d) if e["cwd"] == "/w"]
+        (run,) = [e for e in pending_entries(d) if e["cwd"] == "/w"]
         self.assertEqual(run["count"], 1 + 8 * 40)
         admit.record_decision(d, self.entry(start=True, reason="ok"))
         rows = self.lines()

@@ -1,6 +1,6 @@
 # Machine profile: EXAMPLE-PC (windows placement)
 stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to run; this profile decides *where it runs and what it may use*.
-> **Notice (until 14:30):** example-app has been split into one clone per placement. If you work in a WSL worktree of example-app, run `stile worktree adopt <path>` on WSL now; at 14:30 the rest are adopted for you.
+> **Notice (until 14:30):** example-app has been split into one clone per placement. If you work in a WSL worktree of example-app, run `stile worktree new` on WSL now; at 14:30 the Windows ones are removed.
 ## Where you are
 - You are on the **windows** placement. The other placement is **wsl**; never work on its filesystem (`\\wsl.localhost\...`).
 - Start every session under `D:\repos` (a worktree, or the root itself) and stay there. A session whose working directory is on the other filesystem gets a warning on every command, and `cd` cannot leave it: ask the owner to restart it under `D:\repos`. Read the other filesystem's files by absolute path; never `cd` into it.

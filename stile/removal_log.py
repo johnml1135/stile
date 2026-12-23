@@ -226,7 +226,7 @@ def _line(r: dict) -> str:
 
 
 def cmd_removals(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    from .load import parse_since
+    from .jsonlog import parse_since
     t0 = time.time() - parse_since(args.since)
     path = log_path(p)
     rows = [r for r in (jsonlog.read(path) if path else ())

@@ -105,7 +105,7 @@ and deletes nothing. stile never compacts the WSL `ext4.vhdx`.
 ## Units
 
 One declared list of machine units drives `stile install`, `stile doctor` and `stile heal` ([ADR 0008](docs/adr/0008-one-declared-list-of-machine-units.md)).
-stile's own units (the bridge, the heal task and timer, the load sampler timer, the page-cache reclaim timer, the work-disk attach) are
+stile's own units (the bridge, the heal task and timer, the page-cache reclaim timer, the work-disk attach) are
 on it; another tool adds its own by dropping a `*.toml` file in `~/.config/stile/units.d`
 (`%APPDATA%\stile\units.d` on Windows):
 
@@ -334,8 +334,8 @@ gate asks go oldest first, one grant per `grant_interval_s` (default 15; reason 
 `grant_interval`), so a burst cannot all pass one reading. Windows has no pressure counters and no queue: there only the grant interval, memory
 and disk floors apply (waiting runs poll and the first to find the interval open starts), and the class sets the process priority. Memory refuses below `reserve_mem_gb` available (reason `memory 4.1 GB
 free < 6 GB reserve`); a disk refuses at or below its block limit and warns below its warn limit. The background class takes only
-the read-only, memory and disk floors, with starts spaced 10 s apart. `load_per_core` is no longer an admission gate; it is still read by the deep worktree scans (`scan_deferral`) and `stile load report`, which compare the load average with the
-ceiling `stile load report` and the deep worktree scans compare the load average with.
+the read-only, memory and disk floors, with starts spaced 10 s apart. `load_per_core` is not an admission gate: the deep worktree scans
+(`scan_deferral`) compare the load average with it.
 
 A refused normal ask takes a ticket `<state>/admit/wait.<key>.json` (key: the run's own pid; it keeps its first-refusal time).
 While an older ticket waits for CPU pressure and was seen asking within 180 s, a newcomer is held behind it unless pressure is calm
@@ -344,6 +344,4 @@ after 10 min of silence. Urgent runs do not queue behind waiters. Decisions run 
 `<state>/admit/admit.lock`; a lock held too long is itself a wait.
 
 Every answer is appended to `<state>/admit/decisions.jsonl` (repeated refusals from one run collapse into one row with a count),
-with the 1, 5 and 15-minute load, `cpu_some10`, `cpu_some60`, `mem_full10` and `waited_s`. `stile load report [--since 24h]` shows
-the peak and the share of samples over the ceiling for the 1, 5 and 15-minute load (WSL; the `stile-load` timer samples each minute
-into `<state>/load/samples.jsonl`) and the admit answers of the same window.
+with the 1, 5 and 15-minute load, `cpu_some10`, `cpu_some60`, `mem_full10` and `waited_s`.

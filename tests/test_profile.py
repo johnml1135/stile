@@ -38,7 +38,7 @@ def golden(name):
 NOW = datetime(2026, 11, 5, 12, 0).timestamp()
 UNTIL = datetime(2026, 11, 5, 14, 30).timestamp()
 NOTICE = Notice("example-app has been split into one clone per placement. If you work in a WSL worktree of example-app, run "
-                "`stile worktree adopt <path>` on WSL now; at 14:30 the rest are adopted for you.", UNTIL)
+                "`stile worktree new` on WSL now; at 14:30 the Windows ones are removed.", UNTIL)
 FREE_GB = {"D:\\": 412, "C:\\": 88, "/": 131, "/home/you/work": 431}
 
 

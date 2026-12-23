@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from . import cli, metrics, spawn
 from .errors import StileError, Usage
+from .jsonlog import parse_since
 from .machine import Machine, Placement
 from .paths import paths_for
 
@@ -51,7 +52,7 @@ PENDING_DETECTORS = ("repeat runs on an unchanged tree (needs a tree hash on the
 
 CLASS_SLICE = "stile-(agents|urgent|normal|background)[.]slice"
 LEAF = ".*[.](scope|service)"
-NOISE = ("stile-metrics-", "stile-digest", "stile-heal", "stile-load")  # stile's own units
+NOISE = ("stile-metrics-", "stile-digest", "stile-heal")  # stile's own units
 PROTECTED = ("stile-agents", "herdr", "pane-")  # interactive work: never suggested for pull back
 WORK_ROOT = "/home/johnm/work"
 TOP_CGROUPS = ("/non-systemd", "/system.slice")  # whitelisted in cAdvisor beside the stile and app slices
@@ -777,7 +778,6 @@ def _args(sub: argparse.ArgumentParser) -> None:
 
 
 def cmd_report(m: Machine, p: Placement, args: argparse.Namespace, get=None) -> dict:
-    from .load import parse_since  # imported late: load and cpureport are both command modules
     since_s = parse_since(args.since)
     if since_s < 60:
         raise Usage("--since must be at least 1m: the queries step by a minute")

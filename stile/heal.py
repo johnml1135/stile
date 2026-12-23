@@ -17,7 +17,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cli, clones, confine, disk_reclaim, gitx, manifest, placement, spawn, worktree_state, worktrees
+from . import cli, clones, confine, disk_reclaim, gitx, manifest, placement, promfiles, spawn, worktree_state, worktrees
 from .errors import Refused, StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
@@ -949,6 +949,8 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_agents(m, p, dry)
         acts += heal_caches(m, p, dry)
         acts += heal_disk_reclaim(m, p, dry)
+        if not dry:  # a waiting ask whose asker is gone must not stay in the waiting gauge
+            promfiles.sweep_admit(paths_for(p, os.environ).state)
     for repo in m.repos:
         if p not in repo.placements or (only and repo.name not in only):
             continue

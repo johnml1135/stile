@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from stile import admit, load, promfiles, textfile
+from stile import admit, promfiles, textfile
 
 
 class Base(unittest.TestCase):

@@ -26,7 +26,7 @@ changes cpu.weight and cpu.idle on reload).
 
 ### What the slices do not reach
 
-`stile-load`, `stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager. The
+`stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager. The
 `CPUWeight=idle` of `stile-background.slice` does not apply to them; they rely on their own `Nice=19`, idle IO scheduling and
 `CPUWeight=idle` inside `system.slice`.
 
