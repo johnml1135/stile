@@ -50,7 +50,7 @@ reach.
   `<state>/heal/cache-<name>-<time>.txt` with every unit.
 - A low disk frees nothing by itself. `stile heal` had a reclaim step for disks below `warn_gb` (stale temp folders, then
   landed idle worktrees); it was deleted because in 7 days of runs it removed nothing. The worktree cleanup timer
-  (`docs/worktrees.md`) and the operating system's temp-file expiry cover both, and doctor D-W9 and D-L9 still warn.
+  (`docs/worktrees.md`) and the operating system's temp-file expiry cover both on Linux, and doctor D-W9 and D-L9 still warn.
 
 ## Consequences
 - A full disk of live data only warns: it needs a person, a bigger disk or less data.

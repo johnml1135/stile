@@ -404,7 +404,7 @@ def disk_of(p: Placement, path: str, disks: tuple[DiskFact, ...]) -> DiskFact | 
 
 def free_gb(path: str) -> float | None:
     try:
-        return shutil.disk_usage(path).free / GIB
+        return shutil.disk_usage(path).free / 1024 ** 3
     except OSError:
         return None
 
