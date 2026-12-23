@@ -323,11 +323,9 @@ def check_dx5(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     problems = []
     if g.get("unhonoured_7d", 0):
         problems.append(f"{g['unhonoured_7d']} agent attempt(s) at STILE_ALLOW in the last 7 days")
-    if g.get("review_due") and g.get("mode") != "block":  # once blocking, the review has been done
-        problems.append("a guard review is due")
     if problems:
-        return _res("D-X5", "machine", "warn", "; ".join(problems), "stile guard review", guard=g)
-    return _res("D-X5", "machine", "ok", f"guard {g.get('mode', '?')}: no attempts, no review due", guard=g)
+        return _res("D-X5", "machine", "warn", "; ".join(problems), "stile guard events", guard=g)
+    return _res("D-X5", "machine", "ok", f"guard {g.get('mode', '?')}: no attempts", guard=g)
 
 
 def check_dx6(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
@@ -1024,10 +1022,8 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
     repo_path = m.placements["windows"].machine_source if p == "windows" else None  # optional: the tracked copy you install from
 
     def guard_status() -> dict | None:
-        # This placement's state; review_due also holds once its own agent-hours reach warn_hours. The total across
-        # both placements is `stile guard status`, which persists review_due on both.
         try:
-            return guard_state.status(paths_mod.paths_for(p, os.environ), m.guardrails.warn_hours, time.time())
+            return guard_state.status(paths_mod.paths_for(p, os.environ), time.time())
         except Exception:  # noqa: BLE001 - unknown, not a doctor crash
             return None
 

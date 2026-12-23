@@ -130,8 +130,6 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
             note = "" if action == "block" else " (this will be blocked after the warn period)"
             verdict = Verdict(polling.RULE_ID, action, polling.message(fmt) + note, (polling.RULE_ID,))
         try:  # bookkeeping never changes the verdict
-            state.record_call(paths, call, now, idle_gap_s=guard.idle_gap_s, agent_env=guard.agent_env,
-                              ppid=os.getppid())
             if verdict.action != "pass":
                 state.record_verdict(paths, call, verdict, now, agent_env=guard.agent_env)
         except Exception as e:  # noqa: BLE001
@@ -219,9 +217,7 @@ def _local_summary(m: Machine, p: Placement, now: float) -> dict:
     allows = state.read_jsonl(os.path.join(state.guard_dir(paths), "allow.jsonl"))
     refused = [a for a in allows if a.get("honoured") is False]
     week = now - 7 * state.DAY_S
-    return {"placement": p, "mode": s.mode, "agent_seconds": s.agent_seconds,
-            "agent_hours": round(s.agent_seconds / 3600, 3), "review_due": s.review_due,
-            "reviewed_at": s.reviewed_at,
+    return {"placement": p, "mode": s.mode,
             "events_since_fix": sum(1 for e in _events(paths) if e["at"] >= _last_fix(s)),
             "allow": {"honoured": sum(1 for a in allows if a.get("honoured") is True), "refused": len(refused)},
             "unhonoured_7d": sum(1 for a in refused if isinstance(a.get("at"), (int, float)) and a["at"] >= week)}
@@ -235,34 +231,19 @@ def _strip(result: dict) -> dict:
 # ---------------------------------------------------------------- status
 
 def cmd_guard_status(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    now = time.time()
-    paths = _paths(p)
-    mine = _local_summary(m, p, now)
+    mine = _local_summary(m, p, time.time())
     if args.this_only:
-        if args.set_review_due:
-            state.set_review_due(paths, True)
-            mine["review_due"] = True
         return mine
     per = {p: mine}
     if _has_other(m, p):
         per[other(p)] = _strip(_ask_other(m, p, ["guard", "status"]))
-    total = sum(float(s.get("agent_seconds") or 0.0) for s in per.values())
-    due = state.review_due(total, m.guardrails.warn_hours) or any(s.get("review_due") for s in per.values())
-    if due:
-        if not mine["review_due"]:
-            state.set_review_due(paths, True)
-            mine["review_due"] = True
-        if _has_other(m, p) and not per[other(p)].get("review_due"):
-            _ask_other(m, p, ["guard", "status", "--set-review-due"], done_here=True)
-            per[other(p)]["review_due"] = True
     modes = {s.get("mode") for s in per.values()}
-    return {"mode": modes.pop() if len(modes) == 1 else "mixed", "agent_hours": round(total / 3600, 3),
-            "warn_hours": m.guardrails.warn_hours, "review_due": due,
+    return {"mode": modes.pop() if len(modes) == 1 else "mixed",
             "events_since_fix": sum(int(s.get("events_since_fix") or 0) for s in per.values()),
             "per_placement": per}
 
 
-# ---------------------------------------------------------------- events and review
+# ---------------------------------------------------------------- events
 
 def _timestamp(text: str) -> float:
     try:
@@ -290,58 +271,6 @@ def cmd_guard_events(m: Machine, p: Placement, args: argparse.Namespace) -> dict
     if args.limit and args.limit > 0:
         rows = rows[-args.limit:]
     return {"events": rows}
-
-
-_GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
-
-
-def shape(event: dict) -> str:
-    """A command's shape: `git <subcommand>` for git (global options and their values skipped, everything after the
-    subcommand dropped), otherwise the program name."""
-    argv = event.get("argv")
-    words = [str(w) for w in argv] if argv else str(event.get("command") or "").split()
-    base = [w.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe") for w in words]
-    if "git" in base:
-        rest = words[base.index("git") + 1:]
-        skip = False
-        for w in rest:
-            if skip:
-                skip = False
-            elif w in _GIT_VALUE_OPTS:
-                skip = True
-            elif not w.startswith("-"):
-                return f"git {w}"
-        return "git"
-    return base[0] if base else ""
-
-
-def _command_text(event: dict) -> str:
-    argv = event.get("argv")
-    return " ".join(str(w) for w in argv) if argv else str(event.get("command") or "")
-
-
-def _merge_groups(rows: list[dict]) -> list[dict]:
-    merged: dict[tuple[str, str], dict] = {}
-    for g in rows:
-        key = (g["rule"], g.get("shape", ""))
-        into = merged.setdefault(key, {"rule": g["rule"], "shape": g.get("shape", ""), "count": 0, "examples": []})
-        into["count"] += int(g["count"])
-        for ex in g.get("examples", []):
-            if ex not in into["examples"] and len(into["examples"]) < 3:
-                into["examples"].append(ex)
-    return sorted(merged.values(), key=lambda g: (-g["count"], g["rule"], g["shape"]))
-
-
-def cmd_guard_review(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
-    now = time.time()
-    paths = _paths(p)
-    s = state.load(paths)
-    groups = _merge_groups([{"rule": e.get("rule", "?"), "shape": shape(e), "count": 1, "examples": [_command_text(e)]}
-                            for e in _events(paths) if e["at"] >= _last_fix(s)])
-    state.mark_reviewed(paths, now)
-    if not args.this_only and _has_other(m, p):
-        groups = _merge_groups(groups + list(_ask_other(m, p, ["guard", "review"], done_here=True).get("groups") or []))
-    return {"groups": groups}
 
 
 # ---------------------------------------------------------------- block and fix
@@ -402,11 +331,6 @@ def _this_only(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--this-only", action="store_true", help=argparse.SUPPRESS)
 
 
-def _status_args(sub: argparse.ArgumentParser) -> None:
-    _this_only(sub)
-    sub.add_argument("--set-review-due", action="store_true", help=argparse.SUPPRESS)
-
-
 def _events_args(sub: argparse.ArgumentParser) -> None:
     _this_only(sub)
     sub.add_argument("--since", type=_timestamp, help="epoch seconds or an ISO time")
@@ -427,9 +351,8 @@ def _check_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("argv", nargs="*", help="the argv to evaluate (after --)")
 
 
-cli.register("guard status", _status_args, cmd_guard_status)
+cli.register("guard status", _this_only, cmd_guard_status)
 cli.register("guard events", _events_args, cmd_guard_events)
-cli.register("guard review", _this_only, cmd_guard_review)
 cli.register("guard block", _this_only, cmd_guard_block)
 cli.register("guard fix", _fix_args, cmd_guard_fix)
 cli.register("guard check", _check_args, cmd_guard_check, read_only=True)

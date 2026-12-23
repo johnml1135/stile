@@ -344,10 +344,10 @@ class IdempotenceTest(TmpCase):
         install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         s = guard_state.load(paths)
         self.assertEqual(s.mode, "warn")
-        guard_state.update(paths, lambda st: (setattr(st, "mode", "block"), setattr(st, "agent_seconds", 1234.0)))
+        guard_state.update(paths, lambda st: setattr(st, "mode", "block"))
         r = install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         s = guard_state.load(paths)
-        self.assertEqual((s.mode, s.agent_seconds), ("block", 1234.0))
+        self.assertEqual(s.mode, "block")
         step = next(x for x in r["steps"] if x["id"] == "state")
         self.assertFalse(step["changed"])
 

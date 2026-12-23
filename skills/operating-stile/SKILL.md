@@ -30,7 +30,7 @@ only that id. `unknown` means stile could not look (the other placement did not 
 
 | Prefix | About |
 |---|---|
-| `D-X` | The machine: name and machine file (X1 and X2 compare the copies on both placements; they must be byte-identical), the other placement answering (X3), version skew (X4, fix: `stile install --user` on both), guard review (X5), foreign worktree registrations (X6, X8), `gh` auth (X7), sccache and bwrap (X9, X10), PSI readable (X11), installed skills (X12). |
+| `D-X` | The machine: name and machine file (X1 and X2 compare the copies on both placements; they must be byte-identical), the other placement answering (X3), version skew (X4, fix: `stile install --user` on both), guard `STILE_ALLOW` attempts (X5), foreign worktree registrations (X6, X8), `gh` auth (X7), sccache and bwrap (X9, X10), PSI readable (X11), installed skills (X12). |
 | `D-R` | One repo on one placement: clone and origin (R2), registrations (R3), the bridge remote (R4), main vs origin (R5), locks (R6), stale twins (R7), branch owned by both sides (R8). |
 | `D-W`, `D-L` | Windows and WSL host checks: Defender, `.wslconfig`, bridge task or service, hooks, disks, units and timers. |
 | `D-U` | The declared units (U1, one result per unit with its owner): present, current, enabled, active, and for a scheduled task its last run result. A nonzero result names the task and the code; the fix is the `stile install` it prints. 267009 (running now) is healthy. Add a unit by dropping a file in `units.d` (README, Units); remove one by deleting its entry. |

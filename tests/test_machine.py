@@ -227,8 +227,6 @@ class SchemaTest(unittest.TestCase):
              {"windows": "D:\\repos\\r.worktrees", "wsl": "/home/you/work/r.worktrees"}, []),
             (("guardrails", "agent_env"), lambda m: m.guardrails.agent_env,
              ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT"), "x"),
-            (("guardrails", "warn_hours"), lambda m: m.guardrails.warn_hours, 1.0, "x"),
-            (("guardrails", "idle_gap_s"), lambda m: m.guardrails.idle_gap_s, 300, "x"),
         ]
         for keys, read, default, wrong in cases:
             with self.subTest(key=".".join(map(str, keys)), part="default"):
@@ -327,8 +325,6 @@ class SchemaTest(unittest.TestCase):
     def test_guardrail_validation(self):
         rule = lambda: {"id": "G-X", "match": {"argv": ["git", "x"]}, "use": "u", "why": "w"}
         for name, mutate in [
-            ("warn_hours", lambda r: r.update(guardrails={"warn_hours": 0})),
-            ("idle_gap_s", lambda r: r.update(guardrails={"idle_gap_s": -1})),
             ("rule id", lambda r: r.update(guardrails={"rules": [{**rule(), "id": "X-1"}]})),
             ("rule missing why", lambda r: r.update(guardrails={"rules": [{k: v for k, v in rule().items() if k != "why"}]})),
             ("rule no match", lambda r: r.update(guardrails={"rules": [{**rule(), "match": {}}]})),
@@ -339,6 +335,11 @@ class SchemaTest(unittest.TestCase):
         ]:
             with self.subTest(name):
                 bad(self, mutate)
+
+    def test_retired_guardrail_keys_are_accepted_and_ignored(self):
+        raw = min_raw()
+        raw["guardrails"] = {"warn_hours": 1.0, "idle_gap_s": 300}
+        self.assertFalse(hasattr(machine_from_raw(raw).guardrails, "warn_hours"))
 
     def test_rule_defaults_and_derived_enforcers(self):
         raw = min_raw()

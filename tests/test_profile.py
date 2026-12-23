@@ -79,16 +79,6 @@ class ProfileTest(unittest.TestCase):
                         self.assertNotIn("@{", text)
                         self.assertNotIn("$", text)
 
-    def test_review_due_shows_awaiting_controller_review(self):
-        heading = "## Guardrails (warn mode: warn period complete; awaiting controller review)"
-        for guard in (GuardState("warn", review_due=True), GuardState("warn", agent_seconds=3600.0)):
-            with mock.patch.object(profile, "__version__", "3f2a9c1"):
-                text = profile.render_profile(example_machine(), "windows", notice=None, guard=guard, now=NOW, free_gb=free)
-            self.assertIn(heading, text.splitlines())
-        self.assertNotIn("awaiting", render("windows", mode="warn"))
-        self.assertNotIn("awaiting", profile.render_profile(example_machine(), "wsl", notice=None, now=NOW, free_gb=free,
-                                                            guard=GuardState("block", review_due=True)))
-
     def test_codex_variant_points_at_the_live_profile(self):
         text = render("windows", notice=NOTICE, live=False)
         self.assertNotIn("412", text)

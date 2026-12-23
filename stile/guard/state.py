@@ -1,8 +1,7 @@
 """Guard state per placement under <state>/guard/ (spec 4.7): state.json, events.jsonl, allow.jsonl, errors.log.
 
-Writes to state.json take a lock on state.lock (fcntl.flock on L, msvcrt.locking on W). A guarded call waits at most
-200 ms and, on a timeout, skips its write: the guard fails open. The controller's commands (review, block, fix) wait
-longer and refuse when the lock stays busy.
+A guarded call only reads state.json: a call that is allowed writes nothing. Writes to it take a lock on state.lock
+(fcntl.flock on L, msvcrt.locking on W); the controller's commands (block, fix) refuse when the lock stays busy.
 """
 from __future__ import annotations
 
@@ -33,31 +32,20 @@ ADMIN_LOCK_S = 5.0
 class GuardState:  # mutable; guard/state.json on each placement
     mode: GuardMode = "warn"
     mode_since: float = 0.0
-    agent_seconds: float = 0.0
-    review_due: bool = False
-    reviewed_at: float | None = None
     fixes: list[dict] = field(default_factory=list)  # {"rule", "at", "note"}
-    sessions: dict[str, float] = field(default_factory=dict)  # session key -> last guarded call time
 
     def to_json(self) -> dict:
-        return {"mode": self.mode, "mode_since": self.mode_since, "agent_seconds": self.agent_seconds,
-                "review_due": self.review_due, "reviewed_at": self.reviewed_at,
-                "fixes": [dict(f) for f in self.fixes], "sessions": dict(self.sessions)}
+        return {"mode": self.mode, "mode_since": self.mode_since, "fixes": [dict(f) for f in self.fixes]}
 
     @classmethod
     def from_json(cls, d: object) -> GuardState:
         if not isinstance(d, dict) or d.get("mode") not in ("warn", "block"):
             raise ValueError("state.json is not a guard state")
-        reviewed = d.get("reviewed_at")
-        sessions = d.get("sessions") or {}
         fixes = d.get("fixes") or []
-        if not isinstance(sessions, dict) or not isinstance(fixes, list):
-            raise ValueError("state.json has a malformed sessions or fixes field")
+        if not isinstance(fixes, list):
+            raise ValueError("state.json has a malformed fixes field")
         return cls(mode=d["mode"], mode_since=float(d.get("mode_since") or 0.0),
-                   agent_seconds=float(d.get("agent_seconds") or 0.0), review_due=bool(d.get("review_due")),
-                   reviewed_at=None if reviewed is None else float(reviewed),
-                   fixes=[dict(f) for f in fixes if isinstance(f, dict)],
-                   sessions={str(k): float(v) for k, v in sessions.items()})
+                   fixes=[dict(f) for f in fixes if isinstance(f, dict)])
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,37 +177,6 @@ def save(paths: Paths, s: GuardState) -> None:
         raise
 
 
-# ---------------------------------------------------------------- agent time
-
-def review_due(total_seconds: float, warn_hours: float) -> bool:
-    return total_seconds >= warn_hours * 3600
-
-
-def record_call(paths: Paths, call: Call, now: float, *, idle_gap_s: int = 300,
-                agent_env: tuple[str, ...] | None = None, ppid: int | None = None) -> None:
-    """Account an agent's guarded call toward the warn period (4.7). Never raises; skips on a busy lock."""
-    from .decide import DEFAULT_AGENT_ENV, is_agent
-    try:
-        if not is_agent(call, agent_env or DEFAULT_AGENT_ENV):
-            return
-        with lock(paths) as ok:
-            if not ok:
-                return
-            try:
-                s = _read(paths) or GuardState(mode_since=now)
-            except ValueError:
-                return  # corrupt: leave it for the controller, never overwrite
-            key = f"{call.enforcer}:{call.session or (ppid if ppid is not None else os.getppid())}"
-            delta = now - s.sessions.get(key, now)
-            if 0 < delta <= idle_gap_s:
-                s.agent_seconds += delta
-            s.sessions[key] = now
-            s.sessions = {k: v for k, v in s.sessions.items() if now - v <= DAY_S}
-            save(paths, s)
-    except Exception:  # noqa: BLE001 - fail open
-        return
-
-
 # ---------------------------------------------------------------- controller transitions
 
 def update(paths: Paths, change: Callable[[GuardState], None], *, now: float | None = None,
@@ -242,34 +199,18 @@ def create(paths: Paths, now: float) -> GuardState:
     return update(paths, lambda s: None, now=now)
 
 
-def set_review_due(paths: Paths, due: bool) -> GuardState:
-    def change(s: GuardState) -> None:
-        s.review_due = due
-    return update(paths, change)
-
-
-def mark_reviewed(paths: Paths, now: float) -> GuardState:
-    def change(s: GuardState) -> None:
-        s.reviewed_at = now
-    return update(paths, change, now=now)
-
-
 def block(paths: Paths, now: float) -> GuardState:
-    """stile guard block on this placement: refused unless the review is due and has been done."""
+    """stile guard block on this placement."""
     def change(s: GuardState) -> None:
-        if not (s.review_due and s.reviewed_at is not None):
-            raise Refused("stile guard block needs a completed warn period and a review: "
-                          "run stile guard status, then stile guard review")
         if s.mode != "block":
             s.mode, s.mode_since = "block", now
     return update(paths, change, now=now)
 
 
 def fix(paths: Paths, rule: str, note: str, now: float) -> GuardState:
-    """A false-alarm fix: back to warn, and another full warn period (with its own review) begins."""
+    """A false-alarm fix: back to warn until the next `guard block`."""
     def change(s: GuardState) -> None:
         s.mode, s.mode_since = "warn", now
-        s.agent_seconds, s.review_due, s.reviewed_at = 0.0, False, None
         s.fixes.append({"rule": rule, "at": now, "note": note})
     return update(paths, change, now=now)
 
@@ -359,7 +300,7 @@ def record_verdict(paths: Paths, call: Call, verdict: Verdict, now: float, *,
                                         _parents() if os.name != "nt" else [], verdict.stile_allow))
 
 
-def status(paths: Paths, warn_hours: float, now: float) -> dict | None:
+def status(paths: Paths, now: float) -> dict | None:
     """This placement's guard summary (doctor D-X5; `guard status` totals both placements). None when state.json
     is absent or corrupt."""
     try:
@@ -371,7 +312,6 @@ def status(paths: Paths, warn_hours: float, now: float) -> dict | None:
     allows = read_jsonl(_file(paths, "allow.jsonl"))
     refused = [a for a in allows if a.get("honoured") is False]
     week = now - 7 * DAY_S
-    return {"mode": s.mode, "agent_hours": round(s.agent_seconds / 3600, 3), "warn_hours": warn_hours,
-            "review_due": s.review_due or review_due(s.agent_seconds, warn_hours), "reviewed_at": s.reviewed_at,
+    return {"mode": s.mode,
             "allow": {"honoured": sum(1 for a in allows if a.get("honoured") is True), "refused": len(refused)},
             "unhonoured_7d": sum(1 for a in refused if isinstance(a.get("at"), (int, float)) and a["at"] >= week)}

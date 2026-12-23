@@ -2,15 +2,19 @@
 import io
 import json
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from unittest import mock
 
+import stile
 from stile import cli
 from stile.errors import MachineError
 from stile.guard import hook, shim, state
-from tests.fixtures import validate
+from tests.fixtures import GIT, git, validate
 from stile.paths import paths_for
 
 HERE = os.path.dirname(__file__)
@@ -131,10 +135,53 @@ class PreToolUseTest(Base):
         self.assertEqual((code, out.getvalue()), (0, ""))
         self.assertIn("pipe closed", self.errors())
 
-    def test_agent_time_is_recorded(self):
-        self.run_hook(hook_json("git status"))
-        hook.pre_tool_use(hook_json("git status"), m=M, p=P, paths=self.paths, now=1100.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 100.0)
+def snapshot(root):
+    """Every file and folder under root with what a write, a rename or a temp file would change."""
+    out = {}
+    for folder, dirs, files in os.walk(root):
+        for name in ["."] + dirs + files:
+            path = os.path.normpath(os.path.join(folder, name))
+            st = os.stat(path)
+            out[os.path.relpath(path, root)] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return out
+
+
+class AllowedCallWritesNothingTest(Base):
+    """An agent's allowed call, through the real hook and shim processes, leaves every file of the home alone."""
+
+    def test_hook_and_shim(self):
+        with open(os.path.join(HERE, "data", "machine.toml"), "rb") as f:
+            machine = f.read()
+        os.makedirs(os.path.dirname(self.paths.machine_file))
+        with open(self.paths.machine_file, "wb") as f:
+            f.write(machine)
+        os.makedirs(os.path.join(self.paths.state, "guard"))
+        with open(os.path.join(self.paths.state, "guard", "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"mode": "block", "sessions": {"claude:old": 1.0}, "agent_seconds": 5.0}, f)
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        repo = work.name
+        git("init", "-q", cwd=repo)
+        env = {**os.environ, **self.env, "CLAUDECODE": "1", "WSL_DISTRO_NAME": "test",
+               "PYTHONPATH": os.path.dirname(os.path.dirname(stile.__file__)), "GIT_AUTHOR_NAME": "t",
+               "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+        env.pop("STILE_ALLOW", None)
+
+        def run(*argv, **kw):
+            return subprocess.run([sys.executable, "-m", *argv], cwd=repo, env=env, text=True, capture_output=True,
+                                  timeout=60, **kw)
+
+        # the system git: a `git` found on PATH may itself be an installed stile shim
+        real = shutil.which("git", path=os.defpath) or shutil.which(GIT)
+        before = snapshot(self.tmp.name)
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, "cwd": repo,
+                              "session_id": "sess1"})
+        r = run("stile", "hook", "pre-tool-use", input=payload)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        r = run("stile.guard.shim", "--real", real, "--", "commit", "-q", "--allow-empty", "-m", "x")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(snapshot(self.tmp.name), before)
 
 
 class SessionStartTest(Base):
