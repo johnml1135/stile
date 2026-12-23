@@ -411,6 +411,14 @@ class DeclarationTest(unittest.TestCase):
 
 
 class DiskOfTest(unittest.TestCase):
+    def test_free_gb_reads_the_real_disk_and_a_missing_path_is_unknown(self):
+        with tempfile.TemporaryDirectory() as base:
+            usage = mock.Mock(free=3 * 1024 ** 3)
+            with mock.patch("shutil.disk_usage", return_value=usage):
+                self.assertEqual(3.0, trim.free_gb(base))
+            self.assertGreaterEqual(trim.free_gb(base), 0)
+            self.assertIsNone(trim.free_gb(os.path.join(base, "gone")))
+
     def test_disk_of_picks_the_longest_root_on_wsl_and_the_drive_on_windows(self):
         disks = (DiskFact("root", "/", 40, 15), DiskFact("work", "/home/you/work", 75, 25))
         self.assertEqual("work", trim.disk_of("wsl", "/home/you/work/r/x", disks).name)

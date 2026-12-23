@@ -7,7 +7,7 @@ six-hourly cleanup that uses them.
 
 ## Automatic cleanup
 
-Finished worktrees are removed automatically within about an hour of merge and idleness. Once an hour (WSL only) a
+Finished worktrees are removed automatically within about six hours of merge and idleness. Every six hours (WSL only) a
 user timer, `stile-worktree-cleanup.timer` (`Persistent=true`, `RandomizedDelaySec=10min`), starts
 `stile-worktree-cleanup.service` in `stile-background.slice`. The service runs two commands in order, and the second runs
 even when the first fails:
