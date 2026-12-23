@@ -1,0 +1,198 @@
+"""The hook's pre-filter (guard/gen_filter.py, bin/stile): every command the guard refuses still reaches it, and an
+ordinary one starts no Python."""
+import dataclasses
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from stile import install
+from stile.guard import gen_filter, polling, rules
+from stile.guard.decide import Call, evaluate
+from stile.guard.rules import GitFacts
+from stile.guard.state import GuardState
+from stile.paths import paths_for
+from tests.test_guard_rules import M
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CWD = "/home/you/work/proj"
+# the modules whose calls of the guard are the refusal examples
+SOURCES = ("tests.test_guard_rules", "tests.test_guard_final_fix", "tests.test_polling", "tests.test_hook")
+
+
+class WorstFacts(GitFacts):
+    """Every git and filesystem fact answers yes: what could be refused in some state."""
+
+    def __init__(self):
+        super().__init__(None, "wsl")
+
+    def head_is_main(self, repo):
+        return True
+
+    branch_is_other = repo_on_other_fs = head_is_main
+
+    def dest_on_other_fs(self, paths):
+        return True
+
+    def is_worktree_root(self, path, leftover_ok=True):
+        return True
+
+    glob_hits_worktree_root = is_worktree_root
+
+
+def refused(command, ruleset=M.guardrails.rules, cwd=CWD):
+    call = Call("claude", "wsl", None, command, cwd, {"HOME": "/home/you"}, "s")
+    return evaluate(call, ruleset, GuardState("block"), facts=WorstFacts()).action != "pass" or polling.polls(command)
+
+
+def hook_input(command, cwd=CWD, **kw):
+    return json.dumps({"session_id": "s", "transcript_path": "/home/you/proj.worktrees/sleep/git-rm.jsonl", "cwd": cwd,
+                       "tool_name": "Bash", "tool_input": {"command": command, "description": "git worktree prune"}},
+                      separators=(",", ":"), ensure_ascii=False, **kw)
+
+
+def variants(c):
+    q = c.replace("'", "'\\''")
+    d = c.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    yield from (c, f"true && {c}", f"{c} && true", f"true; {c}", f"true || {c}", f"echo x | {c}", f"{c} | tail -1",
+                f"echo $({c})", f"x=`{c}`", f"({c})", f"{{ {c}; }}", f"if true; then {c}; fi", f"cd /tmp\n{c}\necho done",
+                f"bash -c '{q}'", f'bash -lc "{d}"', f"eval '{q}'",
+                f"sudo env X=1 {c}", f"cmd='{q}'; $cmd", f"X='a b' {c}")
+    words = c.split(" ")
+    for i, w in enumerate(words[:4]):
+        if len(w) > 1 and w.replace("-", "").isalnum():
+            for x in (f'"{w}"', f"'{w}'", f'{w[0]}""{w[1:]}', f"{w[0]}\\{w[1:]}", f"$'{w}'", f"{w[0]}\\\n{w[1:]}"):
+                yield " ".join([*words[:i], x, *words[i + 1:]])
+    if len(words) > 1:
+        yield " \\\n  ".join(words)
+        yield "\t".join(words)
+        yield "/usr/bin/" + c
+
+
+def collected_examples():
+    seen: dict[str, None] = {}
+    real_hits, real_polls = rules.hits, polling.polls
+
+    def hits(rule, call, *a):
+        seen[call.command if call.command is not None else shlex.join(call.argv or ())] = None
+        return real_hits(rule, call, *a)
+
+    def polls(command):
+        seen[command] = None
+        return real_polls(command)
+
+    with mock.patch.object(rules, "hits", hits), mock.patch.object(polling, "polls", polls):
+        suite = unittest.defaultTestLoader.loadTestsFromNames(SOURCES)
+        result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+    assert result.wasSuccessful(), result.errors + result.failures
+    return list(seen)
+
+
+@unittest.skipUnless(sys.platform == "linux", "the filter is installed on WSL only")
+class FilterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.program = os.path.join(cls.tmp.name, "filter.awk")
+        cls.write(cls.program, gen_filter.render(M.guardrails.rules))
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def skips(self, stdin, program=None, awk="awk"):
+        r = subprocess.run([awk, "-f", program or self.program], input=stdin + "\n", capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+        self.assertEqual(r.stderr, "")
+        return r.returncode == gen_filter.SKIP
+
+    def batch(self, inputs, awk="awk"):
+        """skips() for many inputs in one awk process."""
+        with open(self.program, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(gen_filter.MAIN, text)
+        path = os.path.join(self.tmp.name, "batch.awk")
+        self.write(path, text.replace(gen_filter.MAIN, "{ s = $0; print verdict() }\n"))
+        r = subprocess.run([awk, "-f", path], input="".join(i + "\n" for i in inputs), capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        out = [line == str(gen_filter.SKIP) for line in r.stdout.splitlines()]
+        self.assertEqual(len(out), len(inputs))
+        return out
+
+    def test_every_refused_example_and_its_wrapped_forms_reach_the_guard(self):
+        examples = [c for c in collected_examples() if refused(c)]
+        self.assertGreater(len(examples), 100)
+        forms = {v for c in examples for v in variants(c) if refused(v)}
+        self.assertGreater(len(forms), 2000)
+        forms = sorted(forms)
+        # the batch program still skips, so a pass below is not vacuous
+        self.assertEqual(self.batch([hook_input("ls"), hook_input("pkill x"), hook_input("ls")]), [True, False, True])
+        for awk in filter(shutil.which, ("mawk", "gawk")):
+            skipped = self.batch([hook_input(v) for v in forms], awk)
+            self.assertEqual([v for v, skip in zip(forms, skipped) if skip], [], awk)
+
+    def test_ordinary_commands_are_skipped(self):
+        for c in ("ls -la", "git status --short", "git log --oneline -5 && git diff", "cat a.txt | grep -n foo",
+                  "python3 tests/run.py --changed", "find . -name '*.py' | wc -l", "gh pr view 3", "echo \"ünï\"",
+                  "printf 'a\\nb'", "cargo build --release", "grep -rn format perm/", "stile worktree state"):
+            self.assertTrue(self.skips(hook_input(c)), c)
+
+    def test_input_it_cannot_read_runs_the_guard(self):
+        for text in ("", "not json", "{}", hook_input("ls", cwd="/mnt/c/x"), hook_input("ls", cwd="/home/../mnt/c"),
+                     hook_input("ls \x1b"), hook_input("ls").replace('"cwd"', '"other"'),
+                     hook_input("ls")[:-1] + ',"command":"pkill -f x"}', hook_input("ls").replace(",", ",\n")):
+            self.assertFalse(self.skips(text), text)
+
+    def test_a_rule_the_text_cannot_tell_runs_the_guard_every_time(self):
+        from stile.machine import Match, Rule
+        for match in (Match(regex="(a|b)"), Match(cwd_under="/srv"), Match(flags_any=("-f",))):
+            path = os.path.join(self.tmp.name, "all.awk")
+            self.write(path, gen_filter.render((Rule("G-X", ("wsl",), match, "u", "w", ("claude",)),)))
+            self.assertFalse(self.skips(hook_input("ls"), path), match)
+
+    def launch(self, command, *, changed=False, filtered=True):
+        """Install the launcher and run it, with a stand-in python that records its input. None: no Python started."""
+        home = tempfile.mkdtemp(dir=self.tmp.name)
+        paths = paths_for("wsl", {"HOME": home})
+        os.makedirs(os.path.dirname(paths.machine_file))
+        shutil.copy(os.path.join(REPO, "tests", "data", "machine.toml"), paths.machine_file)
+        m = dataclasses.replace(M, source=paths.machine_file)
+        install.step_launcher(m, "wsl", False, paths)
+        if changed:
+            with open(paths.machine_file, "a", encoding="utf-8") as f:
+                f.write("# edited since the install\n")
+        if not filtered:
+            os.remove(os.path.join(paths.bin, "guard-filter.awk"))
+        launcher = os.path.join(paths.bin, "stile")
+        seen = os.path.join(home, "seen")
+        self.write(os.path.join(home, "python"), f"#!/bin/sh\ncat > {seen}\necho ran\n")
+        os.chmod(os.path.join(home, "python"), 0o755)
+        r = subprocess.run(["/bin/sh", launcher, "hook", "pre-tool-use"], input=hook_input(command), text=True,
+                           capture_output=True, env={"HOME": home, "PATH": os.environ["PATH"],
+                                                     "STILE_PYTHON": os.path.join(home, "python")})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        if not os.path.exists(seen):
+            self.assertEqual(r.stdout, "")
+            return None
+        self.assertEqual(r.stdout, "ran\n")
+        with open(seen, encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_launcher_starts_python_only_when_a_rule_can_match(self):
+        self.assertIsNone(self.launch("ls -la"))
+        self.assertEqual(self.launch("pkill -f x"), hook_input("pkill -f x") + "\n")
+        self.assertIsNotNone(self.launch("ls -la", changed=True))
+        self.assertIsNotNone(self.launch("ls -la", filtered=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

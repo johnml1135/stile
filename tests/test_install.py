@@ -191,7 +191,7 @@ class DryRunTest(TmpCase):
         self.assertEqual(files_under(self.tmp), [])
         self.assertEqual(would_write(r, self.tmp), {
             "home/.local/state/stile/guard/state.json", "home/.local/state/stile/" + install.RECORD,
-            "home/.local/share/stile/bin/stile",
+            "home/.local/share/stile/bin/stile", "home/.local/share/stile/bin/guard-filter.awk",
             "home/.local/share/stile/bin/git-guard", "home/.local/share/stile/bin/pane-guard.sh", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.gemini/config/hooks.json",
             "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",

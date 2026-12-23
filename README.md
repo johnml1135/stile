@@ -163,6 +163,10 @@ working directory is in; low disk space appears only below the warning level. Af
 `compact`) only the placement, worktree and trouble lines are injected. `stile profile` prints the full text; Codex's
 `AGENTS.md` carries it too.
 
+On WSL the launcher starts `stile hook pre-tool-use` only for a command that some rule can match by its text or
+working directory ([ADR 0004](docs/adr/0004-guard-is-shim-and-hooks.md)). After editing `machine.toml`, run
+`stile install --user`; until then every command runs the guard.
+
 `stile hook pre-tool-use` refuses a foreground Bash or PowerShell command that waits by polling: a `while`, `until`
 or `for` loop containing `sleep`, or a `sleep` of 60 s or more. The refusal says this is not a blocker: start the command that
 ends when the work ends with `run_in_background` (not `&` or `nohup`) and end the turn. It allows `run_in_background`, scripts written to a file (heredocs

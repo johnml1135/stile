@@ -7,6 +7,16 @@ Linux)
     d=$(cd "$(dirname "$0")" && pwd)
     # as root through wsl.exe -u root, HOME is /root: take the owner's home from where this launcher lives
     case $d in */.local/share/stile/bin) HOME=${d%/.local/share/stile/bin}; export HOME ;; esac
+    # The Claude hook runs before every shell command of every agent: start no Python for one that no guard rule can
+    # match. Only a filter built from the machine file as it is now may skip; any doubt runs the guard.
+    f=$d/guard-filter.awk
+    if [ "$*" = "hook pre-tool-use" ] && [ -f "$f" ] && cmp -s "$d/guard-filter.toml" "$HOME/.config/stile/machine.toml"; then
+        input=$(cat)
+        printf '%s\n' "$input" | LC_ALL=C awk -f "$f"
+        [ $? -eq 10 ] && exit 0
+        printf '%s\n' "$input" | PYTHONPATH="$HOME/.local/share/stile/app/current" "${STILE_PYTHON:-/usr/bin/python3}" -P -m stile "$@"
+        exit
+    fi
     PYTHONPATH="$HOME/.local/share/stile/app/current" exec "${STILE_PYTHON:-/usr/bin/python3}" -P -m stile "$@"
     ;;
 *)
