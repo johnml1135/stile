@@ -210,15 +210,34 @@ class WorktreeStateTest(unittest.TestCase):
         e = self.remove_refused(r.path, "wsl", force=True, proc_root=proc2, busy_wait_s=0)
         self.assertIn("executable or mapped file", str(e))
 
-    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
-    def test_a_file_held_open_from_elsewhere_blocks_until_it_is_closed(self):
-        r = self.new("open", "wsl")
+    def holding(self, file):
+        """A process with its cwd elsewhere and `file` open, until it reads a first line."""
         child = subprocess.Popen(
             [sys.executable, "-c", "import sys\nf = open(sys.argv[1])\nprint(flush=True)\nsys.stdin.readline()\n"
-             "f.close()\nprint(flush=True)\nsys.stdin.readline()", os.path.join(r.path, ".git")],
+             "f.close()\nprint(flush=True)\nsys.stdin.readline()", file],
             cwd=self.tmp.name, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(child.communicate)
         child.stdout.readline()
+        return child
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
+    def test_a_file_opened_after_the_first_survey_still_blocks(self):
+        r = self.new("late-open", "wsl")
+        fingerprint, children = ws._fingerprint, []
+
+        def open_then_fingerprint(*a):  # runs under the lock, between the two surveys
+            if not children:
+                children.append(self.holding(os.path.join(r.path, ".git")))
+            return fingerprint(*a)
+
+        with mock.patch.object(ws, "_fingerprint", open_then_fingerprint):
+            e = self.remove_refused(r.path, "wsl", busy_wait_s=0)
+        self.assertIn(f"process {children[0].pid} has a file open under it", str(e))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
+    def test_a_file_held_open_from_elsewhere_blocks_until_it_is_closed(self):
+        r = self.new("open", "wsl")
+        child = self.holding(os.path.join(r.path, ".git"))
         e = self.remove_refused(r.path, "wsl", force=True, busy_wait_s=0)
         self.assertIn(f"process {child.pid} has a file open under it", str(e))
         child.stdin.write("\n")

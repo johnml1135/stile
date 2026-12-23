@@ -17,7 +17,7 @@ again, act.
 
 This holds for plain and `--force` removals alike: `--force` accepts losing what the surveys saw, never a change made
 after the fingerprint. A process that already had a file open in the tree can still write to it through that handle
-until the delete; that is outside what a path check can see (busy holders are refused earlier, by cwd, executables, mapped and open files, from one `/proc` scan per removal).
+until the delete; that is outside what a path check can see (busy holders are refused earlier, by cwd, executables, mapped and open files, read from `/proc` again right before the delete).
 
 If the delete fails part way, the remainder stays at the renamed path, which the error names; the worktree stays locked.
 The renamed path is not a registered worktree, so G-RM-WORKTREE lets you delete it by hand.

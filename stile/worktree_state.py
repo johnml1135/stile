@@ -2267,15 +2267,6 @@ def _rescue_ref(m: Machine, p: Placement, clone: str, state: WorktreeState, refs
 LOCK_REASON = "stile: removing this worktree"
 
 
-@dataclass(frozen=True, slots=True)
-class _Scanned:
-    """The holders `remove` last read, so that its two surveys do not scan /proc again."""
-    held: tuple[Holder, ...]
-
-    def holders(self, path: str) -> tuple[Holder, ...]:
-        return self.held
-
-
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
@@ -2298,7 +2289,6 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-        procs = _Scanned(held)
     kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True, gh=gh)  # one cache: gh is asked once (a caller's own `gh` seeds it)
     delete_data = frozenset(x.replace(os.sep, "/") for x in delete_data)
     vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work, delete_data=delete_data)
