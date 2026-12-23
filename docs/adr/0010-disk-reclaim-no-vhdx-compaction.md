@@ -51,6 +51,10 @@ reach.
 - A low disk frees nothing by itself. `stile heal` had a reclaim step for disks below `warn_gb` (stale temp folders, then
   landed idle worktrees); it was deleted because in 7 days of runs it removed nothing. The worktree cleanup timer
   (`docs/worktrees.md`) and the operating system's temp-file expiry cover both on Linux, and doctor D-W9 and D-L9 still warn.
+- Scratch folders of ended Claude sessions are deleted by age, whatever the disk holds (owner, 2026-12-23): they filled
+  40 GB of a system disk, and the operating system's temp expiry did not keep up. Opt-in per machine
+  (`[placements.wsl.scratch]`), 48 hours quiet by default, and every check that cannot answer keeps the folder. A folder
+  holding a git repository is left to a person ([docs/scratch.md](../scratch.md)).
 
 ## Consequences
 - A full disk of live data only warns: it needs a person, a bigger disk or less data.

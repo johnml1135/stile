@@ -94,6 +94,12 @@ another server holds the port, it is replaced only once no build is running (by 
 a changed unit file takes effect at the next server restart. The cache trim and heal restart the server through the unit,
 and doctor D-L12 warns when the unit is down.
 
+## Session scratch folders
+
+`[placements.wsl.scratch]` in the machine file makes `stile heal` delete the scratch folders of ended Claude sessions once
+they have been quiet for 48 hours; `stile scratch` lists what is due and what is kept, and why. A folder holding a git
+repository is never deleted. Without the table nothing is deleted. See [docs/scratch.md](docs/scratch.md).
+
 ## Low disks
 
 stile frees nothing because a disk is low: doctor D-W9 and D-L9 warn below a `[disks]` entry's `warn_gb` and fail below

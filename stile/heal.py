@@ -17,7 +17,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cache_cap, cli, clones, confine, gitx, manifest, placement, promfiles, spawn, worktree_state, worktrees
+from . import cache_cap, cli, clones, confine, gitx, manifest, placement, promfiles, scratch, spawn, worktree_state, worktrees
 from .errors import Refused, StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
@@ -766,6 +766,27 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
     return acts
 
 
+def heal_scratch(m: Machine, p: Placement, dry: bool, **kw) -> list[dict]:
+    """Delete the scratch folders of ended Claude sessions (stile/scratch.py; off unless the machine file declares it)."""
+    acts: list[dict] = []
+
+    def report(status: str, detail: str) -> None:
+        a = _act("*", "scratch", status, detail)
+        acts.append(a)
+        if not dry and status != "would":  # written now: a pass that is cut short keeps the line of what it deleted
+            try:
+                record(p, [a], time.time())
+                a["recorded"] = True
+            except OSError:
+                pass  # cmd_heal records it with the rest
+
+    try:
+        scratch.sweep(m, p, dry=dry, report=report, **kw)
+    except Exception as e:  # noqa: BLE001 - it reads foreign files; it must never stop the rest of heal
+        acts.append(_act("*", "scratch", "failed", f"{type(e).__name__}: {e}"))
+    return acts
+
+
 def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -> list[dict]:
     acts: list[dict] = heal_work_disk(m, p, dry)
     if any(a["status"] == "failed" for a in acts):
@@ -781,6 +802,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_metrics(m, p, dry)
         acts += heal_agents(m, p, dry)
         acts += heal_caches(m, p, dry)
+        acts += heal_scratch(m, p, dry)
         if not dry:  # a waiting ask whose asker is gone must not stay in the waiting gauge
             promfiles.sweep_admit(paths_for(p, os.environ).state)
     for repo in m.repos:
@@ -805,6 +827,7 @@ def _log(p: Placement) -> str:
 
 
 def record(p: Placement, acts: list[dict], now: float) -> None:
+    acts = [a for a in acts if not a.get("recorded")]
     if not acts:
         return
     path = _log(p)

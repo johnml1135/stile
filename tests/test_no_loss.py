@@ -18,9 +18,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import cli, gitx, worktree_state as ws, worktrees
+from stile import cli, gitx, heal, worktree_state as ws, worktrees
 from tests import fixtures
 from tests.fixtures import git, two_clones
+from tests.test_scratch import ScratchCase
 
 SURVIVING = ("refs/heads", "refs/stile")  # refs that outlive a removal; remote-tracking refs are not trusted
 
@@ -1396,3 +1397,40 @@ class TrimNoLossTest(NoLossCase):
         code, out = self.trim_cli("--apply")
         self.assertIn("busy", out["worktrees"][0]["reason"])
         self.assertTrue(os.path.exists(os.path.join(inc, "c.bin")))
+
+
+class ScratchSweepTest(ScratchCase):
+    """The scratch cleanup (ADR 0010): a folder holding a repository survives a heal, whoever outside uses it."""
+
+    def survives(self):
+        self.assertEqual(heal.heal_scratch(self.m, "wsl", False, **self.kw()), [])
+        self.assertTrue(self.folder.is_dir())
+
+    def test_the_only_copy_of_a_commit(self):
+        repo = self.repo()
+        self.survives()
+        self.assertEqual(git("show", "HEAD:a", cwd=repo), "a")
+
+    def test_the_git_dir_of_a_tree_outside(self):
+        outside = self.root / "project"
+        git("init", "--separate-git-dir", str(self.folder / "scratchpad" / "gd"), str(outside), cwd=self.root)
+        (outside / "staged").write_text("s\n")
+        git("add", "staged", cwd=outside)
+        self.survives()
+        self.assertEqual(git("show", ":staged", cwd=outside), "s")
+
+    def test_a_submodule_with_a_worktree_outside(self):
+        lib, repo = self.repo("lib"), self.repo()
+        git("-c", "protocol.file.allow=always", "submodule", "add", str(lib), "sub", cwd=repo)
+        outside = self.root / "wt"
+        git("worktree", "add", str(outside), "-b", "side", cwd=repo / "sub")
+        (outside / "staged").write_text("s\n")
+        git("add", "staged", cwd=outside)
+        self.survives()
+        self.assertEqual(git("show", ":staged", cwd=outside), "s")
+
+    def test_a_repo_an_outside_clone_borrows_from(self):
+        repo, borrower = self.repo(pushed=True), self.root / "borrower"
+        git("clone", "--shared", str(repo), str(borrower), cwd=self.root)
+        self.survives()
+        self.assertEqual(git("log", "--format=%s", cwd=borrower), "one")
