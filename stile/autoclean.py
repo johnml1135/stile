@@ -1,4 +1,4 @@
-"""What the hourly cleanup (`stile worktree sweep --apply`, then `stile worktree trim --auto --apply`) leaves behind: one
+"""What the six-hourly cleanup (`stile worktree sweep --apply`, then `stile worktree trim --auto --apply`) leaves behind: one
 record per removal or trim in `<state>/worktree/auto-cleanup.jsonl`, running totals and the time of each step's last
 success in `<state>/worktree/auto-cleanup.json`, and three metrics in `stile_worktree_auto.prom`
 (`stile_worktree_swept_total`, `stile_worktree_trimmed_bytes_total`, `stile_worktree_auto_last_success_timestamp_seconds`).
@@ -19,7 +19,7 @@ METRICS = "stile_worktree_auto"
 SERVICE = "stile-worktree-cleanup.service"
 TIMER = "stile-worktree-cleanup.timer"
 STEPS = ("sweep", "trim")
-WARN_AGE_S = 3 * 3600
+WARN_AGE_S = 13 * 3600
 
 
 def _dir(state: str) -> str:
@@ -46,7 +46,7 @@ def _metric_lines(doc: dict) -> list[str]:
             *textfile.family("stile_worktree_trimmed_bytes_total", "counter",
                              "Bytes freed by stile worktree trim --auto, by repo.", rows("trimmed_bytes")),
             *textfile.family("stile_worktree_auto_last_success_timestamp_seconds", "gauge",
-                             "Unix time of the last successful hourly cleanup step (sweep, trim).",
+                             "Unix time of the last successful six-hourly cleanup step (sweep, trim).",
                              [({"step": s}, int(t)) for s, t in sorted((doc.get("last_success") or {}).items())])]
 
 
@@ -108,7 +108,7 @@ def record_trim(m: Machine, p: Placement, rows: list[dict], *, state: str, apply
 
 
 def staleness(state_text: str | None, now: float) -> tuple[str, str]:
-    """(status, summary) for doctor D-L20 from the text of the state file: ok when both steps succeeded within 3 h, warn when a
+    """(status, summary) for doctor D-L20 from the text of the state file: ok when both steps succeeded within 13 h, warn when a
     step is older or has never succeeded."""
     try:
         last = json.loads(state_text).get("last_success", {}) if state_text else {}
@@ -124,6 +124,6 @@ def staleness(state_text: str | None, now: float) -> tuple[str, str]:
         elif now - t > WARN_AGE_S:
             problems.append(f"{step} last succeeded {(now - t) / 3600:.1f} h ago")
     if problems:
-        return "warn", "the hourly worktree cleanup: " + "; ".join(problems)
+        return "warn", "the six-hourly worktree cleanup: " + "; ".join(problems)
     ages = ", ".join(f"{s} {(now - last[s]) / 60:.0f} min ago" for s in STEPS)
-    return "ok", f"the hourly worktree cleanup last succeeded: {ages}"
+    return "ok", f"the six-hourly worktree cleanup last succeeded: {ages}"

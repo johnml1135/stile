@@ -1,4 +1,4 @@
-# 0010. Reclaim disk by deleting; stile never compacts the WSL disk image
+# 0010. Caches are capped by deleting; stile never compacts the WSL disk image
 
 Status: accepted
 
@@ -48,45 +48,14 @@ reach.
   running (compile and package tools; an idle dotnet build server does not count; the bare sccache server is not a build); a
   process list that cannot be read defers. Each run writes a summary line, a line per unit of 100 MB or more, and a detail file
   `<state>/heal/cache-<name>-<time>.txt` with every unit.
-- `stile heal` runs a reclaim step only when a `[disks]` entry is below its `warn_gb`, on both placements, and only
-  acts on items that sit on a disk still below it. It works in this order and stops acting on a disk once what it
-  has freed lifts that disk above `warn_gb`:
-  1. Delete stale temp entries: direct children of the user's temp folder (`/tmp`, `%TEMP%`) that nothing changed for
-     `disk_reclaim.temp_age_hours` (default 24) and that no live process holds (working directory, executable, mapped
-     or open file, or a path on its command line). Never another user's file, a link, a folder with a socket, pipe or
-     device in it, or a folder holding a `.git` (only the worktree remover deletes those). `claude-*` folders are
-     opened and their children judged one by one, and a session that is alive keeps its project folder. Windows has no
-     `/proc`: the folder is renamed beside itself first, which fails while a process has anything in it open, and process
-     command lines are checked; if they cannot be listed, nothing is deleted. Until the step has been run on a real
-     Windows machine it is report-only there: it lists what it would delete and deletes nothing. It looks only at the
-     current user's own `%TEMP%` inside their profile (never `C:\Windows\Temp` or another profile).
-  2. Remove clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the one remover and
-     its verdict ([ADR 0009](0009-the-verdict-is-safety-callers-own-policy.md)). Heal adds only the choice of which
-     worktrees to ask about; it never passes `--force`, `--rescue` or `allow`, and the branch is kept.
-- Temp details: age is the newer of mtime and ctime, so an extracted archive with old mtimes is not stale. Entries under 10 MB
-  go only when deleting everything stale could still lift the disk to `warn_gb`. A process that cannot be read (another user's, non-dumpable; kernel threads do not count) does not stop the sweep, but while one exists an entry is
-  deleted only if the newest mtime or ctime anywhere in its tree is older than 24 h, whatever `temp_age_hours` says: on Linux
-  unlinking does not break a process's open files, so the risk is a process still using the path, and a tree idle for a day shows
-  none. A missing process list deletes nothing. A disk is
-  identified by its device, so a mount not in `[disks]` (a tmpfs `/tmp`) is never counted against one. Links and junctions are
-  never walked. Cache eviction (the sccache trim included) is also deferred while an admit lease is held, is checked again after the server stops
-  (the server is started again at once, nothing deleted, if a build appeared), and needs a sccache executable to stop.
-- Every deletion is logged with its size: a summary line, one line per entry of 100 MB or more, and every entry in
-  `<state>/heal/reclaim-<time>.txt` (the last 10 are kept) in the heal record, and the last line says how much was freed. `--dry-run`
-  prints the same lines as "would" and deletes nothing.
-
-## Known limits
-- Windows: a process that opened its files with `FILE_SHARE_DELETE` (.NET, Node, many editors) does not block the rename
-  probe, so the command-line scan is the authoritative check, and it can miss 8.3 short names and `\\?\` forms. This is why
-  Windows temp deletion stays report-only until it has been run on a real machine.
-- A quiet, live Claude session whose folder is not named for its project directory (for example `/tmp/claude-<uid>/s/<id>`)
-  is protected only by the age rule.
+- A low disk frees nothing by itself. `stile heal` had a reclaim step for disks below `warn_gb` (stale temp folders, then
+  landed idle worktrees); it was deleted because in 7 days of runs it removed nothing. The worktree cleanup timer
+  (`docs/worktrees.md`) and the operating system's temp-file expiry cover both, and doctor D-W9 and D-L9 still warn.
 
 ## Consequences
-- A full disk gets relief without a person, and nothing is removed that the safety rules of ADR 0002 and 0009 would keep.
-- The sweep deletes from outside the worktree owner, so `tests/test_single_owner.py` lists each new deletion with the
-  reason it is not a worktree or branch.
-- The disk image never shrinks: a disk that is full of live data needs a bigger disk or less data, not a compact.
-- Cache eviction on Windows is report-only, like the temp sweep: it lists what it would delete in the detail file and deletes nothing.
-  Deleting a NuGet version folder that a process holds one file of fails part way and leaves a folder NuGet treats as restored but
-  corrupt; going live needs a rename-beside-itself probe like `delete_entry` and a real Windows test first.
+- A full disk of live data only warns: it needs a person, a bigger disk or less data.
+- `tests/test_single_owner.py` lists each deletion with the reason it is not a worktree or branch.
+- The disk image never shrinks.
+- Cache eviction on Windows is report-only: it lists what it would delete in the detail file and deletes nothing. Deleting a
+  NuGet version folder that a process holds one file of fails part way and leaves a folder NuGet treats as restored but
+  corrupt; going live needs a rename-beside-itself probe and a real Windows test first.

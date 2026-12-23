@@ -38,10 +38,6 @@ sccache = { path = 'D:\sccache', cap = "20G" }
 nuget = { path = 'C:\Users\you\.nuget\packages', cap = "10G" }
 cargo = { path = 'C:\Users\you\.cargo\registry', cap = "5G" }
 
-[placements.windows.disk_reclaim]   # what `stile heal` may free while a disk is below its warn_gb
-temp_age_hours = 24          # delete temp folders nothing has touched for this long (and no live process holds)
-worktree_idle_hours = 24     # remove clean, landed worktrees idle for this long (through the worktree verdict)
-
 [placements.windows.admit]
 reserve_mem_gb = 6.0
 load_per_core = 2.5
@@ -103,7 +99,7 @@ origin = "https://github.com/example-org/example-lib.git"
 # `stile worktree trim` may delete these regenerable cache folders from idle worktrees (docs/worktree-trim.md). Globs are
 # relative to the worktree root, `*` matches one folder level, the last folder is named in full. Nothing undeclared is touched.
 trim = ["rust/target/*/incremental", ".vscode-test"]
-# The hourly `stile worktree sweep` removes finished, idle worktrees (docs/worktrees.md). `auto_remove = false` opts a repo out; default true.
+# The six-hourly `stile worktree sweep` removes finished, idle worktrees (docs/worktrees.md). `auto_remove = false` opts a repo out; default true.
 auto_remove = true
 
 [guardrails]

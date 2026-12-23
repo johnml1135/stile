@@ -394,5 +394,113 @@ class MachineShapeTest(unittest.TestCase):
             machine_from_raw(raw)
 
 
+class SccacheServerCase(unittest.TestCase):
+    """A 1M sccache cap over a real folder, for the trim that stops and starts the server."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.realpath(self.tmp.name)
+        _, _, m = two_clones(self.base, self)
+        self.cache = os.path.join(self.base, "sccache")
+        wsl = m.placements["wsl"]
+        wsl = dataclasses.replace(wsl, build=dataclasses.replace(
+            wsl.build, sccache_dir=self.cache, caches=(CacheFact("sccache", "sccache", self.cache, "1M", 1024 ** 2),)))
+        self.m = dataclasses.replace(m, placements={**m.placements, "wsl": wsl})
+        home = mock.patch.dict(os.environ, {"HOME": os.path.join(self.base, "home")})
+        home.start()
+        self.addCleanup(home.stop)
+
+    def caches(self, **kw):
+        return heal.heal_caches(self.m, "wsl", False, env={"HOME": os.path.join(self.base, "home")},
+                                detail_dir=os.path.join(self.base, "state"), **kw)
+
+
+@posix_only
+class SccacheGuardTest(SccacheServerCase):
+    def setUp(self):
+        super().setUp()
+        for i, n in enumerate("abc"):
+            f = put(os.path.join(self.cache, "a", f"{n}.bin"), 600_000)
+            os.utime(f, (NOW - (10 - i) * DAY, NOW - (10 - i) * DAY))
+        self.calls = []
+        self.busy = []  # successive answers of the process list; the last repeats
+        self.start_code = 0
+        self.patch = mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"])
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def run_(self, argv, timeout_s=60.0, env=None):
+        if argv[0] == "ps":
+            self.calls.append("ps")
+            busy = self.busy.pop(0) if len(self.busy) > 1 else (self.busy[0] if self.busy else False)
+            return Proc(0, "cargo cargo build\n" if busy else "", "")
+        self.calls.append(argv[1])
+        if argv[1:] == ["--version"]:
+            return Proc(0, "sccache 0.20.1\n", "")
+        if argv[1:] == ["--show-stats"]:
+            if self.start_code and "--start-server" in self.calls:  # the server really is down after a failed start
+                return Proc(1, "", "no server")
+            return Proc(0, f'Cache location  Local disk: "{self.cache}"\nMax cache size  1 MiB\n', "")
+        if argv[1] == "--start-server":
+            return Proc(self.start_code, "", "boom" if self.start_code else "")
+        return Proc(0, "", "")
+
+    def files(self):
+        return sorted(os.listdir(os.path.join(self.cache, "a")))
+
+    def test_a_build_that_appears_after_the_stop_gets_its_server_back_and_nothing_is_deleted(self):
+        self.busy = [False, False, True]
+        acts = self.caches(run=self.run_)
+        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
+        self.assertLess(self.calls.index("--stop-server"), self.calls.index("--start-server"))
+        self.assertTrue(any("appeared after the server was stopped" in a["detail"] for a in acts), acts)
+
+    def test_no_sccache_executable_means_no_eviction(self):
+        with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: []):
+            acts = self.caches(run=self.run_)
+        self.assertEqual(["a.bin", "b.bin", "c.bin"], self.files())
+        self.assertTrue(any("not found" in a["detail"] for a in acts), acts)
+
+    def test_a_failed_server_start_is_reported_failed_loudly(self):
+        self.start_code = 1
+        acts = self.caches(run=self.run_)
+        self.assertEqual(["c.bin"], self.files())
+        self.assertTrue(any(a["status"] == "failed" and "--start-server exits 1" in a["detail"] for a in acts), acts)
+
+
+@posix_only
+class SccacheTrimTest(SccacheServerCase):
+    def test_trims_oldest_entries_to_the_cap_with_the_server_stopped_then_started(self):
+        for i, n in enumerate("abc"):
+            f = put(os.path.join(self.cache, "a", f"{n}.bin"), 600_000)
+            os.utime(f, (NOW - (10 - i) * DAY, NOW - (10 - i) * DAY))
+        calls = []
+
+        def run(argv, timeout_s=60.0, env=None):
+            calls.append(argv[1:] if argv[0].endswith("sccache") else argv[:1])
+            if argv[1:] == ["--version"]:
+                return Proc(0, "sccache 0.20.1\n", "")
+            if argv[1:] == ["--show-stats"]:
+                return Proc(0, f'Cache location  Local disk: "{self.cache}"\nMax cache size  1 MiB\n', "")
+            return Proc(0, "", "")
+        with mock.patch("stile.doctor_hosts._sccache_exes", lambda p, env: ["sccache"]):
+            acts = self.caches(run=run)
+        self.assertEqual(["c.bin"], sorted(os.listdir(os.path.join(self.cache, "a"))))
+        self.assertLess(calls.index(["--stop-server"]), calls.index(["--start-server"]))
+        self.assertTrue(any(a["status"] == "fixed" and "down to the 1M cap" in a["detail"] for a in acts), acts)
+
+    def test_builds_running_defer_the_trim(self):
+        put(os.path.join(self.cache, "a.bin"), 1_500_000)
+
+        def run(argv, timeout_s=60.0, env=None):
+            if argv[0] == "ps":
+                return Proc(0, "cargo cargo build\n", "")
+            return Proc(0, "", "")
+        acts = self.caches(run=run)
+        self.assertTrue(os.path.exists(os.path.join(self.cache, "a.bin")))
+        self.assertTrue(any("deferred: sccache tools running" in a["detail"] for a in acts), acts)
+
+
 if __name__ == "__main__":
     unittest.main()

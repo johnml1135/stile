@@ -219,7 +219,7 @@ def default_readers(p: Placement) -> AdmitReaders:
 
 
 def scan_deferral(m: Machine, p: Placement, *, load1: float | None = None) -> str | None:
-    """Why a deep scan (`worktree state --deep`, the heal worktree survey) should wait: the one-minute load is above the admit
+    """Why a deep scan (`worktree state --deep`) should wait: the one-minute load is above the admit
     load ceiling (load_per_core x cores), so the scan would only add to it. None when it may run (or load is unknown)."""
     if load1 is None:
         load1 = default_readers(p).loadavg()

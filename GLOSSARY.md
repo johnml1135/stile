@@ -74,11 +74,6 @@ Why a worktree's files must stay whole: machine config (an `adopt_keep` entry), 
 directory under it. It is a blocker that nothing overrides until the marker is deleted. The search never enters `node_modules` or `.venv` (markers there are not honoured),; everything else is searched to depth 6.
 _Avoid_: Pin, lock (a git worktree lock is its own blocker)
 
-**Disk reclaim**:
-What `stile heal` frees when a watched disk is below its warn line: trimmed caches, stale temp folders nothing holds, and
-worktrees the verdict allows. It deletes and never compacts a disk image.
-_Avoid_: Cleanup, compaction, vacuum
-
 **Cache cap**:
 A size limit on a cache; stile evicts least-recently-used entries over it.
 _Avoid_: Quota, cache limit
