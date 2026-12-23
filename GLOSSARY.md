@@ -52,8 +52,8 @@ lane root (its git top level, else the top-level folder under the work root hold
 _Avoid_: Kill (plain `kill` is for PIDs you started in this shell), pkill
 
 **Warn period**:
-The rollout state in which guardrail rules only warn. It ends when the controller runs
-`stile guard block`.
+The state in which guardrail rules only warn, after `stile guard fix`. The default is block; it ends when the
+controller runs `stile guard block`.
 _Avoid_: Soft mode, dry run
 
 **Worktree state**:

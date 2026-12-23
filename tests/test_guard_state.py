@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from stile.errors import Refused, StileError
-from stile.guard import state
+from stile.guard import hook, state
 from stile.guard.decide import Call, evaluate
 from stile.guard.state import GuardState
 from tests.fixtures import validate
@@ -43,19 +43,51 @@ class StateCase(unittest.TestCase):
 
 
 class LoadTest(StateCase):
-    def test_corrupt_state_reads_as_defaults_and_is_not_overwritten(self):
-        os.makedirs(os.path.join(self.paths.state, "guard"))
+    EXAMPLES = ("git worktree prune", "pkill -f x", "git worktree remove /tmp/x", "sleep 90")
+
+    def assert_blocks(self):
+        for command in self.EXAMPLES:
+            out, _ = hook.pre_tool_use(json.dumps({"tool_name": "Bash", "tool_input": {"command": command},
+                                                   "cwd": CWD}), m=M, p=P, paths=self.paths, now=1.0)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny", command)
+
+    def write_state(self, text):
         path = os.path.join(self.paths.state, "guard", "state.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
-            f.write("{not json")
-        self.assertEqual(state.load(self.paths).mode, "warn")
+            f.write(text)
+        return path
+
+    def errors(self):
+        path = os.path.join(self.paths.state, "guard", "errors.log")
+        if not os.path.exists(path):
+            return ""
+        with open(path) as f:
+            return f.read()
+
+    def test_a_new_state_blocks(self):
+        self.assertEqual(state.create(self.paths, 1.0).mode, "block")
+        self.assert_blocks()
+
+    def test_a_missing_state_blocks(self):
+        self.assert_blocks()
+        self.assertEqual(self.errors(), "")
+
+    def test_an_empty_state_blocks_and_is_logged(self):
+        self.write_state("")
+        self.assert_blocks()
+        self.assertIn("state.json is corrupt", self.errors())
+        self.assertTrue(state.status(self.paths, 1.0)["corrupt"])
+
+    def test_a_corrupt_state_blocks_is_logged_and_is_not_overwritten(self):
+        path = self.write_state("{not json")
+        self.assert_blocks()
+        self.assertIn("state.json is corrupt", self.errors())
+        self.assertTrue(state.status(self.paths, 1.0)["corrupt"])
         with self.assertRaises(StileError):
             state.block(self.paths, now=1.0)
         with open(path) as f:
             self.assertEqual(f.read(), "{not json")
-        self.assertIsNone(state.status(paths_for(P, {"HOME": "/nonexistent-x", "USERPROFILE": "Z:\\nope",
-                                                     "LOCALAPPDATA": "Z:\\nope", "APPDATA": "Z:\\nope"}),
-                                       now=1.0))
 
     def test_old_state_loads_and_shrinks_on_the_next_write(self):
         path = os.path.join(self.paths.state, "guard", "state.json")
@@ -83,8 +115,8 @@ class DoctorWiringTest(StateCase):
 
 
 class ModeTest(StateCase):
-    def test_new_state_warns_and_block_needs_nothing_else(self):
-        self.assertEqual(state.create(self.paths, now=1.0).mode, "warn")
+    def test_block_leaves_fix_and_install_never_resets(self):
+        state.fix(self.paths, "G-PRUNE", "n", now=1.0)
         s = state.block(self.paths, now=5.0)
         self.assertEqual((s.mode, s.mode_since), ("block", 5.0))
         self.assertEqual(state.load(self.paths).mode, "block")

@@ -120,6 +120,7 @@ class PollingHookTest(Base):
         self.assertIn("`gh pr checks <n> --watch`", m)
 
     def test_warn_mode_warns_and_both_modes_record_the_event(self):
+        self.set_warn()
         out, code = self.run_hook("sleep 300")
         obj = json.loads(out)
         self.assertEqual(code, 0)

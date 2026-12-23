@@ -19,7 +19,8 @@ shared machine and point agents to the safe stile command.
   substring and working-directory rules. On Windows every call runs the guard.
 - The guard fails open: an internal error is logged to `guard/errors.log` and the call goes through. The Claude hook
   always exits 0; the shim exits non-zero when it blocks a call.
-- A new install starts in warn mode, where rules only warn, until the controller runs `stile guard block`.
+- The guard blocks, also when its state file is absent, empty or corrupt (logged, and doctor D-X5 warns). `stile guard
+  fix` returns a placement to warn mode until `stile guard block`.
 - stile never edits an agent's permission settings. Where a permission denies something agents need, stile ships a
   narrow command to allow instead (`stile reap`).
 

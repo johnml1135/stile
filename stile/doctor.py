@@ -321,6 +321,9 @@ def check_dx5(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     if g is None:
         return _res("D-X5", "machine", "unknown", "guard state is not available")
     problems, fixes = [], []
+    if g.get("corrupt"):
+        problems.append("the guard state file is corrupt, so the guard blocks")
+        fixes.append("remove guard/state.json")
     if g.get("mode") == "warn":
         problems.append("the guard is in warn mode, so no rule blocks")
         fixes.append("stile guard block")

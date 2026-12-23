@@ -43,6 +43,9 @@ class Base(unittest.TestCase):
         self.env = env
         self.paths = paths_for(P, env)
 
+    def set_warn(self):
+        state.update(self.paths, lambda s: setattr(s, "mode", "warn"))
+
     def set_block(self):
         def change(s):
             s.mode = "block"
@@ -65,6 +68,7 @@ class PreToolUseTest(Base):
         return hook.pre_tool_use(stdin, m=M, p=P, paths=self.paths, now=1000.0, **kw)
 
     def test_pre_tool_use_pass_warn_block_outputs(self):
+        self.set_warn()
         self.assertEqual(self.run_hook(hook_json("git status")), ("", 0))
         out, code = self.run_hook(hook_json("git worktree prune"))
         self.assertEqual(code, 0)
@@ -117,6 +121,7 @@ class PreToolUseTest(Base):
         self.assertEqual((code, out.getvalue()), (0, ""))
 
     def test_bookkeeping_failure_never_changes_the_verdict(self):
+        self.set_warn()
         with mock.patch.object(state, "append_event", side_effect=OSError("disk full")):
             out, code = self.run_hook(hook_json("git worktree prune"))
             self.assertIn("systemMessage", json.loads(out))
@@ -230,6 +235,7 @@ class ShimTest(Base):
         return cm.exception, err.getvalue()
 
     def test_shim_execs_real_git_on_pass_and_warn(self):
+        self.set_warn()
         e, err = self.run_shim("status")
         self.assertEqual((e.real, e.argv, err), ("/real/git", ["/real/git", "status"], ""))
         e, err = self.run_shim("worktree", "prune")
@@ -258,6 +264,7 @@ class ShimTest(Base):
         self.assertIn("MachineError", self.errors())
 
     def test_shim_bookkeeping_failure_keeps_block_and_warn(self):
+        self.set_warn()
         with mock.patch.object(state, "append_event", side_effect=OSError("disk full")):
             e, err = self.run_shim("worktree", "prune")
             self.assertIsInstance(e, Exec)
@@ -338,6 +345,7 @@ class AgyHookTest(Base):
         self.assertIn("## Landing", steps[0]["systemMessage"]["systemMessage"])
 
     def test_pre_tool_use_pass_warn_block_and_other_tools(self):
+        self.set_warn()
         self.assertEqual(self.run_hook(agy_hook_json("git status")), ("{}", 0))
         self.assertEqual(self.run_hook(agy_hook_json("x", tool="read_file")), ("{}", 0))
         # warn mode logs to events.jsonl and emits "{}" (never "decision": "allow")
