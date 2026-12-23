@@ -488,8 +488,8 @@ def _count(r) -> int | None:
 
 
 def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]) -> bool:
-    """Is the submodule's origin a local repository inside one of the `doomed` folders, or one that cannot be shown to
-    lie outside them? Its tags are then no other copy of anything."""
+    """Is the origin of this submodule or nested repo a local repository inside one of the `doomed` folders, or one that
+    cannot be shown to lie outside them? Its tags are then no other copy of anything."""
     r = _git(m, p, sub, "ls-remote", "--get-url", "origin")
     url = "::" if r is None else r.out.strip()
     if url.lower().startswith("file://"):
@@ -506,13 +506,13 @@ def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]
                for x in (real, worktrees._norm(common.out.strip())) for d in doomed)
 
 
-def _submodule_unpushed(m: Machine, p: Placement, sub: str, tags: dict | None,
-                        doomed: tuple[str, ...]) -> tuple[int | None, str]:
-    """(commits of HEAD and the branches that the remote does not have, why tags did not count). Only a removal passes
-    `tags`, its cache of origin's answers; without it no tag counts and nothing is asked. A commit under a
-    tag counts as on the remote only when origin lists that tag with the same object id; origin is asked only when a
+def _unpushed(m: Machine, p: Placement, sub: str, tips: tuple[str, ...], tags: dict | None,
+              doomed: tuple[str, ...]) -> tuple[int | None, str]:
+    """(commits of `tips` that the remote does not have, why tags did not count), for a submodule or a nested repo. Only
+    a removal passes `tags`, its cache of origin's answers; without it no tag counts and nothing is asked. A commit under
+    a tag counts as on the remote only when origin lists that tag with the same object id; origin is asked only when a
     local tag holds some of the commits no remote branch has."""
-    revs = ("HEAD", "--branches", "--not", "--remotes")
+    revs = (*tips, "--not", "--remotes")
     n = _count(_git(m, p, sub, "rev-list", "--count", *revs))
     if not n or tags is None:
         return n, ""
@@ -520,10 +520,12 @@ def _submodule_unpushed(m: Machine, p: Placement, sub: str, tags: dict | None,
     if untagged is None or untagged == n:
         return n, ""
     local = _git(m, p, sub, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags")
-    if local is not None and _origin_goes_too(m, p, sub, doomed):
+    if local is None:
+        return n, ""
+    if _origin_goes_too(m, p, sub, doomed):
         return n, ("origin is not shown to outlive this removal (a local path inside what it deletes, or one git cannot "
                    "read), so its tags count for nothing")
-    if local is not None and sub not in tags:
+    if sub not in tags:
         tags[sub] = _git(m, p, sub, "ls-remote", "--tags", "origin", limit=TAGS_TIMEOUT_S)
     remote = tags.get(sub)
     if remote is None:
@@ -539,7 +541,7 @@ def _submodule_unpushed(m: Machine, p: Placement, sub: str, tags: dict | None,
 
 
 def _submodules(m: Machine, p: Placement, path: str, tags: dict | None,
-                admin: str | None) -> tuple[SubmoduleFact, ...] | None:
+                doomed: tuple[str, ...]) -> tuple[SubmoduleFact, ...] | None:
     r = _git(m, p, path, "submodule", "status", "--recursive")
     if r is None:
         return None
@@ -553,7 +555,7 @@ def _submodules(m: Machine, p: Placement, path: str, tags: dict | None,
         sub = os.path.join(path, fields[1])
         stash = _git(m, p, sub, "stash", "list")
         dirty = worktrees._count_dirty(m, p, sub)
-        unpushed, why = _submodule_unpushed(m, p, sub, None if admin is None else tags, (path, admin or path))
+        unpushed, why = _unpushed(m, p, sub, ("HEAD", "--branches"), tags, doomed)
         facts.append(SubmoduleFact(
             fields[1], dirty, unpushed,
             None if stash is None else len([x for x in stash.out.splitlines() if x.strip()]), why))
@@ -1170,11 +1172,13 @@ def _matching_clone(m: Machine, p: Placement, full: str) -> str | None:
     return None
 
 
-def _nested_repo(m: Machine, p: Placement, full: str) -> list[str]:
+def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
+                 doomed: tuple[str, ...] = ()) -> list[str]:
     """How an ignored nested git repo stands, judged as a worktree is: the kinds of work it holds ("dirty", "stash",
     "unpushed", "ignored", "unknown"); empty when it is a reproducible clone. Unpushed means a branch, tag or HEAD commit
-    that no remote-tracking ref holds and that the machine's own clone of the same origin does not hold either (a pin
-    fetched by sha leaves the remote-tracking refs stale)."""
+    that no remote-tracking ref holds, that the machine's own clone of the same origin does not hold either (a pin
+    fetched by sha leaves the remote-tracking refs stale) and that is under no tag origin lists (see `_unpushed`, which
+    also says what `tags` and `doomed` are)."""
     kinds: list[str] = []
     top = _git(m, p, full, "rev-parse", "--show-toplevel")
     if top is None or worktrees._norm(top.out.strip()) != worktrees._norm(full):
@@ -1199,6 +1203,7 @@ def _nested_repo(m: Machine, p: Placement, full: str) -> list[str]:
             tips.add(r.out.strip())
     twin = None
     looked = False
+    loose = []  # tips that neither the remote-tracking refs nor the twin clone hold
     for tip in sorted(tips):
         n = _count(_git(m, p, full, "rev-list", "--count", tip, "--not", "--remotes"))
         if n is None:
@@ -1208,9 +1213,10 @@ def _nested_repo(m: Machine, p: Placement, full: str) -> list[str]:
         if not looked:
             twin, looked = _matching_clone(m, p, full), True
         if twin is None or not (_git(m, p, twin, "branch", "-r", "--contains", tip) or _NONE).out.strip():
-            kinds.append("unpushed")
-            break
-    got = _ignored(m, p, full)
+            loose.append(tip)
+    if loose and _unpushed(m, p, full, tuple(loose), tags, doomed)[0] != 0:
+        kinds.append("unpushed")
+    got = _ignored(m, p, full, tags=tags, doomed=doomed)
     if got is None:
         return kinds + ["unknown"]
     if got[0]:
@@ -1238,7 +1244,8 @@ def _has_unreadable_dir(full: str) -> bool:
 
 
 def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], tuple[str, ...]] = (frozenset(), ()),
-             globs: tuple[pathglob.Matcher, pathglob.Matcher] | None = None):
+             globs: tuple[pathglob.Matcher, pathglob.Matcher] | None = None, tags: dict | None = None,
+             doomed: tuple[str, ...] = ()):
     """(work paths, nested repos that are work, rule hits) among the worktree's ignored content, or None when git could not say.
     `rules` is build_rules for the worktree's repo; `globs` is (keep, clean) from path_rules. A path a keep glob matches is
     work; one a clean glob matches is disposable unless its name is data or a secret; keep wins over clean, and both win
@@ -1297,7 +1304,7 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
                 work.append(x)
             return
         if os.path.lexists(os.path.join(full, ".git")):
-            for kind in _nested_repo(m, p, full):
+            for kind in _nested_repo(m, p, full, tags, doomed):
                 nested.append((rel, kind))
             return
         if kpat := keep.match(rel, True):
@@ -1328,7 +1335,7 @@ def _ignored(m: Machine, p: Placement, path: str, rules: tuple[frozenset[str], t
             if cpat and not (covered or _build_dir_here(path, x, outputs, pcache)):  # only the clean rule made it disposable
                 hits.extend(RuleHit(f, "clean", cpat, "data-name-wins") for f in found)
             for rel in repos:  # a clone inside a build dir is judged like one anywhere else
-                for kind in _nested_repo(m, p, os.path.join(path, rel)):
+                for kind in _nested_repo(m, p, os.path.join(path, rel), tags, doomed):
                     nested.append((rel, kind))
             return
         if _has_unreadable_dir(full):  # git lists nothing below a directory it cannot read: the whole directory is work
@@ -1476,7 +1483,7 @@ class Survey:
                  base: str | None = None, deep: bool = False, landed: dict | None = None, merged: bool = False,
                  cache_path: str | None = None, now: float | None = None, budget_s: float | None = None,
                  gh: dict | None = None, tags: dict | None = None):
-        self.tags = tags  # a removal's answers from submodule remotes; None (every listing) asks nothing
+        self.tags = tags  # a removal's answers from nested repos' remotes; None (every listing) asks nothing
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
@@ -1709,13 +1716,14 @@ class Survey:
         common = self.common(f) if not is_main else None
         admin = os.path.join(path, ".git") if is_main else _admin_dir(path, f.clone(m, p), common)
         wrefs = _worktree_refs(admin)
+        tags, doomed = None if admin is None else self.tags, (path, admin or path)  # for `_unpushed`
         got = None
         work = work or rescue_check  # a removal reads the work however it is forced: no force deletes unsaved work
         if work and exists:
-            subs = _submodules(m, p, path, self.tags, admin)
+            subs = _submodules(m, p, path, tags, doomed)
             records = worktrees._status(m, p, path)  # one read: the count and every name taken out of it
             dirty = None if records is None else len(records)
-            got = self._ignored_of(f.name, path)
+            got = self._ignored_of(f.name, path, tags, doomed)
             if got is not None:
                 icount, ignored, nested = len(got[0]), got[0][:MAX_LISTED], got[1][:MAX_LISTED]
                 hits = got[2]
@@ -1730,7 +1738,7 @@ class Survey:
             dirty, subs, icount = 0, (), 0
         unsave, hid, pdata = (), 0, ()
         if rescue_check and exists and not is_main:
-            unsave, embedded, hid, pdata = self.at_risk(f.name, path, got)
+            unsave, embedded, hid, pdata = self.at_risk(f.name, path, got, tags, doomed)
             nested = tuple(dict.fromkeys(nested + embedded))
         ignored_data: tuple[str, ...] = ()
         untracked_data: tuple[str, ...] = ()
@@ -1767,18 +1775,19 @@ class Survey:
             landing, lbase, lunique, f.main if self.want_landing else None, elsewhere, icount, ignored, nested, wrefs,
             merged, stale, hid, unsave, pdata, hits, path_rules(m, f.name, p)[2], ignored_data, untracked_data)
 
-    def _ignored_of(self, repo: str | None, path: str):
+    def _ignored_of(self, repo: str | None, path: str, tags: dict | None = None, doomed: tuple[str, ...] = ()):
         """`_ignored` for a worktree, read once per survey (a second look at the same tree reuses it)."""
         if path not in self._got:
-            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo), path_rules(self.m, repo, self.p)[:2])
+            self._got[path] = _ignored(self.m, self.p, path, build_rules(self.m, repo), path_rules(self.m, repo, self.p)[:2],
+                                      tags, doomed)
         return self._got[path]
 
-    def at_risk(self, repo: str | None, path: str, got=None):
+    def at_risk(self, repo: str | None, path: str, got=None, tags: dict | None = None, doomed: tuple[str, ...] = ()):
         """(unsaveable work files or None, embedded repos that are work) for a removal's tree."""
         if self._over_budget():
             return None, (), 0, None  # out of time: unknown (a blocker), never "may remove"
         if got is None:
-            got = self._ignored_of(repo, path)
+            got = self._ignored_of(repo, path, tags, doomed)
         data = build_rules(self.m, repo)[1]
         pdata = project_data(self.m, self.p, path, data, self._over_budget, build_rules(self.m, repo)[0])
         files = rescue_files.files_at_risk(self.m, self.p, path, None if got is None else got[0])
@@ -1792,7 +1801,7 @@ class Survey:
         names = [n for n in names if n not in cleaned[0] and not _data_here(
             twins, os.path.join(path, n), n.rsplit("/", 1)[-1], data,
             _in_build_path(n, build_rules(self.m, repo)[0]))]  # project data is blocked, never rescued; a clean-ruled untracked file is not saved
-        nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e)) or ()))
+        nested = tuple((e, k) for e in embedded for k in (_nested_repo(self.m, self.p, os.path.join(path, e), tags, doomed) or ()))
         return tuple(bad) + tuple(rescue_files.unsaveable(path, names)), nested, len(hidden), pdata
 
     def _path_index(self) -> tuple[dict[str, tuple], bool]:

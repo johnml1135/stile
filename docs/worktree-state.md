@@ -20,7 +20,8 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 A submodule's `unpushed` counts commits of its HEAD and branches that no remote branch holds and that are under no tag
 its `origin` lists with the same name and object id. Only `stile worktree remove` counts tags; listings and the sweep
 count them for nothing. It asks `origin` (15 s limit, once per removal) only when a local tag holds such a commit. If
-`origin` cannot be asked, or is a local path inside the worktree or its git admin dir, `why` says so.
+`origin` cannot be asked, or is a local path inside the worktree or its git admin dir, `why` says so. An ignored nested
+repo's `unpushed` follows the same tag rule, without a `why`.
 `ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are work, as `[path, kind]` with kind `dirty`, `stash`, `unpushed`, `ignored` or `unknown` (`nested-repo-<kind>`);
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.
