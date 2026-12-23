@@ -77,6 +77,7 @@ RESCUE_PREFIX = "refs/stile/rescue/"
 # How HEAD landed in the base. All but the last two (not landed; on a remote or on none) mean its work is in the base, so deleting the branch loses nothing.
 LANDINGS = ("at-base", "merged", "squash-merged", "patch-merged", "pr-merged", "pushed-unmerged", "unpushed")
 _GH_TIMEOUT_S = 20
+TAGS_TIMEOUT_S = 15  # the one network call a removal may make, per submodule
 # `git cherry` computes a patch id for every commit on both sides of the fork. Past these counts it is skipped and the
 # landing is "unknown" (a blocker, never a guess): a branch that old needs a person, not a loop over thousands of commits.
 CHERRY_MAX_BASE = 2000  # commits the base gained since the fork
@@ -417,10 +418,11 @@ def _git_timeout(limit: float = _GIT_TIMEOUT_S) -> float | None:
     return None if left <= 0 else min(limit, max(2.0, left))
 
 
-def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False, stdin: bytes | None = None):
+def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False, stdin: bytes | None = None,
+         limit: float = _GIT_TIMEOUT_S):
     """A git result, or None when git could not run, timed out, or the survey's time was up. With raw, `.raw` holds
     stdout's bytes (names git printed that are not UTF-8 survive there)."""
-    t = _git_timeout()
+    t = _git_timeout(limit)
     if t is None:
         return None
     try:
@@ -485,19 +487,45 @@ def _count(r) -> int | None:
     return int(r.out.strip()) if r is not None and r.out.strip().isdigit() else None
 
 
-def _submodule_unpushed(m: Machine, p: Placement, sub: str) -> tuple[int | None, str]:
-    """(commits of HEAD and the branches that the remote does not have, why tags could not be checked). A commit under a
+def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]) -> bool:
+    """Is the submodule's origin a local repository inside one of the `doomed` folders, or one that cannot be shown to
+    lie outside them? Its tags are then no other copy of anything."""
+    r = _git(m, p, sub, "ls-remote", "--get-url", "origin")
+    url = "::" if r is None else r.out.strip()
+    if url.lower().startswith("file://"):
+        url = re.sub(r"^/(?=[A-Za-z]:)", "", url[7:])
+    elif "::" in url:  # a remote helper: where it leads is unknown
+        return True
+    elif "://" in url or re.match(r"[^/\\]{2,}:", url):  # a URL or host:path; a single letter is a Windows drive
+        return False
+    real = worktrees._norm(os.path.join(sub, url))
+    common = _git(m, p, real, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None:
+        return True
+    return any((x + os.sep).startswith(worktrees._norm(d) + os.sep)
+               for x in (real, worktrees._norm(common.out.strip())) for d in doomed)
+
+
+def _submodule_unpushed(m: Machine, p: Placement, sub: str, tags: dict | None,
+                        doomed: tuple[str, ...]) -> tuple[int | None, str]:
+    """(commits of HEAD and the branches that the remote does not have, why tags did not count). Only a removal passes
+    `tags`, its cache of origin's answers; without it no tag counts and nothing is asked. A commit under a
     tag counts as on the remote only when origin lists that tag with the same object id; origin is asked only when a
     local tag holds some of the commits no remote branch has."""
     revs = ("HEAD", "--branches", "--not", "--remotes")
     n = _count(_git(m, p, sub, "rev-list", "--count", *revs))
-    if not n:
+    if not n or tags is None:
         return n, ""
     untagged = _count(_git(m, p, sub, "rev-list", "--count", *revs, "--tags"))
     if untagged is None or untagged == n:
         return n, ""
     local = _git(m, p, sub, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags")
-    remote = None if local is None else _git(m, p, sub, "ls-remote", "--tags", "origin")
+    if local is not None and _origin_goes_too(m, p, sub, doomed):
+        return n, ("origin is not shown to outlive this removal (a local path inside what it deletes, or one git cannot "
+                   "read), so its tags count for nothing")
+    if local is not None and sub not in tags:
+        tags[sub] = _git(m, p, sub, "ls-remote", "--tags", "origin", limit=TAGS_TIMEOUT_S)
+    remote = tags.get(sub)
     if remote is None:
         return n, ("could not ask origin which tags it has (git failed or timed out), so commits under a local tag "
                    "count as unpushed")
@@ -510,7 +538,8 @@ def _submodule_unpushed(m: Machine, p: Placement, sub: str) -> tuple[int | None,
     return (n if left is None else left), ""
 
 
-def _submodules(m: Machine, p: Placement, path: str) -> tuple[SubmoduleFact, ...] | None:
+def _submodules(m: Machine, p: Placement, path: str, tags: dict | None,
+                admin: str | None) -> tuple[SubmoduleFact, ...] | None:
     r = _git(m, p, path, "submodule", "status", "--recursive")
     if r is None:
         return None
@@ -524,7 +553,7 @@ def _submodules(m: Machine, p: Placement, path: str) -> tuple[SubmoduleFact, ...
         sub = os.path.join(path, fields[1])
         stash = _git(m, p, sub, "stash", "list")
         dirty = worktrees._count_dirty(m, p, sub)
-        unpushed, why = _submodule_unpushed(m, p, sub)
+        unpushed, why = _submodule_unpushed(m, p, sub, None if admin is None else tags, (path, admin or path))
         facts.append(SubmoduleFact(
             fields[1], dirty, unpushed,
             None if stash is None else len([x for x in stash.out.splitlines() if x.strip()]), why))
@@ -1446,7 +1475,8 @@ class Survey:
     def __init__(self, m: Machine, p: Placement, procs: _Procs | None = None, *, landing: bool = False,
                  base: str | None = None, deep: bool = False, landed: dict | None = None, merged: bool = False,
                  cache_path: str | None = None, now: float | None = None, budget_s: float | None = None,
-                 gh: dict | None = None):
+                 gh: dict | None = None, tags: dict | None = None):
+        self.tags = tags  # a removal's answers from submodule remotes; None (every listing) asks nothing
         """With landing=True each state also says how its HEAD landed in `base` (default: the repo's own default branch);
         deep=True lets a closed-merged pull request count, asked of gh when it is installed (never required)."""
         self.m, self.p, self.procs = m, p, procs
@@ -1682,7 +1712,7 @@ class Survey:
         got = None
         work = work or rescue_check  # a removal reads the work however it is forced: no force deletes unsaved work
         if work and exists:
-            subs = _submodules(m, p, path)
+            subs = _submodules(m, p, path, self.tags, admin)
             records = worktrees._status(m, p, path)  # one read: the count and every name taken out of it
             dirty = None if records is None else len(records)
             got = self._ignored_of(f.name, path)
@@ -1968,10 +1998,11 @@ def _pr_merged(gh: str, clone: str, branch: str, head: str, base_branch: str, ca
 def survey(m: Machine, p: Placement, path: str, *, work: bool = True, procs: _Procs | None = None,
            holders_waited_s: float = 0.0, landing: bool = False, base: str | None = None,
            deep: bool = False, landed: dict | None = None, merged: bool = False,
-           rescue_check: bool = False, gh: dict | None = None) -> WorktreeState:
+           rescue_check: bool = False, gh: dict | None = None, tags: dict | None = None) -> WorktreeState:
     """Gather the facts about the worktree at `path`. With work=False the dirty and submodule facts are left unknown
     (callers that will force the removal skip those slow reads); a verdict without force then blocks on them."""
-    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged, gh=gh).state(
+    return Survey(m, p, procs, landing=landing, base=base, deep=deep, landed=landed, merged=merged, gh=gh,
+                  tags=tags).state(
         path, work=work, holders_waited_s=holders_waited_s, rescue_check=rescue_check)
 
 
@@ -2289,7 +2320,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
-    kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True, gh=gh)  # one cache: gh is asked once (a caller's own `gh` seeds it)
+    kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True, gh=gh, tags={})  # one cache: gh is asked once (a caller's own `gh` seeds it)
     delete_data = frozenset(x.replace(os.sep, "/") for x in delete_data)
     vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work, delete_data=delete_data)
     state = survey(m, p, path, work=not force, procs=procs, holders_waited_s=waited, **kw)

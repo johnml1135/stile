@@ -134,30 +134,57 @@ class WorktreeStateTest(unittest.TestCase):
                 self.setUp()
                 r, sm = self.with_tagged_commit(*args)
                 git("push", "-q", "origin", "v1", cwd=sm)
-                self.assertEqual(self.codes(r.path), [])
+                self.assertEqual(self.codes(r.path), ["submodule-unpushed"])  # a listing counts no tag
+                real, asked = gitx.run_git, []
+
+                def spy(m, p, repo, *a, **kw):
+                    if a[:2] == ("ls-remote", "--tags"):
+                        asked.append(kw["timeout_s"])
+                    return real(m, p, repo, *a, **kw)
+
+                with mock.patch.object(gitx, "run_git", spy):
+                    self.codes(r.path)
+                    self.assertEqual(asked, [])
+                    ws.remove(self.m, "windows", r.path)
+                self.assertEqual(asked, [ws.TAGS_TIMEOUT_S])  # once for the removal's two surveys
+                self.assertFalse(os.path.exists(r.path))
+
+    def test_an_origin_that_is_removed_with_the_worktree_publishes_nothing(self):
+        r, sm = self.with_tagged_commit()
+        own = git("rev-parse", "--absolute-git-dir", cwd=sm)
+        link = os.path.join(self.tmp.name, "link")
+        urls = [".", "../machine", sm, own, Path(own).as_uri()]
+        try:
+            os.symlink(sm, link)
+            urls.append(link)
+        except OSError:
+            pass
+        for url in urls:
+            with self.subTest(url=url):
+                git("remote", "set-url", "origin", url, cwd=sm)
+                self.assertIn("outlive this removal", str(self.remove_refused(r.path)))
 
     def test_a_local_only_tag_publishes_nothing(self):
         r, _ = self.with_tagged_commit()
-        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+        self.assertEqual(self.codes(r.path, tags={}), ["submodule-unpushed"])
 
     def test_a_tag_with_another_id_on_the_remote_publishes_nothing(self):
         r, sm = self.with_tagged_commit("-a", "-m", "v1")
         git("push", "-q", "origin", "v1", cwd=sm)
         git("tag", "-f", "-a", "-m", "again", "v1", cwd=sm)  # same commit, another tag object
-        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+        self.assertEqual(self.codes(r.path, tags={}), ["submodule-unpushed"])
 
     def test_a_commit_on_top_of_a_pushed_tag_is_unpushed(self):
         r, sm = self.with_tagged_commit()
         git("push", "-q", "origin", "v1", cwd=sm)
         self.commit_in(sm, "h.txt")
-        fact, = ws.survey(self.m, "windows", r.path).submodules
+        fact, = ws.survey(self.m, "windows", r.path, tags={}).submodules
         self.assertEqual(fact.unpushed, 1)
 
     def test_an_unreachable_remote_refuses_and_says_why(self):
         r, sm = self.with_tagged_commit()
         git("push", "-q", "origin", "v1", cwd=sm)
-        git("remote", "set-url", "origin", os.path.join(self.tmp.name, "gone"), cwd=sm)
-        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+        git("remote", "set-url", "origin", "http://127.0.0.1:1/x", cwd=sm)
         self.assertIn("could not ask origin", str(self.remove_refused(r.path)))
 
     def test_the_remote_is_not_asked_when_no_local_tag_holds_the_commits(self):
@@ -165,7 +192,7 @@ class WorktreeStateTest(unittest.TestCase):
         git("tag", "old", cwd=sm)  # on a commit the remote branch holds
         self.commit_in(sm, "g.txt")
         git("remote", "set-url", "origin", os.path.join(self.tmp.name, "gone"), cwd=sm)
-        fact, = ws.survey(self.m, "windows", r.path).submodules
+        fact, = ws.survey(self.m, "windows", r.path, tags={}).submodules
         self.assertEqual((fact.unpushed, fact.why), (1, ""))
 
     def test_a_configured_keep_marker_blocks_like_stiles_own_and_an_unconfigured_one_does_not(self):
