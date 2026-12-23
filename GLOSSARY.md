@@ -20,11 +20,6 @@ A repo's clone on one placement: on the Windows drive for Windows, under `/home/
 own placement.
 _Avoid_: Mirror, copy, WSL repo
 
-**Adopt**:
-Moving a worktree's registration from another clone into this placement's clone, without touching its files, index,
-HEAD or branch.
-_Avoid_: Migrate, rehome, repair
-
 **Merge placement**:
 The placement that runs `stile land` for a repo and owns its main. stile's `machine.toml` holds it (`merge` per repo).
 

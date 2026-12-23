@@ -335,6 +335,10 @@ def check_dx5(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     return _res("D-X5", "machine", "ok", f"guard {g.get('mode', '?')}: no attempts", guard=g)
 
 
+FOREIGN_FIX = ("commit and push each one's work, then make it again with stile worktree new on this placement; "
+               "stile worktree state <path> says what holds the old one")
+
+
 def check_dx6(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     root = m.placements[p].repos_root
     clones = ctx.find_clones(root, p)
@@ -345,18 +349,17 @@ def check_dx6(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     if bad:
         return _res("D-X6", p, "fail", f"{len(bad)} registration(s) in {len({b['clone'] for b in bad})} clone(s) "
                     f"under {root} are not on the {p} filesystem",
-                    "stile worktree adopt --repo <name> --all (it also finishes interrupted adoptions from its "
-                    "journal); for a stuck one, resolve it by hand, then stile worktree adopt --clear-stuck <admin-id>",
+                    FOREIGN_FIX,
                     bad=bad, clones=len(clones))
     return _res("D-X6", p, "ok", f"{len(clones)} clone(s) under {root}, no foreign registrations", clones=len(clones))
 
 
-INHERITED_CONFIG_FIX = "created from inside an adopted worktree; run stile heal to give it its own config.worktree"
+INHERITED_CONFIG_FIX = "copied from another worktree by git worktree add; run stile heal to give it its own config.worktree"
 
 
 def check_dx8(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
-    """A worktree whose config.worktree was copied from an adopted worktree by `git worktree add` (Task 8 N1)."""
-    from .adopt import inherited_configs  # lazily: adopt is a command module
+    """A worktree whose config.worktree was copied from another worktree by `git worktree add`."""
+    from .heal import inherited_configs  # lazily: heal is a command module
 
     root = m.placements[p].repos_root
     clones = ctx.find_clones(root, p)
@@ -415,7 +418,7 @@ def check_dr3(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
         bad = foreign_registrations(ctx, m, p, clone)
         if bad:
             out.append(_res("D-R3", p, "fail", f"{repo.name}: {len(bad)} worktree registration(s) are not on the "
-                            f"{p} filesystem", "stile worktree adopt --repo " + repo.name + " --all",
+                            f"{p} filesystem", FOREIGN_FIX,
                             repo=repo.name, bad=bad))
         else:
             out.append(_res("D-R3", p, "ok", f"{repo.name}: every registration is on the {p} filesystem",

@@ -500,5 +500,5 @@ class WorktreesTest(unittest.TestCase):
         self.assertFalse(os.path.exists(r.path))
 
     def test_commands_registered(self):
-        for name in ("worktree new", "worktree list", "worktree remove", "worktree adopt", "twin new", "twin remove"):
+        for name in ("worktree new", "worktree list", "worktree remove", "twin new", "twin remove"):
             self.assertIn(name, cli.COMMANDS)

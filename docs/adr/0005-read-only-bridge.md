@@ -11,8 +11,7 @@ of refs is how work is lost.
 - Each placement runs a read-only, localhost-only `git daemon` (the bridge; `stile/install.py` `daemon_argv`,
   `stile/templates/stile-bridge.service`). The other placement fetches; nothing ever pushes over it.
 - `stile fetch-other` is the only code that writes `refs/remotes/<other>/*` (`stile/fetch.py`).
-- A placement clone registers only worktrees on its own placement. `stile worktree adopt` moves a registration into
-  this placement's clone without touching files, index, HEAD or branch.
+- A placement clone registers only worktrees on its own placement (doctor D-X6 and D-R3 report any other).
 - Each repo has one merge placement (`merge` in `machine.toml`) that owns main; `stile land` only fast-forwards it to
   a reviewed branch. `direct` repos use origin as the route and are never landed.
 - `stile twin` makes detached worktrees at one commit on both sides, and rolls both back on failure.

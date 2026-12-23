@@ -115,5 +115,5 @@ the rescue ref, `bytes_freed` and the caller (pid, ppid, a four-level parent cha
 removal; an intent that cannot be written is reported on stderr. `stile worktree removals [--since 24h] [--path SUBSTR]
 [--json]` lists it. Secret-looking values (secret flags, `key=value` with a secret-like key, `Bearer` tokens, `scheme://user:pass@`) are
 masked in every string before it is written, and the file is created mode 0600 on POSIX. On Windows the parent chain
-comes from a process snapshot and has names only: its records have no args. Adopt and install deletions are out of
+comes from a process snapshot and has names only: its records have no args. Install deletions are out of
 scope, and `git worktree remove` or `rm -rf` bypass stile and this log.

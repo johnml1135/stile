@@ -140,7 +140,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 |---|---|
 | `profile` | Render the full machine profile (`--hook`: the short SessionStart text). |
 | `doctor` | Check both placements. |
-| `worktree new\|list\|remove\|adopt` | Create, list, remove and adopt worktrees. |
+| `worktree new\|list\|remove` | Create, list and remove worktrees. |
 | `fetch-other` | Fetch refs from the other placement's bridge. |
 | `build-env` | Print the build environment. |
 | `twin new\|remove` | Create and remove a twin worktree. |
@@ -240,13 +240,13 @@ has no dependency on any terminal multiplexer); a failure never stops stile: it 
 ### Creating worktrees
 
 Agents create worktrees with `stile worktree new <repo> <branch>`, never with `git worktree add` run from inside a
-worktree. git copies the current worktree's `config.worktree` into the new one. For a worktree adopted from Windows,
+worktree. git copies the current worktree's `config.worktree` into the new one. For a worktree once moved from the Windows clone,
 that copy carries the Windows clone's settings (`core.autocrlf`, `core.symlinks`, `core.filemode`) and a
 `core.excludesFile` that lives in the other worktree's admin directory. `stile worktree new` runs in the clone root, so
 nothing is copied. A repo can declare `.stile/on-worktree-new`; on a POSIX placement `stile worktree new` runs the copy committed on the repo's default branch (never the new worktree's branch) with `sh` in the
 new worktree (a non-zero exit or a 300 s timeout (the hook runs in its own process group, which is killed) is a failure: the worktree is kept and its path printed last, `stile worktree new` prints the hook's last output lines and a `FAILED` line and exits 1; with `--json` the result keeps its fields with `ok: false`, `error`, `hook_failed` and `hook_output`; the `hook` field says how it ended).
 `stile twin new` treats a failed hook on either side as a twin failure and rolls both sides back.
-`stile doctor` (D-X8) and `stile worktree adopt` list such copies.
+`stile doctor` (D-X8) lists such copies and `stile heal` repairs them.
 
 If the branch already exists, `stile worktree new` says so (`reused existing branch <b> at <sha8>, N commits behind main, M commits not on main`; JSON `reuse`). A leftover (N > 0, M == 0) is refused: use a new name, or pass `--reset-to-main` to fast-forward it (refused when M > 0). A branch with its own commits (M > 0) is reused as a resume. `stile worktree remove <path> --delete-branch [--base REF] [--deep]` also deletes the branch, only when it has landed in the base (default: local main or origin/main): an ancestor, squash-merged (merging it would change nothing; a commit plus its revert counts, no content is lost), rebased and merged (every patch in the base, and no merge commits on the branch), or with `--deep` a merged pull request that `gh` reports for exactly that commit. Otherwise it reports why and keeps it.
 

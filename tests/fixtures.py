@@ -167,50 +167,9 @@ def two_clones(tmp: str | Path, case=None) -> tuple[str, str, Machine]:
         if os.sep == "/":
             # Tests act as W with a POSIX temp dir as its repos root. On the real W the root is a drive path and
             # ntpath joins it; here only the host's own joining reaches the temp dir. Production never joins a
-            # placement path the running placement cannot name (adopt translates the other clone with to_view).
+            # placement path the running placement cannot name.
             for target in ("stile.machine._join", "stile.worktrees._join"):
                 joiner = mock.patch(target, lambda p, *parts: os.path.join(*parts))
                 joiner.start()
                 case.addCleanup(joiner.stop)
     return str(win), str(wsl), m
-
-
-
-def fake_spellings(case, root: str | Path, running: str) -> dict:
-    """Patch stile.adopt.to_view and stile.adopt.spell so a temp tree reads like this PC's real paths.
-
-    <root>/windows (the D: clone's repos root) is spelled /mnt/d/repos on L and D:/repos on W; <root>/wsl (the ext4
-    repos root) is /home/you/work on L and //wsl.localhost/Ubuntu/home/you/work on W. to_view gives the running
-    placement the real temp path, so files are read and written for real; spell always gives the fake spelling, which
-    is what the classification's /home, /mnt and D:/ tests look at. Returns the prefixes by root.
-    """
-    root = Path(root)
-    roots = [
-        (str(root / "windows").replace("\\", "/"), "/mnt/d/repos", "D:/repos"),
-        (str(root / "wsl").replace("\\", "/"), "/home/you/work", "//wsl.localhost/Ubuntu/home/you/work"),
-    ]
-
-    def convert(path: str, view: str, distro: str | None, real_for_running: bool) -> str | None:
-        norm = path.replace("\\", "/")
-        for real, lsp, wsp in roots:
-            for prefix in (real, lsp, wsp):
-                if norm.lower() == prefix.lower() or norm.lower().startswith(prefix.lower() + "/"):
-                    rest = norm[len(prefix):]
-                    if view == "windows" and lsp.startswith("/home") and distro is None and real_for_running:
-                        return None  # an ext4 path has no Windows file name without the distro
-                    if view == running and real_for_running:
-                        return os.path.normpath(real + rest)
-                    return (lsp if view == "wsl" else wsp) + rest
-        return os.path.normpath(path) if view == running and os.path.isabs(path) else None
-
-    def to_view(path: str, view: str, distro: str | None = None) -> str | None:
-        return convert(path, view, distro, True)
-
-    def spell(path: str, as_p: str) -> str | None:
-        return convert(path, as_p, "Ubuntu", False)
-
-    for name, fake in (("to_view", to_view), ("spell", spell)):
-        patcher = mock.patch(f"stile.adopt.{name}", fake)
-        patcher.start()
-        case.addCleanup(patcher.stop)
-    return {"H": roots[0], "L": roots[1]}

@@ -194,20 +194,6 @@ class HealTest(unittest.TestCase):
         self.assertEqual("true", git("config", "--file", cw, "core.ignorecase", cwd=self.wsl))  # parity kept
         self.assertEqual([], self.run_heal())  # settled
 
-    def test_find_strays_sees_only_worktrees_attached_to_a_windows_clone(self):
-        root = Path(self.tmp.name, "work")
-        def wt(rel, gitdir):
-            d = root / rel
-            d.mkdir(parents=True)
-            (d / ".git").write_text("gitdir: " + gitdir)
-            return d
-        stray = wt("example-app.worktrees/a", "/mnt/d/repos/example-app/.git/worktrees/a")
-        loose = wt("review-x", "/mnt/d/repos/example-app/.git/worktrees/review-x")
-        wt("example-app.worktrees/b", "/home/j/work/example-app/.git/worktrees/b")
-        wt("example-app.worktrees/a/nested", "/mnt/d/x")  # inside a checkout: never looked at
-        (root / "example-app" / ".git").mkdir(parents=True)  # a clone
-        self.assertEqual(sorted([str(stray), str(loose)]), heal.find_strays(str(root)))
-
     def test_digest_lists_repairs_and_each_problem_once(self):
         now = time.time()
         problem = heal._act("r", "main", "failed", "dirty root")
@@ -574,7 +560,7 @@ class WorkDiskHealTest(unittest.TestCase):
         self.mount_works = False
         failed = self.heal()
         with mock.patch("stile.heal.heal_work_disk", lambda m, p, dry: failed), \
-                mock.patch("stile.heal.heal_strays", side_effect=AssertionError("must not run")):
+                mock.patch("stile.heal.heal_dotnet_tool_cache", side_effect=AssertionError("must not run")):
             acts = heal.heal(self.m, "wsl", dry=False)
         self.assertEqual([a["status"] for a in acts], ["failed"])
 
