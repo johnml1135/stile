@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import os
 import subprocess
+import tempfile
 import tomllib
 from pathlib import Path
 import unittest
@@ -32,6 +33,20 @@ _GIT_ENV = {
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_TERMINAL_PROMPT": "0",
 }
+
+
+# The only tests that write to a real disk (tests/run.py puts every other temporary file in memory), with the reason.
+DISK_TESTS = {
+    "test_writes_of_a_process_that_outlives_the_command_are_recorded": "tmpfs counts no writes (0.5 MB)",
+    "test_a_child_that_writes_shows_in_the_proc_io_delta": "tmpfs counts no writes (1 MB)",
+}
+
+
+def disk_tmp(test: unittest.TestCase) -> tempfile.TemporaryDirectory:
+    """A temp dir on a real disk, for a test on DISK_TESTS only."""
+    if test._testMethodName not in DISK_TESTS:
+        raise AssertionError(f"{test.id()} is not on tests.fixtures.DISK_TESTS")
+    return tempfile.TemporaryDirectory(dir="/var/tmp", prefix="stile-test-disk-")
 
 
 def min_raw() -> dict:
