@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -726,9 +727,21 @@ class UncommittedTest(NoLossCase):
             submodule_stash(n)
             git("submodule", "deinit", "-q", "-f", "x", cwd=n)
 
-        for change in (linked_worktree, linked_worktree_own_ref, custom_ref, submodule_branch, submodule_stash,
-                       submodule_dirty_ignored_by_status, deinitialised_submodule_branch,
-                       deinitialised_submodule_stash):
+        def removed_submodule_branch(n):
+            submodule_branch(n)
+            src = git("config", "remote.origin.url", cwd=n)
+            git("rm", "-q", "-f", "x", cwd=src)
+            self.raw_commit(src, "remove x")
+            shutil.rmtree(os.path.join(n, "x"))
+            git("pull", "-q", cwd=n)
+
+        for change, holder in ((linked_worktree, "dep-wt"), (linked_worktree_own_ref, "refs/worktree/mine of worktree"),
+                               (custom_ref, "held by ref refs/wip/x"), (submodule_branch, "held by submodule x"),
+                               (submodule_stash, "stash in submodule x"),
+                               (submodule_dirty_ignored_by_status, "submodule x"),
+                               (deinitialised_submodule_branch, "git dir .git/modules/x"),
+                               (deinitialised_submodule_stash, "git dir .git/modules/x"),
+                               (removed_submodule_branch, "held by git dir .git/modules/x")):
             with self.subTest(change.__name__):
                 self.setUp()
                 r = self.new()
@@ -736,6 +749,8 @@ class UncommittedTest(NoLossCase):
                 change(n)
                 code, out = self.remove(r.path)
                 self.assertRefused(code, out)
+                self.assertIn(holder, out["error"]["message"])
+                self.assertNotIn("push them", out["error"]["message"])
                 self.assertEqual(self.blocker_codes(r), ["nested-repo-work"])
                 self.assertTrue(os.path.isdir(n))
 
@@ -757,7 +772,15 @@ class UncommittedTest(NoLossCase):
             self.add_submodule(n)
             git("submodule", "deinit", "-q", "-f", "x", cwd=n)
 
-        for change in (prefetch_and_bisect, reflog_only, self.add_submodule, deinitialised_submodule):
+        def removed_submodule(n):
+            self.add_submodule(n)
+            src = git("config", "remote.origin.url", cwd=n)
+            git("rm", "-q", "-f", "x", cwd=src)
+            self.raw_commit(src, "remove x")
+            shutil.rmtree(os.path.join(n, "x"))
+            git("pull", "-q", cwd=n)
+
+        for change in (prefetch_and_bisect, reflog_only, self.add_submodule, deinitialised_submodule, removed_submodule):
             with self.subTest(change.__name__):
                 self.setUp()
                 r = self.new()
@@ -1213,6 +1236,26 @@ class SubmoduleTest(NoLossCase):
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/n.txt")))
+
+    def test_a_listing_leaves_a_submodules_off_branch_tags_to_the_removal(self):  # #189
+        r = self.make_sub()
+        src, sub = os.path.join(self.tmp.name, "sub"), os.path.join(r.path, "libs/sub")
+        git("checkout", "-q", "--detach", cwd=src)
+        self.commit(src, "old.txt")
+        git("tag", "old", cwd=src)
+        git("checkout", "-q", "main", cwd=src)
+        git("fetch", "-q", "--tags", "origin", cwd=sub)
+
+        def listed():
+            code, out = self.cli("worktree", "state", r.path, "--json")
+            return [b["code"] for b in json.loads(out)["worktrees"][0]["verdict"]["blockers"]]
+
+        self.assertNotIn("submodule-unpushed", listed())  # what the sweep reads before it calls remove
+        git("update-ref", "refs/wip/x", git("commit-tree", "-m", "mine", "HEAD^{tree}", "-p", "HEAD", cwd=sub), cwd=sub)
+        self.assertIn("submodule-unpushed", listed())
+        git("update-ref", "-d", "refs/wip/x", cwd=sub)
+        code, out = self.remove(r.path)
+        self.assertEqual(code, 0, out)
 
     def test_a_submodule_commit_only_a_tag_or_another_ref_holds_refuses(self):  # #189
         for ref in ("refs/tags/mine", "refs/wip/x"):
