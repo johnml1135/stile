@@ -6,7 +6,7 @@ removed. It changes nothing.
 ```
 {"schema": 1, "worktrees": [{
   "path", "placement", "own_placement", "registered", "repo", "branch", "head", "main_checkout", "exists",
-  "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash"}], "holders": [{"pid", "kind"}],
+  "locked", "dirty", "submodules": [{"path", "dirty", "unpushed", "stash", "why"}], "holders": [{"pid", "kind"}],
   "holders_waited_s", "keep", "last_activity", "detached_unique", "ignored_count", "ignored", "nested_repos", "worktree_refs",
   "landing", "landing_base", "landing_unique", "default_branch", "branch_elsewhere", "merged", "stale",
   "rules": [{"path", "rule", "pattern", "effect"}],
@@ -17,6 +17,9 @@ removed. It changes nothing.
 verdict treats it as a blocker (`unknown-*`). `overridable` says whether `stile worktree remove --force` would override
 that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout`, `unregistered`, `other-placement` or
 `detached-unique`, `worktree-refs` and `unknown-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
+A submodule's `unpushed` counts commits of its HEAD and branches that no remote branch holds and that are under no tag
+its `origin` lists with the same name and object id. `origin` is asked only when a local tag holds such a commit; if it
+cannot be asked, the tags count for nothing and `why` says so.
 `ignored_count` counts ignored paths that are not build output or cache and `ignored` lists the first 20 (`ignored-files` blocks on them; `--force` overrides); `nested_repos` lists ignored nested git repos that are work, as `[path, kind]` with kind `dirty`, `stash`, `unpushed`, `ignored` or `unknown` (`nested-repo-<kind>`);
 `worktree_refs` is `[ref, sha]` pairs from `refs/bisect`, `refs/worktree` and `refs/rewritten`. Without `--json` each worktree is one line: path, `may-remove` or
 `blocked`, and the blocker codes.

@@ -112,6 +112,60 @@ class WorktreeStateTest(unittest.TestCase):
         self.assertIn("stash", str(e))
         self.assertEqual(self.codes(r.path, force=True, rescue=True), ["submodule-stash"])  # a nested repo's work is never forced
 
+    def commit_in(self, sm, name):
+        """A commit in the submodule, pinned by the worktree so that only the submodule's own facts differ."""
+        Path(sm, name).write_text(name)
+        git("add", "-A", cwd=sm)
+        git("commit", "-q", "-m", name, cwd=sm)
+        git("commit", "-q", "-a", "-m", f"pin {name}", cwd=os.path.dirname(sm))
+
+    def with_tagged_commit(self, *tag_args):
+        """A submodule on a commit that no remote branch holds, under the local tag v1."""
+        r, sm = self.with_submodule()
+        self.commit_in(sm, "g.txt")
+        git("tag", *tag_args, "v1", cwd=sm)
+        return r, sm
+
+    def test_a_submodule_commit_under_a_pushed_tag_is_published(self):
+        for args in ((), ("-a", "-m", "v1")):
+            with self.subTest(args=args):
+                self.setUp()
+                r, sm = self.with_tagged_commit(*args)
+                git("push", "-q", "origin", "v1", cwd=sm)
+                self.assertEqual(self.codes(r.path), [])
+
+    def test_a_local_only_tag_publishes_nothing(self):
+        r, _ = self.with_tagged_commit()
+        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+
+    def test_a_tag_with_another_id_on_the_remote_publishes_nothing(self):
+        r, sm = self.with_tagged_commit("-a", "-m", "v1")
+        git("push", "-q", "origin", "v1", cwd=sm)
+        git("tag", "-f", "-a", "-m", "again", "v1", cwd=sm)  # same commit, another tag object
+        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+
+    def test_a_commit_on_top_of_a_pushed_tag_is_unpushed(self):
+        r, sm = self.with_tagged_commit()
+        git("push", "-q", "origin", "v1", cwd=sm)
+        self.commit_in(sm, "h.txt")
+        fact, = ws.survey(self.m, "windows", r.path).submodules
+        self.assertEqual(fact.unpushed, 1)
+
+    def test_an_unreachable_remote_refuses_and_says_why(self):
+        r, sm = self.with_tagged_commit()
+        git("push", "-q", "origin", "v1", cwd=sm)
+        git("remote", "set-url", "origin", os.path.join(self.tmp.name, "gone"), cwd=sm)
+        self.assertEqual(self.codes(r.path), ["submodule-unpushed"])
+        self.assertIn("could not ask origin", str(self.remove_refused(r.path)))
+
+    def test_the_remote_is_not_asked_when_no_local_tag_holds_the_commits(self):
+        r, sm = self.with_submodule()
+        git("tag", "old", cwd=sm)  # on a commit the remote branch holds
+        self.commit_in(sm, "g.txt")
+        git("remote", "set-url", "origin", os.path.join(self.tmp.name, "gone"), cwd=sm)
+        fact, = ws.survey(self.m, "windows", r.path).submodules
+        self.assertEqual((fact.unpushed, fact.why), (1, ""))
+
     def test_a_configured_keep_marker_blocks_like_stiles_own_and_an_unconfigured_one_does_not(self):
         r = self.new("lane")
         Path(r.path, ".example-keep").write_text("")

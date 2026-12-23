@@ -252,8 +252,9 @@ class _Procs(Protocol):
 class SubmoduleFact:
     path: str  # relative to the worktree
     dirty: int | None  # uncommitted changes; None = could not tell
-    unpushed: int | None  # commits on a branch or HEAD that no remote has; None = could not tell
+    unpushed: int | None  # commits on a branch or HEAD that no remote branch or tag has; None = could not tell
     stash: int | None  # stash entries; None = could not tell
+    why: str = ""  # why local tags could not be checked against the remote (they then count for nothing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,14 +405,14 @@ def _git_timeout(limit: float = _GIT_TIMEOUT_S) -> float | None:
     return None if left <= 0 else min(limit, max(2.0, left))
 
 
-def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False):
+def _git(m: Machine, p: Placement, cwd: str, *args: str, raw: bool = False, stdin: bytes | None = None):
     """A git result, or None when git could not run, timed out, or the survey's time was up. With raw, `.raw` holds
     stdout's bytes (names git printed that are not UTF-8 survive there)."""
     t = _git_timeout()
     if t is None:
         return None
     try:
-        r = gitx.run_git(m, p, cwd, *args, timeout_s=t, check=False, raw=raw)
+        r = gitx.run_git(m, p, cwd, *args, timeout_s=t, check=False, raw=raw, stdin=stdin)
     except (GitError, subprocess.TimeoutExpired):
         return None
     return None if r.timed_out or r.code != 0 else r
@@ -472,6 +473,31 @@ def _count(r) -> int | None:
     return int(r.out.strip()) if r is not None and r.out.strip().isdigit() else None
 
 
+def _submodule_unpushed(m: Machine, p: Placement, sub: str) -> tuple[int | None, str]:
+    """(commits of HEAD and the branches that the remote does not have, why tags could not be checked). A commit under a
+    tag counts as on the remote only when origin lists that tag with the same object id; origin is asked only when a
+    local tag holds some of the commits no remote branch has."""
+    revs = ("HEAD", "--branches", "--not", "--remotes")
+    n = _count(_git(m, p, sub, "rev-list", "--count", *revs))
+    if not n:
+        return n, ""
+    untagged = _count(_git(m, p, sub, "rev-list", "--count", *revs, "--tags"))
+    if untagged is None or untagged == n:
+        return n, ""
+    local = _git(m, p, sub, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags")
+    remote = None if local is None else _git(m, p, sub, "ls-remote", "--tags", "origin")
+    if remote is None:
+        return n, ("could not ask origin which tags it has (git failed or timed out), so commits under a local tag "
+                   "count as unpushed")
+    # Whole "<id>\t<ref>" lines: the same name and the same object. An annotated tag's "^{}" line matches no local ref.
+    pushed = set(local.out.splitlines()) & set(remote.out.splitlines())
+    if not pushed:
+        return n, ""
+    exclude = "".join(f"^{line.split()[0]}\n" for line in sorted(pushed)).encode()
+    left = _count(_git(m, p, sub, "rev-list", "--count", "--stdin", *revs, stdin=exclude))
+    return (n if left is None else left), ""
+
+
 def _submodules(m: Machine, p: Placement, path: str) -> tuple[SubmoduleFact, ...] | None:
     r = _git(m, p, path, "submodule", "status", "--recursive")
     if r is None:
@@ -485,10 +511,11 @@ def _submodules(m: Machine, p: Placement, path: str) -> tuple[SubmoduleFact, ...
             continue
         sub = os.path.join(path, fields[1])
         stash = _git(m, p, sub, "stash", "list")
+        dirty = worktrees._count_dirty(m, p, sub)
+        unpushed, why = _submodule_unpushed(m, p, sub)
         facts.append(SubmoduleFact(
-            fields[1], worktrees._count_dirty(m, p, sub),
-            _count(_git(m, p, sub, "rev-list", "--count", "HEAD", "--branches", "--not", "--remotes")),
-            None if stash is None else len([x for x in stash.out.splitlines() if x.strip()])))
+            fields[1], dirty, unpushed,
+            None if stash is None else len([x for x in stash.out.splitlines() if x.strip()]), why))
     return tuple(facts)
 
 
@@ -2006,7 +2033,7 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
                     "commits", False)
             elif s.unpushed:
                 add("submodule-unpushed", f"submodule {s.path} of {path} has {s.unpushed} unpushed commit(s) (on no "
-                    "remote); push them", False)
+                    "remote); push them" + (f"; {s.why}" if s.why else ""), False)
             elif s.stash is None:
                 add("unknown-submodules",
                     f"submodule {s.path} of {path}: could not tell whether it has stashed changes", False)
