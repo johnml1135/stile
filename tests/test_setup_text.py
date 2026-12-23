@@ -80,6 +80,10 @@ class InstallShTest(unittest.TestCase):
         self.assertLess(t.index("install.sh: no machine file"), t.index("rsync"))
         self.assertIn("exit 2", t)
 
+    def test_the_old_hook_filter_is_gone_before_new_code_is_current(self):
+        t = self.text
+        self.assertLess(t.index('rm -f "$share/bin/guard-filter.awk"'), t.index("rsync -a"))
+
     def test_l1_to_l5_steps(self):
         t = self.text
         for needle in ("rsync -a --delete", "ln -sfn", "install -D -m 0644", "bin/stile",

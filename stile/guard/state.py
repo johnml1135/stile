@@ -149,7 +149,7 @@ def _read(paths: Paths) -> GuardState | None:
         return None
     try:
         return GuardState.from_json(json.loads(raw))
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, RecursionError) as e:
         raise ValueError(str(e)) from e
 
 

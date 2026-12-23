@@ -79,6 +79,11 @@ class LoadTest(StateCase):
         self.assertIn("state.json is corrupt", self.errors())
         self.assertTrue(state.status(self.paths, 1.0)["corrupt"])
 
+    def test_a_deeply_nested_state_blocks(self):
+        self.write_state("[" * 100_000)
+        self.assert_blocks()
+        self.assertIn("state.json is corrupt", self.errors())
+
     def test_a_corrupt_state_blocks_is_logged_and_is_not_overwritten(self):
         path = self.write_state("{not json")
         self.assert_blocks()

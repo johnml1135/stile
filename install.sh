@@ -38,6 +38,8 @@ else
   sha="local"
 fi
 copy="$app/$sha"
+# The hook's filter belongs to the old code: without it every call runs the guard, until L4 writes the new one.
+rm -f "$share/bin/guard-filter.awk"
 mkdir -p "$copy/stile" "$copy/bin" "$copy/skills" "$share/bin"                       # L1: the package, the launchers install reads, the skills it links
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete --exclude __pycache__ "$repo/stile/" "$copy/stile/"
