@@ -167,41 +167,13 @@ def content_refusal(m: Machine, p: Placement, wt: str, rel: str) -> str | None:
 
 # ---------------------------------------------------------------- is the worktree idle
 
-def _fd_holders(root: str, base: str) -> list[str]:
-    """Pids with an open file descriptor whose target is under `base` (a fake /proc in tests, the real one live)."""
-    out = []
-    try:
-        pids = os.listdir(root)
-    except OSError:
-        return out
-    for pid in pids:
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
-        d = os.path.join(root, pid, "fd")
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for n in names:
-            try:
-                t = os.readlink(os.path.join(d, n)).removesuffix(" (deleted)")
-            except OSError:
-                continue
-            if t.startswith("/") and _inside(os.path.normcase(os.path.normpath(t)), base):
-                out.append(pid)
-                break
-    return out
-
-
 def busy_reason(wt: str, *, proc_root: str) -> str | None:
     """Why the worktree is in use (cwd, executable, mapped file, open file), or None."""
-    base = worktrees._norm(wt)
     held = worktree_state.ProcSnapshot(proc_root).holders(wt)
-    for kind, text in (("cwd", "has its cwd inside it"), ("exe", "runs an executable from it"), ("map", "maps a file from it")):
+    for kind, text in (("cwd", "has its cwd inside it"), ("exe", "runs an executable from it"), ("map", "maps a file from it"),
+                       ("fd", "has a file open under it")):
         if (pids := [h.pid for h in held if h.kind == kind]):
             return f"process {', '.join(pids[:5])} {text}"
-    if (pids := _fd_holders(proc_root, base)):
-        return f"process {', '.join(pids[:5])} has a file open under it"
     return None
 
 
