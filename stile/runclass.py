@@ -3,12 +3,13 @@
 Two processes. The caller (`run_classed`) admits the run and starts
 `systemd-run --user --scope --slice=stile-<class>.slice --unit=<name> --collect -- python -m stile.runclass ...`.
 systemd-run execs into that wrapper inside the scope. The wrapper (`scope_main`) starts the real command, forwards
-SIGTERM, SIGHUP and SIGQUIT to it, and when it exits reads the scope's own cgroup (cpu.stat usage_usec, memory.peak) while
+SIGTERM, SIGHUP and SIGQUIT to it (and then ends the rest of the scope), and when it exits reads the scope's own cgroup (cpu.stat usage_usec, memory.peak) while
 the scope is still alive, adds the totals to a small aggregate and rewrites a node_exporter textfile. Reading from inside
 the scope is what gets the last seconds a cAdvisor scrape misses. See docs/run-class.md.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import posixpath
@@ -32,6 +33,8 @@ BACKGROUND_SPACING_S = 10.0  # one background start per this many seconds, so th
 TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
+STOP_GRACE_S = 10.0  # after a stop signal: how long the command gets before the whole scope is ended
+STOP_KILL_S = 3.0  # after TERM to what is left in the scope: how long until KILL
 SCOPE_ENV = "STILE_RUN_SCOPE"  # <class>:<run id>:<1 if the outer run has a memory cap, else 0>, set for the outer run's command
 
 
@@ -441,11 +444,8 @@ def own_scope(d: str | None, klass: str, environ: Mapping[str, str] = os.environ
     return d if name.startswith(f"stile-{klass}-") and name.endswith(f"-{parts[1]}.scope") else None
 
 
-def leftover_io(d: str | None, proc: str = "/proc") -> tuple[int, int, bool]:
-    """(read bytes, write bytes, missed) of the processes still in cgroup `d` and below, without this one: what has not been
-    reaped into our own /proc/self/io. missed means one that is still there could not be read, so the sums are a lower bound.
-    Read after our own io, so a child we reap in between is not counted twice."""
-    r = w = 0
+def scope_pids(d: str | None) -> tuple[set[int], bool]:
+    """(processes in cgroup `d` and below without this one, True when part of the list could not be read)."""
     missed = False
     pids: set[int] = set()
     for path, _, _ in os.walk(d) if d else ():
@@ -455,6 +455,33 @@ def leftover_io(d: str | None, proc: str = "/proc") -> tuple[int, int, bool]:
         except (OSError, ValueError):
             missed = missed or os.path.exists(path)
     pids.discard(os.getpid())
+    return pids, missed
+
+
+def end_scope(d: str) -> None:
+    """TERM, then KILL after STOP_KILL_S, every process in cgroup `d` and below but this one. The pidfd is opened before the
+    membership check, so a pid that was reused is never signalled."""
+    for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGKILL):
+        for pid in scope_pids(d)[0]:
+            with contextlib.suppress(OSError):
+                fd = os.pidfd_open(pid)
+                try:
+                    at = cgroup_dir(f"/proc/{pid}/cgroup") or ""
+                    if at == d or at.startswith(d + "/"):
+                        signal.pidfd_send_signal(fd, sig)
+                finally:
+                    os.close(fd)
+        end = time.monotonic() + STOP_KILL_S
+        while scope_pids(d)[0] and time.monotonic() < end:
+            time.sleep(0.05)
+
+
+def leftover_io(d: str | None, proc: str = "/proc") -> tuple[int, int, bool]:
+    """(read bytes, write bytes, missed) of the processes still in cgroup `d` and below, without this one: what has not been
+    reaped into our own /proc/self/io. missed means one that is still there could not be read, so the sums are a lower bound.
+    Read after our own io, so a child we reap in between is not counted twice."""
+    r = w = 0
+    pids, missed = scope_pids(d)
     for pid in sorted(pids):  # a parent mostly before its child, so a child it reaps meanwhile is not counted twice
         io = proc_io(f"{proc}/{pid}/io")
         if io:
@@ -501,6 +528,8 @@ class Forwarder:
     def __init__(self, isatty: Callable[[], bool] | None = None) -> None:
         self.child = None
         self.pending: list[int] = []
+        self.stopped = self.tty_int = False  # a stop signal arrived; a terminal's Ctrl-C arrived
+        self.on_stop: Callable[[], object] = lambda: None
         self._isatty = isatty or (lambda: os.isatty(0))
         self.old: dict[int, object] = {}
         for sig in forward_signals():
@@ -508,7 +537,11 @@ class Forwarder:
 
     def _on(self, n, frame) -> None:
         if n == signal.SIGINT and self._isatty():
+            self.tty_int = True
             return
+        if not self.stopped:
+            self.stopped = True
+            self.on_stop()
         if self.child is None:
             self.pending.append(n)
         else:
@@ -545,7 +578,15 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
             opts[argv[i][2:]] = argv[i + 1]
             i += 2
     cmd = argv[i + 1:]
+    own = None if unscoped else own_scope(cgroup(), opts["class"])
     fwd = Forwarder()
+    ended: list[tuple[int, int, bool]] = []  # once the scope is ended: the io of what was still in it
+    if own:  # a stop signal ends the whole scope, at the latest STOP_GRACE_S later
+        def overdue(n, frame) -> None:
+            ended.append((0, 0, True))  # the command is still there; reaping it counts its io, the rest is lost
+            end_scope(own)
+        signal.signal(signal.SIGALRM, overdue)
+        fwd.on_stop = lambda: signal.setitimer(signal.ITIMER_REAL, STOP_GRACE_S)
     io0 = proc_io()
     try:
         child = popen(cmd)
@@ -555,6 +596,12 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
     fwd.attach(child)
     rc = child.wait()
     code = exit_code_of(rc)
+    if own:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        # a terminal's Ctrl-C is a stop only when the command ended by it: a debugger or REPL handles it and goes on
+        if not ended and (fwd.stopped or (fwd.tty_int and code == 128 + signal.SIGINT)):
+            ended.append(leftover_io(own))
+            end_scope(own)
     if unscoped:
         cpu, peak = rusage_children()
     else:
@@ -564,7 +611,7 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
     if exact:
         io = (*exact, False)
     elif io0 and io1:  # the wrapper's own io is near zero; the delta is the reaped child's, pending writeback included
-        left = (0, 0, False) if unscoped else leftover_io(own_scope(cgroup(), opts["class"]))
+        left = ended[0] if ended else (0, 0, False) if unscoped else leftover_io(own)
         io = (max(0, io1[0] - io0[0]) + left[0], max(0, io1[1] - io0[1]) + left[1], left[2])
     else:
         io = (*rusage_io(), True)
