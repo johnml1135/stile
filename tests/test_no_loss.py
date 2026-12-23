@@ -604,6 +604,74 @@ class UncommittedTest(NoLossCase):
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
 
+    def tagged_download(self, r, *clone_args):
+        """An ignored clone like a fetched dependency: HEAD detached at tag v1, whose commit no remote branch holds."""
+        src = os.path.join(self.tmp.name, "dep-src")
+        git("init", "-q", "-b", "main", src, cwd=self.tmp.name)
+        self.commit(src, "f.txt", "f\n")
+        git("checkout", "-q", "--detach", cwd=src)
+        self.commit(src, "release.txt", "release\n")
+        git("tag", "-a", "-m", "v1", "v1", cwd=src)
+        git("checkout", "-q", "main", cwd=src)
+        Path(r.path, ".gitignore").write_text("dep/\n")
+        git("add", ".gitignore", cwd=r.path)
+        self.raw_commit(r.path, "ignore dep")
+        n = os.path.join(r.path, "dep")
+        url = Path(src).as_uri() if clone_args else src  # --depth is ignored for a plain path
+        git("clone", "-q", *clone_args, url, n, cwd=r.path)
+        git("checkout", "-q", "--detach", "v1", cwd=n)
+        return n
+
+    def test_a_nested_repo_on_a_tag_its_origin_has_is_disposable(self):
+        for clone_args in ((), ("--depth", "1", "--branch", "v1")):
+            with self.subTest(clone_args=clone_args):
+                self.setUp()
+                r = self.new()
+                self.tagged_download(r, *clone_args)
+                self.assertEqual(self.blocker_codes(r), ["nested-repo-work"])  # a listing asks no remote
+                real, asked = gitx.run_git, []
+
+                def spy(m, p, repo, *a, **kw):
+                    if a[:2] == ("ls-remote", "--tags"):
+                        asked.append(kw["timeout_s"])
+                    return real(m, p, repo, *a, **kw)
+
+                with mock.patch.object(gitx, "run_git", spy):
+                    code, out = self.remove(r.path)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(asked, [ws.TAGS_TIMEOUT_S])  # once for the removal's two surveys
+                self.assertFalse(os.path.exists(r.path))
+
+    def test_a_nested_repo_with_more_than_its_origins_tags_blocks(self):
+        def commit_on_top(n):
+            self.commit(n, "mine.txt")
+
+        def local_only_tag(n):
+            self.commit(n, "mine.txt")
+            git("tag", "mine", cwd=n)
+            git("checkout", "-q", "--detach", "v1", cwd=n)
+
+        def moved_tag(n):
+            self.commit(n, "mine.txt")
+            git("tag", "-f", "v1", cwd=n)
+
+        def origin_unreachable(n):
+            git("remote", "set-url", "origin", Path(self.tmp.name, "gone").as_uri(), cwd=n)
+
+        def origin_removed_too(n):
+            git("remote", "set-url", "origin", ".", cwd=n)
+
+        for change in (commit_on_top, local_only_tag, moved_tag, origin_unreachable, origin_removed_too):
+            with self.subTest(change.__name__):
+                self.setUp()
+                r = self.new()
+                n = self.tagged_download(r)
+                change(n)
+                code, out = self.remove(r.path)
+                self.assertRefused(code, out)
+                self.assertIn("commits on no remote", out["error"]["message"])
+                self.assertTrue(os.path.isdir(n))
+
     def test_nested_repo_with_its_own_ignored_secret_blocks(self):
         r = self.new()
         n = self.nested_clone(r)

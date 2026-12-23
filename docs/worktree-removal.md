@@ -51,7 +51,11 @@ is reproducible only if it is clean, has no stash, holds no ignored file that is
 including its `info/exclude`), and every commit on HEAD, a branch or a tag is on a remote-tracking ref of its own or in
 the machine's own clone of the same origin URL (found through the machine file's repo list under the repos root; read
 only, nothing is fetched). A pin fetched by sha leaves its remote-tracking refs stale, so that clone is what proves it is
-pushed. Otherwise it blocks as `nested-repo-work` (the detail says dirty, stash, unpushed or ignored work) or
+pushed. A removal also counts a commit under a tag as pushed when the nested repo's `origin` lists that tag with the same
+name and object id (a fetched dependency sitting on a release tag), by the same proof as for a submodule
+([worktree-state.md](worktree-state.md)); `stile worktree state` asks no remote and still reports it. A local-only or
+moved tag, a commit on top of a tag, an `origin` that cannot be asked, or one inside what the removal deletes still
+blocks. Otherwise it blocks as `nested-repo-work` (the detail says dirty, stash, unpushed or ignored work) or
 `nested-repo-unknown`; with no such clone the unpushed check fails closed. An untracked directory that holds a repo is judged
 the same way, and a submodule's `submodule-*` blockers likewise. None of these is overridable by `--force`, and `--rescue`
 does not try to save a nested repo: commit and push it, or move it out. `verified` is never reported while one exists.
