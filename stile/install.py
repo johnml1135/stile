@@ -32,7 +32,7 @@ from . import __version__, agentscope, cli, manifest, sccacheunit, skills, slice
 from .errors import Refused, StileError, Usage
 from .guard import gen_agy, gen_claude, gen_codex, gen_filter, gen_shim
 from .guard import state as guard_state
-from .machine import Machine, Placement
+from .machine import Machine, Placement, digest_of
 from .paths import Paths, paths_for
 from .placement import other, other_placement_argv
 from .units import Unit
@@ -329,11 +329,15 @@ def step_launcher(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = 
         c2, l2 = remove_stale([ntpath.join(gb, "stile")], ("stile launcher",), dry)  # the old extensionless sh launcher
         return _step("launcher", changed or c2, lines + l2)
     outs = [Out(posixpath.join(paths.bin, "stile"), render_sh_launcher(m, p, paths), mode=0o755),
-            Out(posixpath.join(paths.bin, "pane-guard.sh"), _template("pane-guard.sh"), mode=0o644),  # sourced from .bashrc
-            Out(posixpath.join(paths.bin, "guard-filter.awk"), gen_filter.render(m.guardrails.rules))]
-    machine = _read(m.source)  # the launcher skips only while machine.toml still holds these bytes
-    if machine is not None:
-        outs.append(Out(posixpath.join(paths.bin, "guard-filter.toml"), "the machine file of the filter", blob=machine))
+            Out(posixpath.join(paths.bin, "pane-guard.sh"), _template("pane-guard.sh"), mode=0o644)]  # sourced from .bashrc
+    # The launcher skips only while machine.toml holds the bytes beside the filter: those of the rules in `m`. A file
+    # edited since it was loaded gets a filter that skips nothing.
+    machine, program = _read(m.source), os.path.join(paths.bin, "guard-filter.awk")
+    if machine is None or digest_of(machine) != m.digest:
+        outs.append(Out(program, gen_filter.NEVER))
+    else:
+        outs += [Out(program, gen_filter.render(m.guardrails.rules)),
+                 Out(posixpath.join(paths.bin, "guard-filter.toml"), "the machine file of the filter", blob=machine)]
     return _step("launcher", *put(outs, dry))
 
 

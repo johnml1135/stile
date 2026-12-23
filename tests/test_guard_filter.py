@@ -17,6 +17,7 @@ from stile.guard import gen_filter, polling, rules
 from stile.guard.decide import Call, evaluate
 from stile.guard.rules import GitFacts
 from stile.guard.state import GuardState
+from stile.machine import digest_of
 from stile.paths import paths_for
 from tests.test_guard_rules import M
 
@@ -63,7 +64,9 @@ def variants(c):
     yield from (c, f"true && {c}", f"{c} && true", f"true; {c}", f"true || {c}", f"echo x | {c}", f"{c} | tail -1",
                 f"echo $({c})", f"x=`{c}`", f"({c})", f"{{ {c}; }}", f"if true; then {c}; fi", f"cd /tmp\n{c}\necho done",
                 f"bash -c '{q}'", f'bash -lc "{d}"', f"eval '{q}'",
-                f"sudo env X=1 {c}", f"cmd='{q}'; $cmd", f"X='a b' {c}")
+                f"sudo env X=1 {c}", f"cmd='{q}'; $cmd", f"X='a b' {c}",
+                # a backslash that ends a comment, or is itself escaped, does not continue the line
+                f"# from C:\\tmp\\\n{c}", f"ls # x\\\n{c}", f"echo a\\\\\n{c}")
     words = c.split(" ")
     for i, w in enumerate(words[:4]):
         if len(w) > 1 and w.replace("-", "").isalnum():
@@ -159,13 +162,29 @@ class FilterTest(unittest.TestCase):
             self.write(path, gen_filter.render((Rule("G-X", ("wsl",), match, "u", "w", ("claude",)),)))
             self.assertFalse(self.skips(hook_input("ls"), path), match)
 
-    def launch(self, command, *, changed=False, filtered=True):
+    def test_a_comment_ending_in_a_backslash_hides_nothing(self):
+        for c in ("# from C:\\tmp\\\ngit worktree prune", "ls # x\\\npkill -f foo",
+                  "# x\\\np\\\nkill -f foo"):
+            self.assertFalse(self.skips(hook_input(c)), c)
+
+    def test_a_reads_name_with_an_option_or_a_path_still_reaches_the_guard(self):
+        from stile.machine import Match, Rule
+        rule = Rule("G-X", ("wsl",), Match(reads=("/opt/bin/tool -f",)), "u", "w", ("claude",))
+        path = os.path.join(self.tmp.name, "reads.awk")
+        self.write(path, gen_filter.render((rule,)))
+        for c in ("tool -xf a", "/usr/bin/tool -f", "python3 -mtool -f"):
+            self.assertFalse(self.skips(hook_input(c), path), c)
+        self.assertTrue(refused("/opt/bin/tool -xf a", (rule,)))
+
+    def launch(self, command, *, changed=False, filtered=True, between=False):
         """Install the launcher and run it, with a stand-in python that records its input. None: no Python started."""
         home = tempfile.mkdtemp(dir=self.tmp.name)
         paths = paths_for("wsl", {"HOME": home})
         os.makedirs(os.path.dirname(paths.machine_file))
         shutil.copy(os.path.join(REPO, "tests", "data", "machine.toml"), paths.machine_file)
-        m = dataclasses.replace(M, source=paths.machine_file)
+        with open(paths.machine_file, "rb") as f:
+            loaded = f.read() + (b"# as loaded, before an edit\n" if between else b"")
+        m = dataclasses.replace(M, source=paths.machine_file, digest=digest_of(loaded))
         install.step_launcher(m, "wsl", False, paths)
         if changed:
             with open(paths.machine_file, "a", encoding="utf-8") as f:
@@ -192,6 +211,7 @@ class FilterTest(unittest.TestCase):
         self.assertEqual(self.launch("pkill -f x"), hook_input("pkill -f x") + "\n")
         self.assertIsNotNone(self.launch("ls -la", changed=True))
         self.assertIsNotNone(self.launch("ls -la", filtered=False))
+        self.assertIsNotNone(self.launch("ls -la", between=True))  # machine.toml edited after install loaded it
 
 
 if __name__ == "__main__":
