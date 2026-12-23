@@ -1303,7 +1303,7 @@ def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
         unpushed = _unpushed(m, p, root, _sub_revs(tags), tags, doomed, AS_GIT_DIR)[0]
         if stash is None or unpushed is None:
             return kinds + ["unknown"]
-        where = "git dir " + os.path.relpath(root, full).replace(os.sep, "/")
+        where = "git dir " + os.path.relpath(os.path.realpath(root), os.path.realpath(full)).replace(os.sep, "/")
         for k, n in (("stash", stash.out.strip()), ("unpushed", unpushed)):
             if n:
                 add(k, where)
