@@ -264,8 +264,11 @@ class RunsOnWindows(unittest.TestCase):
             time.sleep(0.1)
         pid = int(read(marker))
         slow.kill()  # TerminateProcess on the launcher, as a timeout would
-        time.sleep(1)
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        for _ in range(50):  # Windows ends the job's processes after the launcher is gone; a busy runner takes over a second
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+            if str(pid) not in out:
+                break
+            time.sleep(0.2)
         self.assertNotIn(str(pid), out, "the real git outlived the launcher")
 
 
