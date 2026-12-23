@@ -165,7 +165,7 @@ def main():
     parser.add_argument('-j', '--jobs', type=int, default=min(16, os.cpu_count() or 1))
     parser.add_argument('modules', nargs='*', help='test modules to run (default: all)')
     parser.add_argument('--changed', action='store_true', help='run only the tests of files changed since origin/main')
-    parser.add_argument('--max-write-mb', type=float, help='fail when the run writes more than this to disk (Linux)')
+    parser.add_argument('--warn-write-mb', type=float, help='warn, without failing, when the run writes more than this to disk (Linux)')
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')
@@ -220,12 +220,8 @@ def main():
     if written is not None and written_before is not None:
         mb = (written - written_before) / 1e6
         print(f'Wrote {mb:.1f} MB to disk')
-        if args.max_write_mb is not None and mb > args.max_write_mb:
-            print(f'over the {args.max_write_mb:g} MB limit: keep temporary files under TMPDIR', file=sys.stderr)
-            failures.append(None)
-    elif args.max_write_mb is not None:
-        print('cannot measure disk writes here, so --max-write-mb cannot hold', file=sys.stderr)
-        failures.append(None)
+        if args.warn_write_mb is not None and mb > args.warn_write_mb:
+            print(f'::warning::The suite wrote {mb:.1f} MB to disk, over {args.warn_write_mb:g} MB: keep temporary files under TMPDIR')
     print('FAILED' if failures else 'OK')
     return bool(failures)
 

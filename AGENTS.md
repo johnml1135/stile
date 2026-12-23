@@ -8,7 +8,7 @@ Pointers for agents working on stile itself. The command reference is in [README
   module that only imports yours indirectly shows up there.
 - Report its exit code (`python3 tests/run.py --changed; echo $?`). `-j N` sets concurrency; module names run only those.
 - On Linux all temporary files are in `/dev/shm`; with memory short the runner waits, then stops. A test that needs a real
-  disk goes on `DISK_TESTS` in `tests/fixtures.py`. CI fails a Linux run that writes over 10 MB; that count misses processes nobody waits for and
+  disk goes on `DISK_TESTS` in `tests/fixtures.py`. CI warns about a Linux run that writes over 10 MB (cost limits never fail a run); that count misses processes nobody waits for and
   systemd units a test starts.
 - Enable the pre-push hook once per clone: `git config core.hooksPath scripts/hooks`. It runs `--changed` and refuses a
   push on failure.
