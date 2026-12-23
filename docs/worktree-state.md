@@ -17,8 +17,8 @@ removed. It changes nothing.
 verdict treats it as a blocker (`unknown-*`). `overridable` says whether `stile worktree remove --force` would override
 that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout`, `unregistered`, `other-placement` or
 `detached-unique`, `worktree-refs` and `unknown-refs` (`--rescue` resolves `detached-unique` and `worktree-refs`).
-A submodule's `unpushed` counts commits of its HEAD and branches that no remote branch holds and that are under no tag
-its `origin` lists with the same name and object id. Only `stile worktree remove` counts tags; listings and the sweep
+A submodule's `unpushed` counts commits of its refs and worktree HEADs (not the stash or `refs/prefetch/*`) that no
+remote branch holds and that are under no tag its `origin` lists with the same name and object id. Only `stile worktree remove` counts tags; listings and the sweep
 count them for nothing. It asks `origin` (15 s limit, once per removal) only when a local tag holds such a commit. If
 `origin` cannot be asked, or is a local path inside the worktree or its git admin dir, `why` says so. An ignored nested
 repo's `unpushed` follows the same tag rule, without a `why`.
