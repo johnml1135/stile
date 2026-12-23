@@ -630,8 +630,15 @@ class StopTests(unittest.TestCase):
     def driver(self, script):
         """Python source of a `stile run` caller running `script` in bash, `$D` being the test's directory."""
         cmd = ["bash", "-c", f"D='{self.dir}'; {script}"]
-        return ("import sys\nfrom stile import runclass\n"
-                f"sys.exit(runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r},\n"
+        short = ("import sys; from stile import runclass as r; r.STOP_GRACE_S, r.STOP_KILL_S = 1.0, 2.0; "
+                 "sys.exit(r.scope_main(sys.argv[1:]))")  # the wrapper, with short stop times
+        return ("import subprocess, sys\nfrom stile import runclass\n"
+                "def popen(argv, **k):\n"
+                "    if 'stile.runclass' in argv:  # a nested run starts its command itself\n"
+                "        i = argv.index('stile.runclass')\n"
+                f"        argv = [*argv[:i - 1], '-c', {short!r}, *argv[i + 1:]]\n"
+                "    return subprocess.Popen(argv, **k)\n"
+                f"sys.exit(runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r}, popen=popen,\n"
                 f"    textfile_dir={self.dir!r}, cwd={self.dir!r}, admit_wait_fn=lambda *a: None)[0])\n")
 
     def start(self, script):
@@ -693,13 +700,14 @@ class StopTests(unittest.TestCase):
         t = time.monotonic()
         p.send_signal(signal.SIGHUP)
         self.assertEqual(p.wait(timeout=60), 128 + signal.SIGKILL)
-        self.assertGreaterEqual(time.monotonic() - t, runclass.STOP_GRACE_S)
+        self.assertGreaterEqual(time.monotonic() - t, 1.0)  # the grace time the driver set
         self.assertEqual([pid for pid in pids if self.alive(pid)], [])
 
     def test_a_normal_exit_leaves_a_background_process_alive(self):
         p = self.start(f"sleep 100 >/dev/null 2>&1 & {self.mark('daemon')}")
+        daemon = self.pid("daemon")  # first, so it is stopped even when an assert fails
         self.assertEqual(p.wait(timeout=60), 0)
-        self.assertTrue(self.alive(self.pid("daemon")))
+        self.assertTrue(self.alive(daemon))
 
     def test_stopping_a_nested_run_leaves_the_outer_runs_processes(self):
         with open(os.path.join(self.dir, "inner.py"), "w", encoding="utf-8") as f:
@@ -786,9 +794,8 @@ class RunClassedTests(unittest.TestCase):
     def test_a_terminals_sigint_is_not_a_stop(self):
         stops = []
         for isatty, sigint_stops in ((True, False), (False, True)):
-            f = runclass.Forwarder(isatty=lambda: isatty)
+            f = runclass.Forwarder(isatty=lambda: isatty, on_stop=lambda: stops.append(1))
             try:
-                f.on_stop = lambda: stops.append(1)
                 f._on(signal.SIGINT, None)
                 self.assertEqual((f.stopped, f.tty_int), (sigint_stops, not sigint_stops))
             finally:

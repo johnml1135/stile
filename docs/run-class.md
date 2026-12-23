@@ -22,12 +22,13 @@ reaches the whole foreground group.
 
 After TERM, HUP, QUIT, or an INT that did not come from a terminal, the command gets the signal. Once it has ended, or 10 s
 later (`STOP_GRACE_S`), everything still in the run's own scope is ended too, children that called `setsid` included: TERM,
-then KILL 3 s later (`STOP_KILL_S`). That includes a build server that this run started and other runs may be using. The
+then KILL 10 s later (`STOP_KILL_S`). That includes a build server that this run started and other runs may be using. The
 exit code is still the command's and the exit record is written; the io of what was ended this way can be missing (the run
 then counts as estimated).
 
 - A terminal's Ctrl-C ends the scope only if the command then exits by it (killed by INT, or exit 130). A debugger or REPL
   that handles it goes on, and nothing else is ended.
+- Only stdin tells whether an INT came from a terminal: with stdin piped or redirected, Ctrl-C counts as a stop.
 - A run that ends without a signal is left alone: a background process it leaves behind keeps running.
 - Without a scope of its own (the unscoped fallback, a nested run) only the command gets the signal. Stopping a nested run
   therefore never ends other processes of the outer run; stopping the outer run ends them all.
