@@ -114,7 +114,7 @@ The `stile_textfile_last_write_timestamp_seconds{file}` gauge is in each file. `
 
 
 Not published: stile's own CPU. cAdvisor already reports the metrics units and the stile slices
-(`container_cpu_usage_seconds_total{id=~".*stile-.*"}`); only one-shot timer runs shorter than a scrape (load sample, heal,
+(`container_cpu_usage_seconds_total{id=~".*stile-.*"}`); only one-shot timer runs shorter than a scrape (heal,
 cache trim) are undercounted.
 
 For attribution by repo or worktree, run work in a `systemd-run --user --scope --unit=stile-<class>-<repo>-<id>`; cAdvisor

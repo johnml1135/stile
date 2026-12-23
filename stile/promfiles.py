@@ -178,7 +178,7 @@ def record_admit(admit_dir: str, entry: Mapping, *, lock: Callable | None = None
 
 def sweep_admit(state: str, now: float | None = None, *, lock: Callable | None = None) -> None:
     """Drop waiting asks idle past WAIT_IDLE_S and rewrite stile_admit.prom, so the waiting gauge never outlives its waiters
-    when nobody asks again (called by the 60 s sampler). Does nothing when nothing is waiting. Never raises."""
+    when nobody asks again (called by heal). Does nothing when nothing is waiting. Never raises."""
     try:
         tdir = textfile.dir_for(state)
         admit_dir = os.path.join(state, "admit")

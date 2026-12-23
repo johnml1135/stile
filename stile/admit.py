@@ -541,18 +541,6 @@ def _pending_files(d: str) -> list[str]:
         return []
 
 
-def pending_entries(d: str) -> list[dict]:
-    """The refusal runs not yet written to the log, for readers of the log. A run whose asker never asks again stays here
-    until some later admit sweeps it as idle: it is not lost, `load report` counts it."""
-    out = []
-    for n in _pending_files(d):
-        try:
-            out.append(json.loads(_read(os.path.join(d, n)))["entry"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return out
-
-
 def record_decision(d: str, entry: dict) -> None:
     """Append `entry` to the decision log. A refusal repeating an earlier one with the same (cwd, caller command line,
     reason) is counted in one pending record (`count`, first time, `last_time`; `caller_pid` is the first caller's)

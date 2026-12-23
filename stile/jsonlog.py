@@ -1,10 +1,12 @@
 """Append-only JSON-lines logs with size-capped rotation (`x.jsonl`, `x.jsonl.1`, ...): the admit decision log and the
-load samples. Writing never raises: a log that cannot be written must not stop an admit or a sampler run."""
+removal log. Writing never raises: a log that cannot be written must not stop an admit or a removal."""
 from __future__ import annotations
 
 import json
 import os
 from collections.abc import Iterator
+
+from .errors import Usage
 
 MAX_BYTES = 5 * 1024 * 1024
 KEEP = 3  # files kept in all: the live one and KEEP-1 rotated
@@ -54,3 +56,14 @@ def truncated_before(path: str, since: float, *, keep: int = KEEP) -> float | No
         return None  # never rotated: it holds everything ever written
     first = min((d["time"] for d in read(path, keep=keep) if isinstance(d.get("time"), (int, float))), default=None)
     return first if first is not None and first > since else None
+
+
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_since(text: str) -> float:
+    """Seconds in `24h`, `90m`, `2d` or `30s`."""
+    t = text.strip().lower()
+    if len(t) < 2 or t[-1] not in _UNITS or not t[:-1].isdigit() or int(t[:-1]) == 0:
+        raise Usage(f"--since wants a number and a unit s, m, h or d (e.g. 24h); got {text!r}")
+    return int(t[:-1]) * _UNITS[t[-1]]

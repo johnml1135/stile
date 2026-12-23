@@ -88,7 +88,7 @@ cannot starve every session (docs/agent-slices.md, "The pane memory limit").
   measured cores once read. The age ramp and the grant projection are removed: they existed to forecast load, which a
   measured stall makes unnecessary; fairness is a FIFO behind an older ticket that waits for CPU. New reason `cpu_pressure`.
 - Related: stile#35 (admit gate design), stile#82 (cache-trim CPU), stile#93 (admit leases undercount dotnet).
-- `stile-load`, `stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager, so
+- `stile-heal` and `wsl-cache-trim` are SYSTEM units in `system.slice`, outside the user manager, so
   `stile-background.slice`'s `CPUWeight=idle` does not reach them; they rely on their own `Nice=19`, idle IO and `CPUWeight=idle`
   inside `system.slice`. Adopting herdr moves its scopes under `user@1000.service`: stopping the user manager (linger is on; a
   WSL shutdown kills everything anyway) now ends every agent, which `/non-systemd` panes were outside of.
