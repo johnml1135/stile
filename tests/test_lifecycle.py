@@ -1,4 +1,4 @@
-"""Lifecycle callers on the worktree-state module (epic #1): twin remove, a seed-main worktree, adopt, heal, reap.
+"""Lifecycle callers on the worktree-state module (epic #1): twin remove, a seed-main worktree, heal, reap.
 
 Every case runs on temp repos built by tests.fixtures; nothing here touches a real worktree. Each deletion path asserts
 that work survives: the command refused and the files are still there, or what went was disposable.
@@ -175,7 +175,7 @@ class SeedWorktreeTest(unittest.TestCase):
 
 
 class SharedFactsTest(unittest.TestCase):
-    """#10: adopt, heal and reap read worktree facts from the module."""
+    """#10: heal and reap read worktree facts from the module."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -191,23 +191,15 @@ class SharedFactsTest(unittest.TestCase):
             os.symlink(cwd, os.path.join(root, str(pid), "cwd"), target_is_directory=True)
         return root
 
-    def test_one_scan_answers_holders_git_holders_and_git_running(self):
+    def test_one_scan_answers_holders_and_git_running(self):
         inside = os.path.join(self.tmp.name, "wt")
         os.makedirs(inside)
         root = self.proc(5, "git", ["git", "status"], cwd=inside)
-        self.proc(6, "git", ["git", "-C", os.path.join(self.tmp.name, "elsewhere"), "log"])
         self.proc(7, "bash", ["bash"], cwd=inside)
         snap = ws.ProcSnapshot(root, once=True)
         self.assertEqual({h.pid for h in snap.holders(inside)}, {"5", "7"})
-        self.assertEqual(snap.git_holders(inside), ("5",))
-        self.assertEqual(snap.git_holders(os.path.join(self.tmp.name, "elsewhere")), ("6",))
         self.assertTrue(snap.git_running())
         self.assertEqual(snap.scans, 1)
-
-    def test_a_git_naming_a_sibling_folder_prefix_still_counts_by_name_only(self):
-        root = self.proc(8, "git", ["git", "-C", "/x/feat-two"])
-        self.assertEqual(ws.ProcSnapshot(root).git_holders("/x/feat"), ("8",))  # adopt's rule: the name is in the command line
-        self.assertEqual(ws.ProcSnapshot(root).git_holders("/y/other"), ())
 
     def test_no_git_process_means_git_is_not_running(self):
         root = self.proc(9, "bash", ["bash"])
@@ -257,7 +249,7 @@ class SharedFactsTest(unittest.TestCase):
 
 
 class AdoptKeepIsAKeepReasonTest(unittest.TestCase):
-    """#10: machine.toml adopt_keep keeps a worktree from removal as well as from adopt."""
+    """#10: machine.toml adopt_keep keeps a worktree from removal."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

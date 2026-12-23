@@ -470,14 +470,13 @@ class MachineChecks(unittest.TestCase):
         r = one(doctor.run_checks(m, "windows", f.ctx(), {"D-X6"}), "D-X6")
         self.assertEqual(r.status, "fail")
         self.assertIn("PatchableInstaller", json.dumps(r.detail))
-        # Never point a person at the sweep that undoes an unfinished adoption (review D1).
+        # Never point a person at git's repair, which would rewrite the other placement's registration.
         self.assertNotIn("worktree repair", r.fix)
-        self.assertIn("stile worktree adopt", r.fix)
-        self.assertIn("--clear-stuck", r.fix)
+        self.assertIn("stile worktree new", r.fix)
         f2 = Fake(clones=["D:\\repos\\r", nested])
         self.assertEqual(one(doctor.run_checks(m, "windows", f2.ctx(), {"D-X6"}), "D-X6").status, "ok")
 
-    def test_dx8_config_worktree_copied_from_an_adopted_worktree(self):
+    def test_dx8_config_worktree_copied_from_another_worktree(self):
         m = machine()
         wt = "/home/you/work/r/.git/worktrees"
 
@@ -490,7 +489,7 @@ class MachineChecks(unittest.TestCase):
             return text.encode()
 
         files = {
-            wt + "/feat/config.worktree": cfg("feat", wt + "/feat/stile-exclude"),     # adopt's own: fine
+            wt + "/feat/config.worktree": cfg("feat", wt + "/feat/stile-exclude"),     # its own: fine
             wt + "/inner/config.worktree": cfg("feat", wt + "/feat/stile-exclude"),    # copied by worktree add
             wt + "/hand/config.worktree": cfg(None, "/home/you/elsewhere/ignore"),   # excludes outside its admin
             wt + "/plain/config.worktree": b"[core]\n\tsparseCheckout = true\n",
@@ -499,7 +498,7 @@ class MachineChecks(unittest.TestCase):
         r = one(doctor.run_checks(m, "wsl", f.ctx(), {"D-X8"}), "D-X8")
         self.assertEqual(r.status, "fail")
         self.assertEqual(sorted(b["admin_id"] for b in r.detail["bad"]), ["hand", "inner"])
-        self.assertIn("created from inside an adopted worktree", r.fix)
+        self.assertIn("copied from another worktree", r.fix)
         self.assertIn("config.worktree", r.fix)
         del f.files[wt + "/inner/config.worktree"], f.files[wt + "/hand/config.worktree"]
         self.assertEqual(one(doctor.run_checks(m, "wsl", f.ctx(), {"D-X8"}), "D-X8").status, "ok")

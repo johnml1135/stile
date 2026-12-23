@@ -11,6 +11,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -141,20 +142,98 @@ def heal_lock_files(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: 
     return out
 
 
+def _read_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+PARITY_MARK = "stile.parityFor"  # in a worktree's config.worktree: the admin id it was written for
+EXCLUDE_FILE = "stile-exclude"  # that worktree's own excludes file, in its admin directory
+
+
+def _git_config_values(text: str) -> dict[str, str]:
+    """The last value of each `section[.subsection].key` in a git config file; section and key lower-cased."""
+    out: dict[str, str] = {}
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("["):
+            head = line[1:line.find("]")] if "]" in line else line[1:]
+            name, _, sub = head.partition(" ")
+            sub = sub.strip().strip('"')
+            section = name.lower() + (f".{sub}" if sub else "")
+            continue
+        key, eq, value = line.partition("=")
+        value = value.strip() if eq else "true"
+        for mark in (" #", " ;", "\t#", "\t;"):
+            if not value.startswith('"') and mark in value:
+                value = value[:value.index(mark)].rstrip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        out[f"{section}.{key.strip().lower()}"] = value
+    return out
+
+
+def _fold_path(path: str) -> str:
+    t = path.replace("\\", "/").rstrip("/")
+    return t.lower() if re.match(r"^[A-Za-z]:/", t + "/") else t
+
+
+def inherited_configs(clone: str, *, listdir: Callable[[str], list[str]] | None = None,
+                      read: Callable[[str], bytes | None] = _read_bytes,
+                      join: Callable[..., str] = os.path.join) -> list[dict]:
+    """Worktrees of `clone` whose config.worktree came from another worktree. `git worktree add` run inside a worktree
+    that stile once moved from the other placement copies its config.worktree: the parity
+    keys and a core.excludesFile in the other worktree's admin directory. Flagged when stile.parityFor is not the
+    worktree's own admin id, or core.excludesFile lies outside its own admin directory. Stripping after checkout would
+    leave its files dirty, so heal (heal_inherited_config) re-owns it instead."""
+    def default_listdir(d: str) -> list[str]:
+        try:
+            return sorted(os.listdir(d))
+        except OSError:
+            return []
+
+    base = join(clone, ".git", "worktrees")
+    found = []
+    for name in (listdir or default_listdir)(base):
+        admin = join(base, name)
+        data = read(join(admin, "config.worktree"))
+        if data is None:
+            continue
+        values = _git_config_values(data.decode("utf-8", "replace"))
+        problems, row = [], {"clone": clone, "admin_id": name}
+        owner = values.get(PARITY_MARK.lower())
+        if owner is not None and owner != name:
+            row["parity_for"] = owner
+            problems.append(f"its config.worktree is stile's parity file for {owner}")
+        excludes = values.get("core.excludesfile")
+        if excludes is not None and not _fold_path(excludes).startswith(_fold_path(admin) + "/"):
+            row["excludes_file"] = excludes
+            problems.append(f"core.excludesFile {excludes} is outside its own admin directory")
+        if problems:
+            row["problem"] = "; ".join(problems)
+            found.append(row)
+    return found
+
+
 def heal_inherited_config(m: Machine, p: Placement, repo: RepoFacts, clone: str, dry: bool) -> list[dict]:
-    """A worktree made by `git worktree add` inside an adopted worktree carries that worktree's config.worktree
+    """A worktree made by `git worktree add` inside a worktree with stile's config.worktree carries a copy of it
     (doctor D-X8). Its parity keys stay as they are, so the checkout's status does not change; heal gives the
     worktree its own copy of the excludes file and its own stile.parityFor, so removing the other worktree
     cannot take them away."""
-    from . import adopt
     out = []
-    for row in adopt.inherited_configs(clone):
+    for row in inherited_configs(clone):
         admin = os.path.join(clone, ".git", "worktrees", row["admin_id"])
         cw = os.path.join(admin, "config.worktree")
         what = []
         src = row.get("excludes_file")
         if src:
-            own = os.path.join(admin, adopt.EXCLUDE_FILE)
+            own = os.path.join(admin, EXCLUDE_FILE)
             what.append(f"core.excludesFile -> {own}")
             if not dry:
                 try:
@@ -168,7 +247,7 @@ def heal_inherited_config(m: Machine, p: Placement, repo: RepoFacts, clone: str,
         if row.get("parity_for"):
             what.append(f"stile.parityFor {row['parity_for']} -> {row['admin_id']}")
             if not dry:
-                gitx.run_git(m, p, clone, "config", "--file", cw, adopt.PARITY_MARK, row["admin_id"])
+                gitx.run_git(m, p, clone, "config", "--file", cw, PARITY_MARK, row["admin_id"])
         out.append(_act(repo.name, "worktree-config", "would" if dry else "fixed",
                         f"{row['admin_id']}: " + "; ".join(what)))
     return out
@@ -257,65 +336,6 @@ def heal_dotnet_tool_cache(dry: bool, *, cache_dir: str | None = None) -> list[d
         out.append(_act("dotnet", "tool-cache", "would" if dry else "fixed",
                         f"{os.path.basename(f)}: {gone} lookup(s) to missing files"))
     return out
-
-
-STRAY_DEPTH = 4
-
-
-def _gitdir_of(path: str) -> str | None:
-    try:
-        with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as f:
-            line = f.readline().strip()
-    except OSError:
-        return None
-    return line[len("gitdir: "):] if line.startswith("gitdir: ") else None
-
-
-def find_strays(root: str, depth: int = STRAY_DEPTH) -> list[str]:
-    """WSL worktrees under `root` whose .git file still points into a Windows clone (/mnt/...)."""
-    out, todo = [], [(root, 0)]
-    while todo:
-        d, level = todo.pop()
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        for e in entries:
-            if not e.is_dir(follow_symlinks=False) or e.name.startswith(".") or e.name == "node_modules":
-                continue
-            if os.path.lexists(os.path.join(e.path, ".git")):  # a checkout: never descend into it
-                g = _gitdir_of(e.path)
-                if g and g.startswith("/mnt/"):
-                    out.append(e.path)
-            elif level + 1 < depth:
-                todo.append((e.path, level + 1))
-    return sorted(out)
-
-
-def heal_strays(m: Machine, p: Placement, dry: bool, only: set[str] | None = None) -> list[dict]:
-    """Adopt WSL worktrees that a raw `git worktree add` attached to a Windows clone (stile worktree adopt)."""
-    if p != "wsl":
-        return []
-    from . import adopt as adopt_mod
-    plans = []
-    for path in find_strays(m.placements[p].repos_root):
-        facts = adopt_mod._repo_of_path(m, p, path)
-        if facts is None or (only and facts.name not in only):
-            continue
-        plans.append(adopt_mod.plan(m, p, path, source=adopt_mod._default_source(m, p, facts), repo=facts.name))
-    if not plans:
-        return []
-    res = adopt_mod.adopt(m, p, plans, dry_run=dry, busy_retry=0)
-    repo_of = {pl.worktree: pl.repo for pl in plans}
-
-    def act(entry: dict, status: str, detail: str) -> dict:
-        return _act(repo_of.get(entry.get("worktree", ""), "?"), "adopt", status, detail)
-
-    acts = [act(a, "fixed", a["worktree"]) for a in res["adopted"]]
-    acts += [act(a, "would", a["worktree"]) for a in res.get("planned", [])]
-    acts += [act(a, "skipped", f"{a['worktree']}: {a['reason']}") for a in res["skipped"]]
-    acts += [act(a, "failed", f"{a['worktree']}: {a.get('error', '')}") for a in res["failed"] + res[adopt_mod.STUCK]]
-    return acts
 
 
 def sccache_builds(p: Placement, run) -> list[str] | None:
@@ -919,10 +939,6 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         return acts  # fail closed: the work volume is the base of every other repair
     if not dry:  # read each repo's manifest from origin/main (both placements) before anything uses its rules
         m, _ = manifest.refresh_machine(m, p, paths_for(p, os.environ).state)  # an unread repo keeps its cached copy; doctor D-M1 reports a bad one
-    try:
-        acts += heal_strays(m, p, dry, only)
-    except StileError as e:
-        acts.append(_act("*", "adopt", "failed", str(e)))
     if not only:
         acts += heal_audit(p, dry, audit_script=m.placements["wsl"].audit_script if p == "wsl" else None)
         acts += heal_dotnet_tool_cache(dry)

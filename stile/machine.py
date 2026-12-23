@@ -344,7 +344,7 @@ class Machine(_Json):
     guardrails: GuardFacts
     source: str
     digest: str  # sha256 of the file bytes
-    adopt_keep: tuple[str, ...] = ()  # worktree folders adopt classification always keeps (Task 8 fix round 2)
+    adopt_keep: tuple[str, ...] = ()  # worktree folders stile never removes
     lanes: LaneFacts = LaneFacts()
     agents: AgentsFacts = AgentsFacts()
 
