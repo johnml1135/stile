@@ -320,11 +320,15 @@ def check_dx5(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     g = ctx.guard_status()
     if g is None:
         return _res("D-X5", "machine", "unknown", "guard state is not available")
-    problems = []
+    problems, fixes = [], []
+    if g.get("mode") == "warn":
+        problems.append("the guard is in warn mode, so no rule blocks")
+        fixes.append("stile guard block")
     if g.get("unhonoured_7d", 0):
         problems.append(f"{g['unhonoured_7d']} agent attempt(s) at STILE_ALLOW in the last 7 days")
+        fixes.append("stile guard events")
     if problems:
-        return _res("D-X5", "machine", "warn", "; ".join(problems), "stile guard events", guard=g)
+        return _res("D-X5", "machine", "warn", "; ".join(problems), "; ".join(fixes), guard=g)
     return _res("D-X5", "machine", "ok", f"guard {g.get('mode', '?')}: no attempts", guard=g)
 
 
