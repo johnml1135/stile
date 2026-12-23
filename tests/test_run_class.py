@@ -616,6 +616,110 @@ class ServiceStopTests(unittest.TestCase):
         self.assertEqual(self.systemctl("is-active", scope), "active")
 
 
+@unittest.skipUnless(LINUX and runclass.systemd_available(), "needs a systemd user manager")
+class StopTests(unittest.TestCase):
+    """Real scopes: a `run_classed` caller in its own process is signalled. Only processes and scopes made here are stopped."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.env = {k: v for k, v in os.environ.items() if k != runclass.SCOPE_ENV}  # the suite may itself run in a scope
+        self.env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(runclass.__file__)))
+
+    def driver(self, script):
+        """Python source of a `stile run` caller running `script` in bash, `$D` being the test's directory."""
+        cmd = ["bash", "-c", f"D='{self.dir}'; {script}"]
+        return ("import sys\nfrom stile import runclass\n"
+                f"sys.exit(runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r},\n"
+                f"    textfile_dir={self.dir!r}, cwd={self.dir!r}, admit_wait_fn=lambda *a: None)[0])\n")
+
+    def start(self, script):
+        p = subprocess.Popen([sys.executable, "-c", self.driver("cat /proc/self/cgroup > $D/cgroup; " + script)], env=self.env)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def pid(self, name):
+        """The pid a script wrote to $D/<name> (written whole: tmp file then rename); it is killed at cleanup."""
+        path = os.path.join(self.dir, name)
+        end = time.monotonic() + 30
+        while not os.path.exists(path):
+            self.assertLess(time.monotonic(), end, f"no {name}")
+            time.sleep(0.05)
+        with open(path, encoding="utf-8") as f:
+            pid = int(f.read())
+        fd = os.pidfd_open(pid)  # a pidfd, so cleanup can never hit a reused pid
+        self.addCleanup(os.close, fd)
+        self.addCleanup(self.kill, fd)
+        return pid
+
+    def kill(self, fd):
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def alive(self, pid):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def scope_dir(self):
+        with open(os.path.join(self.dir, "cgroup"), encoding="utf-8") as f:
+            return runclass.CGROUP_ROOT + f.read().strip().split("::", 1)[1]
+
+    @staticmethod
+    def mark(name, pid="$!"):
+        return f"echo {pid} > $D/{name}.tmp; mv $D/{name}.tmp $D/{name}"
+
+    def test_term_ends_grandchildren_and_writes_the_record(self):
+        # one plain, one that ignores TERM (needs the KILL), one in its own session
+        p = self.start(f"sleep 100 & {self.mark('plain')}; (trap '' TERM; exec sleep 100) & {self.mark('deaf')}; "
+                       f"setsid sleep 100 & {self.mark('detached')}; {self.mark('main', '$$')}; exec sleep 100")
+        pids = [self.pid(n) for n in ("main", "plain", "deaf", "detached")]
+        scope = self.scope_dir()
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=60), 128 + signal.SIGTERM)
+        self.assertEqual([pid for pid in pids if self.alive(pid)], [])
+        self.assertEqual(runclass.scope_pids(scope)[0], set())
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "run-class.json")))
+
+    def test_a_command_that_ignores_the_signal_is_ended_after_the_grace_time(self):
+        p = self.start(f"trap '' HUP TERM; sleep 100 & {self.mark('child')}; {self.mark('main', '$$')}; wait")
+        pids = [self.pid("main"), self.pid("child")]
+        t = time.monotonic()
+        p.send_signal(signal.SIGHUP)
+        self.assertEqual(p.wait(timeout=60), 128 + signal.SIGKILL)
+        self.assertGreaterEqual(time.monotonic() - t, runclass.STOP_GRACE_S)
+        self.assertEqual([pid for pid in pids if self.alive(pid)], [])
+
+    def test_a_normal_exit_leaves_a_background_process_alive(self):
+        p = self.start(f"sleep 100 >/dev/null 2>&1 & {self.mark('daemon')}")
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertTrue(self.alive(self.pid("daemon")))
+
+    def test_stopping_a_nested_run_leaves_the_outer_runs_processes(self):
+        with open(os.path.join(self.dir, "inner.py"), "w", encoding="utf-8") as f:
+            f.write(self.driver(f"sleep 100 & {self.mark('inner_child', '$$')}; wait"))
+        p = self.start(f"sleep 100 & {self.mark('sibling')}; {sys.executable} $D/inner.py & {self.mark('inner')}; "
+                       f"wait $!; {self.mark('inner_rc', '$?')}; wait")
+        sibling, inner, child = self.pid("sibling"), self.pid("inner"), self.pid("inner_child")
+        os.kill(inner, signal.SIGTERM)
+        end = time.monotonic() + 30
+        while not os.path.exists(os.path.join(self.dir, "inner_rc")):
+            self.assertLess(time.monotonic(), end, "the inner run did not end")
+            time.sleep(0.05)
+        self.assertFalse(self.alive(child))
+        self.assertTrue(self.alive(sibling))
+        self.assertIsNone(p.poll())
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=60)
+        self.assertFalse(self.alive(sibling))
+
+
 class RunClassedTests(unittest.TestCase):
     def run_it(self, klass, rc, available=True, cmd=("echo", "hi"), **kw):
         popped, released, waits = [], [], []
@@ -678,6 +782,18 @@ class RunClassedTests(unittest.TestCase):
         finally:
             f.restore()
         self.assertEqual(got, [signal.SIGINT])
+
+    def test_a_terminals_sigint_is_not_a_stop(self):
+        stops = []
+        for isatty, sigint_stops in ((True, False), (False, True)):
+            f = runclass.Forwarder(isatty=lambda: isatty)
+            try:
+                f.on_stop = lambda: stops.append(1)
+                f._on(signal.SIGINT, None)
+                self.assertEqual((f.stopped, f.tty_int), (sigint_stops, not sigint_stops))
+            finally:
+                f.restore()
+        self.assertEqual(stops, [1])
 
     def test_signal_death_of_the_child_is_128_plus_signal(self):
         code, *_ = self.run_it("normal", -signal.SIGTERM)

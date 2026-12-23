@@ -18,6 +18,23 @@ signal in the spawn window is kept and forwarded as soon as the child exists. SI
 down (caller to wrapper to command); SIGINT is passed only when stdin is not a terminal, because a terminal's Ctrl-C already
 reaches the whole foreground group.
 
+## Stopping a run
+
+After TERM, HUP, QUIT, or an INT that did not come from a terminal, the command gets the signal. Once it has ended, or 10 s
+later (`STOP_GRACE_S`), everything still in the run's own scope is ended too, children that called `setsid` included: TERM,
+then KILL 3 s later (`STOP_KILL_S`). That includes a build server that this run started and other runs may be using. The
+exit code is still the command's and the exit record is written; the io of what was ended this way can be missing (the run
+then counts as estimated).
+
+- A terminal's Ctrl-C ends the scope only if the command then exits by it (killed by INT, or exit 130). A debugger or REPL
+  that handles it goes on, and nothing else is ended.
+- A run that ends without a signal is left alone: a background process it leaves behind keeps running.
+- Without a scope of its own (the unscoped fallback, a nested run) only the command gets the signal. Stopping a nested run
+  therefore never ends other processes of the outer run; stopping the outer run ends them all.
+- SIGKILL cannot be caught, and no scope property ends a scope when one of its processes dies. A killed wrapper (the
+  `stile.runclass` process) leaves the command and its children running with no exit record; `systemctl --user stop <unit>`
+  ends them. A killed caller leaves the run going, as below.
+
 Nothing is reserved after admission. If the caller is killed the command keeps running in its scope and still writes its exit
 record; it is never unaccounted.
 
