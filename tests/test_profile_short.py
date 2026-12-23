@@ -68,11 +68,10 @@ class ShortProfileTest(unittest.TestCase):
         self.assertNotIn("has its own landing rule", bare)
         self.assertNotIn("Repos with notes", bare)
 
-    def test_seed_main_and_kill_rules_always_shown(self):
+    def test_the_kill_rule_is_always_shown(self):
         for p in ("windows", "wsl"):
             for kw in ({}, {"cwd": "/home/you/work"}, {"source": "compact"}):
                 text = short(p, **kw)
-                self.assertIn("Never work or commit in a `seed-main` worktree", text, (p, kw))
                 self.assertIn("plain `kill` except for PIDs you started", text, (p, kw))
 
     def test_windows_paths_match_case_and_separator_insensitively(self):

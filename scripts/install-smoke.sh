@@ -2,7 +2,7 @@
 # Install smoke test for CI: installs stile into a throwaway HOME, runs the installed `stile --version` from inside a
 # checkout (it must name a commit, never "dev"), and `stile doctor` against examples/machine.example.toml (it must run
 # and return a structured result; the example machine need not pass).
-# It does not run the system step (it needs wsl.exe) and does not exercise follow_main unit rendering.
+# It does not run the system step (it needs wsl.exe).
 # install.sh's last step reaches into the real system through wsl.exe, so this refuses to run outside CI.
 set -euo pipefail
 [ "${CI:-}" = true ] && [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "${RUNNER_TEMP:-}" ] || { echo "install-smoke: runs only in GitHub Actions (CI, GITHUB_ACTIONS=true and RUNNER_TEMP set); install.sh would touch this machine's system files" >&2; exit 2; }
@@ -17,10 +17,8 @@ export HOME; HOME=$(mktemp -d)
 # wsl.exe guard above has already shown nothing here can reach a real Windows host.
 export WSL_DISTRO_NAME=ci-smoke
 log=$(mktemp)
-# The example machine turns follow_main on, which makes the user part enable a systemd unit for it; a CI runner has no
-# user systemd instance, so smoke-test with a copy of the example that has no follow_main line.
 machine=$HOME/machine.toml
-grep -v '^follow_main' "$repo/examples/machine.example.toml" >"$machine"
+cp "$repo/examples/machine.example.toml" "$machine"
 # The metrics stack downloads about 150 MB of pinned binaries; a smoke test skips them (its units are written but not
 # enabled while a binary is absent). It also could not enable them: the runner's user manager reads the real home, not this one.
 export STILE_SKIP_ONLINE=1

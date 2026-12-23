@@ -8,7 +8,7 @@ Windows + WSL guardrails for local agentic development.
 in many clones and worktrees on both sides. It is one standard-library Python package (3.13 or later, no
 dependencies) that runs on both placements (the Windows side and the WSL side). It keeps the machine's facts in one
 file and turns them into a profile agents read at startup, a guard against risky commands, a capacity check before
-builds, warm build seeds, a git bridge between the placements, and worktree commands that refuse by default to delete unpushed or busy work.
+builds, a git bridge between the placements, and worktree commands that refuse by default to delete unpushed or busy work.
 
 **Who it's for.** The person who owns such a machine and the agents they run on it. A lane runner such as herdr (the
 agent-session, pane and worktree orchestrator) is optional: any agent CLI that honours the hooks stile installs works.
@@ -22,24 +22,21 @@ flowchart LR
     M[machine.toml<br/>one file, both placements] --> P[profile<br/>startup text for agents]
     M --> G[guard<br/>git shim + hooks]
     M --> A[admit<br/>pressure, memory, disk]
-    M --> F[follow-main<br/>warm build seeds]
     M --> B[bridge<br/>read-only git daemon]
     D[doctor] -. checks .-> M
     D -. checks .-> G
     D -. checks .-> A
-    D -. checks .-> F
     D -. checks .-> B
     H[heal] -. repairs what doctor finds .-> D
-    R[repo .stile/<br/>repo-owned rules] --> F
+    R[repo .stile/<br/>repo-owned rules] --> D
 ```
 
-Read next: [GLOSSARY.md](GLOSSARY.md) for terms, [docs/](docs/) for design notes (build seeds, worktree state and
+Read next: [GLOSSARY.md](GLOSSARY.md) for terms, [docs/](docs/) for design notes (worktree state and
 removal), and [docs/adr/](docs/adr/README.md) for why stile is built this way. Agents working on stile itself start at
 [AGENTS.md](AGENTS.md).
 
 Assumptions: Windows 11 with WSL2 (systemd enabled), git and Python 3.13+ on both sides, `gh` for GitHub, and agents
 started through a lane runner or any agent CLI that honours the hooks stile installs. Nothing else is required of a lane runner.
-`follow-main` for a Windows-merged repo fast-forwards the Windows clone through `stile run`, which needs no herdr.
 
 ## Metrics
 
@@ -108,8 +105,8 @@ and deletes nothing. stile never compacts the WSL `ext4.vhdx`.
 ## Units
 
 One declared list of machine units drives `stile install`, `stile doctor` and `stile heal` ([ADR 0008](docs/adr/0008-one-declared-list-of-machine-units.md)).
-stile's own units (the bridge, the heal task and timer, the load sampler timer, the page-cache reclaim timer, the work-disk attach, the
-follow-main template) are on it; another tool adds its own by dropping a `*.toml` file in `~/.config/stile/units.d`
+stile's own units (the bridge, the heal task and timer, the load sampler timer, the page-cache reclaim timer, the work-disk attach) are
+on it; another tool adds its own by dropping a `*.toml` file in `~/.config/stile/units.d`
 (`%APPDATA%\stile\units.d` on Windows):
 
 ```toml
@@ -152,10 +149,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `guard status\|events\|review\|block\|fix\|check` | Manage guardrail rules. |
 | `hook session-start\|pre-tool-use` | Agent hook entry points. |
 | `notice set\|clear` | Set or clear the profile notice. |
-| `wait-main <repo>` | Poll GitHub (conditional `gh api`) until the repo's default branch tip moves; print the sha, exit 124 on timeout. |
 | `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |
-| `builds` | The build-check log per repo: last result, pass/fail streak, last 7 days, seed in use versus main (`--json`). |
-| `follow-main <repo>\|status` | One round of keeping a warm build at the tip of main for a repo whose manifest has a `[seed]` table (WSL only). |
 | `run --placement <p> -- <cmd>` | Run a command on the other placement and return its exit code and output ([docs/run.md](docs/run.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 | `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
@@ -254,49 +248,18 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 
 `stile worktree remove <path>` removes a worktree only when nothing is lost: it refuses uncommitted or untracked files, submodule work, ignored files that are not build output or cache (a local `.env`, a database, an ignored nested git clone with unpushed, stashed or dirty work), per-worktree refs (`refs/bisect`, `refs/worktree`, `refs/rewritten`), commits on no branch, locks, keep markers and busy folders, and says which. `--force` overrides only the uncommitted-file kinds (dirty, ignored, submodule): it speaks for what the check saw, never for commits, refs, locks, keep markers or busy folders, and a file written after the check still refuses the removal (the tree is renamed aside, compared with the check, and deleted only if unchanged). `--rescue` first saves a detached HEAD's commits and the per-worktree refs under `refs/stile/rescue/`. See [docs/worktree-removal.md](docs/worktree-removal.md).
 
-`stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, the seed, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
+`stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
 
 `stile worktree sweep [--repo R] [--apply]` removes finished, idle worktrees and their local branches (a dry run unless `--apply`; WSL only): a merged pull request whose head commit is the worktree's HEAD (`pr` repos) or a HEAD that reached `origin/main` (`direct` and `wsl` repos), idle for 2 hours, and every refusal of `worktree remove` passing; a repo opts out with `auto_remove = false`. `stile worktree trim --auto` trims only worktrees idle for 48 hours, or 1 hour under the disk warn level. An hourly timer runs both; doctor D-L20 warns when it stops succeeding. See [docs/worktrees.md](docs/worktrees.md).
 
-### Following main (warm build seeds)
+### New worktrees and build seeds
 
-Design record (seed contract, producer env `STILE_SEED_PRODUCER`, restore rules, `ignore_paths`, `quiet_seconds`/`max_stale_seconds`, onboarding checklist, measurements): [docs/build-seeds.md](docs/build-seeds.md). Optional `[seed]` keys: `ignore_paths = [globs]`, `quiet_seconds`, `max_stale_seconds`, `producer_admits`.
+stile never builds. `stile worktree new` runs the repo's own `.stile/on-worktree-new`, taken from the default branch; a
+repo that keeps build seeds restores one there, and its own build scripts save them.
 
-A repo opts in with a `[seed]` table in its own `.stile/manifest.toml` (`producer` names a `[build.modes]` command and is
-required; `worktree` defaults to `seed-main`; WSL only), read from origin/main ([ADR 0007](docs/adr/0007-repo-manifest.md),
-[examples/manifest.example.toml](examples/manifest.example.toml)). A repo without it is unaffected. machine.toml no longer
-takes `follow_main`; `merge` stays.
+### Bridge
 
-- Units: `stile install --user` (run by the install scripts) writes `~/.config/systemd/user/stile-follow-main@.service`, enables and starts `stile-follow-main@<repo>` for every repo whose manifest has `[seed]`, and disables and stops the instance of a repo that lost it.
-- Doctor: `stile doctor` checks D-F1 unit, D-F2 last result, D-F3 seed at main, D-F4 `gh auth status`, D-F5 seed worktree and keep markers, D-F6 the latest [no-op check](docs/build-seeds.md#no-op-check) (warns when it failed). D-F3 also fails when the seed is stale, idle and its main-move time is unknown for over 6 h.
-- Heal: `stile heal` re-enables or restarts a missing, inactive or failed unit once per run and asks follow-main to recreate a missing seed worktree (it never deletes one).
-- Pause: `stile follow-main pause <repo> [--reason ...]` writes `~/.local/state/stile/follow-main/<repo>.paused` and disables and stops the unit, so a reboot does not restart it (a paused round also exits at once). `stile install --user` and `stile heal` then leave the repo alone (an unreadable marker counts as paused) and doctor shows one WARN (D-F1) with the reason and the resume command.
-- Resume: `stile follow-main resume <repo>` enables and starts the unit, then clears the marker (a repo whose unit is not installed just loses the marker; install enables it). Do not mask or hand-stop the unit: that is what pause is for.
-- Bridge: `stile heal` also restarts a git bridge that does not accept connections (the Windows `\\stile\\bridge` task or `stile-bridge.service`). While the bridge is down, `stile worktree new` and `stile land` follow origin/main (only as a fast-forward) and say so on stderr and in the JSON `note`. To stop a bridge on purpose, `touch ~/.local/state/stile/bridge.paused` first (heal then skips bridges); remove the file to let heal restart it.
-
-`stile follow-main <repo>` runs one round and exits (the systemd user unit `stile-follow-main@<repo>` restarts it):
-wait for the GitHub tip to move (`wait-main`), sync local main as `stile worktree new` does (rechecking every 60 s for up
-to 10 min until it reaches the tip, then seeding whatever local main is), create the detached worktree or fast-forward
-it (a dirty one is refused, alerted through a profile notice, and left alone), write the keep markers there (`.stile-keep` and the `[lanes] keep_markers`; git-ignored
-through the clone's `info/exclude`) so cleanup keeps it, and run the command under nice and ionice once
-The admission gate says start. While it says wait, follow-main asks again every 5 s, so its ticket keeps its place and
-arrival time, and re-reads the tip every 60 s; once admitted it syncs again and builds only the newest tip, asking once more if that took over 30 s. The tip is held as `pending_tip` until it is settled, so a restart takes it up again. (For
-`producer_admits`, whose script does its own admission, exit 30 backs off instead: 30 s doubling to 10 min.) A failed round records the tip as attempted, alerts once per distinct message and waits
-for the next move. `stile follow-main status [repo]` prints `~/.local/state/stile/follow-main/<repo>.json`. `--now` seeds the
-current tip without waiting and `--command` replaces the command (dry runs).
-
-For a repo whose main comes from the Windows placement (`merge = "windows"`, like example-app) each round first runs
-`git fetch origin main:main` on the Windows clone through `stile run --placement windows` (fast-forward only, no working-tree change;
-git refuses it when main is checked out there or the move is not a fast-forward). A refusal alerts loudly, is recorded
-as `windows_ff` in the status file, and the round seeds whatever Windows main is, never the GitHub tip. The bridge fetch
-then moves WSL main, rechecked every 10 s for up to 60 s. The build runs with the placement's `stile build-env` variables
-plus a PATH holding `~/.dotnet`, `~/.local/bin` and `/usr/bin`, and without `CI`. If admit defers for 6 h the tip is kept
-as `pending_tip` and the next round retries it at once.
-
-**The seed worktree is nobody's working tree.** To remove it, delete the keep markers (`<worktree>/.stile-keep` and any `[lanes] keep_markers`) first:
-`stile worktree remove` refuses while the marker exists. Agents never work, edit, commit or check out a branch in
-`<repo>.worktrees/seed-main`; the profile says so for every opted-in repo. No commit guard enforces it: the guard has no
-per-path marker today, so this is documentation only.
+`stile heal` also restarts a git bridge that does not accept connections (the Windows `\\stile\\bridge` task or `stile-bridge.service`). While the bridge is down, `stile worktree new` and `stile land` follow origin/main (only as a fast-forward) and say so on stderr and in the JSON `note`. To stop a bridge on purpose, `touch ~/.local/state/stile/bridge.paused` first (heal then skips bridges); remove the file to let heal restart it.
 
 ### Killing processes
 
@@ -360,7 +323,7 @@ in its slice (docs/run-class.md). The answer comes from the class, CPU pressure 
 
 The gate is CPU pressure (issue 106): `/proc/pressure/cpu` "some" avg10 and avg60 (percent of time some task waited for a core) and
 `/proc/pressure/memory` "full" avg10, read at decision time. WSL requires them (`stile doctor` D-X11 fails without them). A normal
-run (and a seed) is refused when avg10 >= 40% or avg60 >= 50% (reason `cpu pressure some avg10 45% (limit 40%), avg60 ...`, metrics
+run is refused when avg10 >= 40% or avg60 >= 50% (reason `cpu pressure some avg10 45% (limit 40%), avg60 ...`, metrics
 reason `cpu_pressure`) or memory full avg10 >= 10% while memory is also short; an urgent run is refused only at avg10 >= 80%,
 avg60 >= 90% or memory full >= 25%. Without PSI on WSL a normal or background run is refused with an error naming `stile doctor` (D-X11); an urgent run passes on memory and disk with a stderr warning. Below the calm level (avg10 < 15% and avg60 < 20%) every ask is granted. Urgent skips the queue and the grant interval. Between calm and the
 gate asks go oldest first, one grant per `grant_interval_s` (default 15; reason `a run was admitted N s ago ...`, metrics reason
@@ -373,7 +336,7 @@ ceiling `stile load report` and the deep worktree scans compare the load average
 A refused normal ask takes a ticket `<state>/admit/wait.<key>.json` (key: the run's own pid; it keeps its first-refusal time).
 While an older ticket waits for CPU pressure and was seen asking within 180 s, a newcomer is held behind it unless pressure is calm
 (`cpu pressure queue: an older ask ... goes first`). A ticket is dropped when its process is gone and it has not asked for 60 s, or
-after 10 min of silence. Urgent runs and seeds do not queue behind waiters. Decisions run one at a time under
+after 10 min of silence. Urgent runs do not queue behind waiters. Decisions run one at a time under
 `<state>/admit/admit.lock`; a lock held too long is itself a wait.
 
 Every answer is appended to `<state>/admit/decisions.jsonl` (repeated refusals from one run collapse into one row with a count),

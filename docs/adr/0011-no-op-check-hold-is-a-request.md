@@ -1,9 +1,9 @@
 # 0011. A failing no-op check requests a hold; it does not hold a seed
 
-Status: accepted (stile#81)
+Status: withdrawn (stile#170). The no-op check, the held list and `STILE_SEED_HELD` are deleted. The text below is the record.
 
 ## Context
-The no-op check ([build-seeds](../build-seeds.md#no-op-check)) judges each seed. The owner wants a seed that fails kept
+The no-op check (the build-seeds note (deleted with stile#170)) judges each seed. The owner wants a seed that fails kept
 away from agents while the previous passing seed stays in use. The seed store is each repo's own code (ADR 0003): stile
 does not know its layout or how a restore picks a seed.
 

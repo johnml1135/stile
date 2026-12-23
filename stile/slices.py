@@ -9,7 +9,7 @@ Four slices, no CPU quotas, only weights (CPUWeight orders siblings and caps not
                           drop-in (root) on user.slice to bite.
   stile-urgent.slice      work that must not wait. CPUWeight 1000.
   stile-normal.slice      the default class. CPUWeight 100.
-  stile-background.slice  seed builds, follow-main, cache trim, scans, loops. CPUWeight=idle. It must be set on the
+  stile-background.slice  cache trim, scans, loops. CPUWeight=idle. It must be set on the
                           SLICE: idle on a scope whose parent slice has weight 100 still competes as an equal (spike
                           2026-12-14: normal scopes took 98 s of CPU against 2.5 s once the slice was idle).
 

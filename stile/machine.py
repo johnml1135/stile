@@ -201,17 +201,6 @@ def _within(path: str, base: str, p: Placement) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class FollowMain(_Json):
-    """Opt-in for `stile follow-main`: keep a warm build at the tip of the repo's default branch (WSL only)."""
-    worktree: str  # the worktree's name under the repo's WSL worktree root
-    command: tuple[str, ...]  # argv run in that worktree, under nice and ionice
-    producer_admits: bool = False  # the command admits each heavy step itself (example-app): follow-main skips its own admission and treats exit 30 as deferred
-    ignore_paths: tuple[str, ...] = ()  # git-style globs (`**` crosses folders): when every file changed since the last seeded sha matches one, the bump is skipped (nothing a build reads changed)
-    quiet_seconds: int = 0  # after the tip moves, wait until it has been still this long before building (0 = build at once)
-    max_stale_seconds: int = 0  # with quiet_seconds, never let the gap since the first unseeded tip exceed this (0 = 4 x quiet_seconds)
-
-
-@dataclass(frozen=True, slots=True)
 class Tool(_Json):
     """A tool a repo's build or tests need on PATH, declared in the repo's manifest; `stile doctor` checks it generically."""
     name: str  # the executable's name, looked up on PATH
@@ -221,25 +210,13 @@ class Tool(_Json):
 
 
 @dataclass(frozen=True, slots=True)
-class Incremental(_Json):
-    """`[build.incremental]`: how the no-op check builds and counts work (docs/build-seeds.md, "No-op check")."""
-    command: tuple[str, ...]  # argv of the repo's ordinary build, run in a fresh seeded worktree
-    counter: str = "files"  # "files" (build-output files changed), "msbuild-corecompile" or "cargo-fresh"
-    log: str = ""  # msbuild-corecompile: a detailed text log or .binlog the build writes (relative to the worktree); "" reads the build's output
-    timeout_seconds: int = 1800  # the check's own limit for its one build (it runs outside the round)
-    honours_hold: bool = False  # the repo's restore script skips STILE_SEED_HELD shas: only then is a failing seed really held back
-
-
-@dataclass(frozen=True, slots=True)
 class Manifest(_Json):
     """The repo's own rules, read from `.stile/manifest.toml` at origin/main (docs/adr/0007)."""
     modes: Mapping[str, tuple[str, ...]] = MappingProxyType({})  # named build modes: mode -> argv
-    seed: FollowMain | None = None  # set when the repo declares a [seed] producer
     tools: tuple[Tool, ...] = ()
     build_outputs: tuple[str, ...] = ()  # [build] outputs: directory names that are build output (worktree removal may delete them)
     build_data: tuple[str, ...] = ()  # [build] data: file name patterns that are never build output, wherever they sit
     worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
-    incremental: Incremental | None = None  # [build.incremental]: the no-op check's build command and counter
     worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
 
 
@@ -252,11 +229,10 @@ class RepoFacts(_Json):
     main: str
     worktrees: Mapping[Placement, str]
     note: str = ""  # optional per-repo instruction shown in the profile
-    follow_main: FollowMain | None = None  # the manifest's seed table; None when the repo declares none
     manifest: Manifest | None = None
-    manifest_error: str = ""  # why the cached manifest was refused; the repo then has no seed and no declared tools
+    manifest_error: str = ""  # why the cached manifest was refused; the repo then has no declared tools
     worktree_rules_unknown: bool = False  # the refused manifest names [worktree] rules (or is not readable TOML): keep rules are unknown
-    manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its seed is unknown, not absent
+    manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its rules are unknown, not absent
     trim: tuple[str, ...] = ()  # worktree-relative globs of regenerable caches `stile worktree trim` may delete in an idle worktree (docs/worktree-trim.md)
     auto_remove: bool = True  # false: `stile worktree sweep` never removes this repo's worktrees (docs/worktrees.md)
 
@@ -422,7 +398,6 @@ def load(path: str | None = None, state: str | None = None) -> Machine:
 
 _NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 _FOLDER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-_FOLLOW_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RULE_ID = re.compile(r"^G-[A-Z0-9-]+$")
 _POSIX_USER = re.compile(r"^[a-z_][a-z0-9_-]*$")
@@ -435,9 +410,6 @@ _REFUSED_ENV = ("PATH", "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "SCCACHE_SERV
 _REFUSED_ENV_PREFIX = ("STILE_",)
 _CACHE_SIZE = re.compile(r"^[1-9][0-9]*[KMGT]$")
 _REQUIRED = object()
-
-# machine.toml keys that moved into the repo's manifest (docs/adr/0007); the value names the manifest key.
-MOVED_REPO_KEYS = {"follow_main": "the `[seed]` table (and its build command under `[build.modes]`)"}
 
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit", "disk_reclaim"}
@@ -452,7 +424,7 @@ _GIT_STATE_PREDICATES = ("git_head_is_main", "branch_is_other")
 def validate(raw: dict, *, source: str, digest: str = "", manifests: Mapping[str, str] | None = None) -> Machine:
     """Pure: turns a parsed machine.toml into a Machine or raises MachineError. It reads nothing from the
     environment, so a file loads the same on Windows and on WSL. `manifests` maps a repo name to the text of its
-    `.stile/manifest.toml`; a repo without one has no land route and no seed."""
+    `.stile/manifest.toml`; a repo without one has no land route."""
     m = _Validator(source).machine(raw, digest)
     if manifests:
         from . import manifest
@@ -886,9 +858,6 @@ class _Validator:
         out, seen = [], set()
         for i, t in enumerate(v):
             k = f"repos[{i}]"
-            for moved, home in MOVED_REPO_KEYS.items():
-                if isinstance(t, dict) and moved in t:
-                    self.fail(f"{k}.{moved}", f"moved to the repo's own manifest: declare it as {home} in .stile/manifest.toml (docs/adr/0007)")
             t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim", "auto_remove"},
                            ("name", "merge", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")

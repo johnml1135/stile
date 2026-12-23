@@ -38,7 +38,7 @@ hold, and a fact stile could not learn counts as "no":
   ctime), and no process has it as cwd, executable, mapped file or open file. These are the signals `trim` uses.
 - **Every refusal of `stile worktree remove` passes:** uncommitted or untracked files that are not ignored, ignored files that
   are work, unpushed commits, keep markers (`.stile-keep`, `.keep` in a build folder, the manifest's `[worktree] keep`), the
-  follow-main seed, the root clone, `adopt_keep`, a git lock, busy processes, a nested `.git` with work, project data.
+  the root clone, `adopt_keep`, a git lock, busy processes, a nested `.git` with work, project data.
   A worktree whose branch is not known to have landed is kept even if its pull request merged.
 - **The repo is not opted out** (below), the worktree is under the repo's worktrees root, and its branch is not the other
   placement's (`windows/...` from WSL). A detached worktree has no branch to match and is kept.

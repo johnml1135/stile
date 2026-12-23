@@ -23,7 +23,7 @@ Pointers for agents working on stile itself. The command reference is in [README
 ## Where things are
 - Terms: [GLOSSARY.md](GLOSSARY.md).
 - Decisions: [docs/adr/](docs/adr/README.md) (read before changing a design).
-- Design notes: [docs/](docs/): build-seeds.md, worktree-state.md, worktree-removal.md.
+- Design notes: [docs/](docs/): worktree-state.md, worktree-removal.md.
 - Example machine file: [examples/machine.example.toml](examples/machine.example.toml).
 - Code: `stile/` (one standard-library package, Python 3.13+, no dependencies).
 

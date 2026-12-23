@@ -75,7 +75,7 @@ Branch blockers (`branch-unmerged`, `branch-elsewhere`, `default-branch`, `unkno
 _Avoid_: Warning, error
 
 **Keep reason**:
-Why a worktree's files must stay whole: machine config (the repo's manifest `[seed]` worktree, or an `adopt_keep` entry), a `.stile-keep` marker or a `[lanes] keep_markers` file at its root, or a `.keep` file inside a build
+Why a worktree's files must stay whole: machine config (an `adopt_keep` entry), a `.stile-keep` marker or a `[lanes] keep_markers` file at its root, or a `.keep` file inside a build
 directory under it. It is a blocker that nothing overrides until the marker is deleted. The search never enters `node_modules` or `.venv` (markers there are not honoured),; everything else is searched to depth 6.
 _Avoid_: Pin, lock (a git worktree lock is its own blocker)
 
@@ -90,10 +90,6 @@ _Avoid_: Quota, cache limit
 
 **Unit** (of a cache):
 The tool's own whole entry in a cache (a package version, a crate, a browser build). Eviction takes whole units only.
-
-**No-op check**:
-The test `stile follow-main` runs on each seed it produces: restore the seed into a fresh scratch worktree as an agent gets it, run the repo's declared build, and count the work done (build-output files changed, or the repo's own counter in `[build.incremental]`). Zero work with evidence passes. A failing seed gets a hold request (a real hold only where the repo's restore honours `STILE_SEED_HELD`); infrastructure failures are errors and request nothing. The result goes to the check log (`stile builds`, doctor D-F6); it raises no alert.
-_Avoid_: Smoke test, seed validation
 
 **Priority class**:
 One of `urgent`, `normal` or `background`: the CPU weight a unit of heavy work runs at, set by the systemd slice it lives in

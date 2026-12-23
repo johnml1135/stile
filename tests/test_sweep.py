@@ -14,7 +14,7 @@ from unittest import mock
 
 from stile import autoclean, doctor_hosts, install, sweep, trim, worktree_state, worktrees
 from stile.errors import Refused, Usage
-from stile.machine import DiskFact, FollowMain
+from stile.machine import DiskFact
 from tests.fixtures import GIT, git, machine_from_raw, min_raw, posix_only, two_clones
 
 NOW_SHIFT = 24 * 3600  # "now" is a day on, so everything just written is idle
@@ -240,12 +240,6 @@ class SweepTest(unittest.TestCase):
         wt = self.merged()
         Path(wt, ".stile-keep").write_text("")
         self.assert_kept(wt, "feat", "blocked:keep")
-
-    def test_the_seed_worktree_is_kept(self):
-        wt = self.merged("seedwt")
-        repo = dataclasses.replace(self.m.repos[0], follow_main=FollowMain(worktree="seedwt", command=("x",)))
-        self.m = dataclasses.replace(self.m, repos=(repo,))
-        self.assert_kept(wt, "seedwt", "blocked:keep", "seed")
 
     def test_a_locked_worktree_is_kept(self):
         wt = self.merged()

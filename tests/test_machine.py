@@ -48,14 +48,13 @@ class DirectRouteTest(unittest.TestCase):
         m = load(str(ROOT / "examples" / "machine.example.toml"))
         self.assertEqual(m.machine, "EXAMPLE-PC")
         self.assertEqual(m.repo("example-app").merge, "windows")
-        self.assertIsNone(m.repo("example-app").follow_main)  # seed rules come from the repo's manifest
 
     def test_example_manifest_parses(self):
         from stile import manifest
         m = load(str(ROOT / "examples" / "machine.example.toml"))
         text = (ROOT / "examples" / "manifest.example.toml").read_text(encoding="utf-8")
         mf = manifest.parse(text, m.repo("example-app"))
-        self.assertEqual((mf.seed.command, mf.tools[0].name), (("pwsh", "-NoProfile", "-File", "./build.ps1"), "sccache"))
+        self.assertEqual(mf.tools[0].name, "sccache")
 
     def test_example_machine_direct_repo(self):
         m = load(str(ROOT / "tests" / "data" / "machine.toml"))

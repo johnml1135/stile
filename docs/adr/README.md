@@ -7,7 +7,7 @@ that replaces an old one is a new file that names it.
 |---|---|
 | [0001](0001-machine-file-and-repo-rules.md) | The machine file holds machine facts; repos declare their own rules in `.stile/` |
 | [0002](0002-single-owner-of-worktree-deletion.md) | One module decides worktree deletion; some blockers no flag overrides |
-| [0003](0003-build-seeds-at-main-tip.md) | Per-commit build seeds kept at the main tip |
+| [0003](0003-build-seeds-at-main-tip.md) | Per-commit build seeds kept at the main tip (withdrawn) |
 | [0004](0004-guard-is-shim-and-hooks.md) | The guard is a git shim plus hooks, not permissions |
 | [0005](0005-read-only-bridge.md) | A read-only bridge links the placements, and each owns its branches |
 | [0006](0006-no-compat-shims-or-migrations.md) | No compatibility shims and no migrations |
@@ -15,8 +15,7 @@ that replaces an old one is a new file that names it.
 | [0008](0008-one-declared-list-of-machine-units.md) | One declared list of machine units drives install, doctor and heal |
 | [0009](0009-the-verdict-is-safety-callers-own-policy.md) | The verdict is safety, callers own policy, and a test keeps one owner |
 | [0010](0010-disk-reclaim-no-vhdx-compaction.md) | Disk reclaim frees space by deleting, only below `warn_gb`; stile never compacts the WSL disk image |
-| [0011](0011-no-op-check-hold-is-a-request.md) | A failing no-op check requests a hold; only a restore script that honours it makes it a hold |
+| [0011](0011-no-op-check-hold-is-a-request.md) | A failing no-op check requests a hold; only a restore script that honours it makes it a hold (withdrawn) |
 | [0012](0012-required-metrics-and-priority-classes.md) | A required metrics stack and three CPU priority classes (slices, no caps) show and order the machine's CPU use |
 
-Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [build-seeds](../build-seeds.md),
-[worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).
+Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).

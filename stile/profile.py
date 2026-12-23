@@ -138,17 +138,6 @@ def f_landing_lines(m, p, ctx):
         if names:
             lines.append(text.format(names=", ".join(names)))
     lines += [f"- {r.name}: {r.note}" for r in repos if r.note]
-    if p == "wsl":
-        keep = " and ".join(f"`{k}`" for k in m.lanes.markers)
-        lines += [f"- {r.name}: the worktree `{r.follow_main.worktree}` under its worktree root is a build-seed worktree kept at "
-                  f"the tip of {r.main} by `stile follow-main`. It is nobody's working tree: never work, edit, commit or "
-                  f"check out a branch there. To remove it, delete its {keep} file{'s' if len(m.lanes.markers) > 1 else ''} first." for r in repos if r.follow_main]
-        seeded = [r for r in repos if r.follow_main]
-        if seeded:
-            lines.append(f"- New worktrees of {', '.join(r.name for r in seeded)} restore a build seed automatically; do nothing, except set "
-                         + " / ".join(f"{r.name.upper()}_BUILD_SEED=0" for r in seeded) + " for a throwaway build. "
-                         "To stop seeding on purpose run `stile follow-main pause <repo> --reason ...` (undo: `stile follow-main resume <repo>`); "
-                         "never stop, disable or mask the unit by hand, install and heal would undo it.")
     return "\n".join(lines)
 
 
@@ -313,7 +302,6 @@ def _low_disks(m: Machine, p: Placement, ctx: ProfileCtx) -> list[str]:
 
 _NEVER = ("Never: `STILE_ALLOW` (owner only), `pkill -f` (use `stile reap <pid>`), plain `kill` except for PIDs you "
           "started, a plain `--force` push, `claude update`, commits on local main (except `direct` repos).")
-_SEED_LINE = "Never work or commit in a `seed-main` worktree (a build seed)."
 
 
 def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: GuardState, now: float,
@@ -334,7 +322,7 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
     ]
     if source == "compact":
         lines.append("- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`. "
-                     "Landing rules per repo: `stile profile`. " + _NEVER + " " + _SEED_LINE + " "
+                     "Landing rules per repo: `stile profile`. " + _NEVER + " "
                      "Trouble: `stile heal`, then `stile doctor`.")
         return "\n".join(lines) + "\n"
     repos = _repos(m, p)
@@ -351,7 +339,6 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
         "- Heavy builds and tests: `stile run --class <urgent|normal|background> -- <cmd>`; it waits until admitted. "
         "Build env: `stile build-env --shell`.",
         "- " + _NEVER,
-        "- " + _SEED_LINE,
         "- Other placement's branches appear as `" + other(p) + "/<branch>`: read them, never commit to them.",
     ]
     lines += _low_disks(m, p, ctx)
@@ -359,9 +346,6 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
     if here is not None:
         if here.note:
             lines.append(f"- {here.name}: {here.note}")
-        if p == "wsl" and here.follow_main:
-            lines.append(f"- {here.name}: worktree `{here.follow_main.worktree}` is a build seed kept at the tip of "
-                         f"{here.main}; never work or commit there.")
     elif noted:
         lines.append(f"- Repos with notes (read before landing): {', '.join(noted)}; full text: `stile profile`.")
     lines += [

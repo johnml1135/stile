@@ -30,9 +30,6 @@ stile 3f2a9c1 · machine.toml 8d41e0b2 · The repo's AGENTS.md decides *what* to
 - example-direct: tool fixes: commit to main, push origin, then run the installer so every session uses it
 - example-tool: standing authorisation to push, fast-forward and merge reviewed, green work to main without asking
 - example-rig: the rig owner owns main; others send a LAND-REQUEST
-- example-app: the worktree `seed-main` under its worktree root is a build-seed worktree kept at the tip of main by `stile follow-main`. It is nobody's working tree: never work, edit, commit or check out a branch there. To remove it, delete its `.stile-keep` file first.
-- example-lib: the worktree `seed-main` under its worktree root is a build-seed worktree kept at the tip of main by `stile follow-main`. It is nobody's working tree: never work, edit, commit or check out a branch there. To remove it, delete its `.stile-keep` file first.
-- New worktrees of example-app, example-lib restore a build seed automatically; do nothing, except set EXAMPLE-APP_BUILD_SEED=0 / EXAMPLE-LIB_BUILD_SEED=0 for a throwaway build. To stop seeding on purpose run `stile follow-main pause <repo> --reason ...` (undo: `stile follow-main resume <repo>`); never stop, disable or mask the unit by hand, install and heal would undo it.
 - Same commit on both placements (for example a gate on each): `stile twin new <repo> <ref>`.
 ## Builds and processes
 - Build env: `stile build-env --shell` (max_build_jobs=12).

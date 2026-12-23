@@ -79,27 +79,12 @@ def _toml_value(v) -> str:
     return str(v)
 
 
-def manifest_text(follow_main: dict | None = None, tools: list[dict] | None = None) -> str:
-    """The `.stile/manifest.toml` text for a follow_main-style dict (command, quiet_seconds...) and tools."""
+def manifest_text(tools: list[dict] | None = None) -> str:
+    """The `.stile/manifest.toml` text declaring these tools."""
     out = ["schema = 1"]
-    if follow_main is not None:
-        fm = dict(follow_main)
-        out += ["", "[build.modes]", f"seed = {_toml_value(fm.pop('command'))}", "", "[seed]", 'producer = "seed"']
-        out += [f"{k} = {_toml_value(v)}" for k, v in fm.items()]
     for t in tools or ():
         out += ["", "[[tools]]", *[f"{k} = {_toml_value(v)}" for k, v in t.items()]]
     return "\n".join(out) + "\n"
-
-
-def split_raw(raw: dict) -> tuple[dict, dict[str, str]]:
-    """A machine dict that still carries `follow_main` per repo -> (the dict without it, each repo's manifest text)."""
-    raw = copy.deepcopy(raw)
-    texts: dict[str, str] = {}
-    for r in raw.get("repos", []):
-        fm = r.pop("follow_main", None)
-        if fm is not None:
-            texts[r.get("name", "?")] = manifest_text(fm)
-    return raw, texts
 
 
 def data_manifests() -> dict[str, str]:
@@ -107,11 +92,10 @@ def data_manifests() -> dict[str, str]:
 
 
 def validate(raw: dict, *, source: str = "test", digest: str = "", manifests: dict[str, str] | None = None, strict: bool = True) -> Machine:
-    """machine.validate for tests: legacy `follow_main` keys in `raw` become manifests, repos named in
-    tests/data/manifests get theirs, and a manifest that fails validation raises (production records it for doctor)."""
-    raw, texts = split_raw(raw)
+    """machine.validate for tests: repos named in tests/data/manifests get theirs, and a manifest that fails
+    validation raises (production records it for doctor)."""
     names = {r.get("name") for r in raw.get("repos", [])}
-    texts = {**{k: v for k, v in data_manifests().items() if k in names}, **texts, **(manifests or {})}
+    texts = {**{k: v for k, v in data_manifests().items() if k in names}, **(manifests or {})}
     m = _machine.validate(raw, source=source, digest=digest, manifests=texts)
     for r in m.repos:
         if strict and r.manifest_error:
