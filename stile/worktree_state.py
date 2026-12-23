@@ -488,10 +488,10 @@ def _count(r) -> int | None:
     return int(r.out.strip()) if r is not None and r.out.strip().isdigit() else None
 
 
-def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]) -> bool:
+def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...], opts: tuple[str, ...] = ()) -> bool:
     """Is the origin of this submodule or nested repo a local repository inside one of the `doomed` folders, or one that
     cannot be shown to lie outside them? Its tags are then no other copy of anything."""
-    r = _git(m, p, sub, "ls-remote", "--get-url", "origin")
+    r = _git(m, p, sub, *opts, "ls-remote", "--get-url", "origin")
     url = "::" if r is None else r.out.strip()
     if url.lower().startswith("file://"):
         url = re.sub(r"^/(?=[A-Za-z]:)", "", url[7:])
@@ -507,32 +507,49 @@ def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]
                for x in (real, worktrees._norm(common.out.strip())) for d in doomed)
 
 
-# What a submodule or nested repo holds locally: every ref and every worktree's HEAD. The stash is reported by itself, and
+# What a submodule or nested repo holds locally: every ref and every worktree's HEAD. The stash is reported on its own,
 # prefetch refs are copies of the remote's. `--all` does not reach the reflog, or another worktree's per-worktree refs.
 LOCAL_REVS = ("--exclude=refs/stash", "--exclude=refs/prefetch/*", "--all")
+# `git -C <a .git/modules entry>` fails when the folder its core.worktree names is gone (a submodule removed upstream).
+AS_GIT_DIR = ("--git-dir=.", "--work-tree=.")
+
+
+def _sub_revs(tags: dict | None) -> tuple[str, ...]:
+    """LOCAL_REVS for a submodule. A listing or the sweep (no `tags`) cannot ask origin, so it leaves off-branch tags to
+    the removal, which counts them."""
+    return LOCAL_REVS if tags is not None else ("--exclude=refs/tags/*", *LOCAL_REVS)
+
+
+class _Kind(str):
+    """A kind of work in a nested repo, with what holds it there: "" is the repo's own checkout, branches and tags."""
+
+    def __new__(cls, kind: str, where: tuple[str, ...] = ("",)):
+        self = super().__new__(cls, kind)
+        self.where = where
+        return self
 
 
 def _unpushed(m: Machine, p: Placement, sub: str, tips: tuple[str, ...], tags: dict | None,
-              doomed: tuple[str, ...]) -> tuple[int | None, str]:
+              doomed: tuple[str, ...], opts: tuple[str, ...] = ()) -> tuple[int | None, str]:
     """(commits of `tips` that the remote does not have, why tags did not count), for a submodule or a nested repo. Only
     a removal passes `tags`, its cache of origin's answers; without it no tag counts and nothing is asked. A commit under
     a tag counts as on the remote only when origin lists that tag with the same object id; origin is asked only when a
     local tag holds some of the commits no remote branch has."""
     revs = (*tips, "--not", "--remotes")
-    n = _count(_git(m, p, sub, "rev-list", "--count", *revs))
+    n = _count(_git(m, p, sub, *opts, "rev-list", "--count", *revs))
     if not n or tags is None:
         return n, ""
-    untagged = _count(_git(m, p, sub, "rev-list", "--count", *revs, "--tags"))
+    untagged = _count(_git(m, p, sub, *opts, "rev-list", "--count", *revs, "--tags"))
     if untagged is None or untagged == n:
         return n, ""
-    local = _git(m, p, sub, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags")
+    local = _git(m, p, sub, *opts, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags")
     if local is None:
         return n, ""
-    if _origin_goes_too(m, p, sub, doomed):
+    if _origin_goes_too(m, p, sub, doomed, opts):
         return n, ("origin is not shown to outlive this removal (a local path inside what it deletes, or one git cannot "
                    "read), so its tags count for nothing")
     if sub not in tags:
-        tags[sub] = _git(m, p, sub, "ls-remote", "--tags", "origin", limit=TAGS_TIMEOUT_S)
+        tags[sub] = _git(m, p, sub, *opts, "ls-remote", "--tags", "origin", limit=TAGS_TIMEOUT_S)
     remote = tags.get(sub)
     if remote is None:
         return n, ("could not ask origin which tags it has (git failed or timed out), so commits under a local tag "
@@ -542,7 +559,7 @@ def _unpushed(m: Machine, p: Placement, sub: str, tips: tuple[str, ...], tags: d
     if not pushed:
         return n, ""
     exclude = "".join(f"^{line.split()[0]}\n" for line in sorted(pushed)).encode()
-    left = _count(_git(m, p, sub, "rev-list", "--count", "--stdin", *revs, stdin=exclude))
+    left = _count(_git(m, p, sub, *opts, "rev-list", "--count", "--stdin", *revs, stdin=exclude))
     return (n if left is None else left), ""
 
 
@@ -561,7 +578,7 @@ def _submodules(m: Machine, p: Placement, path: str, tags: dict | None,
         sub = os.path.join(path, fields[1])
         stash = _git(m, p, sub, "stash", "list")
         dirty = worktrees._count_dirty(m, p, sub)
-        unpushed, why = _unpushed(m, p, sub, LOCAL_REVS, tags, doomed)
+        unpushed, why = _unpushed(m, p, sub, _sub_revs(tags), tags, doomed)
         facts.append(SubmoduleFact(
             fields[1], dirty, unpushed,
             None if stash is None else len([x for x in stash.out.splitlines() if x.strip()]), why))
@@ -1178,6 +1195,34 @@ def _matching_clone(m: Machine, p: Placement, full: str) -> str | None:
     return None
 
 
+def _held_by(m: Machine, p: Placement, full: str, tips: list[str], own: list[tuple[str, str, str]]) -> tuple[str, ...]:
+    """What holds the unpushed `tips` of a nested repo, at most 3 names; "" is its own HEAD, branches and tags. `own` is
+    (ref, sha, worktree) for the per-worktree refs of its linked worktrees."""
+    def under(tip: str, rev: str) -> bool:
+        return _git(m, p, full, "merge-base", "--is-ancestor", tip, rev) is not None
+
+    r = _git(m, p, full, "worktree", "list", "--porcelain")
+    heads: list[tuple[str, str]] = []  # (folder, head) of the linked worktrees; the first entry is the repo itself
+    for block in (r.out.split("\n\n")[1:] if r is not None else []):
+        row = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
+        if "HEAD" in row:
+            heads.append((row.get("worktree", "?"), row["HEAD"]))
+    held: dict[str, None] = {}
+    for tip in tips:
+        r = _git(m, p, full, "for-each-ref", "--contains", tip, "--format=%(refname)")
+        refs = [] if r is None else [x for x in r.out.split()
+                                     if not x.startswith(("refs/remotes/", "refs/prefetch/")) and x != "refs/stash"]
+        if under(tip, "HEAD") or any(x.startswith(("refs/heads/", "refs/tags/")) for x in refs):
+            held[""] = None
+        else:
+            names = [f"ref {x}" for x in refs] or [f"worktree {w}" for w, head in heads if under(tip, head)] \
+                or [f"ref {ref} of worktree {w}" for ref, sha, w in own if under(tip, sha)]
+            held.update(dict.fromkeys(names or ["another ref or worktree"]))
+        if len(held) >= 3:
+            break
+    return tuple(held)[:3]
+
+
 def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
                  doomed: tuple[str, ...] = ()) -> list[str]:
     """How an ignored nested git repo stands, judged as a worktree is: the kinds of work it holds ("dirty", "stash",
@@ -1186,6 +1231,12 @@ def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
     own clone of the same origin does not hold either (a pin fetched by sha leaves the remote-tracking refs stale) and
     that is under no tag origin lists (see `_unpushed`, which also says what `tags` and `doomed` are)."""
     kinds: list[str] = []
+    held: dict[str, dict[str, None]] = {}  # kind -> what holds it (see _Kind)
+
+    def add(kind: str, *where: str) -> None:
+        kinds.append(kind)
+        held.setdefault(kind, {}).update(dict.fromkeys(where or ("",)))
+
     top = _git(m, p, full, "rev-parse", "--show-toplevel")
     if top is None or worktrees._norm(top.out.strip()) != worktrees._norm(full):
         return ["unknown"]  # git does not see a repo of its own here (a damaged .git): its state is not known
@@ -1193,22 +1244,27 @@ def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
     if dirty is None:
         return ["unknown"]
     if dirty:
-        kinds.append("dirty")
+        add("dirty")
     stash = _git(m, p, full, "stash", "list")
     if stash is None:
         return ["unknown"]
     if stash.out.strip():
-        kinds.append("stash")
+        add("stash")
     common = _common_dir(m, p, full)
     if common is None:
         return ["unknown"]
-    own: list[str] = []  # per-worktree refs of linked worktrees, which `--all` leaves out
+    own: list[tuple[str, str, str]] = []  # per-worktree refs of linked worktrees, which `--all` leaves out
     for admin in glob.glob(os.path.join(glob.escape(common), "worktrees", "*")):
         refs = _worktree_refs(admin)
         if refs is None or not all(sha for _, sha in refs):
             return ["unknown"]
-        own += [sha for _, sha in refs]
-    r = _git(m, p, full, "rev-list", "--parents", *own, *LOCAL_REVS, "--not", "--remotes")
+        try:
+            with open(os.path.join(admin, "gitdir"), encoding="utf-8", errors="replace") as fh:
+                folder = _pointer_path(admin, fh.read().strip())
+        except OSError:
+            folder = admin
+        own += [(ref, sha, folder) for ref, sha in refs]
+    r = _git(m, p, full, "rev-list", "--parents", *(sha for _, sha, _ in own), *LOCAL_REVS, "--not", "--remotes")
     if r is None:
         return ["unknown"]
     rows = [line.split() for line in r.out.splitlines()]
@@ -1222,31 +1278,43 @@ def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
         if twin is None or not (_git(m, p, twin, "branch", "-r", "--contains", tip) or _NONE).out.strip():
             loose.append(tip)
     if loose and _unpushed(m, p, full, tuple(loose), tags, doomed)[0] != 0:
-        kinds.append("unpushed")
+        add("unpushed", *_held_by(m, p, full, loose, own))
     subs = _submodules(m, p, full, tags, doomed)
     if subs is None:
         return kinds + ["unknown"]
-    for f in subs:
-        if f.dirty is None or f.unpushed is None or f.stash is None:
+    checked_out = set()
+    for sub in subs:
+        if sub.dirty is None or sub.unpushed is None or sub.stash is None:
             return kinds + ["unknown"]
-        kinds += [k for k, n in (("dirty", f.dirty), ("stash", f.stash), ("unpushed", f.unpushed)) if n]
-    # A deinitialised submodule is not checked out, but its git dir keeps its branches and stash.
+        for k, n in (("dirty", sub.dirty), ("stash", sub.stash), ("unpushed", sub.unpushed)):
+            if n:
+                add(k, f"submodule {sub.path}")
+        r = _git(m, p, os.path.join(full, sub.path), "rev-parse", "--absolute-git-dir")
+        if r is not None:
+            checked_out.add(worktrees._norm(r.out.strip()))
+    # A deinitialised or removed submodule is not checked out, but its git dir keeps its branches and stash.
     for root, dirs, files in os.walk(os.path.join(common, "modules")):
         if "HEAD" not in files:
             continue  # a part of a submodule's name, like "libs" in "libs/x"
         dirs[:] = [d for d in dirs if d == "modules"]
-        stash = _git(m, p, root, "for-each-ref", "refs/stash")
-        unpushed = _unpushed(m, p, root, LOCAL_REVS, tags, doomed)[0]
+        if worktrees._norm(root) in checked_out:
+            continue
+        stash = _git(m, p, root, *AS_GIT_DIR, "for-each-ref", "refs/stash")
+        unpushed = _unpushed(m, p, root, _sub_revs(tags), tags, doomed, AS_GIT_DIR)[0]
         if stash is None or unpushed is None:
             return kinds + ["unknown"]
-        kinds += [k for k, n in (("stash", stash.out.strip()), ("unpushed", unpushed)) if n]
+        where = "git dir " + os.path.relpath(root, full).replace(os.sep, "/")
+        for k, n in (("stash", stash.out.strip()), ("unpushed", unpushed)):
+            if n:
+                add(k, where)
     got = _ignored(m, p, full, tags=tags, doomed=doomed)
     if got is None:
         return kinds + ["unknown"]
     if got[0]:
-        kinds.append("ignored")
-    kinds += [k for _, k in got[1]]
-    return list(dict.fromkeys(kinds))
+        add("ignored")
+    for rel, k in got[1]:
+        add(k, *(f"repo {rel}" + (f" ({w})" if w else "") for w in getattr(k, "where", ("",))))
+    return [_Kind(k, tuple(held[k])) if k in held else k for k in dict.fromkeys(kinds)]
 
 
 class _NoResult:
@@ -2165,8 +2233,15 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
             "git would delete them: move them out, or --rescue --force saves them first (--force alone never deletes them)",
             saves)
     for rel, kind in state.nested_repos:
+        where = getattr(kind, "where", ("",))
         if kind == "unknown":
             add("nested-repo-unknown", f"nested git repo {rel} in {path}: could not tell its state", False)
+        elif where != ("",):
+            names = ", ".join(w or f"{rel} itself" for w in where)
+            what = {"dirty": "uncommitted or untracked changes in", "stash": "a stash in",
+                    "unpushed": "commits on no remote, held by", "ignored": "ignored files that are work in"}[kind]
+            add("nested-repo-work", f"nested git repo {rel} in {path} has {what} {names}; --rescue does not save a nested "
+                "repo and --force never deletes its work: save or delete what is there, or move the repo out", False)
         else:
             what = {"dirty": "uncommitted or untracked changes", "stash": "a stash",
                     "unpushed": f"commits on no remote (git -C {rel} fetch, or push them, may clear it)",
