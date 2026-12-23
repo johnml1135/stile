@@ -1,4 +1,4 @@
-"""`stile worktree sweep`: remove finished, idle worktrees (and their local branches), one hourly pass (docs/worktrees.md).
+"""`stile worktree sweep`: remove finished, idle worktrees (and their local branches), one six-hourly pass (docs/worktrees.md).
 
 This module decides nothing about safety. It picks candidates (finished and idle, below) and hands each to
 `worktree_state`, the single owner of deletion (ADR 0002): `survey` and `verdict` with the `remove-branch` action, then
@@ -13,7 +13,7 @@ A worktree is a candidate only when all of these hold:
   unmerged PR never counts); for a `direct` or `wsl` repo, its HEAD is an ancestor of origin/<main> after a fetch;
 - it is idle: nothing under it and none of its git admin files changed for 2 h, and no process has it as cwd, executable,
   mapped file or open file (the same signals as `worktree trim`).
-Without `--apply` nothing is removed. The hourly timer (`stile-worktree-cleanup.timer`) runs `sweep --apply`, then
+Without `--apply` nothing is removed. The six-hourly timer (`stile-worktree-cleanup.timer`) runs `sweep --apply`, then
 `trim --auto --apply`.
 """
 from __future__ import annotations

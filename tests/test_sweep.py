@@ -1,4 +1,4 @@
-"""stile worktree sweep and the hourly cleanup: only a finished, idle worktree goes, through the one remover; no network, fake gh."""
+"""stile worktree sweep and the six-hourly cleanup: only a finished, idle worktree goes, through the one remover; no network, fake gh."""
 import argparse
 import dataclasses
 import datetime
@@ -597,25 +597,25 @@ class TrimAutoTest(unittest.TestCase):
 
 
 class DoctorAndUnitTest(unittest.TestCase):
-    def test_staleness_warns_after_three_hours_or_with_no_record(self):
+    def test_staleness_warns_after_thirteen_hours_or_with_no_record(self):
         now = 1_000_000.0
         fresh = json.dumps({"last_success": {"sweep": now - 600, "trim": now - 1200}})
         self.assertEqual(autoclean.staleness(fresh, now)[0], "ok")
-        old = json.dumps({"last_success": {"sweep": now - 4 * 3600, "trim": now - 60}})
+        old = json.dumps({"last_success": {"sweep": now - 14 * 3600, "trim": now - 60}})
         status, text = autoclean.staleness(old, now)
         self.assertEqual(status, "warn")
-        self.assertIn("sweep last succeeded 4.0 h ago", text)
+        self.assertIn("sweep last succeeded 14.0 h ago", text)
         one = json.dumps({"last_success": {"sweep": now - 60}})
         self.assertIn("trim has never succeeded", autoclean.staleness(one, now)[1])
         self.assertEqual(autoclean.staleness(None, now)[0], "warn")
         self.assertEqual(autoclean.staleness("not json", now)[0], "warn")
-        edge = json.dumps({"last_success": {"sweep": now - 3 * 3600, "trim": now - 3 * 3600}})
-        self.assertEqual(autoclean.staleness(edge, now)[0], "ok")  # exactly 3 h is not over 3 h
+        edge = json.dumps({"last_success": {"sweep": now - 13 * 3600, "trim": now - 13 * 3600}})
+        self.assertEqual(autoclean.staleness(edge, now)[0], "ok")  # exactly 13 h is not over 13 h
 
     def test_doctor_has_the_check(self):
         self.assertIn(("D-L20", "wsl", doctor_hosts.check_dl20), doctor_hosts.CHECKS)
 
-    def test_the_units_run_both_steps_hourly_in_the_background_slice(self):
+    def test_the_units_run_both_steps_six_hourly_in_the_background_slice(self):
         m = machine_from_raw(min_raw())
         with tempfile.TemporaryDirectory() as tmp:
             from tests.test_install import wsl_paths
@@ -626,5 +626,5 @@ class DoctorAndUnitTest(unittest.TestCase):
         self.assertIn("worktree sweep --apply\n", service.text)
         self.assertIn("worktree trim --auto --apply\n", service.text)
         self.assertNotIn("@@", service.text)
-        self.assertIn("OnCalendar=hourly", timer.text)
+        self.assertIn("OnCalendar=*-*-* 00/6:00:00", timer.text)
         self.assertIn("RandomizedDelaySec=", timer.text)

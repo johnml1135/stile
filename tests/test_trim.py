@@ -14,6 +14,7 @@ from unittest import mock
 
 from stile import admit, gitx, trim, worktrees
 from stile.errors import GitError, Refused, Usage
+from stile.machine import DiskFact
 from tests.fixtures import GIT, git, posix_only, two_clones
 
 DECLARED = ("rust/target/*/incremental",)
@@ -407,3 +408,26 @@ class DeclarationTest(unittest.TestCase):
     def test_kind_label(self):
         self.assertEqual(trim.kind_of("rust/target/*/incremental"), "incremental")
         self.assertEqual(trim.kind_of(".vscode-test"), "vscode-test")
+
+
+class DiskOfTest(unittest.TestCase):
+    def test_disk_of_picks_the_longest_root_on_wsl_and_the_drive_on_windows(self):
+        disks = (DiskFact("root", "/", 40, 15), DiskFact("work", "/home/you/work", 75, 25))
+        self.assertEqual("work", trim.disk_of("wsl", "/home/you/work/r/x", disks).name)
+        self.assertEqual("root", trim.disk_of("wsl", "/tmp/x", disks).name)
+        self.assertEqual("root", trim.disk_of("wsl", "/home/you/worker", disks).name)
+        wd = (DiskFact("d", "D:\\", 150, 25), DiskFact("c", "C:\\", 60, 15))
+        self.assertEqual("c", trim.disk_of("windows", "c:\\Users\\x\\AppData\\Local\\Temp\\y", wd).name)
+        self.assertIsNone(trim.disk_of("windows", "E:\\x", wd))
+
+    @posix_only
+    def test_a_mount_other_than_the_listed_disk_is_not_that_disk(self):
+        with tempfile.TemporaryDirectory() as base:
+            disks = (DiskFact("t", base, 100.0, 1.0),)
+            p = os.path.join(base, "x")
+            os.makedirs(p)
+            self.assertEqual("t", trim.disk_of("wsl", p, disks).name)
+            real = os.stat
+            fake = lambda path, *a, **k: type("S", (), {"st_dev": 99})() if str(path) == p else real(path, *a, **k)
+            with mock.patch("os.stat", fake):
+                self.assertIsNone(trim.disk_of("wsl", p, disks))

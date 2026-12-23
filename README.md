@@ -94,13 +94,10 @@ another server holds the port, it is replaced only once no build is running (by 
 a changed unit file takes effect at the next server restart. The cache trim and heal restart the server through the unit,
 and doctor D-L12 warns when the unit is down.
 
-## Disk reclaim
+## Low disks
 
-`stile heal` frees space beyond the caps only while a `[disks]` entry is below its `warn_gb`, and only items on that disk
-([ADR 0010](docs/adr/0010-disk-reclaim-no-vhdx-compaction.md)). It deletes temp folders untouched for `disk_reclaim.temp_age_hours` (default 24; report-only on Windows for now) that no live
-process holds, and removes clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours` (default 24) through the worktree verdict,
-never forced. Each deletion is logged with its size and the run says how much it freed; `stile heal --dry-run` shows the same lines
-and deletes nothing. stile never compacts the WSL `ext4.vhdx`.
+stile frees nothing because a disk is low: doctor D-W9 and D-L9 warn below a `[disks]` entry's `warn_gb` and fail below
+`block_gb`. stile never compacts the WSL `ext4.vhdx`.
 
 ## Units
 
@@ -254,7 +251,7 @@ If the branch already exists, `stile worktree new` says so (`reused existing bra
 
 `stile worktree trim [path...] [--repo R] [--idle-for 6h] [--apply]` deletes the regenerable caches a repo declares as `trim = [...]` in its machine.toml entry (for example `rust/target/*/incremental`) from idle worktrees. It is a dry run unless `--apply`, and prints the reclaimable bytes per worktree (btrfs exclusive, or apparent size, labelled). It never touches the root clone, a kept worktree, a symlink or anything undeclared, and skips a worktree with a process cwd, open or mapped file, or a write within `--idle-for`. See [docs/worktree-trim.md](docs/worktree-trim.md).
 
-`stile worktree sweep [--repo R] [--apply]` removes finished, idle worktrees and their local branches (a dry run unless `--apply`; WSL only): a merged pull request whose head commit is the worktree's HEAD (`pr` repos) or a HEAD that reached `origin/main` (`direct` and `wsl` repos), idle for 2 hours, and every refusal of `worktree remove` passing; a repo opts out with `auto_remove = false`. `stile worktree trim --auto` trims only worktrees idle for 48 hours, or 1 hour under the disk warn level. An hourly timer runs both; doctor D-L20 warns when it stops succeeding. See [docs/worktrees.md](docs/worktrees.md).
+`stile worktree sweep [--repo R] [--apply]` removes finished, idle worktrees and their local branches (a dry run unless `--apply`; WSL only): a merged pull request whose head commit is the worktree's HEAD (`pr` repos) or a HEAD that reached `origin/main` (`direct` and `wsl` repos), idle for 2 hours, and every refusal of `worktree remove` passing; a repo opts out with `auto_remove = false`. `stile worktree trim --auto` trims only worktrees idle for 48 hours, or 1 hour under the disk warn level. A timer runs both every 6 hours; doctor D-L20 warns when it stops succeeding. See [docs/worktrees.md](docs/worktrees.md).
 
 ### New worktrees and build seeds
 

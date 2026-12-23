@@ -3,7 +3,7 @@
 Creating, listing, removing and trimming worktrees each have a page: `stile worktree new` and `list` are in the
 [README](../README.md), removal is [worktree-removal.md](worktree-removal.md), cache trimming is
 [worktree-trim.md](worktree-trim.md), and the state facts are [worktree-state.md](worktree-state.md). This page covers the
-hourly cleanup that uses them.
+six-hourly cleanup that uses them.
 
 ## Automatic cleanup
 

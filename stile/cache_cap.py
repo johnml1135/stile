@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import stat
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -321,3 +322,29 @@ def refusal(m, p: str, c) -> str | None:
     if why is None and os.path.isdir(c.path) and (why := layout_refusal(c.kind, c.path)):
         why = f"{c.path}: {why}"
     return why
+
+
+# ---------------------------------------------------------------- the record
+
+LOUD = 100 * 1024 ** 2   # at or above this an evicted unit gets its own heal line; the rest are in the detail file
+KEEP_FILES = 10
+
+
+def gb(n: float) -> str:
+    return f"{n / 1024 ** 3:.2f} GB"
+
+
+def write_detail(state_dir: str, lines: list[str], now: float, dry: bool, prefix: str) -> str | None:
+    """Every eviction of one run, one per line, in `<state>/heal/<prefix>-<time>.txt`; the last KEEP_FILES are kept."""
+    d = os.path.join(state_dir, "heal")
+    try:
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{prefix}-{'dry-' if dry else ''}{time.strftime('%Y%m%dT%H%M%S', time.gmtime(now))}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        old = sorted(n for n in os.listdir(d) if n.startswith(prefix + "-") and n.endswith(".txt"))
+        for n in old[:-KEEP_FILES]:
+            os.remove(os.path.join(d, n))
+        return path
+    except OSError:
+        return None

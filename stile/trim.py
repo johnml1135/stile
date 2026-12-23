@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -27,7 +28,7 @@ from collections.abc import Callable
 
 from . import admit, cli, gitx, pathglob, removal_log, spawn, textfile, worktree_state, worktrees
 from .errors import Refused, StileError, Usage
-from .machine import Machine, Placement, RepoFacts
+from .machine import DiskFact, Machine, Placement, RepoFacts
 from .paths import paths_for
 
 DEFAULT_IDLE_S = 6 * 3600
@@ -377,14 +378,44 @@ def trim_worktree(m: Machine, p: Placement, row: dict, *, apply: bool, state: st
 
 # ---------------------------------------------------------------- the command
 
+def disk_of(p: Placement, path: str, disks: tuple[DiskFact, ...]) -> DiskFact | None:
+    """The `[disks]` entry that holds `path`: the longest matching root on WSL, the same drive on Windows."""
+    if p == "windows":
+        drive = ntpath.splitdrive(path)[0].lower()
+        best = next((d for d in disks if drive and ntpath.splitdrive(d.path)[0].lower() == drive), None)
+    else:
+        best = None
+        for d in disks:
+            root = d.path.rstrip("/")
+            if (path == d.path or path == root or path.startswith(root + "/")) and (best is None or len(d.path) > len(best.path)):
+                best = d
+    if best is None:
+        return None
+    try:
+        want = os.stat(path).st_dev
+    except OSError:
+        return best  # a path that is not there (a pure-logic question): the root decides
+    try:
+        got = os.stat(best.path).st_dev
+    except OSError:
+        return None
+    return best if got == want else None  # another mount (tmpfs, a drive mapped in) than the listed disk: not that disk's space
+
+
+def free_gb(path: str) -> float | None:
+    try:
+        return shutil.disk_usage(path).free / GIB
+    except OSError:
+        return None
+
+
 def auto_idle_s(m: Machine, p: Placement, free_of: Callable[[str], float | None] | None = None) -> float:
     """The idle limit of `trim --auto`: 48 h, or 1 h while the repos-root disk is below its `warn_gb` (the level doctor and heal
     already use). A disk that cannot be read or is not listed in `[disks]` is not low: the longer limit holds."""
-    from . import disk_reclaim
     facts = m.placements[p]
     root = facts.repos_root
-    d = disk_reclaim.disk_of(p, root, facts.disks)
-    free = (free_of or disk_reclaim.free_gb)(root) if d is not None else None
+    d = disk_of(p, root, facts.disks)
+    free = (free_of or free_gb)(root) if d is not None else None
     return AUTO_LOW_DISK_IDLE_S if d is not None and free is not None and free < d.warn_gb else AUTO_IDLE_S
 
 
@@ -427,7 +458,7 @@ def _args(sub: argparse.ArgumentParser) -> None:
                      help="a worktree is idle when nothing under it was modified or changed for this long: a number and s, m, h or d, at least 1h (default 6h)")
     sub.add_argument("--apply", action="store_true", help="delete (the default is a dry run that deletes nothing)")
     sub.add_argument("--auto", action="store_true",
-                     help="the hourly timer's mode: only worktrees idle for 48 h, or for 1 h while the repos-root disk is below its "
+                     help="the six-hourly timer's mode: only worktrees idle for 48 h, or for 1 h while the repos-root disk is below its "
                           "warn level; each deletion and the last success are recorded (docs/worktrees.md, Automatic cleanup)")
 
 

@@ -17,7 +17,7 @@ import subprocess
 import time
 from collections.abc import Callable
 
-from . import cli, clones, confine, disk_reclaim, gitx, manifest, placement, promfiles, spawn, worktree_state, worktrees
+from . import cache_cap, cli, clones, confine, gitx, manifest, placement, promfiles, spawn, worktree_state, worktrees
 from .errors import Refused, StileError
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts
 from .paths import paths_for
@@ -419,70 +419,6 @@ def heal_sccache(m: Machine, p: Placement, dry: bool, *, run=None, env=None) -> 
                  f"restart did not help ({after}; {how})")]
 
 
-def heal_disk_reclaim(m: Machine, p: Placement, dry: bool, *, free_of=None, env=None, run=None, now: float | None = None,
-                      root: str | None = None, holders=None, windows_lines=None, remover=None, detail_dir: str | None = None,
-                      load1: float | None = None) -> list[dict]:
-    """Free space on a disk that is below its `warn_gb` (ADR 0010); a disk at or above it is left alone. Only items on a low
-    disk are touched, in this order, and a disk that the earlier steps lifted above its warn line is not touched further
-    (cache caps are enforced by `heal_caches` on every run, low disk or not):
-      1. temp folders and files that nothing changed for `disk_reclaim.temp_age_hours` and no live process holds, that are
-         this user's alone (see disk_reclaim.stale_temp);
-      2. clean, landed worktrees idle for `disk_reclaim.worktree_idle_hours`, through the worktree remover and its verdict,
-         never forced.
-    The worktree survey (2) is deferred, with the reason in the result, while load1 is above the admit load limit.
-    Every deletion is logged with its size, and the last line says how much was freed. stile never compacts a disk image."""
-    from . import doctor, doctor_hosts as dh
-    facts = m.placements[p]
-    free_of = free_of or disk_reclaim.free_gb
-    env = dict(os.environ if env is None else env)
-    now = time.time() if now is None else now
-    low = disk_reclaim.low_disks(facts.disks, free_of)
-    if not low:
-        return []
-    free0 = {d.name: f for d, f in low}
-    freed: dict[str, int] = {}
-    acts: list[dict] = []
-    verb = "would delete" if dry else "deleted"
-
-    def wanted(path: str) -> str | None:
-        """The name of the low disk `path` sits on, while that disk is still below warn after what is freed so far."""
-        d = disk_reclaim.disk_of(p, path, facts.disks)
-        if d is None or d.name not in free0 or free0[d.name] + freed.get(d.name, 0) / disk_reclaim.GIB >= d.warn_gb:
-            return None
-        return d.name
-
-    def took(disk: str, n: int) -> None:
-        freed[disk] = freed.get(disk, 0) + n
-
-    # 1. temp
-    tmp = root or disk_reclaim.temp_root(env)
-    windows = os.name == "nt"
-    if windows and not root and not tmp:
-        acts.append(_act("temp", "disk-reclaim", "skipped", "temp folder is not inside the current user's own profile (shared or "
-                         "unknown): not touched"))
-    elif tmp and os.path.isdir(tmp) and wanted(tmp):
-        acts += _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir)
-
-
-    # 2. worktrees: clean, landed and idle, on the verdict
-    if any(wanted(d.path) for d, _ in low):
-        from . import admit
-        later = admit.scan_deferral(m, p, load1=load1)
-        if later:  # the survey is the heavy part; temp cleanup above already ran, and the next heal run tries again
-            acts.append(_act("*", "disk-reclaim", "skipped", f"worktree survey deferred to a later run: {later}"))
-        else:
-            acts += _reclaim_worktrees(m, p, dry, wanted, took, now, remover)
-
-    total = sum(freed.values())
-    names = ", ".join(f"{d.name} {f:.1f} GB free (warn {d.warn_gb:g})" for d, f in low)
-    if total:
-        acts.append(_act("*", "disk-reclaim", "would" if dry else "fixed",
-                         f"{'would free' if dry else 'freed'} {disk_reclaim.gb(total)} on {names}"))
-    else:
-        acts.append(_act("*", "disk-reclaim", "skipped", f"below warn: {names}; nothing could be {'reclaimed' if not dry else 'found to reclaim'}"))
-    return acts
-
-
 def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now: float | None = None,
                 detail_dir: str | None = None) -> list[dict]:
     """Enforce every cache cap of `build.caches` on every run, whatever the disks hold (ADR 0010): a cache over its cap loses
@@ -491,7 +427,7 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
     with its server stopped). A path that is not the kind's cache (home, a repo root, the wrong layout) is refused with a failed
     action and nothing is deleted. Nothing runs while a tool that uses the cache is running, and
     that is checked again before every batch of deletions. On Windows eviction is report-only until it has been live-tested."""
-    from . import cache_cap, doctor
+    from . import doctor
     run = run or doctor._run
     env = dict(os.environ if env is None else env)
     now = time.time() if now is None else now
@@ -510,8 +446,8 @@ def heal_caches(m: Machine, p: Placement, dry: bool, *, run=None, env=None, now:
 
 
 def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]:
-    from . import cache_cap, doctor_hosts as dh, sccacheunit
-    over = f"{c.path} is {disk_reclaim.gb(total)}, over its {c.cap} cap"
+    from . import doctor_hosts as dh, sccacheunit
+    over = f"{c.path} is {cache_cap.gb(total)}, over its {c.cap} cap"
 
     def skip(why: str) -> list[dict]:
         return [_act(c.name, "cache-cap", "skipped", f"deferred: {why} ({over})")]
@@ -528,13 +464,13 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
     size, fixed, drop = cache_cap.plan(c.kind, c.path, c.cap_bytes)
     if not drop:
         if fixed >= c.cap_bytes:
-            return [_act(c.name, "cache-cap", "failed", f"{over}, but {disk_reclaim.gb(fixed)} of it is not evictable units "
+            return [_act(c.name, "cache-cap", "failed", f"{over}, but {cache_cap.gb(fixed)} of it is not evictable units "
                          f"(index, metadata, other folders), so the cap can never be met by eviction: nothing deleted; raise the cap or empty it by hand")]
         return [_act(c.name, "cache-cap", "skipped", f"{over}, and it holds no unit stile may evict")]
     if (why := active()):  # planning walked the whole cache; whatever started meanwhile gets the cache back
         return skip(why)
     freed = sum(u.size for u in drop)
-    what = f"{len(drop)} {c.kind} unit{'' if len(drop) == 1 else 's'} ({disk_reclaim.gb(freed)}), {disk_reclaim.gb(size)} down to the {c.cap} cap"
+    what = f"{len(drop)} {c.kind} unit{'' if len(drop) == 1 else 's'} ({cache_cap.gb(freed)}), {cache_cap.gb(size)} down to the {c.cap} cap"
     if dry:
         return _cache_log(c, what + (" (report-only on Windows until live-tested)" if p == "windows" else ""), drop, "would", "would delete",
                           detail_dir, p, now, True, env, [])
@@ -555,7 +491,7 @@ def _enforce_cache(m, p, dry, run, env, c, total, now, detail_dir) -> list[dict]
             out += _start_server(run, exe, cenv, c, uenv, port)
             return out
     n, errors, done, stopped = cache_cap.evict(drop, c.path, active)
-    out = _cache_log(c, what.replace(disk_reclaim.gb(freed), disk_reclaim.gb(n)), done, "failed" if errors else "fixed", "deleted",
+    out = _cache_log(c, what.replace(cache_cap.gb(freed), cache_cap.gb(n)), done, "failed" if errors else "fixed", "deleted",
                      detail_dir, p, now, False, env, errors)
     if stopped:
         out.append(_act(c.name, "cache-cap", "skipped", f"stopped after {len(done)} of {len(drop)} units: {stopped}"))
@@ -586,127 +522,24 @@ def _prune_uv(p, dry, run, env, c, total, over) -> list[dict]:
     if dry:
         return [_act(c.name, "cache-cap", "would", f"would run `uv cache prune` ({over})")]
     r = run([exe, "cache", "prune"], 600.0, env={"UV_CACHE_DIR": c.path})
-    after = cache_cap_tree(c.path)
+    after = cache_cap.tree_size(c.path)
     if r.code != 0:
         return [_act(c.name, "cache-cap", "failed", f"`uv cache prune` exits {r.code}: {(r.err or r.out).strip()[:160]}")]
-    tail = "" if after <= c.cap_bytes else f"; still {disk_reclaim.gb(after)}, over the {c.cap} cap: uv has no size-based eviction, so stile evicts nothing more"
+    tail = "" if after <= c.cap_bytes else f"; still {cache_cap.gb(after)}, over the {c.cap} cap: uv has no size-based eviction, so stile evicts nothing more"
     return [_act(c.name, "cache-cap", "fixed" if after <= c.cap_bytes else "skipped",
-                 f"ran `uv cache prune`: {disk_reclaim.gb(total)} to {disk_reclaim.gb(after)}{tail}")]
-
-
-def cache_cap_tree(path: str) -> int:
-    from . import cache_cap
-    return cache_cap.tree_size(path)
+                 f"ran `uv cache prune`: {cache_cap.gb(total)} to {cache_cap.gb(after)}{tail}")]
 
 
 def _cache_log(c, what, units, status, verb, detail_dir, p, now, dry, env, errors) -> list[dict]:
     acts = []
-    detail = [f"{verb} {c.kind} unit {u.label} ({disk_reclaim.gb(u.size)}, last used {time.strftime('%Y-%m-%d', time.gmtime(u.last_use))})"
+    detail = [f"{verb} {c.kind} unit {u.label} ({cache_cap.gb(u.size)}, last used {time.strftime('%Y-%m-%d', time.gmtime(u.last_use))})"
               for u in units] + [f"FAILED {e}" for e in errors]
     for u in units:
-        if u.size >= disk_reclaim.LOUD:
-            acts.append(_act(c.name, "cache-cap", "would" if dry else "fixed", f"{verb} {c.kind} unit {u.label} ({disk_reclaim.gb(u.size)})"))
-    path = disk_reclaim.write_detail(detail_dir or paths_for(p, env).state, detail, now, dry, prefix=f"cache-{c.name}")
+        if u.size >= cache_cap.LOUD:
+            acts.append(_act(c.name, "cache-cap", "would" if dry else "fixed", f"{verb} {c.kind} unit {u.label} ({cache_cap.gb(u.size)})"))
+    path = cache_cap.write_detail(detail_dir or paths_for(p, env).state, detail, now, dry, prefix=f"cache-{c.name}")
     acts.append(_act(c.name, "cache-cap", status, f"{verb} {what}; every unit is listed in {path}"
                      + (f"; {len(errors)} unit(s) not deleted ({errors[0]})" if errors else "")))
-    return acts
-
-
-def _reclaim_temp(m, p, dry, tmp, wanted, took, free0, freed, now, holders, windows_lines, windows, env, detail_dir) -> list[dict]:
-    """Delete stale temp entries, largest first, while the disk is below warn. Entries under SMALL go only when the disk can
-    still reach warn_gb by deleting everything stale (else they are not worth the churn). One line per entry at or above
-    LOUD, one summary line, and every entry in a detail file. On Windows nothing is deleted yet: the step reports only,
-    until it has been run on a real machine (ADR 0010)."""
-    facts = m.placements[p]
-    dry = dry or windows
-    uid = os.getuid() if hasattr(os, "getuid") else None
-    lines = windows_lines if windows_lines is not None else (disk_reclaim.windows_cmdlines() if windows else None)
-    stale, kept = disk_reclaim.stale_temp(tmp, facts.disk_reclaim.temp_age_hours, now, uid=uid, holders=holders,
-                                          windows_lines=lines, windows=windows)
-    by_disk: dict[str, int] = {}
-    for s in stale:
-        d = disk_reclaim.disk_of(p, s.path, facts.disks)
-        if d:
-            by_disk[d.name] = by_disk.get(d.name, 0) + s.size
-    reach = {d.name: free0.get(d.name, 0) + (freed.get(d.name, 0) + by_disk.get(d.name, 0)) / disk_reclaim.GIB >= d.warn_gb
-             for d in facts.disks}
-    acts, detail, n_small, bytes_small = [], [], 0, 0
-    verb = "would delete" if dry else "deleted"
-    for item in sorted(stale, key=lambda s: -s.size):
-        disk = wanted(item.path)
-        if disk is None:
-            continue
-        if item.size < disk_reclaim.SMALL and not reach.get(disk):
-            continue
-        line = f"{item.path} ({disk_reclaim.gb(item.size)}, untouched {item.age_h:.0f} h)"
-        if not dry:
-            why = disk_reclaim.delete_entry(item.path, windows=windows)
-            if why:
-                acts.append(_act("temp", "disk-reclaim", "failed", f"could not delete {line}: {why}"))
-                detail.append(f"FAILED {line}: {why}")
-                continue
-        took(disk, item.size)
-        detail.append(f"{verb} {line}")
-        if item.size >= disk_reclaim.LOUD:
-            acts.append(_act("temp", "disk-reclaim", "would" if dry else "fixed", f"{verb} {line}"))
-        else:
-            n_small += 1
-            bytes_small += item.size
-    if detail:
-        state = paths_for(p, env).state
-        path = disk_reclaim.write_detail(detail_dir or state, detail, now, dry)
-        acts.append(_act("temp", "disk-reclaim", "would" if dry else "fixed",
-                         f"{verb} {len(detail)} temp entr{'y' if len(detail) == 1 else 'ies'} in {tmp}"
-                         f" ({n_small} smaller than {disk_reclaim.LOUD // 1024 ** 2} MB, {disk_reclaim.gb(bytes_small)}); every one is listed in {path}"
-                         + ("; Windows temp is report-only until it has been run on a real machine" if windows else "")))
-    if kept:
-        acts.append(_act("temp", "disk-reclaim", "info", "kept in " + tmp + ": " + ", ".join(f"{n} {w}" for w, n in sorted(kept.items()))))
-    return acts
-
-
-def _reclaim_worktrees(m: Machine, p: Placement, dry: bool, wanted, took, now: float, remover) -> list[dict]:
-    from . import removal_log
-    idle_s = m.placements[p].disk_reclaim.worktree_idle_hours * 3600
-    remover = remover or worktrees.remove_worktree
-    procs = worktree_state.ProcSnapshot(once=True) if p == "wsl" else None
-    sv = worktree_state.Survey(m, p, procs, landing=True, merged=True, now=now,
-                               cache_path=os.path.join(paths_for(p, os.environ).state, "landed.json"))
-    try:
-        paths = sv.all_paths()
-    except Refused as e:
-        return [_act("*", "disk-reclaim", "failed", f"worktrees not looked at: {e}")]
-    acts = []
-    for repo, path in sorted(paths):
-        disk = wanted(path)
-        if disk is None:
-            continue
-        try:
-            st = sv.state(path, work=False)
-            if (st.main_checkout or not st.exists or not st.own_placement or st.landing not in disk_reclaim.LANDED
-                    or st.last_activity is None or now - st.last_activity < idle_s):
-                continue
-            v = worktree_state.verdict(sv.state(path, work=True), "remove")
-        except StileError as e:
-            acts.append(_act(repo, "disk-reclaim", "failed", f"{path}: {e}"))
-            continue
-        if not v.may_remove:
-            continue  # dirty, held, kept or locked: the verdict says no, so it stays
-        size = removal_log.tree_bytes(path)
-        line = f"worktree {path} ({disk_reclaim.gb(size)}, landed as {st.landing}, idle {(now - st.last_activity) / 3600:.0f} h)"
-        if dry:
-            acts.append(_act(repo, "disk-reclaim", "would", f"would remove {line}"))
-            took(disk, size)
-            continue
-        try:
-            remover(m, p, path, force=False)
-        except Refused as e:  # RemovalRefused is one: it was removable a moment ago and no longer is
-            acts.append(_act(repo, "disk-reclaim", "skipped", f"kept {line}: {e}"))
-            continue
-        except StileError as e:
-            acts.append(_act(repo, "disk-reclaim", "failed", f"could not remove {line}: {e}"))
-            continue
-        took(disk, size)
-        acts.append(_act(repo, "disk-reclaim", "fixed", f"removed {line}"))
     return acts
 
 
@@ -948,7 +781,6 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_metrics(m, p, dry)
         acts += heal_agents(m, p, dry)
         acts += heal_caches(m, p, dry)
-        acts += heal_disk_reclaim(m, p, dry)
         if not dry:  # a waiting ask whose asker is gone must not stay in the waiting gauge
             promfiles.sweep_admit(paths_for(p, os.environ).state)
     for repo in m.repos:
