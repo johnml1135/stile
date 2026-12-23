@@ -34,7 +34,7 @@ TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
 STOP_GRACE_S = 10.0  # after a stop signal: how long the command gets before the whole scope is ended
-STOP_KILL_S = 3.0  # after TERM to what is left in the scope: how long until KILL
+STOP_KILL_S = 10.0  # after TERM to what is left in the scope: how long until KILL
 SCOPE_ENV = "STILE_RUN_SCOPE"  # <class>:<run id>:<1 if the outer run has a memory cap, else 0>, set for the outer run's command
 
 
@@ -471,7 +471,7 @@ def end_scope(d: str) -> None:
                         signal.pidfd_send_signal(fd, sig)
                 finally:
                     os.close(fd)
-        end = time.monotonic() + STOP_KILL_S
+        end = time.monotonic() + (STOP_KILL_S if sig == signal.SIGTERM else 1.0)  # after KILL: only until they are gone
         while scope_pids(d)[0] and time.monotonic() < end:
             time.sleep(0.05)
 
@@ -525,11 +525,11 @@ class Forwarder:
     sent as soon as it exists. TERM, HUP and QUIT always go on; INT goes on only when stdin is not a terminal (a terminal's
     Ctrl-C already reaches the whole foreground group, so forwarding it too would send it twice)."""
 
-    def __init__(self, isatty: Callable[[], bool] | None = None) -> None:
+    def __init__(self, isatty: Callable[[], bool] | None = None, on_stop: Callable[[], object] = lambda: None) -> None:
         self.child = None
         self.pending: list[int] = []
         self.stopped = self.tty_int = False  # a stop signal arrived; a terminal's Ctrl-C arrived
-        self.on_stop: Callable[[], object] = lambda: None
+        self.on_stop = on_stop  # set before the handlers exist, so no stop signal can miss it
         self._isatty = isatty or (lambda: os.isatty(0))
         self.old: dict[int, object] = {}
         for sig in forward_signals():
@@ -579,14 +579,13 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
             i += 2
     cmd = argv[i + 1:]
     own = None if unscoped else own_scope(cgroup(), opts["class"])
-    fwd = Forwarder()
     ended: list[tuple[int, int, bool]] = []  # once the scope is ended: the io of what was still in it
     if own:  # a stop signal ends the whole scope, at the latest STOP_GRACE_S later
         def overdue(n, frame) -> None:
             ended.append((0, 0, True))  # the command is still there; reaping it counts its io, the rest is lost
             end_scope(own)
         signal.signal(signal.SIGALRM, overdue)
-        fwd.on_stop = lambda: signal.setitimer(signal.ITIMER_REAL, STOP_GRACE_S)
+    fwd = Forwarder(on_stop=(lambda: signal.setitimer(signal.ITIMER_REAL, STOP_GRACE_S)) if own else lambda: None)
     io0 = proc_io()
     try:
         child = popen(cmd)
