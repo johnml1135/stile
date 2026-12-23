@@ -613,6 +613,7 @@ class UncommittedTest(NoLossCase):
         self.commit(src, "release.txt", "release\n")
         git("tag", "-a", "-m", "v1", "v1", cwd=src)
         git("checkout", "-q", "main", cwd=src)
+        git("config", "uploadpack.allowFilter", "true", cwd=src)
         Path(r.path, ".gitignore").write_text("dep/\n")
         git("add", ".gitignore", cwd=r.path)
         self.raw_commit(r.path, "ignore dep")
@@ -623,7 +624,7 @@ class UncommittedTest(NoLossCase):
         return n
 
     def test_a_nested_repo_on_a_tag_its_origin_has_is_disposable(self):
-        for clone_args in ((), ("--depth", "1", "--branch", "v1")):
+        for clone_args in ((), ("--depth", "1", "--branch", "v1"), ("--filter=blob:none",)):
             with self.subTest(clone_args=clone_args):
                 self.setUp()
                 r = self.new()
@@ -671,6 +672,99 @@ class UncommittedTest(NoLossCase):
                 self.assertRefused(code, out)
                 self.assertIn("commits on no remote", out["error"]["message"])
                 self.assertTrue(os.path.isdir(n))
+
+    def add_submodule(self, n):
+        """A pushed submodule `x` in nested repo `n`: added in n's origin, then fetched into n."""
+        src = git("config", "remote.origin.url", cwd=n)
+        lib = os.path.join(self.tmp.name, "lib-src")
+        git("init", "-q", "-b", "main", lib, cwd=self.tmp.name)
+        self.commit(lib, "l.txt", "l\n")
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "x", cwd=src)
+        self.raw_commit(src, "add x")
+        git("pull", "-q", cwd=n)
+        git("-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", cwd=n)
+        return os.path.join(n, "x")
+
+    def test_a_commit_only_another_ref_or_head_of_a_nested_repo_holds_blocks(self):  # #189
+        def linked_worktree(n):
+            wt = os.path.join(self.tmp.name, "dep-wt")
+            git("worktree", "add", "-q", "--detach", wt, cwd=n)
+            self.commit(wt, "mine.txt")
+
+        def linked_worktree_own_ref(n):
+            linked_worktree(n)
+            wt = os.path.join(self.tmp.name, "dep-wt")
+            git("update-ref", "refs/worktree/mine", "HEAD", cwd=wt)
+            git("reset", "-q", "--hard", "HEAD~1", cwd=wt)
+
+        def custom_ref(n):
+            self.commit(n, "mine.txt")
+            git("update-ref", "refs/wip/x", "HEAD", cwd=n)
+            git("reset", "-q", "--hard", "HEAD~1", cwd=n)
+
+        def submodule_branch(n):
+            x = self.add_submodule(n)
+            git("checkout", "-q", "-b", "mine", cwd=x)
+            self.commit(x, "mine.txt")
+            git("checkout", "-q", "--detach", "HEAD~1", cwd=x)
+
+        def submodule_stash(n):
+            x = self.add_submodule(n)
+            Path(x, "l.txt").write_text("changed\n")
+            git("stash", "push", "-q", cwd=x)
+
+        def submodule_dirty_ignored_by_status(n):
+            x = self.add_submodule(n)
+            git("config", "submodule.x.ignore", "all", cwd=n)
+            Path(x, "l.txt").write_text("changed\n")
+
+        def deinitialised_submodule_branch(n):
+            submodule_branch(n)
+            git("submodule", "deinit", "-q", "-f", "x", cwd=n)
+
+        def deinitialised_submodule_stash(n):
+            submodule_stash(n)
+            git("submodule", "deinit", "-q", "-f", "x", cwd=n)
+
+        for change in (linked_worktree, linked_worktree_own_ref, custom_ref, submodule_branch, submodule_stash,
+                       submodule_dirty_ignored_by_status, deinitialised_submodule_branch,
+                       deinitialised_submodule_stash):
+            with self.subTest(change.__name__):
+                self.setUp()
+                r = self.new()
+                n = self.nested_clone(r)
+                change(n)
+                code, out = self.remove(r.path)
+                self.assertRefused(code, out)
+                self.assertEqual(self.blocker_codes(r), ["nested-repo-work"])
+                self.assertTrue(os.path.isdir(n))
+
+    def test_a_clean_nested_clone_with_ordinary_refs_and_pushed_submodules_is_disposable(self):  # #189
+        def prefetch_and_bisect(n):
+            git("fetch", "-q", "origin", cwd=n)
+            self.commit(n, "ahead.txt")  # like a prefetch: the remote has it, no remote-tracking ref does yet
+            git("update-ref", "refs/prefetch/remotes/origin/main", "HEAD", cwd=n)
+            git("reset", "-q", "--hard", "HEAD~1", cwd=n)
+            git("update-ref", "refs/bisect/bad", "HEAD", cwd=n)
+            git("worktree", "add", "-q", "--detach", os.path.join(self.tmp.name, "dep-wt"), cwd=n)
+            git("update-ref", "refs/bisect/bad", "HEAD", cwd=os.path.join(self.tmp.name, "dep-wt"))
+
+        def reflog_only(n):
+            self.commit(n, "dropped.txt")
+            git("reset", "-q", "--hard", "HEAD~1", cwd=n)
+
+        def deinitialised_submodule(n):
+            self.add_submodule(n)
+            git("submodule", "deinit", "-q", "-f", "x", cwd=n)
+
+        for change in (prefetch_and_bisect, reflog_only, self.add_submodule, deinitialised_submodule):
+            with self.subTest(change.__name__):
+                self.setUp()
+                r = self.new()
+                n = self.nested_clone(r)
+                change(n)
+                code, out = self.remove(r.path)
+                self.assertEqual(code, 0, out)
 
     def test_nested_repo_with_its_own_ignored_secret_blocks(self):
         r = self.new()
@@ -1119,6 +1213,20 @@ class SubmoduleTest(NoLossCase):
         code, out = self.remove(r.path)
         self.assertRefused(code, out)
         self.assertTrue(os.path.exists(os.path.join(r.path, "libs/sub/n.txt")))
+
+    def test_a_submodule_commit_only_a_tag_or_another_ref_holds_refuses(self):  # #189
+        for ref in ("refs/tags/mine", "refs/wip/x"):
+            with self.subTest(ref):
+                self.setUp()
+                r = self.make_sub()
+                sub = os.path.join(r.path, "libs/sub")
+                self.commit(sub, "n.txt", "n\n")
+                git("update-ref", ref, "HEAD", cwd=sub)
+                git("reset", "-q", "--hard", "HEAD~1", cwd=sub)
+                code, out = self.remove(r.path)
+                self.assertRefused(code, out)
+                self.assertIn("commit", out["error"]["message"])
+                self.assertTrue(os.path.isdir(sub))
 
     def test_force_never_deletes_a_dirty_submodule(self):
         r = self.make_sub()

@@ -48,10 +48,12 @@ or password). Package trees (`node_modules`, `.venv`, `.nuget/packages`) are not
 
 An ignored nested git repo (for example a pinned clone of a fixture repo) is judged like a worktree, by its own state. It
 is reproducible only if it is clean, has no stash, holds no ignored file that is work (the same scan runs inside it,
-including its `info/exclude`), and every commit on HEAD, a branch or a tag is on a remote-tracking ref of its own or in
+including its `info/exclude`), and every commit of any ref or any of its worktrees' HEADs (the stash is reported by
+itself; `refs/prefetch/*` does not count) is on a remote-tracking ref of its own or in
 the machine's own clone of the same origin URL (found through the machine file's repo list under the repos root; read
 only, nothing is fetched). A pin fetched by sha leaves its remote-tracking refs stale, so that clone is what proves it is
-pushed. A removal also counts a commit under a tag as pushed when the nested repo's `origin` lists that tag with the same
+pushed. Its submodules, checked out or only left under `.git/modules`, must be as clean and pushed as it is. A commit
+that only a reflog holds does not block: git itself treats it as disposable. A removal also counts a commit under a tag as pushed when the nested repo's `origin` lists that tag with the same
 name and object id (a fetched dependency sitting on a release tag), by the same proof as for a submodule
 ([worktree-state.md](worktree-state.md)); `stile worktree state` asks no remote and still reports it. A local-only or
 moved tag, a commit on top of a tag, an `origin` that cannot be asked, or one inside what the removal deletes still

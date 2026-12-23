@@ -10,6 +10,7 @@ import atexit
 import base64
 import bisect
 import fnmatch
+import glob
 import hashlib
 import os
 import json
@@ -506,6 +507,11 @@ def _origin_goes_too(m: Machine, p: Placement, sub: str, doomed: tuple[str, ...]
                for x in (real, worktrees._norm(common.out.strip())) for d in doomed)
 
 
+# What a submodule or nested repo holds locally: every ref and every worktree's HEAD. The stash is reported by itself, and
+# prefetch refs are copies of the remote's. `--all` does not reach the reflog, or another worktree's per-worktree refs.
+LOCAL_REVS = ("--exclude=refs/stash", "--exclude=refs/prefetch/*", "--all")
+
+
 def _unpushed(m: Machine, p: Placement, sub: str, tips: tuple[str, ...], tags: dict | None,
               doomed: tuple[str, ...]) -> tuple[int | None, str]:
     """(commits of `tips` that the remote does not have, why tags did not count), for a submodule or a nested repo. Only
@@ -555,7 +561,7 @@ def _submodules(m: Machine, p: Placement, path: str, tags: dict | None,
         sub = os.path.join(path, fields[1])
         stash = _git(m, p, sub, "stash", "list")
         dirty = worktrees._count_dirty(m, p, sub)
-        unpushed, why = _unpushed(m, p, sub, ("HEAD", "--branches"), tags, doomed)
+        unpushed, why = _unpushed(m, p, sub, LOCAL_REVS, tags, doomed)
         facts.append(SubmoduleFact(
             fields[1], dirty, unpushed,
             None if stash is None else len([x for x in stash.out.splitlines() if x.strip()]), why))
@@ -1175,10 +1181,10 @@ def _matching_clone(m: Machine, p: Placement, full: str) -> str | None:
 def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
                  doomed: tuple[str, ...] = ()) -> list[str]:
     """How an ignored nested git repo stands, judged as a worktree is: the kinds of work it holds ("dirty", "stash",
-    "unpushed", "ignored", "unknown"); empty when it is a reproducible clone. Unpushed means a branch, tag or HEAD commit
-    that no remote-tracking ref holds, that the machine's own clone of the same origin does not hold either (a pin
-    fetched by sha leaves the remote-tracking refs stale) and that is under no tag origin lists (see `_unpushed`, which
-    also says what `tags` and `doomed` are)."""
+    "unpushed", "ignored", "unknown"); empty when it is a reproducible clone. Its submodules count as it does. Unpushed
+    means a commit of any ref or worktree HEAD (see LOCAL_REVS) that no remote-tracking ref holds, that the machine's
+    own clone of the same origin does not hold either (a pin fetched by sha leaves the remote-tracking refs stale) and
+    that is under no tag origin lists (see `_unpushed`, which also says what `tags` and `doomed` are)."""
     kinds: list[str] = []
     top = _git(m, p, full, "rev-parse", "--show-toplevel")
     if top is None or worktrees._norm(top.out.strip()) != worktrees._norm(full):
@@ -1193,36 +1199,54 @@ def _nested_repo(m: Machine, p: Placement, full: str, tags: dict | None = None,
         return ["unknown"]
     if stash.out.strip():
         kinds.append("stash")
-    refs = _git(m, p, full, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags")
-    if refs is None:
+    common = _common_dir(m, p, full)
+    if common is None:
         return ["unknown"]
-    tips = set()
-    for ref in ["HEAD", *refs.out.split()]:
-        r = _git(m, p, full, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
-        if r is not None:
-            tips.add(r.out.strip())
+    own: list[str] = []  # per-worktree refs of linked worktrees, which `--all` leaves out
+    for admin in glob.glob(os.path.join(glob.escape(common), "worktrees", "*")):
+        refs = _worktree_refs(admin)
+        if refs is None or not all(sha for _, sha in refs):
+            return ["unknown"]
+        own += [sha for _, sha in refs]
+    r = _git(m, p, full, "rev-list", "--parents", *own, *LOCAL_REVS, "--not", "--remotes")
+    if r is None:
+        return ["unknown"]
+    rows = [line.split() for line in r.out.splitlines()]
+    tips = {row[0] for row in rows} - {parent for row in rows for parent in row[1:]}
     twin = None
     looked = False
     loose = []  # tips that neither the remote-tracking refs nor the twin clone hold
     for tip in sorted(tips):
-        n = _count(_git(m, p, full, "rev-list", "--count", tip, "--not", "--remotes"))
-        if n is None:
-            return ["unknown"]
-        if n == 0:
-            continue
         if not looked:
             twin, looked = _matching_clone(m, p, full), True
         if twin is None or not (_git(m, p, twin, "branch", "-r", "--contains", tip) or _NONE).out.strip():
             loose.append(tip)
     if loose and _unpushed(m, p, full, tuple(loose), tags, doomed)[0] != 0:
         kinds.append("unpushed")
+    subs = _submodules(m, p, full, tags, doomed)
+    if subs is None:
+        return kinds + ["unknown"]
+    for f in subs:
+        if f.dirty is None or f.unpushed is None or f.stash is None:
+            return kinds + ["unknown"]
+        kinds += [k for k, n in (("dirty", f.dirty), ("stash", f.stash), ("unpushed", f.unpushed)) if n]
+    # A deinitialised submodule is not checked out, but its git dir keeps its branches and stash.
+    for root, dirs, files in os.walk(os.path.join(common, "modules")):
+        if "HEAD" not in files:
+            continue  # a part of a submodule's name, like "libs" in "libs/x"
+        dirs[:] = [d for d in dirs if d == "modules"]
+        stash = _git(m, p, root, "for-each-ref", "refs/stash")
+        unpushed = _unpushed(m, p, root, LOCAL_REVS, tags, doomed)[0]
+        if stash is None or unpushed is None:
+            return kinds + ["unknown"]
+        kinds += [k for k, n in (("stash", stash.out.strip()), ("unpushed", unpushed)) if n]
     got = _ignored(m, p, full, tags=tags, doomed=doomed)
     if got is None:
         return kinds + ["unknown"]
     if got[0]:
         kinds.append("ignored")
     kinds += [k for _, k in got[1]]
-    return kinds
+    return list(dict.fromkeys(kinds))
 
 
 class _NoResult:
