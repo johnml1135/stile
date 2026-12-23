@@ -68,7 +68,7 @@ class GuardCase(unittest.TestCase):
 
 class StatusTest(GuardCase):
     def test_guard_status_reports_both_placements(self):
-        self.remote["status"] = lambda argv: self.summary(mode="block", events_since_fix=2)
+        self.remote["status"] = lambda argv: self.summary(mode="warn", events_since_fix=2)
         with self.patched():
             out = hook.cmd_guard_status(M, P, ns())
         self.assertEqual((out["mode"], out["events_since_fix"]), ("mixed", 2))
@@ -78,7 +78,7 @@ class StatusTest(GuardCase):
 
     def test_status_this_only_answers_for_this_placement(self):
         out = hook.cmd_guard_status(M, P, ns(this_only=True))
-        self.assertEqual((out["placement"], out["mode"]), (P, "warn"))
+        self.assertEqual((out["placement"], out["mode"]), (P, "block"))
 
     def test_status_other_unreachable_is_an_error(self):
         with mock.patch.object(cli, "run_other", side_effect=Unreachable("down")):
@@ -164,6 +164,7 @@ class CheckTest(GuardCase):
         self.assertEqual((code, obj["action"], obj["rule"], obj["ok"]), (10, "block", "G-PRUNE", True))
 
     def test_guard_check_warn_pass_and_command_form(self):
+        state.fix(self.paths, "G-PRUNE", "n", now=1.0)
         code, out = self.run_main("guard", "check", "--", "git", "worktree", "prune")
         self.assertEqual((code, out.splitlines()[0]), (0, "verdict: warn"))
         code, out = self.run_main("guard", "check", "--", "git", "status")

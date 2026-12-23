@@ -30,7 +30,7 @@ ADMIN_LOCK_S = 5.0
 
 @dataclass(slots=True)
 class GuardState:  # mutable; guard/state.json on each placement
-    mode: GuardMode = "warn"
+    mode: GuardMode = "block"
     mode_since: float = 0.0
     fixes: list[dict] = field(default_factory=list)  # {"rule", "at", "note"}
 
@@ -154,10 +154,12 @@ def _read(paths: Paths) -> GuardState | None:
 
 
 def load(paths: Paths) -> GuardState:
-    """The placement's guard state; warn-mode defaults when it is absent, unreadable or corrupt."""
+    """The placement's guard state; block mode when it is absent, unreadable or corrupt, and the last two are
+    logged."""
     try:
         return _read(paths) or GuardState()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        log_error(paths, f"state.json is corrupt or unreadable, so the guard blocks: {type(e).__name__}: {e}")
         return GuardState()
 
 
@@ -195,7 +197,7 @@ def update(paths: Paths, change: Callable[[GuardState], None], *, now: float | N
 
 
 def create(paths: Paths, now: float) -> GuardState:
-    """stile install: create state.json in warn mode when absent. An existing state is never reset."""
+    """stile install: create state.json in block mode when absent. An existing state is never reset."""
     return update(paths, lambda s: None, now=now)
 
 
@@ -301,17 +303,18 @@ def record_verdict(paths: Paths, call: Call, verdict: Verdict, now: float, *,
 
 
 def status(paths: Paths, now: float) -> dict | None:
-    """This placement's guard summary (doctor D-X5; `guard status` totals both placements). None when state.json
-    is absent or corrupt."""
+    """This placement's guard summary (doctor D-X5; `guard status` totals both placements). None when state.json is
+    absent; `corrupt` is set when it cannot be read, and the guard then blocks."""
+    corrupt = False
     try:
         s = _read(paths)
     except (OSError, ValueError):
-        return None
+        s, corrupt = GuardState(), True
     if s is None:
         return None
     allows = read_jsonl(_file(paths, "allow.jsonl"))
     refused = [a for a in allows if a.get("honoured") is False]
     week = now - 7 * DAY_S
-    return {"mode": s.mode,
+    return {"mode": s.mode, "corrupt": corrupt,
             "allow": {"honoured": sum(1 for a in allows if a.get("honoured") is True), "refused": len(refused)},
             "unhonoured_7d": sum(1 for a in refused if isinstance(a.get("at"), (int, float)) and a["at"] >= week)}

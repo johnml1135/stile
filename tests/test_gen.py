@@ -292,7 +292,7 @@ class CodexTest(unittest.TestCase):
             with mock.patch.object(hook, "on_mode_change", lambda m, p, mode: calls.append(mode)), \
                     mock.patch("stile.notice._paths", return_value=paths):
                 notice.rerender(M, P)
-            self.assertEqual(calls, ["warn"])
+            self.assertEqual(calls, ["block"])
 
 
 class ClaudeTest(unittest.TestCase):

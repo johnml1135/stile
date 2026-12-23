@@ -281,7 +281,7 @@ def render_static_git(m: Machine, paths: Paths) -> str:
 # ---------------------------------------------------------------- user steps
 
 def step_state(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    """Create the state directory and state.json in warn mode. An existing state.json is never touched."""
+    """Create the state directory and state.json in block mode. An existing state.json is never touched."""
     path = os.path.join(guard_state.guard_dir(paths), "state.json")
     if os.path.exists(path):
         return _step("state", False, [])

@@ -134,18 +134,18 @@ class ProfileTest(unittest.TestCase):
 
 
 class GuardReaderTest(unittest.TestCase):
-    def test_missing_or_bad_file_means_warn(self):
+    def test_missing_or_bad_file_means_block(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = profile.paths_for("wsl", {"HOME": tmp})
-            self.assertEqual(profile.read_guard_state(paths).mode, "warn")
+            self.assertEqual(profile.read_guard_state(paths).mode, "block")
             os.makedirs(os.path.join(paths.state, "guard"))
             file = os.path.join(paths.state, "guard", "state.json")
             with open(file, "w") as f:
                 f.write("{nope")
-            self.assertEqual(profile.read_guard_state(paths).mode, "warn")
-            with open(file, "w") as f:
-                json.dump({"mode": "block", "agent_seconds": 3}, f)
             self.assertEqual(profile.read_guard_state(paths).mode, "block")
+            with open(file, "w") as f:
+                json.dump({"mode": "warn", "agent_seconds": 3}, f)
+            self.assertEqual(profile.read_guard_state(paths).mode, "warn")
 
 
 class ProfileCliTest(unittest.TestCase):

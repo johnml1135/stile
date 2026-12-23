@@ -339,15 +339,15 @@ class IdempotenceTest(TmpCase):
         self.assertTrue(r["changed"])
         self.assertEqual(len([c for c in self.run_.calls if c[:2] == ["schtasks", "/Create"]]), 3)  # both on the first run, then the deleted bridge (the FakeRun keeps one flag for both tasks)
 
-    def test_state_json_created_warn_never_reset(self):
+    def test_state_json_created_block_never_reset(self):
         paths = wsl_paths(self.tmp)
         install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         s = guard_state.load(paths)
-        self.assertEqual(s.mode, "warn")
-        guard_state.update(paths, lambda st: setattr(st, "mode", "block"))
+        self.assertEqual(s.mode, "block")
+        guard_state.update(paths, lambda st: setattr(st, "mode", "warn"))
         r = install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         s = guard_state.load(paths)
-        self.assertEqual(s.mode, "block")
+        self.assertEqual(s.mode, "warn")
         step = next(x for x in r["steps"] if x["id"] == "state")
         self.assertFalse(step["changed"])
 
@@ -356,11 +356,11 @@ class IdempotenceTest(TmpCase):
         install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         rules = os.path.join(paths.codex_home, "rules", "default.rules")
         with open(rules, encoding="utf-8") as f:
-            self.assertNotIn("prefix_rule", f.read())  # warn mode: an empty block
-        guard_state.update(paths, lambda st: setattr(st, "mode", "block"))
+            self.assertIn("prefix_rule", f.read())
+        guard_state.update(paths, lambda st: setattr(st, "mode", "warn"))
         install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
         with open(rules, encoding="utf-8") as f:
-            self.assertIn("prefix_rule", f.read())
+            self.assertNotIn("prefix_rule", f.read())  # warn mode: an empty block
 
     def test_claude_settings_keep_foreign_groups(self):
         paths = wsl_paths(self.tmp)

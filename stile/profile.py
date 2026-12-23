@@ -72,7 +72,7 @@ _LANDING: dict[Placement, dict[str, str]] = {
 
 
 def read_guard_state(paths: Paths) -> GuardState:
-    """This placement's guard/state.json; warn-mode defaults when it is absent or unreadable."""
+    """This placement's guard/state.json; block mode when it is absent or unreadable."""
     return load_guard_state(paths)
 
 
