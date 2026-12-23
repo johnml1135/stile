@@ -449,15 +449,12 @@ class MachineChecks(unittest.TestCase):
         m = machine()
         f = Fake()
         self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(), {"D-X5"}), "D-X5").status, "unknown")
-        good = dict(mode="warn", agent_hours=1.0, review_due=False, unhonoured_7d=0)
+        good = dict(mode="warn", unhonoured_7d=0)
         self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(guard_status=lambda: good), {"D-X5"}),
                              "D-X5").status, "ok")
-        for bad in ({**good, "unhonoured_7d": 2}, {**good, "review_due": True}):
-            self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(guard_status=lambda b=bad: b), {"D-X5"}),
-                                 "D-X5").status, "warn")
-        blocking = {**good, "mode": "block", "review_due": True}
-        self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(guard_status=lambda: blocking), {"D-X5"}),
-                             "D-X5").status, "ok")
+        bad = {**good, "unhonoured_7d": 2}
+        self.assertEqual(one(doctor.run_checks(m, "windows", f.ctx(guard_status=lambda: bad), {"D-X5"}),
+                             "D-X5").status, "warn")
 
     def test_dx6_scans_nested_clones(self):
         m = machine()

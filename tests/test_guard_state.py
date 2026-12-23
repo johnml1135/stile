@@ -1,17 +1,16 @@
-"""Guard state: agent time, the review, block and fix, the lock, STILE_ALLOW records (spec 4.7)."""
+"""Guard state: block and fix, the lock, STILE_ALLOW records (spec 4.7)."""
 import json
 import os
 import tempfile
-import threading
 import time
 import tomllib
 import unittest
 from unittest import mock
 
-from stile.errors import Refused
+from stile.errors import Refused, StileError
 from stile.guard import state
 from stile.guard.decide import Call, evaluate
-from stile.guard.state import GuardState, review_due
+from stile.guard.state import GuardState
 from tests.fixtures import validate
 from stile.paths import paths_for
 
@@ -43,67 +42,31 @@ class StateCase(unittest.TestCase):
             return [json.loads(line) for line in f if line.strip()]
 
 
-class AgentTimeTest(StateCase):
-    def test_agent_time_and_idle_gap(self):
-        agent = {"CLAUDECODE": "1"}
-        state.record_call(self.paths, call(agent), 1000.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 0)
-        state.record_call(self.paths, call(agent), 1060.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 60)
-        state.record_call(self.paths, call(agent), 1060.0 + 301)  # an idle gap is not counted
-        self.assertEqual(state.load(self.paths).agent_seconds, 60)
-        state.record_call(self.paths, call(agent), 1060.0 + 301 + 10)
-        self.assertEqual(state.load(self.paths).agent_seconds, 70)
-        # another session keeps its own clock
-        state.record_call(self.paths, call(agent, session="s2"), 1400.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 70)
-        # a call from no agent (the owner at the shim) is not agent time
-        owner = call({}, enforcer="shim", session=None, argv=["git", "commit"])
-        state.record_call(self.paths, owner, 1410.0)
-        state.record_call(self.paths, owner, 1420.0)
-        s = state.load(self.paths)
-        self.assertEqual(s.agent_seconds, 70)
-        self.assertEqual(set(s.sessions), {"claude:s1", "claude:s2"})
-        # the shim's key is its parent pid; idle_gap_s comes from machine.toml
-        shim = call({"CODEX_THREAD_ID": "t"}, enforcer="shim", session=None, argv=["git", "commit"])
-        state.record_call(self.paths, shim, 2000.0, idle_gap_s=10, ppid=42)
-        state.record_call(self.paths, shim, 2020.0, idle_gap_s=10, ppid=42)
-        state.record_call(self.paths, shim, 2025.0, idle_gap_s=10, ppid=42)
-        s = state.load(self.paths)
-        self.assertEqual(s.agent_seconds, 75)
-        self.assertIn("shim:42", s.sessions)
-        # sessions idle for more than a day are dropped
-        state.record_call(self.paths, call(agent, session="s3"), 2025.0 + 86401)
-        self.assertEqual(set(state.load(self.paths).sessions), {"claude:s3"})
-
-    def test_review_due_at_warn_hours(self):
-        self.assertFalse(review_due(3599.9, 1.0))
-        self.assertTrue(review_due(3600, 1.0))
-        self.assertTrue(review_due(1800, 0.5))
-        agent = {"CLAUDECODE": "1"}
-        for t in range(0, 3601, 300):
-            state.record_call(self.paths, call(agent), 10_000.0 + t)
-        s = state.load(self.paths)
-        self.assertEqual(s.agent_seconds, 3600)
-        status = state.status(self.paths, 1.0, now=20_000.0)
-        self.assertEqual((status["mode"], status["agent_hours"], status["warn_hours"], status["review_due"]),
-                         ("warn", 1.0, 1.0, True))
-        self.assertFalse(state.status(self.paths, 2.0, now=20_000.0)["review_due"])
-        state.set_review_due(self.paths, True)
-        self.assertTrue(state.status(self.paths, 2.0, now=20_000.0)["review_due"])  # the persisted total wins
-
+class LoadTest(StateCase):
     def test_corrupt_state_reads_as_defaults_and_is_not_overwritten(self):
         os.makedirs(os.path.join(self.paths.state, "guard"))
         path = os.path.join(self.paths.state, "guard", "state.json")
         with open(path, "w") as f:
             f.write("{not json")
         self.assertEqual(state.load(self.paths).mode, "warn")
-        state.record_call(self.paths, call({"CLAUDECODE": "1"}), 1.0)
+        with self.assertRaises(StileError):
+            state.block(self.paths, now=1.0)
         with open(path) as f:
             self.assertEqual(f.read(), "{not json")
         self.assertIsNone(state.status(paths_for(P, {"HOME": "/nonexistent-x", "USERPROFILE": "Z:\\nope",
                                                      "LOCALAPPDATA": "Z:\\nope", "APPDATA": "Z:\\nope"}),
-                                       1.0, now=1.0))
+                                       now=1.0))
+
+    def test_old_state_loads_and_shrinks_on_the_next_write(self):
+        path = os.path.join(self.paths.state, "guard", "state.json")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            json.dump({"mode": "warn", "mode_since": 2.0, "agent_seconds": 9.0, "review_due": True, "reviewed_at": 3.0,
+                       "fixes": [], "sessions": {"claude:s1": 1.0}}, f)
+        self.assertEqual(state.load(self.paths), GuardState("warn", 2.0))
+        state.block(self.paths, now=4.0)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"mode": "block", "mode_since": 4.0, "fixes": []})
 
 
 class DoctorWiringTest(StateCase):
@@ -114,56 +77,38 @@ class DoctorWiringTest(StateCase):
         with mock.patch.dict(os.environ, env):
             ctx = doctor.default_ctx(M, P, local=True)
             self.assertIsNone(ctx.guard_status())  # not installed: D-X5 stays unknown
-            state.save(self.paths, GuardState("warn", 1.0, 3600.0))
+            state.save(self.paths, GuardState("warn", 1.0))
             g = ctx.guard_status()
-        self.assertEqual((g["mode"], g["agent_hours"], g["review_due"]), ("warn", 1.0, True))
+        self.assertEqual((g["mode"], g["unhonoured_7d"]), ("warn", 0))
 
 
-class ReviewTest(StateCase):
-    def test_block_refused_before_review(self):
-        state.create(self.paths, now=1.0)
-        with self.assertRaises(Refused):
-            state.block(self.paths, now=2.0)
-        state.set_review_due(self.paths, True)
-        with self.assertRaises(Refused):  # due but not reviewed
-            state.block(self.paths, now=3.0)
-        state.mark_reviewed(self.paths, now=4.0)
+class ModeTest(StateCase):
+    def test_new_state_warns_and_block_needs_nothing_else(self):
+        self.assertEqual(state.create(self.paths, now=1.0).mode, "warn")
         s = state.block(self.paths, now=5.0)
         self.assertEqual((s.mode, s.mode_since), ("block", 5.0))
         self.assertEqual(state.load(self.paths).mode, "block")
         state.create(self.paths, now=6.0)  # install never resets an existing state
         self.assertEqual(state.load(self.paths).mode, "block")
 
-    def test_fix_resets(self):
-        s = GuardState("block", 5.0, 4000.0, True, 4.0, [], {"claude:s1": 9.0})
-        state.save(self.paths, s)
+    def test_fix_goes_back_to_warn(self):
+        state.save(self.paths, GuardState("block", 5.0))
         s = state.fix(self.paths, "G-PRUNE", "argv now needs prune itself", now=10.0)
-        self.assertEqual((s.mode, s.mode_since, s.agent_seconds, s.review_due, s.reviewed_at),
-                         ("warn", 10.0, 0.0, False, None))
+        self.assertEqual((s.mode, s.mode_since), ("warn", 10.0))
         self.assertEqual(s.fixes, [{"rule": "G-PRUNE", "at": 10.0, "note": "argv now needs prune itself"}])
         self.assertEqual(state.load(self.paths).to_json(), s.to_json())
-        with self.assertRaises(Refused):  # the next period needs its own review
-            state.block(self.paths, now=11.0)
 
 
 class LockTest(StateCase):
-    def test_lock_timeout_fails_open(self):
-        agent = {"CLAUDECODE": "1"}
-        state.record_call(self.paths, call(agent), 100.0)
+    def test_a_busy_lock_refuses_the_change(self):
         with state.lock(self.paths) as held:
             self.assertTrue(held)
             started = time.monotonic()
             with state.lock(self.paths, timeout_s=0.05) as again:
                 self.assertFalse(again)
-            # another thread (its own handle) times out too, and record_call skips its write without raising
-            out = []
-            t = threading.Thread(target=lambda: out.append(state.record_call(self.paths, call(agent), 150.0)))
-            t.start()
-            t.join(5)
+            with self.assertRaises(Refused):
+                state.update(self.paths, lambda s: None, timeout_s=0.05)
             self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 0)  # the write was skipped
-        state.record_call(self.paths, call(agent), 160.0)
-        self.assertEqual(state.load(self.paths).agent_seconds, 60)
         with state.lock(self.paths) as held:  # released after use
             self.assertTrue(held)
 
@@ -195,7 +140,7 @@ class AllowTest(StateCase):
                          {"rule": "G-PRUNE", "honoured": True, "user": "you",
                           "argv": ["git", "worktree", "prune"], "placement": P})
         self.assertEqual(self.lines("events.jsonl"), [])
-        status = state.status(self.paths, 1.0, now=6.0)
+        status = state.status(self.paths, now=6.0)
         self.assertEqual((status["allow"], status["unhonoured_7d"]), ({"honoured": 1, "refused": 0}, 0))
 
     def test_stile_allow_refused_for_agent_recorded_and_g_allow_fires(self):
@@ -216,8 +161,8 @@ class AllowTest(StateCase):
         self.assertEqual([(a["rule"], a["honoured"]) for a in allows], [("G-PRUNE", False)])
         self.assertEqual(sorted(e["rule"] for e in self.lines("events.jsonl")), ["G-ALLOW", "G-PRUNE"])
         self.assertTrue(all(e["agent"] for e in self.lines("events.jsonl")))
-        self.assertEqual(state.status(self.paths, 1.0, now=100.0 + 6 * 86400)["unhonoured_7d"], 1)
-        self.assertEqual(state.status(self.paths, 1.0, now=100.0 + 8 * 86400)["unhonoured_7d"], 0)
+        self.assertEqual(state.status(self.paths, now=100.0 + 6 * 86400)["unhonoured_7d"], 1)
+        self.assertEqual(state.status(self.paths, now=100.0 + 8 * 86400)["unhonoured_7d"], 0)
         # a Claude tool call is an agent's even when the hook's environment names no agent
         c = call({}, command="STILE_ALLOW=1 git worktree prune")
         v = evaluate(c, M.guardrails.rules, GuardState("warn"), agent_env=M.guardrails.agent_env)

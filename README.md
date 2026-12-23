@@ -146,7 +146,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `twin new\|remove` | Create and remove a twin worktree. |
 | `land` | Fast-forward the merge placement's main to a reviewed branch (refused for `direct` repos). |
 | `install` | Install launchers, hooks, shim and rules for a placement. |
-| `guard status\|events\|review\|block\|fix\|check` | Manage guardrail rules. |
+| `guard status\|events\|block\|fix\|check` | Manage guardrail rules. |
 | `hook session-start\|pre-tool-use` | Agent hook entry points. |
 | `notice set\|clear` | Set or clear the profile notice. |
 | `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |

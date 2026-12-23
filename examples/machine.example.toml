@@ -108,8 +108,6 @@ auto_remove = true
 
 [guardrails]
 agent_env = ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT"]
-warn_hours = 1.0
-idle_gap_s = 300
 
 # Rules: see the full list in tests/data/machine.toml; each names the enforcers (shim, claude, codex) that apply it.
 [[guardrails.rules]]

@@ -67,8 +67,6 @@ def _decide(real: str, args: list[str], *, m: Machine | None, p: Placement | Non
         state.log_error(paths, f"shim: {type(e).__name__}: {e}", now)
         return None
     try:  # bookkeeping never changes the verdict
-        state.record_call(paths, call, now, idle_gap_s=guard.idle_gap_s, agent_env=guard.agent_env,
-                          ppid=os.getppid())
         if verdict.action != "pass":
             state.record_verdict(paths, call, verdict, now, agent_env=guard.agent_env)
     except Exception as e:  # noqa: BLE001

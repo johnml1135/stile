@@ -1,4 +1,4 @@
-"""stile guard status, events, review, block, fix and check (spec 4.4.15)."""
+"""stile guard status, events, block, fix and check (spec 4.4.15)."""
 import argparse
 import contextlib
 import io
@@ -24,7 +24,7 @@ O = other(P)
 
 
 def ns(**kw):
-    base = dict(this_only=False, set_review_due=False, since=None, rule=None, limit=200, note="n", argv=[],
+    base = dict(this_only=False, since=None, rule=None, limit=200, note="n", argv=[],
                 command=None, enforcer=None, powershell=False)
     base.update(kw)
     return argparse.Namespace(**base)
@@ -59,44 +59,26 @@ class GuardCase(unittest.TestCase):
     def patched(self):
         return mock.patch.object(cli, "run_other", side_effect=lambda argv: self.relay(argv))
 
-    def summary(self, seconds, **kw):
-        d = {"placement": O, "mode": "warn", "agent_seconds": seconds, "agent_hours": round(seconds / 3600, 3),
-             "review_due": False, "reviewed_at": None, "events_since_fix": 0,
-             "allow": {"honoured": 0, "refused": 0}, "unhonoured_7d": 0}
+    def summary(self, **kw):
+        d = {"placement": O, "mode": "warn", "events_since_fix": 0, "allow": {"honoured": 0, "refused": 0},
+             "unhonoured_7d": 0}
         d.update(kw)
         return cli.Relayed({"ok": True, "stile": "x", **d}, 0)
 
 
 class StatusTest(GuardCase):
-    def test_guard_status_totals_both_placements_and_persists_review_due(self):
-        self.seed(agent_seconds=2000.0)
-        self.remote["status"] = lambda argv: self.summary(1700.0)
+    def test_guard_status_reports_both_placements(self):
+        self.remote["status"] = lambda argv: self.summary(mode="block", events_since_fix=2)
         with self.patched():
             out = hook.cmd_guard_status(M, P, ns())
-        self.assertEqual(out["agent_hours"], round(3700 / 3600, 3))
-        self.assertTrue(out["review_due"])
-        self.assertEqual(out["warn_hours"], 1.0)
+        self.assertEqual((out["mode"], out["events_since_fix"]), ("mixed", 2))
         self.assertEqual(set(out["per_placement"]), {P, O})
-        self.assertEqual(out["per_placement"][O]["agent_seconds"], 1700.0)
-        self.assertTrue(state.load(self.paths).review_due)
-        persist = [a for a in self.relays if "--set-review-due" in a]
-        self.assertEqual(len(persist), 1)
-        self.assertIn("--this-only", persist[0])
-
-    def test_status_under_the_limit_persists_nothing(self):
-        self.seed(agent_seconds=100.0)
-        self.remote["status"] = lambda argv: self.summary(100.0)
-        with self.patched():
-            out = hook.cmd_guard_status(M, P, ns())
-        self.assertFalse(out["review_due"])
-        self.assertFalse(state.load(self.paths).review_due)
         self.assertEqual(len(self.relays), 1)
+        self.assertIn("--this-only", self.relays[0])
 
     def test_status_this_only_answers_for_this_placement(self):
-        self.seed(agent_seconds=50.0)
         out = hook.cmd_guard_status(M, P, ns(this_only=True))
-        self.assertEqual(out["agent_seconds"], 50.0)
-        self.assertEqual(out["placement"], P)
+        self.assertEqual((out["placement"], out["mode"]), (P, "warn"))
 
     def test_status_other_unreachable_is_an_error(self):
         with mock.patch.object(cli, "run_other", side_effect=Unreachable("down")):
@@ -105,13 +87,10 @@ class StatusTest(GuardCase):
 
 
 class BlockFixTest(GuardCase):
-    def test_block_refused_until_reviewed_then_acts_on_both_and_calls_hook(self):
+    def test_block_acts_on_both_and_calls_hook(self):
         calls = []
         self.remote["block"] = lambda argv: cli.Relayed({"ok": True, "mode": "block"}, 0)
         with self.patched(), mock.patch.object(hook, "on_mode_change", lambda m, p, mode: calls.append((p, mode))):
-            with self.assertRaises(Refused):
-                hook.cmd_guard_block(M, P, ns())
-            self.seed(review_due=True, reviewed_at=5.0)
             self.assertEqual(hook.cmd_guard_block(M, P, ns()), {"mode": "block"})
         self.assertEqual(state.load(self.paths).mode, "block")
         self.assertEqual(calls, [(P, "block")])
@@ -119,21 +98,20 @@ class BlockFixTest(GuardCase):
         self.assertIn("--this-only", self.relays[0])
 
     def test_block_relays_the_other_placements_refusal(self):
-        self.seed(review_due=True, reviewed_at=5.0)
         self.remote["block"] = lambda argv: cli.Relayed(
-            {"ok": False, "error": {"kind": "refused", "message": "needs a review"}}, 1)
+            {"ok": False, "error": {"kind": "refused", "message": "the guard state is busy"}}, 1)
         with self.patched():
             with self.assertRaises(Refused):
                 hook.cmd_guard_block(M, P, ns())
 
     def test_fix_resets_both_and_calls_hook(self):
         calls = []
-        self.seed(mode="block", agent_seconds=4000.0, review_due=True, reviewed_at=1.0)
+        self.seed(mode="block")
         self.remote["fix"] = lambda argv: cli.Relayed({"ok": True}, 0)
         with self.patched(), mock.patch.object(hook, "on_mode_change", lambda m, p, mode: calls.append((p, mode))):
             out = hook.cmd_guard_fix(M, P, ns(rule="G-PRUNE", note="narrowed"))
         s = state.load(self.paths)
-        self.assertEqual((s.mode, s.agent_seconds, s.review_due), ("warn", 0.0, False))
+        self.assertEqual(s.mode, "warn")
         self.assertEqual(s.fixes[0]["rule"], "G-PRUNE")
         self.assertEqual(out["mode"], "warn")
         self.assertEqual(calls, [(P, "warn")])
@@ -144,7 +122,7 @@ class BlockFixTest(GuardCase):
             hook.cmd_guard_fix(M, P, ns(rule="G-NOPE", note="x", this_only=True))
 
 
-class EventsReviewTest(GuardCase):
+class EventsTest(GuardCase):
     def event(self, at, rule, command, placement=P):
         return {"at": at, "placement": placement, "enforcer": "claude", "rule": rule, "action": "warn", "agent": True,
                 "argv": None, "command": command, "cwd": "c", "session": "s"}
@@ -167,29 +145,6 @@ class EventsReviewTest(GuardCase):
             self.assertEqual([e["at"] for e in out["events"]], [20])
             out = hook.cmd_guard_events(M, P, ns(limit=1))
             self.assertEqual([e["at"] for e in out["events"]], [30])
-
-    def test_review_groups_by_rule_and_shape_and_marks_reviewed_on_both(self):
-        self.write_events([self.event(10, "G-PRUNE", "git worktree prune"),
-                           self.event(11, "G-PRUNE", "git -C /x worktree prune"),
-                           self.event(12, "G-PRUNE", "git commit -m hi")])
-        self.remote["review"] = lambda argv: cli.Relayed({"ok": True, "groups": [
-            {"rule": "G-PRUNE", "shape": "git worktree", "count": 2, "examples": ["git worktree prune"]}]}, 0)
-        with self.patched():
-            out = hook.cmd_guard_review(M, P, ns())
-        by = {(g["rule"], g["shape"]): g["count"] for g in out["groups"]}
-        self.assertEqual(by[("G-PRUNE", "git worktree")], 4)
-        self.assertEqual(by[("G-PRUNE", "git commit")], 1)
-        self.assertIsNotNone(state.load(self.paths).reviewed_at)
-        self.assertIn("--this-only", self.relays[0])
-
-
-class ShapeTest(unittest.TestCase):
-    def test_two_commits_with_different_messages_share_one_group(self):
-        rows = [{"command": "git commit -m one"}, {"argv": ["git", "-C", "/x", "commit", "-m", "two"]},
-                {"command": "cd /x && git -c a=b commit -m three"}, {"command": "git worktree prune"}]
-        self.assertEqual([hook.shape(r) for r in rows], ["git commit"] * 3 + ["git worktree"])
-        self.assertEqual(hook.shape({"command": "pkill -f foo"}), "pkill")
-
 
 class CheckTest(GuardCase):
     def run_main(self, *argv):

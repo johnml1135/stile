@@ -20,7 +20,7 @@ from . import __version__, cli
 from .machine import Machine, Placement, RepoFacts
 from .notice import Notice, read as read_notice
 from .paths import Paths, paths_for
-from .guard.state import GuardState, load as load_guard_state, review_due
+from .guard.state import GuardState, load as load_guard_state
 from .placement import other
 
 SEE_LIVE = "see `stile profile`"
@@ -176,11 +176,8 @@ def f_disk_lines(m, p, ctx):
 
 
 def f_guard_mode(m, p, ctx):
-    g = ctx.guard
-    if g.mode == "block":
+    if ctx.guard.mode == "block":
         return "blocking"
-    if g.review_due or review_due(g.agent_seconds, m.guardrails.warn_hours):
-        return "warn mode: warn period complete; awaiting controller review"
     return "warn mode: violations are logged and shown"
 
 

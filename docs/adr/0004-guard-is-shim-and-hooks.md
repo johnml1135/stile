@@ -15,7 +15,7 @@ shared machine and point agents to the safe stile command.
   then runs the real git or refuses with the replacement command.
 - The guard fails open: an internal error is logged to `guard/errors.log` and the call goes through. The Claude hook
   always exits 0; the shim exits non-zero when it blocks a call.
-- New rules start in a warn period (default one agent-hour, `warn_hours` in the machine file, then reviewed) before they block.
+- A new install starts in warn mode, where rules only warn, until the controller runs `stile guard block`.
 - stile never edits an agent's permission settings. Where a permission denies something agents need, stile ships a
   narrow command to allow instead (`stile reap`).
 

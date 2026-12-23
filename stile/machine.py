@@ -285,8 +285,6 @@ class Rule(_Json):
 @dataclass(frozen=True, slots=True)
 class GuardFacts(_Json):
     agent_env: tuple[str, ...]
-    warn_hours: float
-    idle_gap_s: int
     rules: tuple[Rule, ...]
 
 
@@ -925,6 +923,7 @@ class _Validator:
     # -- guardrails
     def guardrails(self, v) -> GuardFacts:
         k = "guardrails"
+        # warn_hours and idle_gap_s are no longer used; machine files that still set them load
         t = self.table(v, k, {"agent_env", "warn_hours", "idle_gap_s", "rules"})
         rules_raw = t.get("rules", [])
         if not isinstance(rules_raw, list):
@@ -940,8 +939,6 @@ class _Validator:
             agent_env=self.get(t, "agent_env", k, self.strlist,
                                ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT",
                                 "ANTIGRAVITY_AGENT")),
-            warn_hours=self.get(t, "warn_hours", k, lambda v, key: self.num(v, key, 0, lo_open=True), 1.0),
-            idle_gap_s=self.get(t, "idle_gap_s", k, lambda v, key: self.int_(v, key, 0), 300),
             rules=tuple(rules))
 
     def rule(self, t, k: str) -> Rule:
