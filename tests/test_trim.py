@@ -1,4 +1,4 @@
-"""stile worktree trim: only declared globs, never past a symlink, never a busy, seed, kept or recent worktree, and a dry run deletes nothing."""
+"""stile worktree trim: only declared globs, never past a symlink, never a busy, kept or recent worktree, and a dry run deletes nothing."""
 import argparse
 import dataclasses
 import glob
@@ -14,7 +14,6 @@ from unittest import mock
 
 from stile import admit, gitx, trim, worktrees
 from stile.errors import GitError, Refused, Usage
-from stile.machine import FollowMain
 from tests.fixtures import GIT, git, posix_only, two_clones
 
 DECLARED = ("rust/target/*/incremental",)
@@ -149,17 +148,12 @@ class TrimTest(unittest.TestCase):
             self.plan(paths=[self.wsl])
         self.assertTrue(os.path.isdir(inc))
 
-    def test_the_seed_worktree_and_a_kept_one_are_skipped(self):
-        seed = self.worktree("seedwt")
-        repo = dataclasses.replace(self.m.repos[0], follow_main=FollowMain(worktree=os.path.basename(seed), command=("x",)))
-        self.m = dataclasses.replace(self.m, repos=(repo,))
+    def test_a_kept_worktree_is_skipped(self):
         kept = self.worktree("kept")
         Path(kept, ".stile-keep").write_text("")
         rows = {os.path.basename(r["path"]): r for r in self.run_apply()}
-        self.assertIn("seed worktree", rows[os.path.basename(seed)]["reason"])
-        self.assertIn(".stile-keep", rows[os.path.basename(kept)]["reason"])
-        for wt in (seed, kept):
-            self.assertTrue(os.path.exists(os.path.join(wt, "rust/target/debug/incremental/crate-1/big.bin")))
+        self.assertIn(".stile-keep", rows["kept"]["reason"])
+        self.assertTrue(os.path.exists(os.path.join(kept, "rust/target/debug/incremental/crate-1/big.bin")))
 
     def test_a_cwd_an_open_file_or_a_mapped_file_makes_a_worktree_busy(self):
         wt = self.worktree()

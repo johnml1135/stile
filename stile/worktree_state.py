@@ -34,7 +34,6 @@ _GIT_TIMEOUT_S = 60
 BUSY_WAIT_S = worktrees.BUSY_WAIT_S
 
 KEEP_FILE = ".keep"
-DEFAULT_SEED_WORKTREE = "seed-main"  # the manifest's default `[seed] worktree`
 BUILD_NAMES = {"bin", "obj", "Obj", "Bin", "Bld", "Output", "packages", "artifacts", "TestResults", "target",
                "node_modules", ".venv", ".tmp", "dist", "build", "__pycache__", ".pytest_cache", ".mypy_cache"}
 PACKAGE_TREES = {"node_modules", ".venv"}  # never entered: a .keep inside one is not honoured
@@ -330,21 +329,6 @@ class WorktreeState:
         return d
 
 
-def seed_worktree(m: Machine, p: Placement, repo) -> tuple[str, bool] | None:
-    """The folder follow-main keeps warm for `repo` on this placement, as (path, known), or None when the repo has no seed.
-    The seed is the repo manifest's `[seed]` table, the same source `followunits.wanted()` reads. When the manifest could
-    not be confirmed (no cache, a refused cache, a lost key) the seed is unknown, so the manifest's default folder name
-    is protected as a precaution: a read error never drops protection."""
-    if p != "wsl" or p not in repo.placements:
-        return None
-    root = worktrees._worktree_root(m, p, repo)
-    if repo.follow_main is not None:
-        return os.path.join(root, repo.follow_main.worktree), True
-    if repo.manifest_unconfirmed or repo.manifest_error:
-        return os.path.join(root, DEFAULT_SEED_WORKTREE), False
-    return None
-
-
 _KEEP_MNT = re.compile(r"^/mnt/([A-Za-z])(?=/|$)")
 _KEEP_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 
@@ -367,13 +351,8 @@ def on_adopt_keep(keep, folders) -> bool:
 
 
 def keep_reason(m: Machine, p: Placement, repo, path: str, exists: bool = True) -> str | None:
-    """Why `path` must stay, first match wins: machine config (the repo's manifest `[seed]` worktree, then adopt_keep), then a
-    marker file. Config speaks even when the folder is missing; markers need the folder."""
-    seed = seed_worktree(m, p, repo)
-    if seed is not None and worktrees._norm(seed[0]) == worktrees._norm(path):
-        if seed[1]:
-            return f"the follow-main seed worktree of {repo.name} (its manifest [seed])"
-        return f"seed-unknown: {repo.name}'s manifest could not be confirmed, so its default seed folder {DEFAULT_SEED_WORKTREE} is kept"
+    """Why `path` must stay, first match wins: machine config (adopt_keep), then a marker file. Config speaks even when
+    the folder is missing; markers need the folder."""
     if m.adopt_keep:
         from . import adopt  # lazy: adopt imports this module; it owns the placement spellings
         if on_adopt_keep(m.adopt_keep, [path, *(x for x in (adopt.spell(path, "wsl"), adopt.spell(path, "windows")) if x)]):
@@ -482,12 +461,6 @@ def _patch_ids(m: Machine, p: Placement, clone: str, rng: str, cache: "PatchIdCa
     if any(cache.get(c) == TOO_BIG for c in commits):
         return None
     return {pid for c in commits if (pid := cache.get(c))}
-
-
-def work_dirty(m: Machine, p: Placement, path: str) -> int | None:
-    """Uncommitted changes in the tree at `path` (None = could not tell): the count survey makes, for
-    callers such as the follow-main seed sync that must not touch a tree holding work."""
-    return worktrees._count_dirty(m, p, path)
 
 
 def _count(r) -> int | None:

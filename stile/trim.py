@@ -5,7 +5,7 @@ Safety is the point (docs/worktree-trim.md). A path goes only when all of these 
 - it matches a glob declared for the repo, expanded folder by folder from the worktree root without following a symlink
   (a symlinked folder is refused and reported, never entered), it is a real folder, and it holds only cache: no tracked file,
   no untracked file git does not ignore, no `.git` below it;
-- the worktree is a registered linked worktree: not the repo's root clone, not the follow-main seed, not on `adopt_keep`, and
+- the worktree is a registered linked worktree: not the repo's root clone, not on `adopt_keep`, and
   without a keep marker (`.stile-keep`, a `.keep` in a build folder);
 - the worktree is idle: not locked, no process has its cwd, an open file or a mapped file under it, and nothing under it was modified or changed (mtime or ctime)
   within `--idle-for` (at least 1h); locks, keep markers and idleness are read again before the first delete.

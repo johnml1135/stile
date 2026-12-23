@@ -1,4 +1,4 @@
-"""Git-style path globs, shared by follow-main's `ignore_paths` and the manifest's `[worktree] keep` / `clean`."""
+"""Git-style path globs, for the manifest's `[worktree] keep` / `clean`."""
 from __future__ import annotations
 
 import re
@@ -28,7 +28,7 @@ def glob_re(pat: str) -> "re.Pattern[str]":
 
 
 def problem(pat: str) -> str | None:
-    """Why `pat` is not a usable glob (None when it is): the same shape rules as `[seed] ignore_paths`, plus no negation
+    """Why `pat` is not a usable glob (None when it is): `*`, `?` and `**` as the only wildcards, no leading `/`, no negation
     and no `..`. A pattern is repo-relative and "/" separated."""
     if not pat.strip("*/"):
         return "must name a path, not be empty or only `*` and `/`"

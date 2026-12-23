@@ -40,7 +40,6 @@ DIGEST_RE = re.compile(r"^cpu-digest-(\d{4}-\d{2}-\d{2})\.(txt|json)$")
 M_ADMIT = "stile_admit_decisions_total"        # {kind, result="granted|refused|gave_up", reason}: once per ask, not per poll
 M_WAIT = "stile_admit_wait_seconds"            # histogram {outcome="start|gave_up"}: first refusal to outcome
 M_WAIT_MAX = "stile_admit_wait_max_seconds"    # gauge: the longest wait of any finished ask
-M_CHECK = "stile_build_check_last_work"        # gauge {repo, check}: work a no-op check saw (0 = nothing rebuilt)
 M_RUN = "stile_run_cpu_seconds_total"          # counter {class, repo, kind}: CPU of finished `stile run` scopes
 NEEDS_101 = "no data yet (needs #101)"
 NEEDS_102 = "no data yet (needs #102)"
@@ -52,7 +51,7 @@ PENDING_DETECTORS = ("repeat runs on an unchanged tree (needs a tree hash on the
 
 CLASS_SLICE = "stile-(agents|urgent|normal|background)[.]slice"
 LEAF = ".*[.](scope|service)"
-NOISE = ("stile-metrics-", "stile-follow-main", "stile-digest", "stile-heal", "stile-load")  # stile's own units
+NOISE = ("stile-metrics-", "stile-digest", "stile-heal", "stile-load")  # stile's own units
 PROTECTED = ("stile-agents", "herdr", "pane-")  # interactive work: never suggested for pull back
 WORK_ROOT = "/home/johnm/work"
 TOP_CGROUPS = ("/non-systemd", "/system.slice")  # whitelisted in cAdvisor beside the stile and app slices
@@ -162,7 +161,7 @@ def q_disk(w: str) -> dict[str, str]:
 
 
 def q_overhead(w: str) -> dict[str, str]:
-    units = ".*/stile-(metrics-.*|follow-main@.*|digest.*)[.](service|scope)"
+    units = ".*/stile-(metrics-.*|digest.*)[.](service|scope)"
     return {"units_cpu": f'sum by (id)(increase(container_cpu_usage_seconds_total{{id=~"{units}"}}[{w}]))',
             "units_mem": f'sum by (id)(max_over_time(container_memory_working_set_bytes{{id=~"{units}"}}[{w}]))',
             "stile_procs": f'sum(increase(namedprocess_namegroup_cpu_seconds_total{{groupname="stile"}}[{w}]))'}
@@ -180,10 +179,6 @@ def q_background_while_stalled(w: str) -> str:
     bg = f'sum(rate(container_cpu_usage_seconds_total{{id=~".*/stile-background[.]slice"}}[1m])) > 0.5'
     stall = 'max(rate(container_pressure_cpu_waiting_seconds_total{id=~".*/stile-(urgent|normal)[.]slice"}[1m])) > 0.1'
     return f"count_over_time(({bg} and on() {stall})[{w}:1m])"
-
-
-def q_noop_work() -> str:
-    return f"{M_CHECK} > 0"
 
 
 def q_refusals(w: str) -> str:
@@ -501,13 +496,6 @@ def det_over(q: Query, w: str, cores: int) -> dict:
             "top": rows[:5], "lower_bound": True}
 
 
-def det_noop_work(q: Query) -> dict:
-    if not _exists(q, M_CHECK):
-        return {"status": "pending", "note": NEEDS_101}
-    rows = [{"name": f"{l.get('repo', '?')}/{l.get('check', '?')}", "work": v} for l, v in q(q_noop_work())]
-    return {"status": "ok", "rows": sorted(rows, key=lambda r: -r["work"])}
-
-
 def det_refusals(q: Query, w: str) -> dict:
     if not _exists(q, M_ADMIT):
         return {"status": "pending", "note": NEEDS_101}
@@ -566,7 +554,6 @@ def build_report(q: Query, since_s: float, *, now: float | None = None, owner=No
     units_all = piles.pop("_units_all", [])
     over = _safe(lambda: det_over(q, w, cores))
     waste = {"over_subscribed_command_kinds": over,
-             "noop_did_work": _safe(lambda: det_noop_work(q)),
              "admit_refusals": _safe(lambda: det_refusals(q, w)),
              "background_while_stalled": _safe(lambda: det_background_stalling(q, w)),
              "pending": list(PENDING_DETECTORS)}
@@ -730,24 +717,18 @@ def report_text(r: dict) -> str:
     c = w["background_while_stalled"]
     L.append("  (b) background class running while urgent/normal stalled: " + (
         f"unavailable ({c['note']})" if c["status"] == "error" else f"{c['minutes']:.0f} min"))
-    n = w["noop_did_work"]
-    if _note(n):
-        L.append(f"  (c) no-op builds that did work: {_note(n)}")
-    else:
-        L.append("  (c) no-op builds that did work: " + (", ".join(f"{x['name']} ({x['work']:g})" for x in n["rows"][:5])
-                                                         or "none"))
     rf = w["admit_refusals"]
     if _note(rf):
-        L.append(f"  (d) admit refusals by reason: {_note(rf)}")
+        L.append(f"  (c) admit refusals by reason: {_note(rf)}")
     else:
         wt = rf.get("waits")
         by = ", ".join(f"{x['name']} {x['count']:.0f}" for x in rf["rows"][:5]) or "none"
         if wt:
             def sec(v):
                 return "?" if v is None or v != v else f"{v:.0f}"
-            L.append(f"  (d) {wt['count']:.0f} asks waited (median {sec(wt['median_s'])} s, max {sec(wt['max_s'])} s) by reason: {by}")
+            L.append(f"  (c) {wt['count']:.0f} asks waited (median {sec(wt['median_s'])} s, max {sec(wt['max_s'])} s) by reason: {by}")
         else:
-            L.append(f"  (d) asks that waited by reason: {by}")
+            L.append(f"  (c) asks that waited by reason: {by}")
     L.append("  pending data: " + "; ".join(w["pending"]))
     pb = r["pull_back"]
     stall, load2 = pb["cpu_stall_over_50_pct_of_time"], pb["load1_over_2x_pct_of_time"]

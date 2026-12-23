@@ -758,121 +758,6 @@ def heal_metrics(m: Machine, p: Placement, dry: bool, **kw) -> list[dict]:
     return metrics.heal_metrics(m, p, dry, **kw)
 
 
-def heal_follow_main(m: Machine, p: Placement, dry: bool, *, run: Callable[..., subprocess.CompletedProcess] | None = None,
-                     env: dict | None = None) -> list[dict]:
-    """Bring each follow_main repo's systemd user unit back: re-enable one that is missing or disabled (stile install's step),
-    restart one that is inactive or failed, and let follow-main recreate a missing seed worktree by clearing its wait for the
-    next move and restarting it. One attempt per unit per run, recorded as an act; a seed worktree is never deleted."""
-    from . import follow, followunits, install, worktrees
-    run = run or subprocess.run
-    env = os.environ if env is None else env
-    wanted = followunits.wanted(m, p)
-    if not wanted:
-        return []
-    paths = paths_for(p, env)
-    acts: list[dict] = []
-    uenv = dict(env)
-    runtime = f"/run/user/{os.getuid()}"
-    if "XDG_RUNTIME_DIR" not in uenv and os.path.isdir(runtime):
-        uenv["XDG_RUNTIME_DIR"] = runtime  # the heal timer is a system unit; the user manager's bus lives here
-    base_run = run
-
-    def run(argv, **kw):  # noqa: F811 - every systemctl --user call, and install's step, share this environment
-        return base_run(argv, env=uenv, **kw)
-
-    def sc(*args: str) -> subprocess.CompletedProcess:
-        return run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-                   **spawn.kw())
-
-    template = os.path.join(followunits.unit_dir(paths.home), followunits.TEMPLATE)
-    reinstall = not os.path.exists(template)
-    for repo in wanted:
-        unit = followunits.unit_name(repo.name)
-        if os.path.lexists(followunits.pause_file(paths.state, repo.name)):
-            continue  # paused on purpose (or a marker we cannot read: fail safe): never re-enable, restart or reseed it
-        enabled = sc("is-enabled", unit).returncode == 0
-        state = (sc("is-active", unit).stdout or "").strip()
-        restarted = False
-        if reinstall or not enabled:
-            why = "its template unit is missing" if reinstall else "it is not enabled"
-            if dry:
-                acts.append(_act(repo.name, "follow-main", "would", f"install and enable {unit}: {why}"))
-            else:
-                if reinstall:
-                    install.step_units_user(m, p, False, paths, run)  # the declared list owns the template unit
-                step = install.step_follow_main(m, p, False, paths, run)
-                reinstall = False  # the step converged every repo's instance
-                acts.append(_act(repo.name, "follow-main", "fixed", f"enabled and started {unit}: {why}; {step['detail']}"))
-            restarted = True
-        elif state not in ("active", "activating"):
-            if dry:
-                acts.append(_act(repo.name, "follow-main", "would", f"restart {unit} (it is {state or 'unknown'})"))
-            else:
-                sc("reset-failed", unit)
-                r = sc("restart", unit)
-                after = (sc("is-active", unit).stdout or "").strip()
-                if r.returncode == 0 and after in ("active", "activating"):
-                    acts.append(_act(repo.name, "follow-main", "fixed", f"restarted {unit} (it was {state or 'unknown'}, now {after})"))
-                else:
-                    acts.append(_act(repo.name, "follow-main", "failed", f"restarting {unit} did not help (was {state or 'unknown'}, "
-                                     f"now {after or 'unknown'}): {(r.stderr or '').strip()[:200]}; journalctl --user -u {unit}"))
-            restarted = True
-        path = os.path.join(worktrees._worktree_root(m, p, repo), repo.follow_main.worktree)
-        if os.path.exists(path):
-            continue
-        st = follow.read_status(paths, repo.name)
-        if st.get("state") in ("syncing", "admitting", "building"):
-            continue  # a round is on its way to creating it
-        if dry:
-            acts.append(_act(repo.name, "follow-main", "would", f"recreate {path}: restart {unit} to seed at once"))
-            continue
-        st["pending_tip"] = st.get("last_tip") or "heal"  # a pending tip skips the wait for main to move
-        follow.write_status(paths, repo.name, st)
-        if restarted:
-            acts.append(_act(repo.name, "follow-main", "fixed", f"{path} is missing: the next round recreates it"))
-            continue
-        r = sc("restart", unit)
-        acts.append(_act(repo.name, "follow-main", "fixed" if r.returncode == 0 else "failed",
-                         f"{path} is missing: restarted {unit} so follow-main recreates it"
-                         + ("" if r.returncode == 0 else f" ({(r.stderr or '').strip()[:200]})")))
-    return acts
-
-
-def heal_seed_markers(m: Machine, p: Placement, dry: bool) -> list[dict]:
-    """Add every keep marker (`[lanes] markers`) an existing seed worktree lacks, so a seed made before the list changed is
-    protected from cleanup (D-F5). The seed is the manifest's `[seed]` worktree, or the default folder when the manifest
-    could not be confirmed. Only missing marker files are created, one act each; nothing is deleted or touched otherwise.
-    A missing seed worktree is heal_follow_main's job."""
-    from . import follow
-    acts: list[dict] = []
-    for repo in m.repos:
-        seed = worktree_state.seed_worktree(m, p, repo)
-        if seed is None or not os.path.isdir(seed[0]):
-            continue
-        path = seed[0]
-        added = False
-        for name in m.lanes.markers:
-            target = os.path.join(path, name)
-            if os.path.lexists(target):
-                continue
-            if dry:
-                acts.append(_act(repo.name, "seed-marker", "would", f"add {target}"))
-                continue
-            try:
-                open(target, "a").close()
-            except OSError as e:
-                acts.append(_act(repo.name, "seed-marker", "failed", f"could not add {target}: {e}"))
-                continue
-            added = True
-            acts.append(_act(repo.name, "seed-marker", "fixed", f"added {target}: the seed worktree is kept from cleanup"))
-        if added:
-            try:
-                follow.ignore_markers(m, p, repo)  # keep the seed's tree clean
-            except (OSError, StileError) as e:
-                acts.append(_act(repo.name, "seed-marker", "failed", f"could not git-ignore the markers: {e}"))
-    return acts
-
-
 WSL_EXE = "/mnt/c/Windows/System32/wsl.exe"
 WORK_UNIT_FILE = "/etc/systemd/system/work-attach.service"
 ATTACH_WAIT_S = 30.0
@@ -1032,7 +917,7 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
     acts: list[dict] = heal_work_disk(m, p, dry)
     if any(a["status"] == "failed" for a in acts):
         return acts  # fail closed: the work volume is the base of every other repair
-    if not dry:  # read each repo's manifest from origin/main (both placements) before anything uses its seed rules
+    if not dry:  # read each repo's manifest from origin/main (both placements) before anything uses its rules
         m, _ = manifest.refresh_machine(m, p, paths_for(p, os.environ).state)  # an unread repo keeps its cached copy; doctor D-M1 reports a bad one
     try:
         acts += heal_strays(m, p, dry, only)
@@ -1046,11 +931,6 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         acts += heal_units(m, p, dry)
         acts += heal_metrics(m, p, dry)
         acts += heal_agents(m, p, dry)
-        try:
-            acts += heal_follow_main(m, p, dry)
-        except StileError as e:
-            acts.append(_act("*", "follow-main", "failed", str(e)))
-        acts += heal_seed_markers(m, p, dry)
         acts += heal_caches(m, p, dry)
         acts += heal_disk_reclaim(m, p, dry)
     for repo in m.repos:

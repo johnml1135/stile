@@ -1,4 +1,4 @@
-"""Lifecycle callers on the worktree-state module (epic #1): twin remove, the follow-main seed, adopt, heal, reap.
+"""Lifecycle callers on the worktree-state module (epic #1): twin remove, a seed-main worktree, adopt, heal, reap.
 
 Every case runs on temp repos built by tests.fixtures; nothing here touches a real worktree. Each deletion path asserts
 that work survives: the command refused and the files are still there, or what went was disposable.
@@ -15,7 +15,7 @@ from unittest import mock
 
 from stile import cli, twin, worktree_state as ws, worktrees
 from stile.errors import Refused
-from stile.machine import FollowMain, RepoFacts
+from stile.machine import RepoFacts
 from tests.fixtures import git, two_clones
 
 
@@ -139,83 +139,23 @@ class TwinPolicyTest(unittest.TestCase):
 STILE_KEEP = ".stile-keep"
 
 
-class SeedKeepTest(unittest.TestCase):
-    """#9: the follow-main seed worktree is a keep reason from machine config."""
+class SeedWorktreeTest(unittest.TestCase):
+    """stile builds no seeds; a seed-main worktree left from when it did is kept by its marker."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.win, self.wsl, m = two_clones(self.tmp.name, self)
-        repo = dataclasses.replace(m.repos[0], follow_main=FollowMain("seed-main", ("x",)))
-        self.m = dataclasses.replace(m, repos=(repo,))
+        self.win, self.wsl, self.m = two_clones(self.tmp.name, self)
 
-    def seed(self):
+    def test_a_marked_seed_main_worktree_is_never_removed(self):
         head = git("rev-parse", "HEAD", cwd=self.wsl)
         path = os.path.join(worktrees._worktree_root(self.m, "wsl", self.m.repos[0]), "seed-main")
-        return worktrees.new_worktree(self.m, "wsl", "r", None, start=None, path=path, detach=head).path
-
-    def test_the_seed_worktree_keeps_without_any_marker_file(self):
-        path = self.seed()
-        self.assertFalse(os.path.exists(os.path.join(path, STILE_KEEP)))
-        st = ws.survey(self.m, "wsl", path)
-        self.assertIn("follow-main seed worktree of r", st.keep)
-        for force in (False, True):
-            codes = [b.code for b in ws.verdict(st, force=force).blockers]
-            self.assertEqual(codes, ["keep"])
+        path = worktrees.new_worktree(self.m, "wsl", "r", None, start=None, path=path, detach=head).path
+        Path(path, STILE_KEEP).write_text("")
+        self.assertIn(STILE_KEEP, ws.survey(self.m, "wsl", path).keep)
         with self.assertRaises(ws.RemovalRefused):
             ws.remove(self.m, "wsl", path, force=True)
         self.assertTrue(os.path.isdir(path))
-
-    def test_the_seed_is_kept_when_its_folder_is_missing(self):
-        path = self.seed()
-        os.rename(path, path + ".away")
-        st = ws.survey(self.m, "wsl", path)
-        self.assertIn("seed worktree", st.keep or "")
-        self.assertIn("keep", [b.code for b in ws.verdict(st, force=True).blockers])
-
-    def test_the_marker_file_is_still_a_second_signal(self):
-        repo = dataclasses.replace(self.m.repos[0], follow_main=None)
-        m = dataclasses.replace(self.m, repos=(repo,))
-        path = worktrees.new_worktree(m, "wsl", "r", "b", start=None, path=None, detach=None).path
-        Path(path, STILE_KEEP).write_text("")
-        self.assertIn(STILE_KEEP, ws.survey(m, "wsl", path).keep)
-
-    def test_another_worktree_of_the_repo_is_not_the_seed(self):
-        path = worktrees.new_worktree(self.m, "wsl", "r", "b", start=None, path=None, detach=None).path
-        self.assertIsNone(ws.survey(self.m, "wsl", path).keep)
-        self.assertEqual(ws.remove(self.m, "wsl", path).to_json()["removed"], path)
-
-    def test_a_seed_whose_manifest_could_not_be_confirmed_stays_protected(self):
-        for what in ({"manifest_unconfirmed": True}, {"manifest_error": "r .stile/manifest.toml: bad"}):
-            with self.subTest(what):
-                repo = dataclasses.replace(self.m.repos[0], follow_main=None, **what)
-                m = dataclasses.replace(self.m, repos=(repo,))
-                path = self.seed()
-                st = ws.survey(m, "wsl", path)
-                self.assertIn("seed-unknown", st.keep or "")
-                v = ws.verdict(st, force=True)
-                self.assertFalse(v.may_remove)
-                # an unconfirmed manifest with no cache also leaves the [worktree] keep rules unknown (#77)
-                self.assertEqual([b.code for b in v.blockers], (["manifest-error"] if "manifest_unconfirmed" in what else []) + ["keep"])
-                with self.assertRaises(ws.RemovalRefused):
-                    ws.remove(m, "wsl", path, force=True)
-                self.assertTrue(os.path.isdir(path))
-                other = worktrees.new_worktree(m, "wsl", "r", "b" + str(len(what)), start=None, path=None, detach=None).path
-                self.assertIsNone(ws.survey(m, "wsl", other).keep)
-                if "manifest_unconfirmed" in what:
-                    with self.assertRaises(ws.RemovalRefused):
-                        ws.remove(m, "wsl", other)
-                else:
-                    ws.remove(m, "wsl", other)
-                os.rename(path, path + ".away")
-                self.assertIn("seed-unknown", ws.survey(m, "wsl", path).keep or "")  # kept even with its folder missing
-                os.rename(path + ".away", path)
-
-    def test_a_confirmed_manifest_without_a_seed_protects_no_folder_name(self):
-        repo = dataclasses.replace(self.m.repos[0], follow_main=None)
-        m = dataclasses.replace(self.m, repos=(repo,))
-        path = self.seed()
-        self.assertIsNone(ws.survey(m, "wsl", path).keep)
 
     def test_load_marks_a_repo_unconfirmed_until_its_cache_and_key_are_there(self):
         from stile import manifest
@@ -232,18 +172,6 @@ class SeedKeepTest(unittest.TestCase):
         manifest.write_cache(state, r.name, "", "a" * 40)
         os.remove(manifest.cache_file(state, r.name))
         self.assertFalse(manifest.confirmed(state, r.name))
-
-    def test_the_seed_sync_reads_the_modules_work_fact(self):
-        from stile import follow
-        path = self.seed()
-        sha = git("rev-parse", "HEAD", cwd=path)
-        Path(path, "scratch.txt").write_text("work\n")
-        self.assertEqual(ws.work_dirty(self.m, "wsl", path), 1)
-        with mock.patch("stile.worktree_state.work_dirty", return_value=1) as seen, self.assertRaises(Refused) as cm:
-            follow.ensure_worktree(self.m, "wsl", self.m.repos[0], self.m.repos[0].follow_main, sha)
-        seen.assert_called_once()
-        self.assertIn("uncommitted", str(cm.exception))
-        self.assertEqual(Path(path, "scratch.txt").read_text(), "work\n")
 
 
 class SharedFactsTest(unittest.TestCase):

@@ -1,6 +1,6 @@
 ---
 name: operating-stile
-description: Use when operating stile as the machine lead of a Windows and WSL machine, for example to add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-F, D-A), pause or resume follow-main, `stile run --class` admission waits, reap a stuck process, a stile refusal or machine drift.
+description: Use when operating stile as the machine lead of a Windows and WSL machine, for example to add a repo to the machine file, edit machine.toml, update or pin stile, run stile install, stile heal, stile doctor, read a doctor id (D-X, D-R, D-W, D-L, D-U, D-A), `stile run --class` admission waits, reap a stuck process, a stile refusal or machine drift.
 allowed-tools: Read Bash Glob Grep Edit
 ---
 
@@ -15,7 +15,7 @@ stile is the kit for a Windows machine that runs WSL. Agents learn the everyday 
 On any stile refusal, odd git state or "machine drift", run in this order:
 
 1. `stile heal` (add `--repo example-app`, `--dry-run` to preview). It applies every repair that cannot lose work (stale
-   locks, moved refs kept on a backup branch, a down bridge, a dead follow-main unit) and reports what it
+   locks, moved refs kept on a backup branch, a down bridge) and reports what it
    cannot fix. It also runs on a timer.
 2. Retry what failed.
 3. `stile doctor` (`--json`, `--only D-R2,D-R4`, `--repo example-app`, `--placement both`) for what heal could not fix.
@@ -35,7 +35,6 @@ only that id. `unknown` means stile could not look (the other placement did not 
 | `D-W`, `D-L` | Windows and WSL host checks: Defender, `.wslconfig`, bridge task or service, hooks, disks, units and timers. |
 | `D-U` | The declared units (U1, one result per unit with its owner): present, current, enabled, active, and for a scheduled task its last run result. A nonzero result names the task and the code; the fix is the `stile install` it prints. 267009 (running now) is healthy. Add a unit by dropping a file in `units.d` (README, Units); remove one by deleting its entry. |
 | `D-A` | lost subagents or CPU-burning orphans with no live owner (A1, warn); run `stile agents`. |
-| `D-F` | follow-main for a repo: unit (F1), last round (F2), seed at main (F3), `gh` (F4), seed worktree and keep markers (F5). |
 
 ## Add a repo to the machine file
 
@@ -51,7 +50,7 @@ only that id. `unknown` means stile could not look (the other placement did not 
    origin = "https://github.com/example-org/example-app.git"
    ```
 
-   A repo that wants a warm seed or tool checks declares them in its own optional `.stile/manifest.toml`
+   A repo that wants tool checks or worktree rules declares them in its own optional `.stile/manifest.toml`
    (docs/adr/0007, `examples/manifest.example.toml`); stile reads it from origin/main. `merge` stays here.
    After the manifest lands, `stile manifest refresh <repo>`; `stile doctor` D-M1 and D-M2 check it.
 
@@ -68,15 +67,6 @@ file. To pin, check out the sha or tag you want before running them; the install
 three app copies for rollback (rerun the installer from the older checkout). Then `stile doctor`: D-X4 warns when the
 two placements run different versions; `stile install --user` on the lagging one fixes it. `stile --version` shows the
 installed sha.
-
-## Follow-main (a warm build at the tip of main, WSL only)
-
-- `stile follow-main status [repo]` shows each repo's last round, the seed sha and any pause.
-- `stile follow-main pause <repo> --reason "why"` disables and stops the unit and writes a marker, so install, heal and
-  a reboot leave it alone. Doctor shows one WARN (D-F1) with the reason until you resume.
-- `stile follow-main resume <repo>` removes the marker and starts it again.
-- The seed worktree is nobody's working tree and carries a keep marker; never remove it by hand (see the
-  cleaning-up-worktrees skill).
 
 ## Admission and priority classes
 

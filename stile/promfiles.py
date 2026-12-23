@@ -1,11 +1,10 @@
 """The metrics stile publishes through node_exporter's textfile collector (issue 101, ADR 0012, docs/metrics.md).
 
-Two files in `<state>/metrics/textfile/`, each written by the code that produces the data and replaced atomically
+A file in `<state>/metrics/textfile/`, written by the code that produces the data and replaced atomically
 (`stile/textfile.py`):
 
 - `stile_admit.prom`: written by every admit answer. Counters live in `<state>/admit/metrics-counters.json` (updated under
   its own lock), so a counter survives between runs.
-- `stile_builds.prom`: written when a no-op/incrementality check result is recorded (`stile/builds.py`).
 
 When the textfile folder does not exist (the stack is not installed) every function here does nothing. None raises.
 """
@@ -211,34 +210,3 @@ def stamped(file: str, lines: Sequence[str], now: float | None = None) -> list[s
     return [*lines, *textfile.family("stile_textfile_last_write_timestamp_seconds", "gauge",
                                      "Unix time stile last wrote this textfile.",
                                      [({"file": file}, time.time() if now is None else now)])]
-
-
-# ---- build checks ----
-
-def render_builds(rows: Sequence[Mapping]) -> list[str]:
-    """Last check result per repo from the check log entries (oldest first)."""
-    last: dict[str, Mapping] = {}
-    for e in rows:
-        last[e["repo"]] = e
-    items = [(r, last[r]) for r in sorted(last)]
-
-    def lab(r, e):
-        return {"repo": r, "check": e.get("check", "")}
-    return [*textfile.family("stile_build_check_result", "gauge",
-                             "Last no-op check result per repo (the series carries result=pass, fail, error or not_run).",
-                             [({**lab(r, e), "result": e.get("result", "")}, 1) for r, e in items]),
-            *textfile.family("stile_build_check_last_duration_seconds", "gauge", "Duration of the last no-op check.",
-                             [(lab(r, e), e["duration"]) for r, e in items if isinstance(e.get("duration"), (int, float))]),
-            *textfile.family("stile_build_check_last_work", "gauge",
-                             "Work count the last no-op check saw (0 means nothing was rebuilt).",
-                             [(lab(r, e), e["work"]) for r, e in items if isinstance(e.get("work"), (int, float))]),
-            *textfile.family("stile_build_check_last_timestamp_seconds", "gauge", "Unix time of the last no-op check.",
-                             [(lab(r, e), e["time"]) for r, e in items if isinstance(e.get("time"), (int, float))])]
-
-
-def write_builds(state: str, rows: Sequence[Mapping]) -> bool:
-    try:
-        return textfile.write_metrics("stile_builds", stamped("stile_builds", render_builds(rows)),
-                                      directory=textfile.dir_for(state))
-    except Exception:  # noqa: BLE001
-        return False

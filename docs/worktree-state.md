@@ -24,7 +24,7 @@ that blocker; `--force` never overrides `busy`, `keep`, `locked`, `main-checkout
 `rules` lists (first 20) the paths the repo's manifest `[worktree]` rules decided against removal; see "Manifest keep and clean" below. Without `--json`
 a worktree's line carries one more tab-separated column per rule hit (`path: rule 'pattern' (effect)`).
 
-`keep` is the first keep reason found: the repo's follow-main seed worktree (its manifest `[seed]`; `seed-unknown` when the manifest could not be confirmed, which protects the default folder name), an `adopt_keep` entry, a `.stile-keep` or `[lanes] keep_markers` marker
+`keep` is the first keep reason found: an `adopt_keep` entry, a `.stile-keep` or `[lanes] keep_markers` marker
 at the root, or a `.keep` file in a build dir. A caller with its own policy (`twin remove`) may accept named overridable blockers through
 `allow`; it never reaches `busy`, `keep`, `locked` or the refs blockers.
 

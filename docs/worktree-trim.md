@@ -1,7 +1,7 @@
 # Worktree trim
 
 `stile worktree trim` frees disk held by regenerable build caches in worktrees nobody is using (issue 136). A worktree with
-a seed or a warm build is never touched (issue 94: wiping a seed's output costs more than it frees). `remove` deletes a whole
+a warm build is never touched (issue 94: wiping a seed's output costs more than it frees). `remove` deletes a whole
 worktree once work has landed; `trim` keeps the worktree and drops only what the repo's machine file declares.
 
 ## Declaring
@@ -31,8 +31,7 @@ A path goes only when every line holds. A refusal is reported, not silent.
    (`git ls-files --others --exclude-standard`), and no `.git` (a nested clone or worktree) anywhere below it. A git that
    cannot answer refuses. Git is given the path literally (`GIT_LITERAL_PATHSPECS=1`), so a folder named like pathspec magic
    cannot hide a tracked file. Where globs overlap, a match inside another match is dropped, so bytes count once.
-3. The worktree is a linked worktree of a declaring repo, not locked with `git worktree lock`: not the root clone, not the follow-main seed (nor the default seed
-   folder when the manifest is unconfirmed), not on `adopt_keep`, no `.stile-keep` or configured keep marker, no `.keep` in a
+3. The worktree is a linked worktree of a declaring repo, not locked with `git worktree lock`: not the root clone, not on `adopt_keep`, no `.stile-keep` or configured keep marker, no `.keep` in a
    build folder.
 4. No process has its cwd, an executable, a mapped file or an open file descriptor under the worktree (a scan of `/proc`;
    a process of another user whose `/proc` entries are unreadable is not seen), so a `stile run --class` command is covered by its own cwd.

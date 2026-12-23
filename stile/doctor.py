@@ -8,7 +8,6 @@ through the DoctorCtx, so tests inject fakes and no check touches a real repo or
 from __future__ import annotations
 
 import argparse
-import json
 import ntpath
 import os
 import posixpath
@@ -792,211 +791,6 @@ def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     return _res("D-X12", p, "ok", f"{len(shipped)} stile skill(s) installed and current{note}", foreign=foreign)
 
 
-# ---- follow-main (D-F1..D-F5): one result per repo with follow_main on this placement -------------------------
-
-FOLLOW_STALE_S = 30 * 60
-FOLLOW_IDLE_STALE_S = 6 * 3600  # idle, stale and no main-move time: the status is all there is to go on
-FOLLOW_ROUND_MAX_S = 2 * 3600  # one round (admission waits, Windows fast-forward, bridge wait, build) in flight longer than this is stuck
-FOLLOW_IN_FLIGHT = ("quiet", "syncing", "admitting", "building", "checking", "deferred")
-
-
-def _follow_status(m: Machine, p: Placement, ctx: DoctorCtx, repo: str) -> dict | None:
-    from . import follow
-    raw = ctx.read_file(follow.status_file(paths_mod.paths_for(p, ctx.env), repo))
-    if raw is None:
-        return None
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _follow_paused(m: Machine, p: Placement, ctx: DoctorCtx, repo) -> CheckResult | None:
-    """A paused repo is one WARN (its D-F1 result) and no other D-F check: pausing is the owner's choice, not a fault."""
-    from . import followunits
-    marker = followunits.pause_file(paths_mod.paths_for(p, ctx.env).state, repo.name)
-    pause = followunits.parse_pause(ctx.read_file(marker))
-    if pause is None and ctx.exists(marker):
-        pause = {"reason": f"the pause marker {marker} exists but cannot be read; treated as paused"}
-    if pause is None:
-        return None
-    why = pause.get("reason") or "no reason given"
-    return _res("D-F1", p, "warn", f"{repo.name}: follow-main is paused ({why}); the seed is not kept at main",
-                followunits.resume_hint(repo.name), repo=repo.name, paused=True, reason=why)
-
-
-def _follow_wanted(m: Machine, p: Placement, ctx: DoctorCtx, id: str, out: list) -> list:
-    """The follow_main repos this check should look at; a paused repo reports once, under D-F1."""
-    from . import followunits
-    live = []
-    for repo in followunits.wanted(m, p):
-        paused = _follow_paused(m, p, ctx, repo)
-        if paused is None:
-            live.append(repo)
-        elif id == "D-F1":
-            out.append(paused)
-    return live
-
-
-def check_df1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The follow-main unit is enabled and active: without it the seed silently stops following main."""
-    from . import followunits
-    out = []
-    for repo in _follow_wanted(m, p, ctx, "D-F1", out):
-        unit = followunits.unit_name(repo.name)
-        fix = "stile install --placement wsl --user  (or stile heal)"
-        enabled = ctx.run(["systemctl", "--user", "is-enabled", unit], 30.0)
-        state = ctx.run(["systemctl", "--user", "is-active", unit], 30.0).out.strip() or "unknown"
-        base = {"repo": repo.name, "unit": unit, "active": state}
-        sub = result = ""
-        if state == "activating":
-            props = ctx.run(["systemctl", "--user", "show", unit, "-p", "SubState", "-p", "Result"], 30.0).out
-            kv = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
-            sub, result = kv.get("SubState", ""), kv.get("Result", "")
-        if enabled.code != 0:
-            out.append(_res("D-F1", p, "fail", f"{repo.name}: {unit} is not enabled ({enabled.out.strip() or enabled.err.strip() or 'disabled'}), so the seed is not kept at main", fix, **base))
-        elif state == "active":
-            out.append(_res("D-F1", p, "ok", f"{repo.name}: {unit} is enabled and active", **base))
-        elif state == "activating" and sub == "auto-restart" and result == "success":
-            out.append(_res("D-F1", p, "ok", f"{repo.name}: {unit} is enabled, between rounds (waiting to restart after a successful round)", **base))
-        elif state == "activating":
-            out.append(_res("D-F1", p, "warn", f"{repo.name}: {unit} is restarting after an exit",
-                            f"journalctl --user -u {unit} -n 50", **base))
-        else:
-            out.append(_res("D-F1", p, "fail", f"{repo.name}: {unit} is {state}", f"{fix}; journalctl --user -u {unit} -n 50", **base))
-    return out
-
-
-def check_df2(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The last follow-main round did not fail."""
-    from . import followunits
-    out = []
-    for repo in _follow_wanted(m, p, ctx, "D-F2", out):
-        st = _follow_status(m, p, ctx, repo.name)
-        base = {"repo": repo.name}
-        fix = f"stile follow-main status {repo.name}; fix the cause, then stile heal"
-        if st is None:
-            out.append(_res("D-F2", p, "warn", f"{repo.name}: follow-main has not recorded a round yet", fix, **base))
-            continue
-        last = str(st.get("last_result") or "")
-        if st.get("state") == "failed" or last.startswith("failed"):
-            out.append(_res("D-F2", p, "fail", f"{repo.name}: the last follow-main round failed: {st.get('last_error') or last}",
-                            fix, **base))
-        elif last.startswith("deferred") or st.get("state") == "deferred":
-            out.append(_res("D-F2", p, "warn", f"{repo.name}: follow-main is deferred: {last}", fix, **base))
-        else:
-            out.append(_res("D-F2", p, "ok", f"{repo.name}: the last follow-main round is ok ({last or 'no result yet'})", **base))
-    return out
-
-
-def check_df3(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The seeded commit is current main; a main that moved under 30 minutes ago only warns (a build takes time)."""
-    from . import followunits
-    out = []
-    for repo in _follow_wanted(m, p, ctx, "D-F3", out):
-        clone = repo.clone(m, p)
-        main = _rev(ctx, m, p, clone, f"refs/heads/{repo.main}")
-        st = _follow_status(m, p, ctx, repo.name) or {}
-        seeded = st.get("last_seeded_sha")
-        base = {"repo": repo.name, "main": main, "seeded": seeded}
-        fix = f"stile follow-main status {repo.name}; stile heal restarts the unit"
-        if main is None:
-            out.append(_res("D-F3", p, "unknown", f"{repo.name}: no local {repo.main} to compare the seed with", **base))
-        elif seeded == main:
-            out.append(_res("D-F3", p, "ok", f"{repo.name}: the seed is at {repo.main} ({main[:12]})", **base))
-        elif st.get("skipped_sha") == main and st.get("skipped_base") == seeded:
-            out.append(_res("D-F3", p, "ok", f"{repo.name}: {repo.main} {main[:12]} changed no build input; the seed stays at {(seeded or '')[:12]}", **base))
-        else:
-            r = _git(ctx, m, p, clone, "log", "-g", "-1", "--format=%ct", f"refs/heads/{repo.main}")
-            moved = int(r.out.strip()) if r.code == 0 and r.out.strip().isdigit() else None
-            age = None if moved is None else ctx.now() - moved
-            what = f"seeded {seeded[:12]}" if seeded else "never seeded"
-            state = st.get("state")
-            if state in FOLLOW_IN_FLIGHT:
-                since = ctx.now() - st["updated"] if isinstance(st.get("updated"), (int, float)) else None
-                for_ = "an unknown time" if since is None else f"{int(since // 60)} min"
-                if since is not None and since > FOLLOW_ROUND_MAX_S:
-                    out.append(_res("D-F3", p, "fail", f"{repo.name}: one follow-main round has been {state} for {for_} (over {int(FOLLOW_ROUND_MAX_S // 3600)} h); {what}",
-                                    fix, state=state, **base))
-                else:
-                    out.append(_res("D-F3", p, "warn", f"{repo.name}: {repo.main} {main[:12]} is not seeded yet; a round is {state} ({for_} in this state); {what}",
-                                    f"wait, or: stile follow-main status {repo.name}", state=state, **base))
-            elif age is None:
-                upd = st.get("updated")
-                idle = None if not isinstance(upd, (int, float)) else ctx.now() - upd
-                if idle is not None and idle > FOLLOW_IDLE_STALE_S:
-                    out.append(_res("D-F3", p, "fail", f"{repo.name}: {repo.main} {main[:12]} is not seeded, nothing has run for {int(idle // 3600)} h and its move time is unknown; {what}", fix, **base))
-                else:
-                    out.append(_res("D-F3", p, "warn", f"{repo.name}: {repo.main} {main[:12]} is not seeded and its move time is unknown; {what}", fix, **base))
-            elif age < FOLLOW_STALE_S:
-                out.append(_res("D-F3", p, "warn", f"{repo.name}: {repo.main} {main[:12]} moved {int(age // 60)} min ago; {what}", fix, **base))
-            else:
-                out.append(_res("D-F3", p, "fail", f"{repo.name}: {repo.main} {main[:12]} moved {int(age // 60)} min ago, nothing is in flight and the seed is not there ({what})", fix, **base))
-    return out
-
-
-def check_df4(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """`gh auth status` works: wait-main polls GitHub with it."""
-    from . import followunits
-    out = []
-    for repo in _follow_wanted(m, p, ctx, "D-F4", out):
-        gh = m.placements[p].gh
-        r = ctx.run([gh, "auth", "status"], 30.0)
-        base = {"repo": repo.name, "gh": gh}
-        if r.code == 0:
-            out.append(_res("D-F4", p, "ok", f"{repo.name}: {gh} auth status works", **base))
-        else:
-            first = ((r.err or r.out).strip().splitlines() or [f"exit {r.code}"])[0]
-            out.append(_res("D-F4", p, "fail", f"{repo.name}: {gh} auth status fails ({first}); follow-main cannot see main move",
-                            "gh auth login  (as the user that runs the unit)", **base))
-    return out
-
-
-def check_df5(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The seed worktree exists and carries the keep marker that protects it from cleanup."""
-    from . import follow, followunits, worktrees
-    out = []
-    for repo in _follow_wanted(m, p, ctx, "D-F5", out):
-        path = posixpath.join(worktrees._worktree_root(m, p, repo), repo.follow_main.worktree)
-        absent = [n for n in m.lanes.markers if not ctx.exists(posixpath.join(path, n))]
-        marker = posixpath.join(path, absent[0]) if absent else ""
-        base = {"repo": repo.name, "path": path}
-        if not ctx.exists(path):
-            out.append(_res("D-F5", p, "fail", f"{repo.name}: the seed worktree {path} does not exist",
-                            "stile heal (follow-main recreates it); never copy another worktree there", **base))
-        elif absent:
-            out.append(_res("D-F5", p, "fail", f"{repo.name}: {path} has no {', '.join(absent)}, so cleanup may delete the seed",
-                            f"stile heal, or touch {marker}", **base))
-        else:
-            out.append(_res("D-F5", p, "ok", f"{repo.name}: the seed worktree {path} exists with its keep marker", **base))
-    return out
-
-
-def check_df6(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
-    """The latest no-op check of each follow-main repo's seed passed (docs/build-seeds.md). A failed seed gets a hold request (a
-    hold only works where the repo's restore honours it); this line says a repo's builds are not incremental. Read `stile builds`."""
-    from . import builds
-    out = []
-    raw = ctx.read_file(builds.log_file(paths_mod.paths_for(p, ctx.env).state))
-    rows = builds.parse_lines(raw.decode("utf-8", "replace")) if raw else []
-    for repo in _follow_wanted(m, p, ctx, "D-F6", out):
-        judged = [e for e in rows if e["repo"] == repo.name and e.get("result") != "not_run"]
-        if not judged:
-            continue  # no check yet (or the repo declares no build command): nothing to say
-        last = judged[-1]
-        base = {"repo": repo.name, "seed": last.get("seed"), "work": last.get("work")}
-        if last.get("result") == "error":
-            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check could not judge seed {str(last.get('seed'))[:12]} (error, no hold): {last.get('reason')}",
-                            "stile builds", **base))
-        elif last["pass"]:
-            out.append(_res("D-F6", p, "ok", f"{repo.name}: the latest no-op check passed ({str(last.get('seed'))[:12]})", **base))
-        else:
-            out.append(_res("D-F6", p, "warn", f"{repo.name}: the latest no-op check failed for seed {str(last.get('seed'))[:12]}, {builds.hold_words(last)}: {last.get('reason')}",
-                            "stile builds  (the repo's lead fixes its restore or build; a hold is only requested until the manifest says honours_hold)", **base))
-    return out
-
-
 # ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
 
 def check_da1(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
@@ -1034,9 +828,9 @@ def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
             out.append(_res("D-M1", p, "fail", f"{repo.name}: {repo.manifest_error}",
                             f"fix .stile/manifest.toml in {repo.name} on main, then: stile manifest refresh {repo.name}", **base))
         elif repo.manifest is None:
-            continue  # a manifest is optional; only a repo that wants a seed or tool checks has one
+            continue  # a manifest is optional; only a repo that wants tool checks or worktree rules has one
         else:
-            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({"seed" if repo.follow_main else "no seed"}, {len(repo.manifest.tools)} tools)", **base))
+            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({len(repo.manifest.tools)} tools)", **base))
     return out
 
 
@@ -1067,8 +861,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X1", "machine", check_dx1), ("D-X2", "machine", check_dx2), ("D-X3", "machine", check_dx3),
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
     ("D-X7", "each", check_dx7), ("D-X8", "each", check_dx8), ("D-X9", "wsl", check_dx9),
-    ("D-X10", "wsl", check_dx10), ("D-X11", "wsl", check_dx11), ("D-X12", "each", check_dx12), ("D-F1", "wsl", check_df1), ("D-F2", "wsl", check_df2), ("D-F3", "wsl", check_df3),
-    ("D-F4", "wsl", check_df4), ("D-F5", "wsl", check_df5), ("D-F6", "wsl", check_df6),
+    ("D-X10", "wsl", check_dx10), ("D-X11", "wsl", check_dx11), ("D-X12", "each", check_dx12),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8), ("D-R9", "repo", check_dr9),

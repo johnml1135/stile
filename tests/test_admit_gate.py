@@ -30,10 +30,10 @@ class Gate:
         self.alive = alive
         self.c10, self.c60 = 5.0, 5.0
 
-    def ask(self, key, pid=1, kind="plain", urgent=False):
+    def ask(self, key, pid=1, urgent=False):
         with mock.patch.object(admit, "_pid_alive", self.alive):
             v, waited = admit.ticketed_decide(psi(self.c10, self.c60), FACTS, DISKS, d=self.d, key=key, pid=pid,
-                                              now=self.now, kind=kind, urgent=urgent)
+                                              now=self.now, urgent=urgent)
         if v.start:
             admit.settle_grant(self.d, key, self.now)
         return v, waited
@@ -173,12 +173,11 @@ class QueueTest(Base):
         self.assertTrue(v.start)
         self.assertAlmostEqual(waited, 3000.0)
 
-    def test_seed_and_urgent_asks_never_hold_a_ticket_or_wait_in_line(self):
+    def test_urgent_asks_never_hold_a_ticket_or_wait_in_line(self):
         g = Gate(self)
         g.c10 = 60.0
         g.ask("old")
         g.c10 = 95.0
-        self.assertFalse(g.ask("seed", kind="seed")[0].start)
         self.assertFalse(g.ask("urgent", urgent=True)[0].start)
         self.assertEqual([t.key for t in g.tickets()], ["old"])
         g.c10 = 70.0  # over the normal gate, under the urgent one: the older ask still waits, the urgent one starts
@@ -271,8 +270,7 @@ class FailureTest(Base):
 class CgroupMemoryPressureTest(Base):
     def test_max_full_over_the_competing_groups_and_observability_units_are_left_out(self):
         base = tempfile.mkdtemp(dir=self.tmp)
-        vals = {"run-p1.scope": 3.0, "stile-metrics-vm.service": 10.1, "stile-digest.service": 40.0, "stile-adopt.timer": 40.0,
-                "app-stile-follow-main.slice": 40.0}
+        vals = {"run-p1.scope": 3.0, "stile-metrics-vm.service": 10.1, "stile-digest.service": 40.0, "stile-adopt.timer": 40.0}
         for n, v in vals.items():
             os.makedirs(os.path.join(base, "app.slice", n))
             with open(os.path.join(base, "app.slice", n, "memory.pressure"), "w") as f:
@@ -339,18 +337,16 @@ class CgroupPressureTest(Base):
         with mock.patch.object(admit, "cgroup_roots", return_value=paths[:4]):
             self.assertNotIn("background", " ".join(admit.cgroup_roots()))
 
-    def test_idle_follow_main_child_names_are_recognised_after_unescaping(self):  # pure string: runs everywhere
-        self.assertTrue(admit.idle_app_child("app-stile\\x2dfollow\\x2dmain.slice"))
-        self.assertTrue(admit.idle_app_child("app-stile-follow-main.slice"))
+    def test_stile_observability_units_are_recognised_as_idle_children(self):  # pure string: runs everywhere
         self.assertFalse(admit.idle_app_child("run-p1.scope"))
-        self.assertTrue(admit.idle_app_child("stile-metrics-vm.service"))  # stile's own observability units are left out too
+        self.assertTrue(admit.idle_app_child("stile-metrics-vm.service"))  # stile's own observability units are left out
         self.assertTrue(admit.idle_app_child("stile-digest.service"))
         self.assertFalse(admit.idle_app_child("herdr-x-pump.service"))
 
     @unittest.skipUnless(sys.platform == "linux", "cgroup trees are Linux only; the escaped name holds a backslash")
-    def test_app_slice_children_count_except_follow_main_and_background_is_left_out(self):
+    def test_app_slice_children_count_and_background_is_left_out(self):
         base = tempfile.mkdtemp(dir=self.tmp)
-        vals = {"run-p1.scope": 55.0, "app-stile\\x2dfollow\\x2dmain.slice": 99.0, "herdr-x-pump.service": 7.0}
+        vals = {"run-p1.scope": 55.0, "herdr-x-pump.service": 7.0}
         for n, v in vals.items():
             os.makedirs(os.path.join(base, "app.slice", n))
             with open(os.path.join(base, "app.slice", n, "cpu.pressure"), "w") as f:

@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape
 
-from . import __version__, agentscope, cli, followunits, manifest, sccacheunit, skills, slices, spawn, units
+from . import __version__, agentscope, cli, manifest, sccacheunit, skills, slices, spawn, textfile, units
 from .errors import Refused, StileError, Usage
 from .guard import gen_agy, gen_claude, gen_codex, gen_shim
 from .guard import state as guard_state
@@ -823,7 +823,7 @@ def step_metrics(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = s
 
 def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     """stile's own units for this placement, in install order. A unit the machine file does not ask for (no work disk, no
-    reclaim, no follow_main repo) is not on the list, so an installed one is removed by the next install."""
+    reclaim) is not on the list, so an installed one is removed by the next install."""
     if p == "windows":
         return [Unit(TASK, units.BUILTIN_OWNER, "windows-task", render_bridge_xml(m, paths), enc="utf-16"),
                 Unit(HEAL_TASK, units.BUILTIN_OWNER, "windows-task", render_heal_xml(m, paths), enc="utf-16")]
@@ -857,8 +857,6 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
                     _template("stile-worktree-cleanup.service").replace("@@STILE@@", posixpath.join(paths.bin, "stile")),
                     enabled=False))
     out.append(Unit("stile-worktree-cleanup.timer", own, "wsl-user", _template("stile-worktree-cleanup.timer")))
-    if followunits.wanted(m, p):
-        out.append(Unit(followunits.TEMPLATE, own, "wsl-user", follow_unit_text(paths), enabled=False))
     from . import metrics
     out += metrics.units(m, p, paths) + metrics.digest_units(m, p, paths)
     return out
@@ -1111,68 +1109,49 @@ def step_sccache_unit(m: Machine, p: Placement, dry: bool, paths: Paths, run: Ru
     return _step("sccache_unit", bool(lines), lines)
 
 
-# ---------------------------------------------------------------- follow-main user units
+# ---------------------------------------------------------------- the seed builds stile no longer makes (stile#170)
 
-def follow_unit_text(paths: Paths) -> str:
-    return _template(followunits.TEMPLATE).replace("@@STILE@@", posixpath.join(paths.bin, "stile"))
-
-
-def step_follow_main_stop(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
-    """Disable the instances of repos that no longer have follow_main. It runs before the units step, which may retire the
-    template: an instance cannot be disabled once its template file is gone."""
-    return step_follow_main(m, p, dry, paths, run, stop_only=True)
-
-
-def step_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run, *,
-                     stop_only: bool = False) -> Step:
-    """Enable and start stile-follow-main@<repo> for every repo with follow_main here; disable and stop the instances of
-    repos that no longer have it. The template unit is on the declared list (builtin_units); this step handles the
-    instances. Idempotent: a converged machine runs no systemctl command that changes anything."""
+def step_remove_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = subprocess.run) -> Step:
+    """Stop and delete every installed stile-follow-main@* unit, paused ones included, and the seed check's metrics file.
+    Nothing else goes: seed worktrees, seeds and the state folders stay. An instance that will not stop keeps all of it
+    for the next run."""
     lines: list[str] = []
-    want = [r.name for r in followunits.wanted(m, p)]
-
-    def sc(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-        return _command(run, ["systemctl", "--user", *args], check=check)
-
-    listed = followunits.instances(sc("list-unit-files", "--plain", "--no-legend", "stile-follow-main@*.service",
-                                      check=False).stdout or "")
-    listed |= followunits.instances(sc("list-units", "--all", "--plain", "--no-legend", "stile-follow-main@*.service",
-                                       check=False).stdout or "")
-    stale = sorted(listed - set(want))
-    known = {r.name for r in m.repos}
-    file_changed, acted = False, False
-    reloaded = False
-    for repo in [] if stop_only else want:
-        unit = followunits.unit_name(repo)
-        if os.path.lexists(followunits.pause_file(paths.state, repo)):
-            lines.append(f"{unit} is paused ({followunits.resume_hint(repo)}); left alone")
-            continue
-        down = (sc("is-enabled", unit, check=False).returncode != 0
-                or sc("is-active", unit, check=False).returncode != 0)
-        if not down:
-            continue
-        acted = True
+    unit_dir = posixpath.join(paths.home, ".config", "systemd", "user")
+    found = (glob.glob(os.path.join(glob.escape(unit_dir), "stile-follow-main@*"))
+             + glob.glob(os.path.join(glob.escape(unit_dir), "*.wants", "stile-follow-main@*")))
+    files = sorted(f for f in found if os.path.islink(f) or os.path.isfile(f))  # a drop-in folder is the user's
+    names = {os.path.basename(f) for f in files}
+    for verb in (["list-unit-files"], ["list-units", "--all"]):
+        got = _command(run, ["systemctl", "--user", *verb, "--plain", "--no-legend", "stile-follow-main@*.service"], check=False)
+        names.update(tok for line in (got.stdout or "").splitlines() for tok in line.split()[:2])
+    instances = sorted(n for n in names if re.fullmatch(r"stile-follow-main@[^.\s@]+\.service", n))
+    failed = False
+    for unit in instances:
+        argv = ["systemctl", "--user", "disable", "--now", unit]
         if dry:
-            lines.append(f"run systemctl --user daemon-reload; systemctl --user enable --now {unit}")
-            continue
-        if not reloaded:
-            sc("daemon-reload")
-            reloaded = True
-        sc("enable", "--now", unit)
-        lines.append(f"systemctl --user enable --now {unit}")
-    for repo in stale:
-        unit = followunits.unit_name(repo)
-        if repo in known and not manifest.confirmed(paths.state, repo):  # a failed read of origin/main is not "no seed": never turn a unit off on it
-            lines.append(f"{unit} left as it is: the manifest of {repo} could not be read from origin/main "
-                         f"(git fetch origin in its clone, then stile manifest refresh {repo})")
-            continue
-        acted = True
-        if dry:
-            lines.append(f"run systemctl --user disable --now {unit} (no follow_main for {repo})")
+            lines.append("run " + " ".join(argv))
+        elif (got := _command(run, argv, check=False)).returncode != 0:
+            failed = True
+            lines.append(f"could not stop {unit}: {(got.stderr or got.stdout or '').strip()[:200]}; the next run tries again")
         else:
-            sc("disable", "--now", unit)
-            lines.append(f"systemctl --user disable --now {unit} (no follow_main for {repo})")
-    return _step("follow_main_stop" if stop_only else "follow_main", acted, lines)
+            lines.append(" ".join(argv))
+            _command(run, ["systemctl", "--user", "reset-failed", unit], check=False)  # or it stays listed with no file
+    stale = os.path.join(textfile.dir_for(paths.state), "stile_builds.prom")
+    for f in [] if failed else [*files, *([stale] if os.path.lexists(stale) else [])]:
+        if dry:
+            lines.append(f"remove {f}")
+            continue
+        if os.path.lexists(f):  # `disable` has already removed the enable links
+            os.remove(f)
+        lines.append(f"removed {f}")
+    if not dry and not failed:
+        mpath = units.manifest_path("user", paths, p)
+        held = _read_manifest(mpath)
+        if held.pop("stile-follow-main@.service", None) is not None:  # or the units step would ask systemd to disable a gone file
+            lines += put([_manifest_out(mpath, held)], dry)[1]
+        if files:
+            _command(run, ["systemctl", "--user", "daemon-reload"], check=False)
+    return _step("remove_follow_main", bool(lines), lines)
 
 
 # ---------------------------------------------------------------- orchestration
@@ -1182,8 +1161,7 @@ STEPS: dict[tuple[Placement, str], tuple[Callable[..., Step], ...]] = {
                           step_wslconfig, step_sccache_env, step_units_user),
     ("windows", "system"): (),  # the Defender check is report-only
     ("wsl", "user"): (step_state, step_record, step_launcher, step_shim, step_claude, step_claude_env, step_agy, step_skills, step_codex,
-                      step_codex_roots, step_sccache, step_metrics, step_follow_main_stop, step_units_user, step_sccache_unit,
-                      step_follow_main),
+                      step_codex_roots, step_sccache, step_metrics, step_remove_follow_main, step_units_user, step_sccache_unit),
     ("wsl", "system"): (step_system_shims, step_units_system),
 }
 
@@ -1199,7 +1177,7 @@ def install(m: Machine, p: Placement, scope: Scope, *, dry: bool, paths: Paths, 
         else:
             check_system(m, paths)
     warnings: list[str] = []
-    if "user" in scopes and not dry:  # the seed units follow the manifests, so read them from origin/main first (both placements)
+    if "user" in scopes and not dry:  # read each repo's manifest from origin/main (both placements)
         m, unread = manifest.refresh_machine(m, p, paths.state)
         warnings = [f"manifest of {n} not read from origin/main; its cached copy stands" for n in unread]
     steps = [step(m, p, dry, paths, run, **({} if online or step is not step_metrics else {"online": False}))

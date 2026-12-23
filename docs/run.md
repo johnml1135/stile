@@ -5,7 +5,7 @@ stile run --placement windows [--cwd DIR] [--timeout S] [--json] -- <command> [a
 ```
 
 Runs the command on the other placement and returns its exit code, stdout and stderr. It needs no herdr, no bridge and no
-scheduled task. stile's own Windows calls (follow-main's fast-forward of the Windows clone) use the same function,
+scheduled task. stile's own Windows calls use the same function,
 `stile.run.run_on`.
 
 ## Mechanism (WSL to Windows)

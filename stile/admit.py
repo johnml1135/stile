@@ -13,7 +13,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 
 from . import jsonlog, promfiles, spawn, ticket
-from .errors import Usage
 from .machine import AdmitFacts, DiskFact, Machine, Placement
 from .paths import paths_for
 
@@ -135,18 +134,17 @@ def parse_pressure(text: str, kind: str) -> tuple[float, float] | None:
     return None
 
 
-IDLE_APP_CHILDREN = ("app-stile-follow-main",  # follow-main seeds run at idle weight and wait by design, like background
-                     "stile-metrics-", "stile-digest", "stile-adopt")  # stile's own observability and adopt units: their stalls are not user work starved
+IDLE_APP_CHILDREN = ("stile-metrics-", "stile-digest", "stile-adopt")  # stile's own observability and adopt units: their stalls are not user work starved
 
 
 def idle_app_child(name: str) -> bool:
-    """Is this app.slice child name (systemd escapes dashes as `\\x2d`) the idle-weight follow-main group or one of stile's own
-    observability units (metrics exporters, digest, adopt)? Those are left out of the groups whose pressure gates admission."""
+    """Is this app.slice child name (systemd escapes dashes as `\\x2d`) one of stile's own observability units (metrics
+    exporters, digest, adopt)? Those are left out of the groups whose pressure gates admission."""
     return name.replace("\\x2d", "-").startswith(IDLE_APP_CHILDREN)
 
 
 def app_slice_children(app: str) -> list[str]:
-    """The direct children of app.slice (the systemd-run chains and gate runs, services) except idle-weight follow-main:
+    """The direct children of app.slice (the systemd-run chains and gate runs, services) except stile's own units:
     systemd escapes its dashes in the directory name (`\\x2d`)."""
     try:
         names = sorted(os.listdir(app))
@@ -161,8 +159,8 @@ def cgroup_roots(uid: int | None = None, base: str | None = None) -> list[str]:
     runs outside systemd). Background (idle weight) is left out on purpose: it soaks spare CPU and yields to anyone."""
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
     base = base or f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
-    # app.slice holds the systemd-run chains and gate runs (run-*.scope, *.service) that are normal work, beside services and
-    # follow-main seeds; each child is read on its own so the idle-weight follow-main group is left out
+    # app.slice holds the systemd-run chains and gate runs (run-*.scope, *.service) that are normal work, beside services;
+    # each child is read on its own so stile's own units are left out
     return [f"{base}/stile.slice/{n}" for n in ("stile-urgent.slice", "stile-normal.slice", "stile-agents.slice")] + [
         *app_slice_children(f"{base}/app.slice"), f"{base}/non-systemd", "/sys/fs/cgroup/non-systemd"]  # a group that does not exist is skipped
 
@@ -327,7 +325,7 @@ def ask_key(cwd: str, cmd: str) -> str:
 
 
 def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...], *, d: str, key: str, pid: int,
-                    now: float, kind: str = "plain", urgent: bool = False) -> tuple[AdmitVerdict, float]:
+                    now: float, urgent: bool = False) -> tuple[AdmitVerdict, float]:
     """The gate with the queue (issues 35, 106): the pressure gate (`decide`), and while an older asker waits for CPU
     pressure a newcomer is held behind it, so a newcomer cannot keep taking each dip. Below the calm level everyone is
     granted what the gate allows; between calm and the gate asks go oldest first, one grant per grant interval (`decide`
@@ -343,7 +341,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             lg = _last_grant(d, key)
             if lg is not None and 0 <= now - lg and (r.since_grant_s is None or now - lg < r.since_grant_s):
                 r = dataclasses.replace(r, since_grant_s=now - lg)
-            queued = kind != "seed" and not urgent  # seeds and the urgent class never wait behind another ask
+            queued = not urgent  # the urgent class never waits behind another ask
             v = decide(r, f, disks, urgent, burst=not urgent)  # urgent skips the grant interval: floors and its own limits only
             # the queue orders asks only while pressure is not calm and the head is actually waiting (seen lately): under calm
             # pressure the machine would idle between the head's polls, so everyone is granted what the gate allows
@@ -353,7 +351,7 @@ def ticketed_decide(r: AdmitReading, f: AdmitFacts, disks: tuple[DiskFact, ...],
             if not v.start and v.reason.startswith(WAITING_REASONS) and queued:
                 why = ticket.WHY_CPU if v.reason.startswith("cpu pressure") else (mine.why if mine else "")
                 ticket.write_ticket(d, ticket.Ticket(key=key, pid=pid, time=mine.time if mine else now, seen=now,
-                                                     kind=kind, why=why))
+                                                     why=why))
             elif mine is not None:
                 ticket.drop_ticket(d, key)  # refused for memory or disk, or granted: not waiting for room any more
             return v, waited
@@ -504,48 +502,13 @@ def admit_floors(m: Machine, p: Placement, *, reading: AdmitReading | None = Non
                   facts.admit, facts.disks, burst=False)
 
 
-SEED_ENV = "STILE_SEED_PRODUCER"
-
-
-def seed_env_on(environ=None) -> bool:
-    """STILE_SEED_PRODUCER as ExampleApp reads it: unset, empty or `0` is off, exactly `1` is on, anything else is an error."""
-    v = (os.environ if environ is None else environ).get(SEED_ENV, "")
-    if v in ("", "0"):
-        return False
-    if v == "1":
-        return True
-    raise Usage(f"{SEED_ENV} must be unset, empty, 0 or 1; got {v!r}")
-
-
-def seed_producer_repo(m: Machine, p: Placement, cwd: str) -> str | None:
-    """The repo whose follow-main seed this process is producing, or None. Only a process that runs in that repo's
-    follow_main worktree counts, and only when the repo's follow_main has producer_admits (the producer admits its own steps); the env var alone, set anywhere else, changes nothing."""
-    from . import worktrees
-    name = repo_of(cwd)
-    repo = next((r for r in m.repos if r.name == name), None)
-    cfg = repo.follow_main if repo else None
-    if cfg is None or not cfg.producer_admits:
-        return None
-    root = worktrees._norm(os.path.join(worktrees._worktree_root(m, p, repo), cfg.worktree))
-    return name if _within(root, worktrees._norm(cwd)) else None
-
-
-def _within(root: str, here: str, pm=os.path) -> bool:
-    """`here` is `root` or below it, by the platform's own separators (`pm` is os.path, or ntpath in tests)."""
-    try:
-        return pm.commonpath([root, here]) == root
-    except ValueError:  # different drives, or one path relative
-        return False
-
-
 DECISIONS_FILE = "decisions.jsonl"
 
 
 def decision_entry(p: Placement, payload: dict, now: float, cwd: str, argv0: str, cmd: str = "") -> dict:
     """One line of the decision log for an admit answer: when, who asked, what was asked, the verdict and the numbers behind it."""
     r = payload.get("reading") or {}
-    kind = "seed" if payload.get("seed_producer") else "plain"
-    return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "caller_cmd": cmd, "kind": kind,
+    return {"time": round(now, 3), "placement": p, "cwd": cwd, "argv0": argv0, "caller_cmd": cmd, "kind": "plain",
             "start": bool(payload.get("start")), "reason": payload.get("reason", ""),
             "load1": r.get("load1"), "load5": r.get("load5"), "load15": r.get("load15"),
             "cpu_some10": r.get("cpu_some10"), "cpu_some60": r.get("cpu_some60"), "mem_full10": r.get("mem_full10"), "waited_s": payload.get("waited_s"),
@@ -643,10 +606,8 @@ def request(m: Machine, p: Placement, *, key: str, pid: int, urgent: bool = Fals
             now: float | None = None, reading: AdmitReading | None = None, state_dir: str | None = None) -> dict:
     """One admission ask, from `stile run --class` (the only way in). The decision and its grant are one step under the state
     lock, so two asks cannot both pass one reading. `key` names the asker's ticket (the run's own pid), `pid` is its process.
-    A producer of a follow-main seed (STILE_SEED_PRODUCER=1 in the repo's follow_main worktree) takes its own key and never
-    queues behind waiters. Returns {start, reason, reading, waited_s, _exit} and appends the decision log."""
+    Returns {start, reason, reading, waited_s, _exit} and appends the decision log."""
     cwd = safe_cwd()
-    seed_repo = seed_producer_repo(m, p, cwd) if seed_env_on() else None
     d = state_dir or _admit_dir(p)
     now = time.time() if now is None else now
     try:
@@ -657,23 +618,17 @@ def request(m: Machine, p: Placement, *, key: str, pid: int, urgent: bool = Fals
                 pass  # an unwritable state folder: decide without the lock, as the queue does without its files
             facts = m.placements[p]
             r = reading or gather(m, p)
-            k = f"seed:{seed_repo}" if seed_repo else key
             no_psi = lacks_psi(p, r)
             if no_psi and not urgent:
                 v, waited = AdmitVerdict(False, NO_PSI, r), 0.0
             else:
-                v, waited = ticketed_decide(r, facts.admit, facts.disks, d=d, key=k, pid=pid, now=now, urgent=urgent,
-                                            kind="seed" if seed_repo else "plain")
+                v, waited = ticketed_decide(r, facts.admit, facts.disks, d=d, key=key, pid=pid, now=now, urgent=urgent)
             payload: dict = {"start": v.start, "reason": v.reason, "reading": v.reading.to_json(),
                              "_exit": 0 if v.start else 10, "waited_s": round(waited, 1)}
             if no_psi and urgent and v.start:
                 payload["warning"] = "no CPU pressure signal (D-X11, `stile doctor`): this urgent run passed on memory and disk only"
-            if seed_repo:
-                payload["seed_producer"] = seed_repo
-                if v.start:
-                    payload["reason"] = f"seed producer {seed_repo}: {v.reason}"
             if v.start:
-                settle_grant(d, k, now)
+                settle_grant(d, key, now)
     except LockBusy:
         payload = {"start": False, "reason": "another admission holds the admit lock; wait", "_exit": 10}
     with contextlib.suppress(Exception):  # the log is a record, never a reason to fail an ask

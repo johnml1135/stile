@@ -1,9 +1,10 @@
 # 0003. Per-commit build seeds at the main tip
 
-Status: accepted
+Status: withdrawn (stile#170). stile builds nothing: `follow-main`, its units and the seed worktree rules are deleted. A repo's
+own build script may still save seeds and restore one from `.stile/on-worktree-new`. The text below is the record.
 
 ## Context
-A fresh worktree of a large repo compiles everything. Measured on 2026-12-08 (`docs/build-seeds.md`): rounds of about
+A fresh worktree of a large repo compiles everything. Measured on 2026-12-08 (a note deleted with stile#170): rounds of about
 4.6 minutes, 760 to 1180 CPU-seconds in one repo, 235 s per round in another. Most main commits change only part of
 the build.
 

@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from . import cli, clones, gitx, placement, spawn
-from .errors import GitError, MachineError, Refused, Usage
+from .errors import GitError, Refused, Usage
 from .machine import Machine, Placement, RepoFacts
 from .paths import paths_for
 
@@ -164,16 +164,6 @@ def _repo_hook_text(m: Machine, p: Placement, clone: str, main: str) -> str | No
     """The hook script as committed on the repo's default branch; never the new worktree's own branch."""
     shown = gitx.run_git(m, p, clone, "show", f"refs/heads/{main}:{REPO_HOOK}", check=False)
     return shown.out if shown.code == 0 and shown.out.strip() else None
-
-
-def _hook_env(p: Placement, repo: RepoFacts) -> dict[str, str]:
-    """STILE_SEED_HELD: the seed shas a failed no-op check held back (docs/build-seeds.md); a restore script skips them."""
-    from . import builds
-    try:
-        held = builds.held(paths_for(p, os.environ).state, repo.name)
-    except MachineError:  # no HOME or LOCALAPPDATA: no state dir, so nothing was held
-        held = []
-    return {builds.HELD_ENV: ",".join(held)}
 
 
 HOOK_TIMEOUT_S = 300
@@ -347,7 +337,7 @@ def new_worktree(m: Machine, p: Placement, repo: str | RepoFacts, branch: str | 
         gitx.run_git(m, p, clone, "branch", "-f", branch, main_sha)  # a fast-forward: nothing is unique to it
     gitx.run_git(m, p, clone, *argv)
     head = gitx.run_git(m, p, path, "rev-parse", "HEAD").out.strip()
-    hook = _run_repo_hook(p, path, _repo_hook_text(m, p, clone, facts.main), _hook_env(p, facts), hook_prefix)
+    hook = _run_repo_hook(p, path, _repo_hook_text(m, p, clone, facts.main), None, hook_prefix)
     if hook is None:
         return NewResult(facts.name, p, path, branch, sha, head, True, reuse=reuse, note=note)
     return NewResult(facts.name, p, path, branch, sha, head, True, hook.note, hook.failed,

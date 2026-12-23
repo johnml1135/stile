@@ -21,7 +21,6 @@ class Ticket:
     pid: int  # the latest caller seen
     time: float  # arrival: the first refusal
     seen: float  # the latest ask
-    kind: str = "plain"
     why: str = ""  # what the asker waits for: WHY_CPU, or "" for anything else (the grant interval)
 
     def to_json(self) -> dict:

@@ -86,8 +86,8 @@ floor_mb = 6144
 min_excess_mb = 256
 interval_s = 60
 
-# A repo whose main is merged on Windows. Its seed rules, if it keeps a warm build, are in its own .stile/manifest.toml
-# (examples/manifest.example.toml, docs/adr/0007); `merge` is who lands where on this machine, so it stays here.
+# A repo whose main is merged on Windows. Its own rules are in its .stile/manifest.toml (examples/manifest.example.toml,
+# docs/adr/0007); `merge` is who lands where on this machine, so it stays here.
 [[repos]]
 name = "example-app"
 merge = "windows"

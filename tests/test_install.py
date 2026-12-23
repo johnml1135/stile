@@ -12,11 +12,10 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 
-from stile import followunits, install, skills, units
+from stile import install, skills, textfile, units
 from stile.cli import build_parser
 from stile.guard import state as guard_state
-from stile import manifest
-from tests.fixtures import data_manifests, validate
+from tests.fixtures import validate
 from stile.paths import Paths, paths_for
 from tests.fixtures import posix_only
 
@@ -196,7 +195,7 @@ class DryRunTest(TmpCase):
             "home/.local/share/stile/bin/git-guard", "home/.local/share/stile/bin/pane-guard.sh", "home/.claude/settings.json",
             "home/.claude-personal/settings.json", "home/.gemini/config/hooks.json",
             "home/.codex/AGENTS.md", "home/.codex/rules/default.rules",
-            "home/.codex/config.toml", "home/.config/systemd/user/stile-follow-main@.service",
+            "home/.codex/config.toml",
             "home/.config/systemd/user/stile-agents.slice", "home/.config/systemd/user/stile-urgent.slice",
             "home/.config/systemd/user/stile-agents-adopt.service", "home/.config/systemd/user/stile-agents-adopt.timer",
         "home/.config/systemd/user/stile-normal.slice", "home/.config/systemd/user/stile-background.slice",
@@ -276,7 +275,7 @@ class IdempotenceTest(TmpCase):
         os.makedirs(paths.home)
         first = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
         self.assertTrue(first["changed"])
-        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache", "sccache_unit", "metrics", "follow_main_stop")))
+        self.assertTrue(all(s["changed"] for s in first["steps"] if s["id"] not in ("codex_roots", "sccache", "sccache_unit", "metrics", "remove_follow_main")))
         before = {f: os.path.getmtime(os.path.join(self.tmp, f)) for f in files_under(self.tmp)}
         calls = len(self.run_.mutating())
         second = install.install(M, "wsl", "all", dry=False, paths=paths, run=self.run_)
@@ -896,34 +895,7 @@ class SccacheStepTest(TmpCase):
         self.assertFalse(os.path.exists(self.dest))
 
 
-class FollowMainStepTest(TmpCase):
-    UNIT = "stile-follow-main@example-app.service"
-
-    def user(self, machine=M, dry=False):
-        for r in M.repos:  # the manifests were read from origin/main (an unread one keeps its unit, see test_manifest)
-            manifest.write_cache(wsl_paths(self.tmp).state, r.name, (data_manifests().get(r.name, "") if machine is M else ""), "a" * 40)
-        r = install.install(machine, "wsl", "user", dry=dry, paths=wsl_paths(self.tmp), run=self.run_)
-        return next(s for s in r["steps"] if s["id"] == "follow_main")
-
-    def without_follow(self):
-        repos = tuple(dataclasses.replace(r, follow_main=None) for r in M.repos)
-        return dataclasses.replace(M, repos=repos)
-
-    def test_one_instance_list_serves_the_template_the_stop_step_and_the_start_step(self):
-        """The seed comes only from the manifest: the repos it declares are the units' instances, in every step."""
-        seeded = {r.name for r in M.repos if r.follow_main is not None}
-        self.assertEqual(seeded, {r.name for r in followunits.wanted(M, "wsl")})
-        paths = wsl_paths(self.tmp)
-        names = {u.name for u in install.builtin_units(M, "wsl", paths)}
-        self.assertIn("stile-follow-main@.service", names)
-        self.run_.enabled.add(self.UNIT)
-        for stop_only in (True, False):  # a declared instance is never stopped, by either step
-            install.step_follow_main(M, "wsl", False, paths, self.run_, stop_only=stop_only)
-        self.assertNotIn(["systemctl", "--user", "disable", "--now", self.UNIT], self.run_.calls)
-        bare = self.without_follow()  # the manifest declares no seed: no template, and the instance goes
-        self.assertEqual(set(), {r.name for r in followunits.wanted(bare, "wsl")})
-        self.assertNotIn("stile-follow-main@.service", {u.name for u in install.builtin_units(bare, "wsl", paths)})
-
+class UnitTextTest(TmpCase):
     def test_units_that_run_tools_from_the_home_bin_can_find_them(self):
         """The units' own PATH (the systemd manager's has no ~/.local/bin): gh for the cleanup sweep, the notify command for heal."""
         paths = wsl_paths(self.tmp)
@@ -936,13 +908,13 @@ class FollowMainStepTest(TmpCase):
             os.chmod(os.path.join(bindir, tool), 0o755)
         by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", paths)}
         for name, tool in (("stile-worktree-cleanup.service", "gh"), ("stile-heal.service", "herdr-x"),
-                           ("stile-heal.service", "uv"), ("stile-heal.service", "gh"), ("stile-follow-main@.service", "gh")):
+                           ("stile-heal.service", "uv"), ("stile-heal.service", "gh")):
             (line,) = [x for x in by_name[name].splitlines() if x.startswith("Environment=PATH=")]
             unit_path = line[len("Environment=PATH="):]
             if name == "stile-heal.service":  # a system unit: %h would be root's home, so the user's home is written out
                 self.assertNotIn("%h", unit_path)
-            if name != "stile-follow-main@.service":  # the system directories come before the home bin (a bare python3 stays the system one)
-                self.assertLess(unit_path.index("/usr/bin"), unit_path.index(".local/bin"), unit_path)
+            # the system directories come before the home bin (a bare python3 stays the system one)
+            self.assertLess(unit_path.index("/usr/bin"), unit_path.index(".local/bin"), unit_path)
             self.assertIn(("%h" if name != "stile-heal.service" else home) + "/.local/bin", unit_path)
             if os.name == "posix":  # the units are Linux; a Windows host cannot split their ':' PATH
                 self.assertIsNotNone(shutil.which(tool, path=unit_path.replace("%h", home)), (name, unit_path))
@@ -950,63 +922,87 @@ class FollowMainStepTest(TmpCase):
 
     def test_every_background_unit_runs_at_idle_priority(self):
         by_name = {u.name: u.text for u in install.builtin_units(M, "wsl", wsl_paths(self.tmp))}
-        for name in ("stile-follow-main@.service", "stile-heal.service", "stile-load.service", "wsl-cache-trim.service"):
+        for name in ("stile-heal.service", "stile-load.service", "wsl-cache-trim.service"):
             for line in ("Nice=19", "IOSchedulingClass=idle", "CPUWeight=idle"):
                 self.assertIn(line + "\n", by_name[name], (name, line))
         self.assertNotIn("CPUWeight", install.render_bridge_unit(M))  # the bridge serves callers: not background
 
-    def test_enables_and_starts_the_instance_and_writes_the_template(self):
-        step = self.user()
-        self.assertTrue(step["changed"])
-        unit = os.path.join(self.tmp, "home/.config/systemd/user/stile-follow-main@.service")
-        text = open(unit, encoding="utf-8").read()
-        self.assertIn("ExecStart=" + os.path.join(self.tmp, "home/.local/share/stile/bin/stile") + " follow-main %i", text)
-        self.assertNotIn("@@", text)
-        self.assertIn(["systemctl", "--user", "enable", "--now", self.UNIT], self.run_.calls)
-        self.assertIn(["systemctl", "--user", "daemon-reload"], self.run_.calls)
 
-    def test_second_run_changes_nothing(self):
-        self.user()
-        before = len(self.run_.mutating())
-        step = self.user()
-        self.assertFalse(step["changed"])
-        self.assertEqual(len(self.run_.mutating()), before)
+class RemoveFollowMainTest(TmpCase):
+    """What an earlier stile installed for follow-main goes; what it built stays. A temp HOME and a fake systemctl."""
 
-    def test_dry_run_changes_nothing(self):
-        step = self.user(dry=True)
+    ON = "stile-follow-main@example-app.service"
+    PAUSED = "stile-follow-main@example-lib.service"
+    TEMPLATE = "stile-follow-main@.service"
+
+    def left_behind(self):
+        """A current install, plus the leftovers: the template, two enabled instances (one paused), its record, metrics."""
+        paths = wsl_paths(self.tmp)
+        install.install(M, "wsl", "user", dry=False, paths=paths, run=self.run_)
+        unit_dir = os.path.join(paths.home, ".config", "systemd", "user")
+        wants = os.path.join(unit_dir, "default.target.wants")
+        os.makedirs(wants, exist_ok=True)
+        gone = [os.path.join(unit_dir, self.TEMPLATE), os.path.join(wants, self.ON), os.path.join(wants, self.PAUSED),
+                os.path.join(textfile.dir_for(paths.state), "stile_builds.prom")]
+        kept = [os.path.join(paths.state, "follow-main", "example-lib.paused"),
+                os.path.join(paths.state, "builds", "builds.jsonl"),
+                os.path.join(unit_dir, self.ON + ".d", "mine.conf"),
+                os.path.join(self.tmp, "work", "example-app.worktrees", "seed-main", ".stile-keep")]
+        for f in gone + kept:
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "w") as out:
+                out.write("x\n")
+        self.run_.enabled |= {self.ON, self.PAUSED}
+        self.record = units.manifest_path("user", paths, "wsl")
+        with open(self.record) as f:
+            held = json.load(f)
+        self.assertNotIn(self.TEMPLATE, json.dumps(held))
+        entries = held.get("units", held)
+        entries[self.TEMPLATE] = next(iter(entries.values()))
+        with open(self.record, "w") as f:
+            json.dump(held, f)
+        return paths, gone, kept
+
+    def step(self, paths, dry=False):
+        self.run_.calls.clear()
+        r = install.install(M, "wsl", "user", dry=dry, paths=paths, run=self.run_)
+        return next(s for s in r["steps"] if s["id"] == "remove_follow_main")
+
+    def disabled(self):
+        return sorted(c[-1] for c in self.run_.calls if c[:4] == ["systemctl", "--user", "disable", "--now"])
+
+    def test_install_stops_every_instance_and_removes_the_files(self):
+        paths, gone, kept = self.left_behind()
+        self.assertTrue(self.step(paths)["changed"])
+        self.assertEqual(self.disabled(), [self.ON, self.PAUSED])  # and nothing asks for the gone template
+        self.assertEqual([f for f in gone if os.path.lexists(f)], [])
+        self.assertEqual([f for f in kept if not os.path.exists(f)], [])
+        with open(self.record) as f:
+            self.assertNotIn(self.TEMPLATE, f.read())
+        self.assertFalse(self.step(paths)["changed"])
+        self.assertEqual(self.disabled(), [])
+
+    def test_dry_run_only_says_what_it_would_do(self):
+        paths, gone, _ = self.left_behind()
+        step = self.step(paths, dry=True)
         self.assertTrue(step["changed"])
+        self.assertIn("disable --now " + self.PAUSED, step["detail"])
         self.assertEqual(self.run_.mutating(), [])
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "home/.config/systemd/user")))
-        self.assertIn(f"systemctl --user enable --now {self.UNIT}", step["detail"])
+        self.assertEqual([f for f in gone if not os.path.lexists(f)], [])
 
-    def test_a_stopped_instance_is_started_again(self):
-        self.user()
-        self.run_.enabled.discard(self.UNIT)
-        step = self.user()
-        self.assertTrue(step["changed"])
-        self.assertIn(self.UNIT, self.run_.enabled)
+    def test_an_instance_that_will_not_stop_keeps_the_files_for_the_next_run(self):
+        paths, gone, _ = self.left_behind()
+        self.run_.fail.append(["systemctl", "disable", "--now", self.PAUSED])
+        self.assertIn("could not stop " + self.PAUSED, self.step(paths)["detail"])
+        self.assertEqual([f for f in gone if not os.path.lexists(f)], [])
+        self.step(paths)
+        self.assertEqual([f for f in gone if os.path.lexists(f)], [])
 
-    def test_instance_of_a_repo_without_follow_main_is_disabled_and_stopped(self):
-        self.run_.enabled.add("stile-follow-main@gone.service")
-        self.user()
-        self.assertIn(["systemctl", "--user", "disable", "--now", "stile-follow-main@gone.service"], self.run_.calls)
-        self.assertNotIn("stile-follow-main@gone.service", self.run_.enabled)
-        self.assertIn(self.UNIT, self.run_.enabled)
-
-    def test_no_follow_main_repo_writes_no_template_and_stops_old_instances(self):
-        self.run_.enabled.add(self.UNIT)
-        for repo in M.repos:  # origin/main was read and declares no seed (an unread manifest keeps the unit)
-            manifest.write_cache(wsl_paths(self.tmp).state, repo.name, "", "a" * 40)
-        r = install.install(self.without_follow(), "wsl", "user", dry=False, paths=wsl_paths(self.tmp), run=self.run_)
-        self.assertTrue(next(s for s in r["steps"] if s["id"] == "follow_main_stop")["changed"])
-        self.assertIn(["systemctl", "--user", "disable", "--now", self.UNIT], self.run_.calls)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "home/.config/systemd/user/stile-follow-main@.service")))
-        self.assertFalse(self.user(self.without_follow())["changed"])
-
-    def test_a_failing_enable_is_loud(self):
-        self.run_.fail.append(["systemctl", "enable", "--now"])
-        with self.assertRaises(install.StileError):
-            self.user()
+    def test_a_machine_that_never_had_it_is_left_alone(self):
+        paths = wsl_paths(self.tmp)
+        step = install.step_remove_follow_main(M, "wsl", False, paths, self.run_)
+        self.assertFalse(step["changed"])
+        self.assertEqual(self.run_.mutating(), [])
 
 
 class ManifestPathTest(unittest.TestCase):
@@ -1172,7 +1168,7 @@ template = "t.service"
         self.assertEqual(len([c for c in self.run_.calls if "try-restart" in c]), 1)
 
     def test_no_scope_or_pane_is_ever_restartable(self):
-        for name in ("pane-w1-p2.scope", "stile-agents.slice", "x.timer", "stile-follow-main@.service", "pane-x.service"):
+        for name in ("pane-w1-p2.scope", "stile-agents.slice", "x.timer", "x@.service", "pane-x.service"):
             self.assertFalse(install.restartable(install.Unit(name, "o", "wsl-user", "")), name)
         self.assertFalse(install.restartable(install.Unit("a.service", "o", "wsl-system", "")))
         self.assertTrue(install.restartable(install.Unit("a.service", "o", "wsl-user", "")))
@@ -1278,9 +1274,9 @@ template = "t.service"
         self.assertTrue(install._retire(self.run_, "\\ex\\t", rec, False, lines))
         self.assertFalse(os.path.exists(f))
 
-    def test_the_follow_main_instances_are_disabled_before_the_template_is_retired(self):
+    def test_follow_main_is_removed_before_the_units_step(self):
         order = [s.__name__ for s in install.STEPS[("wsl", "user")]]
-        self.assertLess(order.index("step_follow_main_stop"), order.index("step_units_user"))
+        self.assertLess(order.index("step_remove_follow_main"), order.index("step_units_user"))
 
     def test_dropping_the_reclaim_table_retires_the_reclaim_timer(self):
         paths = wsl_paths(self.tmp)

@@ -1,11 +1,11 @@
 """The repo manifest: `.stile/manifest.toml`, a repo's own rules (docs/adr/0007).
 
-The manifest is optional: a repo without one has no seed and no declared tools. The land route is not in it: it is
+The manifest is optional: a repo without one has no declared tools. The land route is not in it: it is
 who lands where on this machine, so `merge` stays in machine.toml. The manifest is read from origin/main with `git show`, so it needs a clone but no checkout, and a copy is cached under
 the placement's state dir (`<state>/manifests/<repo>.toml`, keyed by the origin/main sha in `<repo>.key`; an empty file
 means "origin/main has none"; a failure to read is never cached as "none"). `load()` reads
-only the cache, so a hook or a shim never runs git for it. `refresh()` is the one place that reads origin/main; follow-main,
-`stile manifest refresh`, heal and install call it. A manifest that fails validation leaves its repo with no seed and no
+only the cache, so a hook or a shim never runs git for it. `refresh()` is the one place that reads origin/main;
+`stile manifest refresh`, heal and install call it. A manifest that fails validation leaves its repo with no
 declared tools and a `manifest_error` that doctor reports (D-M1); it never stops stile from loading.
 """
 from __future__ import annotations
@@ -20,27 +20,25 @@ from types import MappingProxyType
 
 from . import cli, gitx, pathglob
 from .errors import MachineError
-from .machine import FollowMain, Incremental, Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
+from .machine import Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
 
 MANIFEST_PATH = ".stile/manifest.toml"
-COUNTERS = ("files", "msbuild-corecompile", "cargo-fresh")
 _MODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 
 class _ManifestValidator(_Validator):
     def manifest(self, raw: dict, repo: RepoFacts) -> Manifest:
+        # `seed` and `build.incremental` are accepted and never read: stile builds nothing, and repositories still carry them
         t = self.table(raw, "", {"schema", "build", "seed", "tools", "worktree"}, ("schema",))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
         modes = self.modes(t.get("build", {}))
         outputs, data = self.build_rules(t.get("build", {}))
-        seed = self.seed(t["seed"], modes, repo) if "seed" in t else None
-        incremental = self.incremental(t.get("build", {}), modes)
         tools = self.tools(t.get("tools", []))
         keep, clean = self.worktree_rules(t.get("worktree", {}))
-        return Manifest(modes=MappingProxyType(modes), seed=seed, tools=tools, build_outputs=outputs, build_data=data,
-                        incremental=incremental, worktree_keep=keep, worktree_clean=clean)
+        return Manifest(modes=MappingProxyType(modes), tools=tools, build_outputs=outputs, build_data=data,
+                        worktree_keep=keep, worktree_clean=clean)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes", "outputs", "data", "incremental"})
@@ -53,25 +51,6 @@ class _ManifestValidator(_Validator):
                 self.fail(f"build.modes.{name}", "a mode name is letters, digits, '.', '_' or '-'")
             out[name] = self.strlist(argv, f"build.modes.{name}", nonempty=True)
         return out
-
-    def incremental(self, v, modes: Mapping[str, tuple[str, ...]]) -> Incremental | None:
-        """[build.incremental]: `command` (argv of the build), `counter` (files, msbuild-corecompile or cargo-fresh), `log` and
-        `timeout_seconds` (1800) and `honours_hold`. Absent: the check runs the `build` mode when there is one, counting changed output files."""
-        if "incremental" not in v:
-            return None
-        key = "build.incremental"
-        t = self.table(v["incremental"], key, {"command", "counter", "log", "timeout_seconds", "honours_hold"}, ("command",))
-        counter = self.get(t, "counter", key, lambda x, kk: self.str_(x, kk), "files")
-        if counter not in COUNTERS:
-            self.fail(f"{key}.counter", f"must be one of {', '.join(COUNTERS)}")
-        log = self.get(t, "log", key, lambda x, kk: self.str_(x, kk), "")
-        if log and counter != "msbuild-corecompile":
-            self.fail(f"{key}.log", "applies only to the msbuild-corecompile counter")
-        if log and (os.path.isabs(log) or ".." in log.replace("\\", "/").split("/")):
-            self.fail(f"{key}.log", "must be a path inside the worktree")
-        return Incremental(command=self.strlist(t["command"], f"{key}.command", nonempty=True), counter=counter, log=log,
-                           timeout_seconds=self.get(t, "timeout_seconds", key, lambda x, kk: self.int_(x, kk, 60, 86400), 1800),
-                           honours_hold=self.get(t, "honours_hold", key, lambda x, kk: x if isinstance(x, bool) else self.fail(kk, "must be true or false"), False))
 
     def build_rules(self, v) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """[build] outputs: plain directory names a removal may delete; [build] data: file name patterns that are never
@@ -98,30 +77,6 @@ class _ManifestValidator(_Validator):
                     self.fail(f"worktree.{name}[{i}]", f"{g!r} {why}")
             out.append(tuple(globs))
         return out[0], out[1]
-
-    def seed(self, v, modes: Mapping[str, tuple[str, ...]], repo: RepoFacts) -> FollowMain:
-        key = "seed"
-        if "wsl" not in repo.placements:
-            self.fail(key, f"seeds run on the wsl placement, which the machine file does not list for {repo.name}")
-        t = self.table(v, key, {"producer", "worktree", "producer_admits", "ignore_paths", "quiet_seconds", "max_stale_seconds"},
-                       ("producer",))
-        producer = self.str_(t["producer"], f"{key}.producer")
-        if producer not in modes:
-            self.fail(f"{key}.producer", f"names the build mode {producer!r}, which [build.modes] does not declare")
-        worktree = self.get(t, "worktree", key, lambda x, kk: self.str_(x, kk, re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$"), "a plain folder name"), "seed-main")
-        producer_admits = t.get("producer_admits", False)
-        if not isinstance(producer_admits, bool):
-            self.fail(f"{key}.producer_admits", "must be true or false")
-        ignore = self.strlist(t["ignore_paths"], f"{key}.ignore_paths") if "ignore_paths" in t else ()
-        quiet = self.get(t, "quiet_seconds", key, lambda x, kk: self.int_(x, kk, 0, 86400), 0)
-        stale = self.get(t, "max_stale_seconds", key, lambda x, kk: self.int_(x, kk, 0, 7 * 86400), 0)
-        for i, g in enumerate(ignore):
-            if not g.strip("*/") or re.search(r"[\[\]{}]", g) or g.startswith("/"):
-                self.fail(f"{key}.ignore_paths[{i}]", "must name a path; only `*`, `?` and `**` work as wildcards (no bare `**`, `[..]`, `{..}`, leading `/`)")
-        if stale and stale < quiet:
-            self.fail(f"{key}.max_stale_seconds", "must be at least quiet_seconds")
-        return FollowMain(worktree=worktree, command=modes[producer], producer_admits=producer_admits,
-                          ignore_paths=tuple(ignore), quiet_seconds=quiet, max_stale_seconds=stale)
 
     def tools(self, v) -> tuple[Tool, ...]:
         if not isinstance(v, list):
@@ -154,7 +109,7 @@ def parse(text: str, repo: RepoFacts) -> Manifest:
 
 def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
     """`repo` carrying the facts its manifest text declares; blank or None text clears them."""
-    base = dataclasses.replace(repo, follow_main=None, manifest=None, manifest_error="", manifest_unconfirmed=False,
+    base = dataclasses.replace(repo, manifest=None, manifest_error="", manifest_unconfirmed=False,
                                worktree_rules_unknown=False)
     if not text or not text.strip():
         return base
@@ -166,7 +121,7 @@ def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
         except tomllib.TOMLDecodeError:
             declared = True  # unreadable: it may hold keep rules
         return dataclasses.replace(base, manifest_error=str(e), worktree_rules_unknown=declared)
-    return dataclasses.replace(base, follow_main=mf.seed, manifest=mf)
+    return dataclasses.replace(base, manifest=mf)
 
 
 def attach(m: Machine, texts: Mapping[str, str | None]) -> Machine:
@@ -214,8 +169,8 @@ def read_key(state: str, repo: str) -> str | None:
 
 
 def confirmed(state: str, repo: str) -> bool:
-    """True when the cached manifest (or its absence) was read from a real origin/main; install never turns a unit off otherwise.
-    The key alone is not enough: the cache file must exist and parse, or the repo's seed is unknown, not absent."""
+    """True when the cached manifest (or its absence) was read from a real origin/main.
+    The key alone is not enough: the cache file must exist and parse, or the repo's rules are unknown, not absent."""
     if not _SHA.match(read_key(state, repo) or ""):
         return False
     text = read_cache(state, repo)
@@ -326,7 +281,7 @@ def cmd_manifest(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         if args.action == "refresh":
             r = refresh(m, p, r, state)
         rows[r.name] = r.manifest.to_json() if r.manifest else None
-        what = r.manifest_error or (("seed" if r.follow_main else "no seed") + f", {len(r.manifest.tools)} tools" if r.manifest else "no manifest")
+        what = r.manifest_error or (f"{len(r.manifest.tools)} tools" if r.manifest else "no manifest")
         lines.append(f"{r.name}: {what}")
     return {"repos": rows, "text": "\n".join(lines) + "\n"}
 

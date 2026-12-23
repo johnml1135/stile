@@ -141,12 +141,12 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(out["waits"], {"count": 4.0, "median_s": 12.0, "max_s": 788.0})
         r = build(f, 3600)
         text = c.report_text(r)
-        self.assertIn("(d) 4 asks waited (median 12 s, max 788 s) by reason: cpu_pressure 3, memory 1", text)
+        self.assertIn("(c) 4 asks waited (median 12 s, max 788 s) by reason: cpu_pressure 3, memory 1", text)
 
     def test_no_query_has_a_backslash_in_a_string(self):
         w = "3600s"
         every = [c.q_cores(), c.q_span(w), c.q_groups(w), c.q_units(w), c.q_classes(w), c.q_runs(w), c.q_background_while_stalled(w),
-                 c.q_noop_work(), c.q_refusals(w), *c.q_waits(w).values(), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
+                 c.q_refusals(w), *c.q_waits(w).values(), *c.q_busy(w).values(), *c.q_load(w, 20).values(), *c.q_psi(w).values(),
                  *c.q_class_psi(w).values(), *c.q_mem(w).values(), *c.q_disk(w).values(), *c.q_overhead(w).values(),
                  *c.q_coverage(w).values(), *c.q_over_groups(w).values(), *c.q_psi_over(w).values()]
         for q in every:
@@ -233,14 +233,10 @@ class ReportTest(unittest.TestCase):
         self.assertIn("holds only 10 min", c.report_text(r))
 
     def test_stile_series_present_fill_the_sections(self):
-        extra = [("count(" + c.M_CHECK, scalar(1)), (c.M_CHECK + " > 0", [({"repo": "a", "check": "noop"}, 12.0)]),
-                 ("count(" + c.M_RUN, scalar(1)),
+        extra = [("count(" + c.M_RUN, scalar(1)),
                  ("sum by (class, repo, kind)", [({"class": "background", "repo": "a", "kind": "rustfmt"}, 3600.0)])]
         r = build(full_store(extra=extra), 86400)
-        self.assertEqual(r["waste"]["noop_did_work"]["rows"], [{"name": "a/noop", "work": 12.0}])
         self.assertEqual(r["piles"]["stile_runs"]["rows"][0]["name"], "background/a/rustfmt")
-        text = c.report_text(r)
-        self.assertNotIn("(c) no-op builds that did work: no data yet", text)
 
 
 class ParentGuardTest(unittest.TestCase):

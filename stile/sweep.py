@@ -3,7 +3,7 @@
 This module decides nothing about safety. It picks candidates (finished and idle, below) and hands each to
 `worktree_state`, the single owner of deletion (ADR 0002): `survey` and `verdict` with the `remove-branch` action, then
 `remove(delete_branch=True)`, never forced and never rescued. Every refusal `stile worktree remove` has (dirty or untracked
-work, unpushed commits, keep markers, the seed, the root clone, locks, busy processes, nested repos, ...) therefore applies.
+work, unpushed commits, keep markers, the root clone, locks, busy processes, nested repos, ...) therefore applies.
 
 A worktree is a candidate only when all of these hold:
 - its repo does not set `auto_remove = false`, and main is merged on this placement or on origin (`merge` is `pr`, `direct` or `wsl`);

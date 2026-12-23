@@ -2,11 +2,3 @@ schema = 1
 
 [build.modes]
 seed = ["pwsh", "-NoProfile", "-File", "tools/build-seed.ps1", "-Action", "produce"]
-
-[seed]
-producer = "seed"
-worktree = "seed-main"
-producer_admits = true
-ignore_paths = [".github/**", "reports/**", "*.md"]
-quiet_seconds = 300
-max_stale_seconds = 1200
