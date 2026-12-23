@@ -153,6 +153,14 @@ class MetricsFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class ScratchFacts(_Json):
+    """Cleanup of ended Claude sessions' scratch folders (docs/scratch.md)."""
+    list_after_hours: float = 24
+    delete_after_hours: float = 48
+    report_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PlacementFacts(_Json):
     name: Placement
     repos_root: str
@@ -178,6 +186,7 @@ class PlacementFacts(_Json):
     work_label: str | None = None
     networking: Literal["mirrored"] | None = None
     reclaim: ReclaimFacts | None = None
+    scratch: ScratchFacts | None = None  # wsl only; absent = `stile heal` deletes no scratch folder
     metrics: MetricsFacts = MetricsFacts()  # wsl only; the stack is on unless the machine file opts out
     pane_memory_max: int | None = PANE_MEMORY_MAX  # wsl only: MemoryMax of every agent pane scope; None ("off") = no limit
 
@@ -405,7 +414,7 @@ _REQUIRED = object()
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
            "defender_exclusions", "machine_source", "disks", "build", "admit"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "metrics", "pane_memory_max"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "scratch", "metrics", "pane_memory_max"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -817,6 +826,7 @@ class _Validator:
             disk_gb=self.int_(t["disk_gb"], f"{k}.disk_gb", 64, 4096),
             work_vhdx=work_vhdx, work_gb=work_gb, work_fstype=work_fstype, work_mount=work_mount,
             work_label=work_label,
+            scratch=self.get(t, "scratch", k, self.scratch, None),
             networking=self.get(t, "networking", k, networking, "mirrored"), reclaim=reclaim,
             metrics=(self.metrics(t["metrics"], k, {self.get(t, "bridge_port", k, self.port, 9419): "bridge_port",
                                                     build.sccache_port: "build.sccache_port"})
@@ -824,6 +834,16 @@ class _Validator:
             audit_script=self.get(t, "audit_script", k, posix, None),
             pane_memory_max=self.get(t, "pane_memory_max", k, self.pane_memory, PANE_MEMORY_MAX),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
+
+    def scratch(self, v, key: str) -> ScratchFacts:
+        t = self.table(v, key, {"list_after_hours", "delete_after_hours", "report_only"})
+        d = ScratchFacts()
+        hours = lambda x, kk: self.num(x, kk, 1)  # under an hour, "quiet" says nothing
+        listed = self.get(t, "list_after_hours", key, hours, d.list_after_hours)
+        deleted = self.get(t, "delete_after_hours", key, hours, d.delete_after_hours)
+        if listed > deleted:
+            self.fail(f"{key}.list_after_hours", "must not be above delete_after_hours: a folder is listed before it goes")
+        return ScratchFacts(listed, deleted, self.get(t, "report_only", key, self.bool_, d.report_only))
 
     def pane_memory(self, v, key: str) -> int | None:
         if v == "off":

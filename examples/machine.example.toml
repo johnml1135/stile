@@ -77,6 +77,13 @@ playwright = { path = "~/.cache/ms-playwright", cap = "3G" }
 reserve_mem_gb = 6.0
 load_per_core = 2.5
 
+# Optional, WSL only: `stile heal` deletes the scratch folders of ended Claude sessions (docs/scratch.md). Without this table
+# nothing is deleted. `stile scratch` lists them.
+[placements.wsl.scratch]
+list_after_hours = 24
+delete_after_hours = 48
+report_only = true   # list what would be deleted, delete nothing
+
 [placements.wsl.reclaim]
 floor_mb = 6144
 min_excess_mb = 256
