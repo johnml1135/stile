@@ -4,11 +4,12 @@ Pointers for agents working on stile itself. The command reference is in [README
 
 ## Tests
 - Run `python3 tests/run.py --changed` from the repo root, in the foreground: the tests of the files changed since
-  origin/main, chosen by file name and direct imports. CI runs the whole suite (`python3 tests/run.py`), so a break in a
+  origin/main, chosen by file name and direct imports; it names the files no test maps to. CI runs the whole suite (`python3 tests/run.py`), so a break in a
   module that only imports yours indirectly shows up there.
 - Report its exit code (`python3 tests/run.py --changed; echo $?`). `-j N` sets concurrency; module names run only those.
 - On Linux all temporary files are in `/dev/shm`; with memory short the runner waits, then stops. A test that needs a real
-  disk goes on `DISK_TESTS` in `tests/fixtures.py`. CI fails a Linux run that writes over 10 MB.
+  disk goes on `DISK_TESTS` in `tests/fixtures.py`. CI fails a Linux run that writes over 10 MB; that count misses processes nobody waits for and
+  systemd units a test starts.
 - Enable the pre-push hook once per clone: `git config core.hooksPath scripts/hooks`. It runs `--changed` and refuses a
   push on failure.
 - Never run `scripts/install-smoke.sh`, `install.sh` or `stile install` on a machine you use: they write system files.
