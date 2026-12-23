@@ -958,7 +958,7 @@ class RemoveFollowMainTest(TmpCase):
             held = json.load(f)
         self.assertNotIn(self.TEMPLATE, json.dumps(held))
         entries = held.get("units", held)
-        entries[self.TEMPLATE] = next(iter(entries.values()))
+        entries[self.TEMPLATE] = {**next(iter(entries.values())), "files": [gone[0]]}  # gone[0] is the template
         with open(self.record, "w") as f:
             json.dump(held, f)
         return paths, gone, kept

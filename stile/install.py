@@ -1144,12 +1144,12 @@ def step_remove_follow_main(m: Machine, p: Placement, dry: bool, paths: Paths, r
         if os.path.lexists(f):  # `disable` has already removed the enable links
             os.remove(f)
         lines.append(f"removed {f}")
-    if not dry and not failed:
+    if not dry:
         mpath = units.manifest_path("user", paths, p)
         held = _read_manifest(mpath)
-        if held.pop("stile-follow-main@.service", None) is not None:  # or the units step would ask systemd to disable a gone file
+        if held.pop("stile-follow-main@.service", None) is not None:  # or the units step would retire the template itself
             lines += put([_manifest_out(mpath, held)], dry)[1]
-        if files:
+        if files and not failed:
             _command(run, ["systemctl", "--user", "daemon-reload"], check=False)
     return _step("remove_follow_main", bool(lines), lines)
 
