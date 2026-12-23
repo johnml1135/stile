@@ -1,6 +1,8 @@
 """worktree_state: facts, verdict and remove on real fixture repos (git is never mocked; /proc is a fake dir)."""
 import dataclasses
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -207,6 +209,23 @@ class WorktreeStateTest(unittest.TestCase):
         proc2 = self._proc("43", exe=os.path.join(r.path, "bin", "app") + " (deleted)")
         e = self.remove_refused(r.path, "wsl", force=True, proc_root=proc2, busy_wait_s=0)
         self.assertIn("executable or mapped file", str(e))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
+    def test_a_file_held_open_from_elsewhere_blocks_until_it_is_closed(self):
+        r = self.new("open", "wsl")
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys\nf = open(sys.argv[1])\nprint(flush=True)\nsys.stdin.readline()\n"
+             "f.close()\nprint(flush=True)\nsys.stdin.readline()", os.path.join(r.path, ".git")],
+            cwd=self.tmp.name, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate)
+        child.stdout.readline()
+        e = self.remove_refused(r.path, "wsl", force=True, busy_wait_s=0)
+        self.assertIn(f"process {child.pid} has a file open under it", str(e))
+        child.stdin.write("\n")
+        child.stdin.flush()
+        child.stdout.readline()
+        ws.remove(self.m, "wsl", r.path, busy_wait_s=0)
+        self.assertFalse(os.path.exists(r.path))
 
     def test_a_holder_that_leaves_during_the_wait_is_not_a_blocker(self):
         r = self.new("w", "wsl")

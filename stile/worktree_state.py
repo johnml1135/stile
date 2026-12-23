@@ -126,7 +126,7 @@ class RemovalRefused(Refused):
 @dataclass(frozen=True, slots=True)
 class Holder:
     pid: str
-    kind: str  # "cwd" | "exe" | "map"
+    kind: str  # "cwd" | "exe" | "map" | "fd"
 
 
 def proc_basics(root: str, pid: str | int) -> tuple[str, list[str], str] | None:
@@ -200,6 +200,18 @@ class ProcSnapshot:
             except OSError:
                 pass
             try:
+                fds = os.listdir(os.path.join(d, "fd"))
+            except OSError:
+                fds = []
+            opened = set()
+            for n in fds:
+                try:
+                    opened.add(os.readlink(os.path.join(d, "fd", n)).removesuffix(" (deleted)"))
+                except OSError:
+                    pass
+            out += [(os.path.normcase(os.path.normpath(t)).rstrip(os.sep) + os.sep, pid, "fd")
+                    for t in opened if t.startswith("/")]  # the kernel's targets are resolved; pipes and sockets are not paths
+            try:
                 cwd = os.readlink(os.path.join(d, "cwd")).removeprefix("\\\\?\\")
             except OSError:
                 continue
@@ -218,7 +230,7 @@ class ProcSnapshot:
     def holders(self, path: str) -> tuple[Holder, ...]:
         base = worktrees._norm(path).rstrip(os.sep) + os.sep
         index = self._load()
-        rank = {"exe": 0, "map": 1, "cwd": 2}
+        rank = {"exe": 0, "map": 1, "cwd": 2, "fd": 3}
         best: dict[str, str] = {}
         for i in range(bisect.bisect_left(index, (base,)), len(index)):
             p_, pid, kind = index[i]
@@ -2011,10 +2023,14 @@ def verdict(state: WorktreeState, action: str = "remove", *, force: bool = False
     if state.holders:
         waited = f" (still there after {state.holders_waited_s:g} s)" if state.holders_waited_s else ""
         files = [h for h in state.holders if h.kind in ("exe", "map")]
+        opened = [h for h in state.holders if h.kind == "fd"]
         if files:
             pids = ", ".join(h.pid for h in files[:5])
             add("busy", f"{path} is busy: process {pids} is running an executable or mapped file under it{waited}",
                 False)
+        elif opened:
+            pids = ", ".join(h.pid for h in opened[:5])
+            add("busy", f"{path} is busy: process {pids} has a file open under it{waited}", False)
         else:
             pids = ", ".join(h.pid for h in state.holders[:5])
             add("busy", f"{path} is busy: process {pids} has its cwd inside it{waited}", False)
@@ -2251,6 +2267,15 @@ def _rescue_ref(m: Machine, p: Placement, clone: str, state: WorktreeState, refs
 LOCK_REASON = "stile: removing this worktree"
 
 
+@dataclass(frozen=True, slots=True)
+class _Scanned:
+    """The holders `remove` last read, so that its two surveys do not scan /proc again."""
+    held: tuple[Holder, ...]
+
+    def holders(self, path: str) -> tuple[Holder, ...]:
+        return self.held
+
+
 def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: bool = False,
            proc_root: str | None = None, busy_wait_s: float = BUSY_WAIT_S, sleep=time.sleep,
            clock=time.monotonic, procs: _Procs | None = None, delete_branch: bool = False, base: str | None = None,
@@ -2273,6 +2298,7 @@ def remove(m: Machine, p: Placement, path: str, *, force: bool = False, rescue: 
             sleep(0.5)
             held = procs.holders(path)
         waited = busy_wait_s if held else 0.0
+        procs = _Scanned(held)
     kw = dict(landing=delete_branch, base=base, deep=deep, landed={}, rescue_check=True, gh=gh)  # one cache: gh is asked once (a caller's own `gh` seeds it)
     delete_data = frozenset(x.replace(os.sep, "/") for x in delete_data)
     vkw = dict(force=force, rescue=rescue, allow=allow, rescue_work=rescue_work, delete_data=delete_data)
