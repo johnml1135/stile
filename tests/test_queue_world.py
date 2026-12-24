@@ -11,7 +11,7 @@ from unittest import mock
 
 from stile import leads, queue_cmd, queue_state, queue_view, queue_world
 from stile.errors import Refused, StileError
-from stile.queue_rules import Entry
+from stile.queue_rules import LEAK, Entry, Pull
 from tests.fixtures import machine_from_raw, posix_only
 from tests.queue_fakes import FakeReader
 from tests.test_queue_cmd import SLUG, raw
@@ -197,6 +197,40 @@ class GitHubTest(Base):
         self.assertTrue(any("POST" in t and "labels[]=stile:merging" in t for t in text), text)
         self.assertTrue(any("DELETE" in t and t.endswith("stile:queued") for t in text))
         self.assertFalse(any("DELETE" in t and t.endswith("bug") for t in text))
+
+
+class LeakTest(Base):
+    def test_a_path_of_this_machine_in_the_text_messages_or_added_lines_is_a_leak(self):
+        from tests.fixtures import git, two_clones
+        clone, _, m = two_clones(self.dir, self)
+        repo = m.repos[0]
+        git("checkout", "-b", "queue/issue-101", cwd=clone)
+        said = {"title": "t", "body": "b"}
+        world = queue_world.World(self.m, "wsl", reader=self.gh, folder=str(self.dir / "state"), system=self.scopes,
+                                  gh=lambda *a: said)
+        entry = replace(self.entry(), repo=repo.name)
+
+        def commit(text, message):
+            (Path(clone) / "f.txt").write_text(text)
+            git("add", "f.txt", cwd=clone)
+            git("commit", "-m", message, cwd=clone)
+            git("push", "-f", "origin", "queue/issue-101", cwd=clone)
+            head = git("rev-parse", "HEAD", cwd=clone)
+            return Pull(5, head, "open")
+
+        with mock.patch.object(type(repo), "clone", lambda *a: clone), \
+                mock.patch.object(type(self.m), "repo", lambda s, n: repo), \
+                mock.patch.object(queue_world.World, "_slug", lambda s, r: SLUG), \
+                mock.patch.dict(os.environ, {"HOME": "/home/someone"}):
+            pull = commit("clean /home/someoneelse\n", "clean")
+            self.assertEqual(world.leak(entry, pull), "")
+            said["body"] = "wrote /home/someone/x"
+            self.assertEqual(world.leak(entry, pull), LEAK)
+            said["body"] = None
+            self.assertEqual(world.leak(entry, commit(f"see {self.dir}/state/queue-runs/x\n", "clean")), LEAK)
+            self.assertEqual(world.leak(entry, commit("clean\n", "from /home/someone/work")), LEAK)
+            with self.assertRaises(StileError):
+                world.leak(entry, Pull(5, "f" * 40, "open"))
 
 
 class PingTest(Base):

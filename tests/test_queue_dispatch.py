@@ -82,6 +82,9 @@ class Sim:
 
     # ---- effects
 
+    def leak(self, entry, pull):
+        return ""
+
     def _label(self, repo, number, stage):
         pass
 

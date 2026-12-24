@@ -53,6 +53,9 @@ class FakeEffects:
             raise Refused(f"{what[0]} is not switched on yet")
         self.writes.append(what)
 
+    def leak(self, entry, pull):
+        return ""
+
     def label(self, repo, number, stage):
         self._write("label", repo, number, stage)
 

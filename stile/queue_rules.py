@@ -109,6 +109,7 @@ class Pull:
     draft: bool | None = None
     auto: bool = False  # GitHub's auto-merge is armed
     objectors: tuple[str, ...] = ()  # people with write access whose latest review requests changes
+    leak: str = ""  # LEAK when its text, commits or added lines name a path of this machine
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +284,10 @@ def _queued(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     return _start(entry, facts, room, limits, IMPLEMENTING)
 
 
+LEAK = ("the pull request's title, body, commit messages or added lines name a path of this machine; remove it, "
+        "rewriting the branch's commits if a message holds it")
+
+
 def _agent_at_work(entry: Entry, facts: Facts) -> Action | None:
     """What an agent that has not finished calls for; None when it is done."""
     a = facts.agent
@@ -313,6 +318,8 @@ def _implementing(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Act
 
 def _broken(pull: Pull) -> str:
     """Why the commit needs a fixer before anything else, or ""."""
+    if pull.leak:
+        return pull.leak
     if pull.conflicting:
         return "the branch conflicts with its base"
     red = [c.name for c in pull.checks or () if c.state == "red"]
@@ -360,7 +367,8 @@ def _fixing(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
         return _start(entry, facts, room, limits, FIXING)
     if (busy := _agent_at_work(entry, facts)) is not None:
         return busy
-    if facts.pull is None or facts.pull.head == entry.start_sha:
+    unmoved = facts.pull is not None and facts.pull.head == entry.start_sha
+    if facts.pull is None or (unmoved and not (entry.reason == LEAK and not facts.pull.leak)):  # a title needs no commit
         return _enter(FIXING, "the fixer ended without a new commit")
     return _enter(REVIEWING, f"the fixer pushed {short(facts.pull.head)}")
 

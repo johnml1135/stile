@@ -87,6 +87,9 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
         got = gh.issues(here, [n for e in mine for n in e.numbers] + after)
         pulls = gh.pulls(here, [Want(e.key, e.pr, e.branch, e.past) for e in mine if e.branch or e.pr])
         for e in mine:
+            pull = pulls.get(e.key)
+            if pull is not None and pull.state == "open":
+                pull = dataclasses.replace(pull, leak=world.leak(e, pull))
             issues = [got[n] for n in e.numbers]
             own = {_issue_ref(here, n) for n in e.numbers}
             found: dict[str, str] = {}
@@ -100,7 +103,7 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                 nodes[ref] = e.key
             blockers[e.key] = {ref: "merged" if ref in done else state for ref, state in found.items()}
             out[e.key] = dataclasses.replace(
-                out[e.key], unknown="", open=all(i.open for i in issues), text=text_hash(issues), pull=pulls.get(e.key))
+                out[e.key], unknown="", open=all(i.open for i in issues), text=text_hash(issues), pull=pull)
 
     for repo, mine in repos.items():
         try:
