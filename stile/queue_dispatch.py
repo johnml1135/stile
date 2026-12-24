@@ -123,19 +123,23 @@ class Dispatcher:
         if action.kind == "merge":
             return self._merge(entry, action)
         new = advance(entry, action, facts)
+        # the pull request just read: the ledger may not name it yet
+        target = dataclasses.replace(entry, pr=facts.pull.number) if facts.pull else entry
         drops = bool(entry.agent) and new.agent != entry.agent  # contract 5: stopped before the handle is dropped
         if drops or action.kind in _TAKEN_BACK:
             if not self._unchanged(entry):
+                return
+            if action.kind == "update-branch" and queue_state.paused(self.folder):
                 return
             try:
                 if drops:
                     self.world.stop(entry.agent)
                 if action.kind == "update-branch":
-                    self.world.update_branch(entry, action.sha)
+                    self.world.update_branch(target, action.sha)
                 elif action.kind == "dequeue":
-                    self.world.dequeue(entry)
+                    self.world.dequeue(target)
                 elif action.kind == "disarm":
-                    self.world.disarm(entry)
+                    self.world.disarm(target)
                 if action.kind in _TAKEN_BACK:
                     self.did.append(f"{entry.key}: {action.kind}: {action.reason}")
             except StileError as e:
@@ -146,7 +150,7 @@ class Dispatcher:
 
     def _start(self, entry: Entry, action: Action, facts: Facts) -> None:
         with queue_state.locked(self.folder):  # held until the scope exists, so `queue stop` sees the agent
-            if not self._unchanged(entry):
+            if not self._unchanged(entry) or queue_state.paused(self.folder):  # paused since the facts were read
                 return
             if live := [h for n in entry.numbers for h in self.world.live(entry.repo, n)]:
                 new = advance(entry, Action("needs-lead", f"an agent of it already runs: {', '.join(live)}"), facts)
@@ -185,8 +189,8 @@ class Dispatcher:
             if due is None:
                 continue
             who, what = due
-            try:
-                self.world.ping(entry, who, f"stile queue: {entry.key}: {one_line(what, 300)}. "
+            try:  # never the reason: it can hold an agent's or an issue's text, and this is typed into a session
+                self.world.ping(entry, who, f"stile queue: {entry.key} is {entry.stage}. "
                                             f"See `stile queue show {entry.key}`.")
                 with queue_state.locked(self.folder):
                     ledger = queue_state.load_ledger(self.folder)
