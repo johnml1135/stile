@@ -22,6 +22,12 @@ def status(context="ci", state="SUCCESS"):
 
 
 class ChecksTest(unittest.TestCase):
+    def test_a_newer_suite_that_has_not_created_the_job_yet_leaves_the_name_pending(self):
+        runs = [run_(suite=1), run_(name="other", status="IN_PROGRESS", conclusion=None, suite=2)]
+        self.assertEqual(check_states([("build", 1)], runs)[0].state, "pending")
+        done = [run_(suite=1), run_(name="other", suite=2)]
+        self.assertEqual(check_states([("build", 1)], done)[0].state, "green")
+
     def state(self, *contexts, app=None):
         return check_states([("build", app)], contexts)[0].state
 
