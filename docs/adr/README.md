@@ -17,5 +17,6 @@ that replaces an old one is a new file that names it.
 | [0010](0010-disk-reclaim-no-vhdx-compaction.md) | Caches are capped by deleting; a low disk only warns; stile never compacts the WSL disk image |
 | [0011](0011-no-op-check-hold-is-a-request.md) | A failing no-op check requests a hold; only a restore script that honours it makes it a hold (withdrawn) |
 | [0012](0012-required-metrics-and-priority-classes.md) | A required metrics stack and three CPU priority classes (slices, no caps) show and order the machine's CPU use |
+| [0013](0013-code-routes-agents-judge.md) | Code routes queued issues through implement, review and merge; agents do and judge the work; GitHub is the store |
 
 Terms: [GLOSSARY.md](../../GLOSSARY.md). Design notes: [worktree-state](../worktree-state.md), [worktree-removal](../worktree-removal.md).
