@@ -100,3 +100,30 @@ _Avoid_: Hog, offender
 The report `stile cpu report [--since 24h]` prints and a daily timer writes under stile's state dir: utilisation against cores, stall
 of urgent and normal work, the biggest piles, memory peaks, disk writes and waste detectors.
 _Avoid_: Dashboard, summary
+
+**Queue**:
+The set of a repo's GitHub issues that stile is to have implemented, reviewed and merged by agents. GitHub holds it: labels give each
+issue's stage, "blocked by" links give the order, and pull requests hold the result.
+_Avoid_: Admission queue (that is `stile run` waiting for capacity), merge queue (GitHub's own), backlog
+
+**Queued issue**:
+An issue a registered lead or the owner has put in the queue. The label alone does not make it one: it counts only when the owner's
+GitHub account applied it.
+_Avoid_: Job, task, ticket
+
+**Batch**:
+The queued issues one `stile queue add` names together. Its lead gets one summary when the whole batch is finished.
+_Avoid_: Epic, wave
+
+**Registered lead**:
+The lane that answers for a repo's queued issues, or for one issue, which wins over the repo. It gets the pings and may steer the work.
+It is known by its tab, not by its agent session or account, so it outlives restarts and account switches.
+_Avoid_: Owner (that is the person), director, assignee
+
+**Ping**:
+A message to a registered lead that a queued issue needs a decision, or that a batch is finished. Progress is never a ping.
+_Avoid_: Notification, alert
+
+**Pool**:
+One subscription that agents can draw on, with its own limit and reset time.
+_Avoid_: Account (a pool may be one of several on the same account), licence
