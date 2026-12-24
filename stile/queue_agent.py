@@ -151,15 +151,20 @@ def scope(m: Machine, p: Placement, spec: dict) -> dict[str, str]:
 
 def shell_setup(rundir: str, wrappers: str, env: dict[str, str]) -> None:
     """Shell startup files put their own folders before what the agent's process was given, so the wrappers' folder is
-    put first again in every command shell: Claude sources CLAUDE_ENV_FILE before each Bash call, bash reads BASH_ENV."""
-    path = os.path.join(rundir, "env.sh")
+    put first again: before each Bash call of Claude (CLAUDE_ENV_FILE), and in a bash whose PATH startup files have set
+    (BASH_ENV in a login shell, or after the caller's own BASH_ENV changed it). Another bash keeps the PATH it was given,
+    so a repository's tests can put their own `gh` or `git` first."""
+    first = f'PATH={shlex.quote(wrappers)}:"$PATH"\nexport PATH\nhash -r 2>/dev/null\n'
     before = env.get("BASH_ENV")
-    with open(path, "w", encoding="utf-8") as f:
-        if before:
-            f.write(f". {shlex.quote(before)}\n")
-        f.write(f'PATH={shlex.quote(wrappers)}:"$PATH"\nexport PATH\nhash -r 2>/dev/null\n')
+    login = "shopt -q login_shell"
+    if before:
+        login = f'stile_path=$PATH\n. {shlex.quote(before)}\n{login} || [ "$PATH" != "$stile_path" ]'
+    for name, text in (("env.sh", first), ("bash-env.sh", f"if {login}; then\n{first}fi\n")):
+        with open(os.path.join(rundir, name), "w", encoding="utf-8") as f:
+            f.write(text)
     # a `bash -c` with a socket for stdin and no SHLVL takes itself for a remote shell: .bashrc, and no BASH_ENV
-    env.update(BASH_ENV=path, CLAUDE_ENV_FILE=path, SHLVL=env.get("SHLVL") or "1")
+    env.update(BASH_ENV=os.path.join(rundir, "bash-env.sh"), CLAUDE_ENV_FILE=os.path.join(rundir, "env.sh"),
+               SHLVL=env.get("SHLVL") or "1")
 
 
 def unguarded(folder: str, env: dict[str, str], wrappers: str) -> str:
