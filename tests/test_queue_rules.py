@@ -225,6 +225,23 @@ class LimitTest(Base):
         self.assertEqual(started, ["r#1", "r#2", "r#3"])
 
 
+class DispatchStateTest(Base):
+    def test_a_usage_limit_starts_again_without_using_up_a_start(self):
+        e = entry(stage=IMPLEMENTING, agent="h", starts={IMPLEMENTING: 3}, total=12)
+        a = self.kind(e, "enter", "usage limit", agent=Agent("limit"))
+        after = advance(e, a, facts(agent=Agent("limit")))
+        self.assertEqual((after.starts[IMPLEMENTING], after.total, after.agent), (2, 11, ""))
+
+    def test_a_paused_queue_starts_and_merges_nothing_and_takes_its_merge_request_back(self):
+        self.kind(entry(), "wait", "paused", paused=True)
+        self.kind(merging(), "wait", "paused", paused=True, pull=pull())
+        self.kind(merging(), "dequeue", paused=True, pull=pull(in_queue=True, merge_queue=True))
+
+    def test_a_held_entry_whose_agent_cannot_be_stopped_still_leaves_the_merge_queue(self):
+        e = entry(stage=NEEDS_LEAD, agent="h", failures={"stop": 1}, enqueued=HEAD)
+        self.kind(e, "dequeue", holds=1, pull=pull(in_queue=True))
+
+
 class OrderTest(Base):
     def test_a_blocker_counts_as_done_only_when_merged(self):
         for state, kind in (("open", "wait"), ("unknown", "wait"), ("closed", "needs-lead"), ("merged", "start")):

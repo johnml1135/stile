@@ -25,7 +25,7 @@ DAY = 86400.0
 WAITS = {"holds file": ("owner", 0.0), "approval": ("lead", 0.0), "reviewer": ("lead", 0.0),
          "machine file": ("owner", DAY), "hold": ("lead", DAY), "blocker": ("lead", DAY), "place": ("lead", DAY),
          "agent slot": ("lead", DAY), "pool": ("lead", DAY)}
-FINAL = ("done", "failed", "hung", "ask")  # agent states that cannot change any more
+FINAL = ("done", "failed", "hung", "ask", "limit")  # agent states that cannot change any more
 LOW_POOL = 0.15  # below this share left in a pool that leads use, no new issue starts there
 
 
@@ -39,7 +39,7 @@ class Verdict:
 
 @dataclass(frozen=True, slots=True)
 class Agent:
-    state: str  # running, done, failed, hung, ask or unknown
+    state: str  # running, done, failed, hung, ask, limit (the pool's usage limit) or unknown
     note: str = ""
     verdict: Verdict | None = None
     handle: str = ""
@@ -141,6 +141,7 @@ class Facts:
     approved: frozenset[str] = frozenset()  # commits approved for merge
     ask_repo: bool = False  # the machine file wants approval for this repo
     main: str = "main"  # the only base a pull request of the queue may have
+    paused: bool = False  # `queue pause`: nothing new starts or merges
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +174,7 @@ class Action:
     verdict: Verdict | None = None
     new_round: bool = False
     merge_failed: bool = False
+    refund: bool = False  # the agent ran out of its pool's limit, so its start does not count
 
 
 def _wait(reason: str, on: str = "") -> Action:
@@ -287,6 +289,8 @@ def _agent_at_work(entry: Entry, facts: Facts) -> Action | None:
     if a is not None:
         if a.state == "running":
             return _wait(f"the {ROLES.get(entry.stage, 'agent')} is running")
+        if a.state == "limit":
+            return _enter(entry.stage, "the pool's usage limit was reached", refund=True)
         if a.state in ("failed", "hung"):
             return _enter(entry.stage, f"the agent {'hung' if a.state == 'hung' else 'failed'}"
                           + (f": {a.note}" if a.note else ""))
@@ -372,7 +376,8 @@ def _merging(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
         return _wait("cannot tell whether the pull request is in the merge queue")
     reviewed = v is not None and v.land and v.sha == pull.head and v.text == entry.text
     if pull.in_queue:
-        stop = facts.holds != 0 or not reviewed or pull.objectors or _approval_missing(entry, facts)
+        stop = (facts.paused or facts.holds != 0 or not reviewed or pull.objectors
+                or _approval_missing(entry, facts))
         if stop and _ours(entry, facts):
             return Action("dequeue", "it may not merge now")
         return _wait("in the merge queue")
@@ -526,8 +531,11 @@ def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
         action = rule(entry, facts, room, limits) if rule else _wait(f"unknown stage {entry.stage!r}")
     if action.kind in ("wait", "update-branch") and not action.on and (over := _over(entry, facts, limits)):
         action = _ask(f"{over}: {action.reason}")
+    if facts.paused and action.kind in ("start", "merge", "update-branch"):
+        action = _wait("the queue is paused", "pause")
     pull = facts.pull
-    if action.kind == "needs-lead" and pull is not None:  # out of GitHub's hands first; the next step asks the lead
+    stuck = action.kind == "stop-agent" and entry.failures.get("stop")  # still out of GitHub's hands
+    if (action.kind == "needs-lead" or stuck) and pull is not None:  # out of GitHub's hands first; the next step asks the lead
         if pull.in_queue and _ours(entry, facts):
             return Action("dequeue", action.reason)
         if pull.auto and (facts.holds != 0 or entry.failures.get("disarm")):
@@ -630,6 +638,10 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
         if action.new_round:  # only here do the reviewer's and the fixer's starts begin again
             changes.update(rounds=entry.rounds + 1,
                            starts={k: n for k, n in entry.starts.items() if k not in (REVIEWING, FIXING)})
+        if action.refund:
+            stage_starts = changes.get("starts", entry.starts)
+            changes.update(total=max(0, entry.total - 1),
+                           starts={**stage_starts, entry.stage: max(0, stage_starts.get(entry.stage, 0) - 1)})
         if action.merge_failed:
             changes.update(queue_failures=entry.queue_failures + 1, merge_sha="")
     elif action.kind == "merge":

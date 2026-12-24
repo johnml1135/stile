@@ -7,13 +7,14 @@ an empty queue, but a missing marks file beside a ledger with entries is unreada
 through."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 from dataclasses import dataclass, field
 
-from .admit import _flock
-from .errors import StileError
+from .admit import LockBusy, _flock
+from .errors import Refused, StileError
 from .machine import Placement
 from .paths import paths_for
 from .queue_rules import STAGES, WAITS, Agent, Entry, Verdict
@@ -43,10 +44,19 @@ class Ledger:
         self.entries[entry.key] = entry
 
 
+@contextlib.contextmanager
 def locked(folder: str):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     os.close(os.open(os.path.join(folder, "queue.lock"), os.O_CREAT | os.O_WRONLY, 0o600))
-    return _flock(folder, "queue.lock", LOCK_S)
+    try:
+        held = _flock(folder, "queue.lock", LOCK_S)
+        held.__enter__()
+    except LockBusy as e:
+        raise Refused("the queue is busy (the dispatcher may be asking GitHub to merge); run the command again") from e
+    try:
+        yield
+    finally:
+        held.__exit__(None, None, None)
 
 
 def _read(path: str, what: str):

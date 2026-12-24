@@ -77,28 +77,42 @@ def _context_state(c: dict) -> str:
     return {"SUCCESS": "green", "PENDING": "pending", "EXPECTED": "pending"}.get(c.get("state"), "red")
 
 
+def _suite(c: dict) -> tuple[tuple, int]:
+    """(which workflow and event a run belongs to, its check suite)."""
+    suite = c.get("checkSuite") or {}
+    run = suite.get("workflowRun") or {}
+    key = (c.get("__typename"), (suite.get("app") or {}).get("databaseId"),
+           (run.get("workflow") or {}).get("id"), run.get("event"))
+    return key, suite.get("databaseId") or 0
+
+
 def _latest(runs: Sequence[dict]) -> list[dict]:
     """The runs that count: every job of the newest check suite of each workflow and event, so a suite that was cancelled
-    or replaced is not judged and one failure among the jobs of a name is. An attempt that stays in the newest suite next
-    to its re-run cannot be told apart, so it counts too. Commit statuses come one per context."""
+    or replaced is not judged and one failure among the jobs of a name is. Commit statuses come one per context."""
     groups: dict[object, dict[int, list[dict]]] = {}
     for c in runs:
-        suite = c.get("checkSuite") or {}
-        run = suite.get("workflowRun") or {}
-        key = (c.get("__typename"), (suite.get("app") or {}).get("databaseId"),
-               (run.get("workflow") or {}).get("id"), run.get("event"))
-        groups.setdefault(key, {}).setdefault(suite.get("databaseId") or 0, []).append(c)
+        key, suite = _suite(c)
+        groups.setdefault(key, {}).setdefault(suite, []).append(c)
     return [c for suites in groups.values() for c in suites[max(suites)]]
 
 
 def check_states(required: Sequence[tuple[str, int | None]], contexts: Sequence[dict]) -> tuple[Check, ...]:
     """Each required check against what is registered for the commit: missing when nothing is; green only when the
-    newest suite of every workflow with that name (and app, when one is required) succeeded."""
+    newest suite of every workflow with that name (and app, when one is required) succeeded, and no newer suite of
+    that workflow still runs: it has not created its job of the name yet."""
+    unfinished: dict[tuple, int] = {}
+    for c in contexts:
+        if _context_state(c) == "pending":
+            key, suite = _suite(c)
+            unfinished[key] = max(unfinished.get(key, 0), suite)
     out = []
     for name, app in required:
-        found = [_context_state(c) for c in _latest([
+        latest = _latest([
             c for c in contexts if (c.get("name") or c.get("context")) == name
-            and (app is None or ((c.get("checkSuite") or {}).get("app") or {}).get("databaseId") == app)])]
+            and (app is None or ((c.get("checkSuite") or {}).get("app") or {}).get("databaseId") == app)])
+        found = [_context_state(c) for c in latest]
+        if any(unfinished.get(_suite(c)[0], 0) > _suite(c)[1] for c in latest):
+            found.append("pending")
         state = next((s for s in ("red", "pending", "skipped", "green") if s in found), "missing")
         out.append(Check(name, state))
     return tuple(out)
