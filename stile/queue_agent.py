@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from . import cli  # noqa: F401 - first: it loads the modules in an order without cycles
 from . import gitx, queue_guard, queue_state, runclass, spawn, worktrees
 from .agents import _write_json_atomic
 from .guard.rules import norm0

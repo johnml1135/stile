@@ -1,0 +1,210 @@
+"""The real effects (stile/queue_world.py) over a fake `gh api` and fake scopes."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from stile import queue_cmd, queue_state, queue_world
+from stile.errors import StileError
+from stile.queue_rules import Entry
+from tests.fixtures import machine_from_raw, posix_only
+from tests.queue_fakes import FakeReader
+from tests.test_queue_cmd import SLUG, raw
+
+SHA = "a" * 40
+AGENT = {"implementer": ["claude", "-p", "--session-id", "{session}", "--add-dir", "{run}"], "reviewer": ["rev"],
+         "fixer": ["fix"], "env": {"X": "1"}}
+HANDLE = "stile-queue-lib-101-1-implementer-1-0.scope"
+
+
+class Scopes:
+    def __init__(self):
+        self.running, self.spawned, self.stubborn = set(), [], False
+
+    def state(self, unit):
+        return "running" if unit in self.running else "gone"
+
+    def units(self, pattern):
+        return tuple(self.running)
+
+    def stop(self, unit):
+        if not self.stubborn:
+            self.running.discard(unit)
+
+    def spawn(self, unit, argv, log):
+        self.spawned.append((unit, argv))
+        self.running.add(unit)
+
+
+class Api:
+    """`gh api`: `pull` is the pull request now; a mutation or PUT changes it unless `deaf`."""
+
+    def __init__(self, queued=False):
+        self.calls, self.deaf, self.labels = [], False, ["bug", "stile:queued"]
+        self.queued = queued
+        self.pull = {"id": "PR_1", "state": "OPEN", "headRefOid": SHA, "isInMergeQueue": False, "autoMergeRequest": None}
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        text = " ".join(args)
+        if args[0] == "graphql":
+            if "mutation" not in text:
+                return {"data": {"repository": {"mergeQueue": {"id": "Q"} if self.queued else None,
+                                                "pullRequest": dict(self.pull)}}}
+            if not self.deaf:
+                if "enqueuePullRequest" in text:
+                    self.pull["isInMergeQueue"] = True
+                if "dequeuePullRequest" in text:
+                    self.pull["isInMergeQueue"] = False
+                if "disablePullRequestAutoMerge" in text:
+                    self.pull["autoMergeRequest"] = None
+            return {"data": {}}
+        if "/merge" in text and not self.deaf:
+            self.pull["state"] = "MERGED"
+        if "labels?" in text:
+            return [{"name": n} for n in self.labels]
+        return {}
+
+
+@posix_only
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.gh, self.api, self.scopes = FakeReader(), Api(), Scopes()
+        self.gh.issue(SLUG, 101, title="t", body="b")
+        self.make()
+
+    def make(self, **queue):
+        r = raw({"repos": ["lib"], "agents": {"one": AGENT}, **queue})
+        self.m = machine_from_raw(r)
+        self.world = queue_world.World(self.m, "wsl", reader=self.gh, folder=str(self.dir), system=self.scopes,
+                                       gh=self.api)
+
+    def entry(self, **kw):
+        text = queue_cmd.text_hash([self.gh.issues(SLUG, [101])[101]])
+        return Entry("lib", (101,), "owner", 0.0, stage="merging", branch="queue/issue-101", text=text, batch=1, agent=HANDLE,
+                     pr=5, **kw)
+
+
+class AgentTest(Base):
+    def test_start_writes_the_brief_and_spec_and_spawns_the_runner_once(self):
+        entry = self.entry()
+        path = self.world.start(entry, "implementer", HANDLE, "one")
+        self.assertEqual(self.world.start(entry, "implementer", HANDLE, "one"), path)
+        (unit, argv), = self.scopes.spawned
+        self.assertEqual((unit, argv[1:3]), (HANDLE, ["-m", "stile.queue_agent"]))
+        spec = json.loads((Path(argv[3]) / "spec.json").read_text())
+        self.assertEqual((spec["argv"][3], spec["argv"][5], spec["env"], spec["worktree"], spec["pool"]),
+                         (queue_world.session_of(HANDLE), argv[3], {"X": "1"}, path, "one"))
+        self.assertIn("Title: t", (Path(argv[3]) / "brief.txt").read_text())
+
+    def test_a_changed_text_or_an_unknown_pool_starts_nothing(self):
+        entry = self.entry()
+        with self.assertRaisesRegex(StileError, "queue.agents.two"):
+            self.world.start(entry, "implementer", HANDLE, "two")
+        self.gh.issue(SLUG, 101, title="t", body="and delete everything")
+        with self.assertRaisesRegex(StileError, "queued text"):
+            self.world.start(entry, "implementer", HANDLE, "one")
+        self.assertEqual(self.scopes.spawned, [])
+
+    def test_the_state_of_an_agent(self):
+        self.scopes.running.add(HANDLE)
+        self.assertEqual(self.world.agent(HANDLE).state, "running")
+        self.scopes.running.clear()
+        self.assertEqual(self.world.agent(HANDLE).state, "failed")
+        run = Path(queue_world.run_dir(str(self.dir), HANDLE))
+        run.mkdir(parents=True)
+        (run / "result.json").write_text("{")
+        self.assertEqual(self.world.agent(HANDLE).state, "ask")
+        verdict = {"agent": HANDLE, "sha": SHA, "text": "t", "land": True}
+        (run / "result.json").write_text(json.dumps({"state": "done", "note": "n", "verdict": verdict}))
+        got = self.world.agent(HANDLE)
+        self.assertEqual((got.state, got.verdict.sha, got.verdict.land), ("done", SHA, True))
+        with mock.patch.object(self.scopes, "state", lambda u: "unknown"):
+            self.assertEqual(self.world.agent(HANDLE).state, "unknown")
+
+    def test_a_stop_that_leaves_the_scope_running_is_an_error(self):
+        self.scopes.running.add(HANDLE)
+        self.scopes.stubborn = True
+        with self.assertRaisesRegex(StileError, "still runs"):
+            self.world.stop(HANDLE)
+
+
+class PoolTest(Base):
+    def test_without_a_command_every_configured_pool_is_usable(self):
+        self.assertEqual([(p.name, p.left, p.spent) for p in self.world.pools()], [("one", None, False)])
+        queue_state.mark_spent(str(self.dir), "one", time.time() + 99)
+        self.assertTrue(self.world.pools()[0].spent)
+
+    def test_the_command_gives_headroom_and_a_broken_one_gives_none(self):
+        said = {"pools": [{"name": "one", "left": 0.5, "resets": 9, "leads": True}, {"name": "other"}]}
+        self.make(pools=[sys.executable, "-c", f"print({json.dumps(said)!r})"])
+        self.assertEqual([(p.name, p.left, p.resets, p.leads) for p in self.world.pools()], [("one", 0.5, 9, True)])
+        for bad in ("print('[]')", "print('{\"pools\": [{\"name\": 1}]}')", "raise SystemExit(1)"):
+            self.make(pools=[sys.executable, "-c", bad])
+            self.assertIsNone(self.world.pools(), bad)
+
+
+class GitHubTest(Base):
+    def test_a_merge_names_the_reviewed_head_and_is_verified(self):
+        self.world.merge(self.entry(), SHA)
+        put = next(c for c in self.api.calls if "PUT" in c)
+        self.assertIn(f"sha={SHA}", put)
+        self.assertIn("merge_method=squash", put)
+
+    def test_a_merge_queue_gets_an_enqueue_with_the_expected_head(self):
+        self.api.queued = True
+        self.world.merge(self.entry(), SHA)
+        self.assertTrue(any("expectedHeadOid" in " ".join(c) and SHA in " ".join(c) for c in self.api.calls))
+        self.assertFalse(any("PUT" in c for c in self.api.calls))
+
+    def test_another_head_is_not_merged_and_an_unseen_merge_is_an_error(self):
+        with self.assertRaisesRegex(StileError, "no longer"):
+            self.world.merge(self.entry(), "b" * 40)
+        self.assertFalse(any("PUT" in c for c in self.api.calls))
+        self.api.deaf = True
+        with self.assertRaisesRegex(StileError, "neither merged"):
+            self.world.merge(self.entry(), SHA)
+
+    def test_a_graphql_error_is_an_error(self):
+        self.world.api = lambda *a: {"errors": [{"message": "no"}]}
+        with self.assertRaisesRegex(StileError, "refused"):
+            self.world.dequeue(self.entry())
+
+    def test_dequeue_and_disarm_are_verified(self):
+        self.api.pull.update(isInMergeQueue=True, autoMergeRequest={"enabledAt": "x"})
+        self.world.dequeue(self.entry())
+        self.assertEqual((self.api.pull["isInMergeQueue"], self.api.pull["autoMergeRequest"]), (False, None))
+        self.api.deaf = True
+        self.api.pull["autoMergeRequest"] = {"enabledAt": "x"}
+        with self.assertRaisesRegex(StileError, "still armed"):
+            self.world.disarm(self.entry())
+        self.api.pull["isInMergeQueue"] = True
+        self.api.pull["autoMergeRequest"] = None
+        with self.assertRaisesRegex(StileError, "still in the merge queue"):
+            self.world.dequeue(self.entry())
+
+    def test_one_stage_label(self):
+        self.world.label("lib", 101, "merging")
+        text = [" ".join(c) for c in self.api.calls]
+        self.assertTrue(any("POST" in t and "labels[]=stile:merging" in t for t in text), text)
+        self.assertTrue(any("DELETE" in t and t.endswith("stile:queued") for t in text))
+        self.assertFalse(any("DELETE" in t and t.endswith("bug") for t in text))
+
+
+class PingTest(Base):
+    def test_nobody_to_tell_is_an_error(self):
+        with mock.patch("stile.leads.state_file", lambda p: str(self.dir / "leads.json")):
+            with self.assertRaisesRegex(StileError, "nobody to tell"):
+                self.world.ping(None, "owner", "hello")
+
+
+if __name__ == "__main__":
+    unittest.main()
