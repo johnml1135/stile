@@ -3,9 +3,10 @@ import random
 import unittest
 from dataclasses import replace
 
-from stile.queue_rules import (ACTIVE, DONE, FIXING, IMPLEMENTING, MAX_STARTS, MERGING, NEEDS_LEAD, QUEUED, REVIEWING,
-                               STAGES, Action, Agent, Blocker, Check, Entry, Facts, Limits, Pool, Pull, Room, Verdict,
-                               advance, choose_pool, cycles, decide, handle_for, plan)
+from stile.queue_github import check_states
+from stile.queue_rules import (ACTIVE, DONE, FIXING, IMPLEMENTING, MAX_STARTS, MAX_TOTAL_STARTS, MERGING, NEEDS_LEAD,
+                               QUEUED, REVIEWING, STAGES, Action, Agent, Blocker, Check, Entry, Facts, Limits, Pool,
+                               Pull, Room, Verdict, advance, choose_pool, cycles, decide, handle_for, plan)
 
 NOW = 1_000_000.0
 HEAD = "a" * 40
@@ -18,13 +19,13 @@ GREEN = (Check("build", "green"),)
 
 def entry(**kw):
     base = dict(repo="r", numbers=(1,), queued_by="owner", queued_at=1.0, text=TEXT, batch=1, branch="queue/issue-1",
-                since=NOW)
+                seen=NOW)
     return Entry(**{**base, **kw})
 
 
 def pull(**kw):
     base = dict(number=5, head=HEAD, state="open", conflicting=False, behind=False, in_queue=False, merge_queue=False,
-                checks=GREEN)
+                checks=GREEN, base="main", draft=False)
     return Pull(**{**base, **kw})
 
 
@@ -63,10 +64,12 @@ class StageTest(Base):
     def test_a_queued_issue_starts_an_implementer_in_a_scope_named_before_the_start(self):
         a = self.kind(entry(), "start")
         self.assertEqual((a.role, a.to, a.pool, a.handle),
-                         ("implementer", IMPLEMENTING, "one", "stile-queue-r-1-1-implementer-1.scope"))
+                         ("implementer", IMPLEMENTING, "one", "stile-queue-r-1-1-implementer-1-f4240.scope"))
         e = advance(entry(), a, facts())
-        self.assertEqual((e.stage, e.agent, e.starts, e.serial), (IMPLEMENTING, a.handle, {IMPLEMENTING: 1}, 1))
-        self.assertNotEqual(handle_for(e, "implementer"), a.handle)
+        self.assertEqual((e.stage, e.agent, e.starts, e.serial, e.total),
+                         (IMPLEMENTING, a.handle, {IMPLEMENTING: 1}, 1, 1))
+        self.assertNotEqual(handle_for(e, "implementer", NOW), a.handle)
+        self.assertNotEqual(handle_for(entry(), "implementer", NOW + 1), a.handle)  # after a lost ledger
 
     def test_a_queued_issue_with_an_open_pull_request_on_its_branch_is_reviewed_not_implemented(self):
         self.assertEqual(self.kind(entry(), "enter", pull=pull()).to, REVIEWING)
@@ -85,11 +88,12 @@ class StageTest(Base):
         self.assertEqual(self.kind(e, "enter", agent=done_agent(), pull=pull()).to, REVIEWING)
 
     def test_a_crash_or_hang_drops_the_agent_and_a_question_goes_to_the_lead(self):
-        e = entry(stage=FIXING, agent="h", since=NOW - 5)
+        e = entry(stage=FIXING, agent="h", spent=5.0)
         for state in ("failed", "hung"):
             a = self.kind(e, "enter", state, agent=Agent(state))
-            after = advance(e, a, facts())
-            self.assertEqual((after.agent, after.stage, after.since), ("", FIXING, NOW - 5))
+            after = advance(e, a, facts(agent=Agent(state)))
+            self.assertEqual((after.agent, after.stage, after.spent, after.report.handle, after.report.state),
+                             ("", FIXING, 5.0, "h", state))
         self.kind(e, "needs-lead", "which way?", agent=Agent("ask", "which way?"))
 
     def test_a_verdict_counts_only_from_the_started_reviewer_for_the_head_and_the_queued_text(self):
@@ -129,20 +133,69 @@ class LimitTest(Base):
             self.kind(entry(stage=stage, starts={stage: MAX_STARTS}, reason="the agent hung"), "needs-lead",
                       "3 starts", "hung", **extra)
 
-    def test_each_stage_has_a_time_limit_while_its_agent_runs(self):
+    def test_the_reviewer_and_fixer_count_again_only_after_a_new_round(self):
+        used = {IMPLEMENTING: 1, REVIEWING: 3, FIXING: 2}
+        e = reviewing(starts=used)
+        a = self.act(e, agent=done_agent(replace(LAND, land=False)), pull=pull())
+        self.assertEqual(advance(e, a, facts(pull=pull())).starts, {IMPLEMENTING: 1})
+        for to in (MERGING, REVIEWING, FIXING):
+            after = advance(e, Action("enter", to=to), facts())
+            self.assertEqual(after.starts, used, to)
+
+    def test_twelve_starts_per_issue_whatever_the_rounds(self):
+        self.kind(entry(stage=REVIEWING, total=MAX_TOTAL_STARTS - 1), "start", pull=pull())
+        self.kind(entry(stage=REVIEWING, total=MAX_TOTAL_STARTS), "needs-lead", "12 starts", pull=pull())
+
+    def test_each_stage_has_a_time_limit(self):
         for stage, hours in LIMITS.hours.items():
             e = merging() if stage == MERGING else entry(stage=stage, agent="h")
-            e = replace(e, since=NOW - hours * 3600 - 1)
             f = facts(agent=Agent("running"), pull=pull(checks=(Check("build", "pending"),)))
-            self.assertEqual(self.act(e, f).kind, "needs-lead", stage)
-            self.assertEqual(self.act(replace(e, since=NOW - 60), f).kind, "wait", stage)
+            self.assertEqual(self.act(replace(e, spent=hours * 3600 + 1), f).kind, "needs-lead", stage)
+            self.assertEqual(self.act(replace(e, spent=hours * 3600 - 60), f).kind, "wait", stage)
+            self.assertEqual(self.act(replace(e, spent=hours * 3600 - 60), replace(f, now=NOW + 61)).kind,
+                             "needs-lead", stage)
 
-    def test_the_clock_does_not_run_while_waiting_for_a_place_a_hold_an_approval_or_a_blocker(self):
-        long = NOW - 1e6
-        self.kind(entry(stage=REVIEWING, since=long), "start", pull=pull())
-        for kw in ({"holds": 1}, {"holds": None}, {"blockers": (Blocker("o/r#2", "open"),)}):
-            self.kind(merging(since=long), "wait", pull=pull(), **kw)
-        self.kind(merging(since=long, ask_before_merge=True), "wait", "approval", pull=pull())
+    def test_a_clock_that_goes_back_gives_no_extra_time(self):
+        e = entry(stage=IMPLEMENTING, agent="h", spent=3.5 * 3600)
+        back = facts(agent=Agent("running"), now=NOW - 5 * 3600)
+        e = advance(e, self.act(e, back), back)
+        self.assertEqual((e.spent, e.seen), (3.5 * 3600, back.now))
+        self.kind(e, "needs-lead", "took more than", agent=Agent("running"), now=back.now + 3600)
+
+    def test_the_clock_does_not_run_while_waiting_for_a_place_a_hold_an_approval_a_blocker_or_a_reviewer(self):
+        long = 1e6
+        self.kind(entry(stage=REVIEWING, spent=long), "start", pull=pull())
+        waits = [(merging(spent=long), dict(holds=1), pull()), (merging(spent=long), dict(holds=None), pull()),
+                 (merging(spent=long), {"blockers": (Blocker("o/r#2", "open"),)}, pull()),
+                 (merging(spent=long, ask_before_merge=True), {}, pull()),
+                 (merging(spent=long), {}, pull(objectors=("someone",))),
+                 (entry(stage=REVIEWING, spent=long), {}, None)]
+        for e, kw, p in waits[:-1]:
+            a = self.kind(e, "wait", pull=p, **kw)
+            after = advance(e, a, facts(pull=p, **kw))
+            self.assertEqual(after.spent, 0.0, a)
+            self.kind(after, "merge", pull=pull(), approved=frozenset({HEAD}))  # it cleared: not out of time
+        full = Room(pools=(Pool("x", spent=True),))
+        e = entry(stage=REVIEWING, spent=60.0)
+        self.assertEqual(advance(e, self.act(e, room=full, pull=pull()), facts()).spent, 0.0)
+
+    def test_unread_github_is_bounded_too(self):
+        hung = entry(stage=IMPLEMENTING, agent="h", spent=4 * 3600 + 1)
+        self.kind(hung, "needs-lead", "403", unknown="403", agent=Agent("running"))
+        self.kind(hung, "needs-lead", "took more than", enabled=False, agent=Agent("running"))
+        for e in (entry(), merging()):
+            f = facts(unknown="403")
+            e = advance(e, self.act(e, f), f)
+            later = facts(unknown="403", now=NOW + 3600)
+            a = self.kind(e, "wait", "403", unknown="403", now=later.now)
+            e = advance(e, a, later)
+            self.kind(e, "needs-lead", "unread for more than 2 h", unknown="403", now=NOW + 7300)
+            self.assertIsNone(advance(e, Action("wait"), facts()).unread)
+        e = merging(spent=60.0)
+        self.assertEqual(advance(e, self.act(e, unknown="403"), facts(unknown="403")).spent, 60.0)
+
+    def test_a_first_failed_read_after_a_pause_does_not_ask_the_lead(self):
+        self.kind(entry(), "wait", unknown="403", now=NOW + 1e6)
 
     def test_per_repo_and_machine_caps(self):
         e = entry(stage=REVIEWING)
@@ -207,12 +260,46 @@ class GuardTest(Base):
             self.kind(e, "needs-lead", "changed", text="other", pull=pull())
             self.kind(e, "wait", "could not be read", text="", pull=pull())
 
+    def test_a_pull_request_against_another_base_is_neither_reviewed_nor_merged(self):
+        for e, kw in ((entry(stage=REVIEWING), {}), (merging(), {}), (reviewing(), {"agent": done_agent(LAND)})):
+            self.kind(e, "needs-lead", "against release, not main", pull=pull(base="release"), **kw)
+        self.kind(merging(), "merge", pull=pull(base="trunk"), main="trunk")
+        self.kind(merging(enqueued=HEAD), "dequeue", pull=pull(base="release", in_queue=True))
+
+    def test_a_draft_is_waited_for_until_the_stage_runs_out_of_time(self):
+        for e in (entry(stage=REVIEWING), merging()):
+            self.kind(e, "wait", "is a draft", pull=pull(draft=True))
+            self.kind(e, "wait", "draft", pull=pull(draft=None))
+            self.kind(replace(e, spent=1e6), "needs-lead", "draft", pull=pull(draft=True))
+
+    def test_armed_auto_merge_is_disarmed(self):
+        armed = pull(auto=True)
+        for e in (entry(), entry(stage=FIXING), reviewing(), merging()):
+            self.kind(e, "disarm", pull=armed)
+        self.kind(entry(stage=NEEDS_LEAD, reason="r"), "needs-lead", pull=armed)  # a lead's own, by hand
+        self.kind(entry(stage=NEEDS_LEAD, reason="r"), "disarm", pull=armed, holds=1)
+
     def test_a_closed_issue_or_pull_request_goes_to_the_lead(self):
         self.kind(entry(), "needs-lead", "closed", open=False)
         self.kind(merging(), "needs-lead", "closed without a merge", pull=pull(state="closed"))
 
-    def test_only_the_merging_stage_may_be_in_the_merge_queue(self):
-        self.kind(reviewing(), "dequeue", pull=pull(in_queue=True))
+    def test_the_queue_takes_back_only_what_it_asked_for_or_what_is_held(self):
+        inside = pull(in_queue=True, merge_queue=True)
+        for e in (reviewing(enqueued=HEAD), entry(stage=NEEDS_LEAD, reason="r", enqueued=HEAD),
+                  entry(stage=FIXING, enqueued=HEAD)):
+            self.kind(e, "dequeue", pull=inside, agent=Agent("running"))
+        # a lead merging by hand is left alone
+        self.kind(entry(stage=NEEDS_LEAD, reason="r"), "needs-lead", pull=inside)
+        self.kind(entry(stage=NEEDS_LEAD, reason="r"), "dequeue", pull=inside, holds=1)
+        self.kind(reviewing(), "wait", pull=inside, agent=Agent("running"))
+        self.kind(entry(stage=MERGING), "wait", "merge queue", pull=inside)
+        self.kind(entry(stage=MERGING), "needs-lead", "changed", pull=inside, text="other")
+
+    def test_a_request_the_queue_made_is_forgotten_once_github_no_longer_holds_it(self):
+        e = advance(merging(), self.act(merging(), pull=pull()), facts(pull=pull()))
+        self.assertEqual(e.enqueued, HEAD)
+        self.assertEqual(advance(e, Action("wait"), facts(pull=pull(in_queue=None))).enqueued, HEAD)
+        self.assertEqual(advance(e, Action("wait"), facts(pull=pull(in_queue=False))).enqueued, "")
 
 
 class MergeTest(Base):
@@ -241,12 +328,21 @@ class MergeTest(Base):
 
     def test_a_skipped_check_is_not_green_and_a_red_one_goes_to_the_fixer(self):
         self.merge(None, "needs-lead", "skipped", pull_=pull(checks=(Check("b", "skipped"),)))
+        # a merge queue runs the check in the merge group; without one, or on a draft, it was never run
+        self.merge(None, "merge", pull_=pull(checks=(Check("b", "skipped"),), merge_queue=True))
+        self.merge(None, "wait", pull_=pull(checks=(Check("b", "skipped"),), merge_queue=True, draft=True))
+        self.merge(None, "wait", "not green",
+                   pull_=pull(checks=(Check("a", "skipped"), Check("b", "pending")), merge_queue=True))
         a = self.merge(None, "enter", pull_=pull(checks=(Check("b", "red"),)))
         self.assertEqual(a.to, FIXING)
 
     def test_conflicts(self):
         self.assertEqual(self.merge(None, "enter", pull_=pull(conflicting=True)).to, FIXING)
         self.merge(None, "wait", pull_=pull(conflicting=None))
+
+    def test_a_person_who_requests_changes_is_waited_for(self):
+        self.merge(None, "wait", "someone requested changes", pull_=pull(objectors=("someone",)))
+        self.merge(merging(enqueued=HEAD), "dequeue", pull_=pull(objectors=("someone",), in_queue=True))
 
     def test_approval_is_for_one_commit_and_may_be_asked_per_issue_or_repo(self):
         for e, kw in ((merging(ask_before_merge=True), {}), (merging(), {"ask_repo": True})):
@@ -262,9 +358,9 @@ class MergeTest(Base):
         inside = pull(in_queue=True, merge_queue=True)
         self.merge(merging(), "wait", "in the merge queue", pull_=inside)
         for kw in ({"holds": 1}, {"holds": None}, {"ask_repo": True}):
-            a = self.merge(merging(merge_sha=HEAD), "dequeue", pull_=inside, **kw)
+            a = self.merge(merging(merge_sha=HEAD, enqueued=HEAD), "dequeue", pull_=inside, **kw)
             self.assertEqual(advance(merging(merge_sha=HEAD), a, facts(pull=inside)).merge_sha, "")
-        self.merge(merging(), "dequeue", "changed", pull_=inside, text="other")
+        self.merge(merging(enqueued=HEAD), "dequeue", "changed", pull_=inside, text="other")
 
     def test_the_merge_waits_for_blockers(self):
         self.merge(None, "wait", "blocked", blockers=(Blocker("o/r#2", "open"),))
@@ -310,10 +406,16 @@ class PoolTest(Base):
             self.kind(entry(), "wait", "pool", room=Room(pools=pools))
 
 
+def run(conclusion, at, workflow=1):
+    return {"__typename": "CheckRun", "name": "b", "status": "COMPLETED" if conclusion else "IN_PROGRESS",
+            "conclusion": conclusion, "startedAt": f"2026-01-01T00:00:{at:02}Z",
+            "checkSuite": {"app": {"databaseId": 1}, "workflowRun": {"workflow": {"id": workflow}}}}
+
+
 class WalkTest(unittest.TestCase):
     """Random entries in random worlds. The world is mostly healthy, so entries reach every end."""
 
-    SEEDS = 800
+    SEEDS = 900
     STEPS = 60
 
     def world(self, rng, e, entries, old):
@@ -327,34 +429,57 @@ class WalkTest(unittest.TestCase):
         p = None
         if old.get("pr") or (e.agent and rng.random() < 0.8) or rng.random() < 0.05:
             old["pr"] = True
-            inside = bool(e.merge_sha) and rng.random() < 0.5
-            checks = pick(GREEN, None, (), *[(Check("b", s),) for s in ("red", "pending", "skipped", "missing")], p=0.2)
+            inside = bool(e.merge_sha) and rng.random() < 0.5 or rng.random() < 0.03
+            # one to three runs of the required check, as a rollup lists them after reruns and cancellations
+            runs = [run(pick("SUCCESS", "FAILURE", "CANCELLED", "SKIPPED", None, p=0.35), at, pick(1, 2, p=0.1))
+                    for at in range(rng.randint(1, 3))]
+            checks = check_states([("b", 1)], runs)
+            checks = pick(checks, None, (), (Check("b", "missing"),), p=0.06)
             p = pull(head=head, state=pick("open", "merged", "closed", p=0.04), checks=checks, in_queue=pick(inside, None),
                      conflicting=pick(False, True, None), behind=pick(False, True, None, p=0.2),
-                     merge_queue=pick(rng.random() < 0.5, None))
+                     merge_queue=pick(rng.random() < 0.5, None), base=pick("main", "other", p=0.02),
+                     draft=pick(False, True, None, p=0.08), auto=rng.random() < 0.02,
+                     objectors=("someone",) if rng.random() < 0.05 else ())
+            old["runs"] = runs
         verdict = Verdict(pick(e.agent, "stranger"), pick(head, NEW), pick(e.text, "old"), rng.random() < 0.7)
         agent = Agent(pick("done", "running", "failed", "hung", "ask", "unknown", p=0.3), verdict=verdict) \
             if e.agent else None
         by_ref = {f"o/r#{x.numbers[0]}": x for x in entries}
         blockers = tuple(Blocker(ref, "merged" if by_ref[ref].stage == DONE else pick("open", "closed", "unknown", p=0.1))
                          for ref in e.after)
-        old["now"] = old.get("now", NOW) + rng.choice((60, 60, 600, 20000 if rng.random() < 0.1 else 60))
-        return Facts(old["now"], unknown=pick("", "offline", p=0.05), open=pick(True, False, p=0.02),
+        old["now"] = old.get("now", NOW) + rng.choice((60, 60, 600, -600 if rng.random() < 0.2 else
+                                                       20000 if rng.random() < 0.1 else 60))
+        old["blind"] = rng.random() < (0.8 if old.get("blind") else 0.03)  # GitHub stays unread for stretches
+        return Facts(old["now"], unknown="offline" if old["blind"] else "", open=pick(True, False, p=0.02),
                      text=pick(e.text, "edited", "", p=0.02), blockers=blockers, cycle=rng.random() < 0.005, pull=p,
                      agent=agent, holds=pick(0, 1, None), approved=frozenset(pick([head], [], [NEW], p=0.3)),
                      ask_repo=rng.random() < 0.1, enabled=rng.random() > 0.01)
 
-    def check_merge(self, e, f, a, reviewers):
+    def check_merge(self, e, f, a, reviewers, runs):
         p, v = f.pull, e.verdict
         self.assertEqual((f.unknown, f.enabled, f.open, f.holds, e.stage), ("", True, True, 0, MERGING))
-        self.assertEqual((p.state, p.in_queue, p.conflicting), ("open", False, False))
-        self.assertTrue(p.checks and all(c.state == "green" for c in p.checks), p.checks)
+        self.assertEqual((p.state, p.in_queue, p.conflicting, p.base, p.draft, p.auto, p.objectors),
+                         ("open", False, False, "main", False, False, ()))
+        self.assertTrue(p.checks)
+        passed = {"SUCCESS", "SKIPPED"} if p.merge_queue else {"SUCCESS"}
+        if p.checks[0].state != "missing":  # judged from the runs themselves: the latest of each workflow
+            latest = {r["checkSuite"]["workflowRun"]["workflow"]["id"]: r["conclusion"] for r in runs}
+            self.assertLessEqual(set(latest.values()), passed, runs)
+        self.assertTrue(all(c.state.upper() in ("GREEN", "SKIPPED") if p.merge_queue else c.state == "green"
+                            for c in p.checks), p.checks)
         self.assertTrue(v.land and v.agent in reviewers)
         self.assertEqual((v.sha, a.sha), (p.head, p.head))
         self.assertEqual((v.text, f.text), (e.text, e.text))
         self.assertTrue(all(b.state == "merged" for b in f.blockers))
         if e.ask_before_merge or f.ask_repo:
             self.assertIn(p.head, f.approved)
+
+    def check_no_silent_stall(self, e, a, f, limits, where):
+        """A wait names the person or event it needs, or time alone ends it."""
+        if not a.on:
+            saved = advance(e, a, f)
+            later = decide(saved, replace(f, now=f.now + 3.6e6), Room(pools=(Pool("one"),)), limits)
+            self.assertTrue(later.kind != "wait" or later.on, (*where, later))
 
     def test_invariants(self):
         seen: dict[str, int] = {}
@@ -382,6 +507,10 @@ class WalkTest(unittest.TestCase):
                     seen[a.kind] = seen.get(a.kind, 0) + 1
                     if a.kind in ("wait", "needs-lead"):
                         self.assertTrue(a.reason, where)
+                    if a.kind == "wait":
+                        self.check_no_silent_stall(e, a, f, limits, where)
+                    if a.kind == "dequeue":
+                        self.assertTrue(e.enqueued or f.holds != 0, where)
                     if a.kind == "start":
                         self.assertEqual((f.unknown, f.text, f.open, f.enabled), ("", e.text, True, True), where)
                         self.assertTrue(all(b.state == "merged" for b in f.blockers), where)
@@ -392,10 +521,11 @@ class WalkTest(unittest.TestCase):
                         if a.role == "reviewer":
                             reviewers.add(a.handle)
                     if a.kind == "merge":
-                        self.check_merge(e, f, a, reviewers)
+                        self.check_merge(e, f, a, reviewers, worlds[e.key]["runs"])
                     after = advance(e, a, f)
                     self.assertIn(after.stage, STAGES)
-                    self.assertLessEqual(started[e.key], MAX_STARTS * 3, where)
+                    self.assertLessEqual(started[e.key], MAX_TOTAL_STARTS, where)
+                    self.assertLessEqual(max(after.starts.values(), default=0), MAX_STARTS, where)
                     self.assertLessEqual(after.rounds, 2, where)
                     if e.stage in (DONE, NEEDS_LEAD):
                         self.assertEqual(after.stage, e.stage, where)
@@ -407,7 +537,8 @@ class WalkTest(unittest.TestCase):
                     self.assertLessEqual(sum(e.repo == repo for e in running), limits.per_repo, (seed, step))
             self.settle(entries, {k: self.world(rng, next(e for e in entries if e.key == k), entries, w)
                                   for k, w in worlds.items()}, limits, seed)
-        for kind in ("start", "enter", "merge", "needs-lead", "done", "wait", "update-branch", "dequeue", "stop-agent"):
+        for kind in ("start", "enter", "merge", "needs-lead", "done", "wait", "update-branch", "dequeue", "disarm",
+                     "stop-agent"):
             self.assertGreater(seen.get(kind, 0), 20, kind)
 
     def settle(self, entries, world, limits, seed):
@@ -417,6 +548,12 @@ class WalkTest(unittest.TestCase):
             if all(a.kind in ("wait", "needs-lead", "done") and (a.reason or a.kind == "done") for _, a in actions):
                 return
             entries = [advance(e, a, world[e.key]) for e, a in actions]
+            for e, a in actions:  # what the effect does to the world
+                f = world[e.key]
+                if a.kind == "dequeue":
+                    world[e.key] = replace(f, pull=replace(f.pull, in_queue=False))
+                elif a.kind == "disarm":
+                    world[e.key] = replace(f, pull=replace(f.pull, auto=False))
         self.fail(f"seed {seed} never settles: {[(e.key, e.stage, a) for e, a in actions]}")
 
 

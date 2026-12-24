@@ -279,7 +279,8 @@ records them and shows what it would do: no agent is started, nothing is merged 
 stile queue add example-lib 101 102 then 104   # 104 after both have merged; --one-pr, --ask-before-merge
 stile queue status [example-lib | 101]
 stile queue show 101
-stile queue approve 101; stile queue retry 101; stile queue stop 101
+stile queue approve 101 --sha 1a2b3c4         # the commit `show` prints
+stile queue retry 101; stile queue stop 101; stile queue remove 101
 stile queue step --dry-run                     # what the dispatcher would do now, and why
 ```
 

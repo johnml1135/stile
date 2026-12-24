@@ -1,4 +1,4 @@
-"""`stile queue add|status|show|approve|retry|stop|step` (docs/queue.md).
+"""`stile queue add|status|show|approve|retry|stop|remove|step` (docs/queue.md).
 
 The commands write stile's own two files and read GitHub. Everything else goes through `queue_effects`, which is not
 switched on: no agent is started, nothing is merged, and nothing is written to GitHub."""
@@ -17,11 +17,10 @@ from . import cli, leads, queue_effects, queue_state
 from .errors import Refused, StileError, Usage
 from .machine import Machine, Placement
 from .queue_github import GhReader, Issue, ReadFailed, Reader, Want
-from .queue_rules import (DONE, NEEDS_LEAD, QUEUED, Action, Blocker, Entry, Facts, Limits, Pool, advance,
-                          cycles, plan, short)
+from .queue_rules import (DONE, FINAL, MERGING, NEEDS_LEAD, QUEUED, Action, Blocker, Entry, Facts, Limits, Pool,
+                          advance, cycles, plan, short)
 from .viewtext import one_line
 
-CYCLE_DEPTH = 5  # how many rounds of blockers outside the queue are followed to find a cycle
 _SLUG = re.compile(r"github\.com[:/]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
 
 
@@ -65,22 +64,25 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
     repos: dict[str, list[Entry]] = {}
     for e in entries:
         holds, approved = queue_state.holds_and_approvals(marks, e)
+        agent = None
+        if e.agent:  # a final report that is already saved is not asked for again
+            saved = e.report
+            agent = saved if saved and saved.handle == e.agent and saved.state in FINAL else world.agent(e.agent)
+        known = next((r for r in m.repos if r.name == e.repo), None)
         out[e.key] = Facts(now, e.repo in m.queue.repos, holds=holds, approved=approved,
-                           ask_repo=e.repo in m.queue.ask_before_merge,
-                           agent=world.agent(e.agent) if e.agent else None)
+                           ask_repo=e.repo in m.queue.ask_before_merge, main=known.main if known else "", agent=agent)
         if e.stage != DONE and out[e.key].enabled:
             repos.setdefault(e.repo, []).append(e)
     done = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stage == DONE and e.repo in m.queue.repos
             for n in e.numbers}
-    edges: dict[str, list[str]] = {}
-    nodes: dict[str, str] = {}  # issue ref -> the entry key or itself
+    nodes: dict[str, str] = {}  # issue ref -> the entry key
     blockers: dict[str, dict[str, str]] = {}
-    outside: dict[str, set[int]] = {}
+
     def read(repo: str, mine: Sequence[Entry]) -> None:
         here = slug(m, repo)
         after = [int(a.rsplit("#", 1)[1]) for e in mine for a in e.after]
         got = gh.issues(here, [n for e in mine for n in e.numbers] + after)
-        pulls = gh.pulls(here, [Want(e.key, e.pr, e.branch, e.queued_at) for e in mine if e.branch or e.pr])
+        pulls = gh.pulls(here, [Want(e.key, e.pr, e.branch, e.past) for e in mine if e.branch or e.pr])
         for e in mine:
             issues = [got[n] for n in e.numbers]
             own = {_issue_ref(here, n) for n in e.numbers}
@@ -89,10 +91,7 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                 x = got[int(a.rsplit("#", 1)[1])]
                 found[a.lower()] = "open" if x.open else "merged" if x.merged else "closed"
             for b in (b for i in issues for b in i.blockers):
-                ref = _issue_ref(b.slug, b.number)
-                found[ref] = "open" if b.open else "merged" if b.merged else "closed"
-                if b.open:
-                    outside.setdefault(b.slug, set()).add(b.number)
+                found[_issue_ref(b.slug, b.number)] = "open" if b.open else "merged" if b.merged else "closed"
             for ref in own:
                 found.pop(ref, None)
                 nodes[ref] = e.key
@@ -111,36 +110,10 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                 except (StileError, KeyError) as error:
                     out[e.key] = dataclasses.replace(out[e.key],
                                                      unknown=f"GitHub could not be read: {one_line(error, 200)}")
-    for key, found in blockers.items():
-        edges[key] = [ref for ref, state in found.items() if state != "merged"]
-    _outside_edges(gh, outside, nodes, edges)
-    on_cycle = cycles({k: [nodes.get(r, r) for r in v] for k, v in edges.items()})
+    # a cycle among queued issues; one through an issue that is not queued shows as a wait for that blocker
+    on_cycle = cycles({key: [nodes.get(ref, ref) for ref, state in found.items() if state != "merged"]
+                       for key, found in blockers.items()})
     return {k: dataclasses.replace(f, cycle=k in on_cycle) for k, f in out.items()}
-
-
-def _outside_edges(gh: Reader, outside: dict[str, set[int]], nodes: Mapping[str, str], edges: dict) -> None:
-    """Follow the links of open blockers that are not queued, so a cycle through them is found. A read that fails only
-    leaves a cycle unseen: its members still wait."""
-    seen: set[str] = set()
-    for _ in range(CYCLE_DEPTH):
-        todo = {s: {n for n in ns if _issue_ref(s, n) not in nodes and _issue_ref(s, n) not in seen}
-                for s, ns in outside.items()}
-        outside = {}
-        for repo_slug, numbers in todo.items():
-            if not numbers:
-                continue
-            try:
-                got = gh.issues(repo_slug, sorted(numbers))
-            except StileError:
-                continue
-            for n, issue in got.items():
-                seen.add(_issue_ref(repo_slug, n))
-                edges[_issue_ref(repo_slug, n)] = [_issue_ref(b.slug, b.number) for b in issue.blockers if b.open]
-                for b in issue.blockers:
-                    if b.open:
-                        outside.setdefault(b.slug, set()).add(b.number)
-        if not outside:
-            return
 
 
 def _marks(folder: str) -> dict | None:
@@ -254,6 +227,7 @@ def add(m: Machine, p: Placement, repo: str, words: Sequence[str], *, one_pr: bo
         raise Refused(f"{', '.join(f'#{n}' for n in closed)} is closed")
     units = [groups[0]] if one_pr else [[n] for n in numbers]
     found = {tuple(u): _existing(gh, world, repo, here, u, issues) for u in units}
+    past = {tuple(u): gh.last_pull(here, f"queue/issue-{u[0]}") for u in units}
     folder = queue_state.state_dir(p)
     with queue_state.locked(folder):
         ledger = queue_state.load_ledger(folder)
@@ -269,7 +243,7 @@ def add(m: Machine, p: Placement, repo: str, words: Sequence[str], *, one_pr: bo
             why = found[tuple(unit)]
             entry = Entry(repo, tuple(unit), who, now, text_hash([issues[n] for n in unit]), ledger.batches,
                           ask_before_merge=ask, after=after, branch=f"queue/issue-{unit[0]}",
-                          stage=NEEDS_LEAD if why else QUEUED, since=now, reason=why)
+                          past=past[tuple(unit)], stage=NEEDS_LEAD if why else QUEUED, seen=now, reason=why)
             ledger.entries = {k: e for k, e in ledger.entries.items()
                               if not (e.repo == repo and set(e.numbers) & set(unit))}
             ledger.put(entry)
@@ -316,7 +290,7 @@ def _row(entry: Entry, action: Action | None, facts: Facts | None) -> dict:
         waits = f"the dispatcher: {action.reason}"
     return {"issue": entry.key, "issues": list(entry.numbers), "stage": entry.stage, "agent": entry.agent or None,
             "pool": entry.pool or None, "pr": pull.number if pull else entry.pr, "rounds": entry.rounds,
-            "starts": dict(entry.starts), "waits": waits}
+            "starts": dict(entry.starts), "waits": waits, "on": action.on if action and action.on else None}
 
 
 def _line(row: dict) -> str:
@@ -368,8 +342,12 @@ def cmd_show(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         checks = ", ".join(f"{c.name}={c.state}" for c in facts.pull.checks or ()) or \
             ("not read" if facts.pull.checks is None else "none required")
         lines.append(f"PR https://github.com/{here}/pull/{facts.pull.number} at {facts.pull.head}; checks: {checks}")
+    if entry.report:
+        lines.append(f"last report ({entry.report.handle}): {entry.report.state} {entry.report.note}".rstrip())
     if entry.verdict:
         lines.append(f"review of {entry.verdict.sha}: {'LAND' if entry.verdict.land else 'objects'}")
+        if entry.stage == MERGING and entry.verdict.land:
+            lines.append(f"to approve it: stile queue approve {entry.key} --sha {entry.verdict.sha}")
     lines.append("holds and approvals: unreadable" if marks is None else f"holds and approvals: {data['marks']}")
     if lead is not None:
         lines.append(f"lead: {lead.name} (tab {lead.tab})" + (f"; {lead.problem}" if lead.problem else ""))
@@ -383,13 +361,16 @@ def cmd_approve(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         ledger = queue_state.load_ledger(folder)
         entry = _find(m, ledger, args.issue)
         authorise(m, p, [(entry.repo, n, entry.worktree) for n in entry.numbers], os.environ)
-        v = entry.verdict
-        if entry.stage != "merging" or v is None or not v.land:
+        v, sha = entry.verdict, args.sha.lower()
+        if entry.stage != MERGING or v is None or not v.land:
             raise Refused(f"{entry.key} is {entry.stage}; only a reviewed commit that waits to merge can be approved")
+        if len(sha) < 7 or not v.sha.startswith(sha):
+            raise Refused(f"{args.sha} is not the reviewed commit {v.sha} (give at least 7 of its characters); "
+                          f"see `stile queue show {entry.key}`")
         marks = queue_state.load_marks(folder)
         queue_state.approve(marks, entry, v.sha)
         queue_state.save_marks(folder, marks)
-        ledger.put(dataclasses.replace(entry, since=time.time()))  # the merge's time limit starts at the approval
+        ledger.put(dataclasses.replace(entry, spent=0.0, seen=time.time()))  # the merge's clock starts at the approval
         queue_state.save_ledger(folder, ledger)
     return {"issue": entry.key, "approved": v.sha, "text": f"{entry.key}: approved to merge {v.sha}\n"}
 
@@ -403,18 +384,23 @@ def cmd_retry(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         authorise(m, p, [(entry.repo, n, entry.worktree) for n in entry.numbers], os.environ)
         if entry.stage != NEEDS_LEAD:
             raise Refused(f"{entry.key} is {entry.stage}; retry is for needs-lead")
+        world = effects(m, p)
         if entry.agent:
-            effects(m, p).stop(entry.agent)
-        issues = reader(m, p).issues(slug(m, entry.repo), entry.numbers)
+            world.stop(entry.agent)
+        _no_live_agent(world, entry)  # a lost ledger may have left one running that it has no handle for
+        gh, here = reader(m, p), slug(m, entry.repo)
+        issues = gh.issues(here, entry.numbers)
         if not all(issues[n].open for n in entry.numbers):
             raise Refused(f"{entry.key} is closed")
         text = text_hash([issues[n] for n in entry.numbers])
         changed = text != entry.text
-        # queued again, so it waits for a place like any other; an open pull request is reviewed afresh
-        now = time.time()  # also the new `queued_at`: a pull request closed before now no longer counts
-        ledger.put(dataclasses.replace(entry, stage=QUEUED, text=text, queued_at=now, since=now, rounds=0, starts={},
-                                       agent="", pr=None, head="", verdict=None, merge_sha="", updated_sha="",
-                                       queue_failures=0, reason=""))
+        # queued again, behind the others, so it waits for a place like any other; an open pull request is reviewed
+        # afresh, and a merge the queue asked for stays its own (`enqueued`)
+        now = time.time()
+        ledger.put(dataclasses.replace(
+            entry, stage=QUEUED, text=text, queued_at=now, spent=0.0, seen=now, unread=None, rounds=0, starts={},
+            total=0, agent="", pr=None, past=gh.last_pull(here, entry.branch), head="", verdict=None, merge_sha="",
+            updated_sha="", queue_failures=0, report=None, pinged="", reason=""))
         queue_state.save_ledger(folder, ledger)
     note = "; its title or body had changed and the new text is now the queued one" if changed else ""
     return {"issue": entry.key, "text_changed": changed, "text": f"{entry.key}: queued again{note}\n"}
@@ -437,9 +423,40 @@ def cmd_stop(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
             except StileError as error:
                 failed = f"the agent {agent} was not stopped: {error}"
         ledger.put(dataclasses.replace(entry, stage=NEEDS_LEAD, reason=f"stopped by {who}", agent=agent,
-                                       since=time.time()))
+                                       spent=0.0, seen=time.time()))
         queue_state.save_ledger(folder, ledger)
     return {"issue": entry.key, "not_done": failed or None, "text": f"{entry.key}: stopped{'; ' + failed if failed else ''}\n"}
+
+
+def _no_live_agent(world: queue_effects.Effects, entry: Entry) -> None:
+    if live := [h for n in entry.numbers for h in world.live(entry.repo, n)]:
+        raise Refused(f"an agent still runs for {entry.key}: {', '.join(live)}; stop it first")
+
+
+def cmd_remove(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    _wsl(p)
+    folder = queue_state.state_dir(p)
+    with queue_state.locked(folder):
+        ledger = queue_state.load_ledger(folder)
+        entry = _find(m, ledger, args.issue)
+        authorise(m, p, [(entry.repo, n, entry.worktree) for n in entry.numbers], os.environ)
+        if entry.agent:
+            raise Refused(f"the agent {entry.agent} of {entry.key} is not known to be gone; `stile queue stop` first")
+        _no_live_agent(effects(m, p), entry)
+        if entry.enqueued:
+            raise Refused(f"the queue asked GitHub to merge {entry.key}; `stile queue stop` first and let the "
+                          "dispatcher take it back")
+        try:  # an approval must not outlive the entry; holds stay, and apply if it is queued again
+            marks = queue_state.load_marks(folder)
+        except StileError:
+            marks = None
+        if marks is not None:
+            for n in entry.numbers:
+                marks["issues"].get(f"{entry.repo}#{n}", {}).pop("approvals", None)
+            queue_state.save_marks(folder, marks)
+        del ledger.entries[entry.key]
+        queue_state.save_ledger(folder, ledger)
+    return {"issue": entry.key, "text": f"{entry.key}: removed; its branch, worktree and pull request stay\n"}
 
 
 def cmd_add(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
@@ -486,8 +503,14 @@ def _issue_arg(sub: argparse.ArgumentParser) -> None:
 cli.register("queue add", _add_args, cmd_add)
 cli.register("queue status", lambda sub: sub.add_argument("target", nargs="?", metavar="<repo>|<issue>"), cmd_status)
 cli.register("queue show", _issue_arg, cmd_show)
-cli.register("queue approve", _issue_arg, cmd_approve)
+def _approve_args(sub: argparse.ArgumentParser) -> None:
+    _issue_arg(sub)
+    sub.add_argument("--sha", required=True, help="the commit you looked at, as `queue show` prints it (7 or more)")
+
+
+cli.register("queue approve", _approve_args, cmd_approve)
 cli.register("queue retry", _issue_arg, cmd_retry)
 cli.register("queue stop", _issue_arg, cmd_stop)
+cli.register("queue remove", _issue_arg, cmd_remove)
 cli.register("queue step", lambda sub: sub.add_argument("--dry-run", action="store_true",
                                                        help="print what the dispatcher would do, and do nothing"), cmd_step)

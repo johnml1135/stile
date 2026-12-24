@@ -8,7 +8,7 @@ from pathlib import Path
 
 from stile import queue_state as state
 from stile.errors import StileError
-from stile.queue_rules import Entry, Verdict
+from stile.queue_rules import Agent, Entry, Verdict
 from tests.fixtures import posix_only
 
 
@@ -31,22 +31,30 @@ class StateTest(unittest.TestCase):
         state.save_ledger(self.dir, ledger)
 
     def test_an_entry_comes_back_as_it_was_and_the_file_is_private(self):
-        e = entry(verdict=Verdict("h", "s", "x", True), after=("o/r#3",), starts={"reviewing": 2}, pr=4)
+        e = entry(verdict=Verdict("h", "s", "x", True), after=("o/r#3",), starts={"reviewing": 2}, pr=4, unread=1.5,
+                  report=Agent("done", "n", Verdict("h", "s", "x", False), "h"), enqueued="s", pinged="p")
         self.save(e)
         got = state.load_ledger(self.dir)
         self.assertEqual((got.entries, got.batches), ({"r#1": e}, 1))
         self.assertEqual(got.covering("r", 2), e)
         self.assertEqual(stat.S_IMODE(os.stat(self.ledger).st_mode), 0o600)
 
-    def test_unknown_keys_are_kept(self):
+    def test_an_unknown_key_is_an_error(self):
         self.save(entry())
-        data = json.loads(self.ledger.read_text())
-        data["later"] = 1
-        data["entries"]["r#1"]["later"] = 2
-        self.ledger.write_text(json.dumps(data))
-        state.save_ledger(self.dir, state.load_ledger(self.dir))
-        data = json.loads(self.ledger.read_text())
-        self.assertEqual((data["later"], data["entries"]["r#1"]["later"]), (1, 2))
+        good = self.ledger.read_text()
+        for where in ((), ("entries", "r#1")):
+            data = json.loads(good)
+            inner = data
+            for k in where:
+                inner = inner[k]
+            inner["later"] = 1
+            self.ledger.write_text(json.dumps(data))
+            with self.assertRaises(StileError, msg=where):
+                state.load_ledger(self.dir)
+        for marks in ({"issues": {}, "later": 1}, {"issues": {"r#1": {"later": 1}}}):
+            self.marks.write_text(json.dumps(marks))
+            with self.assertRaises(StileError, msg=marks):
+                state.load_marks(self.dir)
 
     def test_a_missing_ledger_is_an_empty_queue_and_a_damaged_one_is_an_error(self):
         self.assertEqual(state.load_ledger(self.dir).entries, {})
@@ -54,7 +62,8 @@ class StateTest(unittest.TestCase):
         good = json.loads(self.ledger.read_text())
         bad = ["{", "[]", '{"entries": {}}']
         for key, value in (("numbers", []), ("numbers", "1"), ("stage", "merged"), ("rounds", "1"), ("pr", True),
-                           ("verdict", {"sha": "x"}), ("starts", {"reviewing": "2"})):
+                           ("verdict", {"sha": "x"}), ("starts", {"reviewing": "2"}), ("report", {"state": "done"}),
+                           ("unread", "1")):
             d = json.loads(json.dumps(good))
             d["entries"]["r#1"][key] = value
             bad.append(json.dumps(d))
