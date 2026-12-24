@@ -328,6 +328,21 @@ class AgentsFacts(_Json):
     tabs: tuple[str, ...] = ()  # argv that prints the lane runner's tabs as JSON, for `stile lead` and `stile view`
 
 
+ROLE_KEYS = ("implementer", "reviewer", "fixer")
+# never a flag that skips permission checks, and nothing that turns off the hook the queue's guardrails run in
+_UNSAFE_AGENT_ARG = re.compile(r"dangerously|bypass|^--yolo$|^--(bare|safe-mode|settings)($|=)", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class PoolAgents(_Json):
+    """`[queue.agents.<pool>]`: the argv that runs each role in that pool (the brief on stdin), and its environment."""
+    pool: str
+    implementer: tuple[str, ...]
+    reviewer: tuple[str, ...]
+    fixer: tuple[str, ...]
+    env: tuple[tuple[str, str], ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class QueueFacts(_Json):
     """`stile queue` (the optional `[queue]` table, docs/queue.md). Off: no repo is enabled by default."""
@@ -339,6 +354,9 @@ class QueueFacts(_Json):
     review_hours: float = 1.0
     fix_hours: float = 2.0
     merge_hours: float = 6.0
+    merge_method: str = "squash"  # without a GitHub merge queue: merge, squash or rebase
+    pools: tuple[str, ...] = ()  # argv that prints the pools' headroom as JSON; empty: each pool below, headroom unknown
+    agents: tuple[PoolAgents, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,11 +588,37 @@ class _Validator:
         def hours(x, key):
             return self.num(x, key, 0, lo_open=True)
 
+        def argv(x, key):
+            words = self.strlist(x, key, lambda y, k: y if isinstance(y, str) else self.str_(y, k), True)
+            self.str_(words[0], f"{key}[0]")
+            if bad := next((w for w in words if _UNSAFE_AGENT_ARG.search(w)), None):
+                self.fail(key, f"{bad!r} skips permission checks or the queue's guardrails; queue agents never get it")
+            return words
+
+        def agents(x, key):
+            if not isinstance(x, dict):
+                self.fail(key, "must be a table of pools")
+            out = []
+            for pool in sorted(x):
+                where = f"{key}.{pool}"
+                t2 = self.table(x[pool], where, {*ROLE_KEYS, "env"}, ROLE_KEYS)
+                env = t2.get("env", {})
+                if not (isinstance(env, dict) and all(isinstance(v, str) and _ENV_KEY.match(k) for k, v in env.items())):
+                    self.fail(f"{where}.env", "must be a table of environment variable names and strings")
+                out.append(PoolAgents(pool, *(argv(t2[r], f"{where}.{r}") for r in ROLE_KEYS), tuple(sorted(env.items()))))
+            return tuple(out)
+
+        def method(x, key):
+            if x not in ("merge", "squash", "rebase"):
+                self.fail(key, "must be merge, squash or rebase")
+            return x
+
         checks = {"repos": pr_repos, "ask_before_merge": pr_repos,
                   "per_repo": lambda x, key: self.int_(x, key, 1, 3),
-                  "max_agents": lambda x, key: self.int_(x, key, 1)}
+                  "max_agents": lambda x, key: self.int_(x, key, 1),
+                  "merge_method": method, "pools": argv, "agents": agents}
         return QueueFacts(**{key: self.get(t, key, "queue", checks.get(key, hours), default)
-                             for key, default in dataclasses.asdict(d).items()})
+                             for key, default in ((f.name, f.default) for f in dataclasses.fields(QueueFacts))})
 
     def agents(self, v) -> AgentsFacts:
         for key in ("owners", "default_target"):
