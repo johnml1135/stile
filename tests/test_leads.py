@@ -1,0 +1,237 @@
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest import mock
+
+from stile import leads
+from stile.errors import Refused, StileError, UnknownRepo, Usage
+from tests.fixtures import machine_from_raw, min_raw, posix_only
+
+OWNER: dict = {}  # the owner's plain shell
+
+
+def tab(tid, name, pane=None, **more):
+    return {"tab": tid, "name": name, "pane": pane or "p-" + tid, **more}
+
+
+def agent_in(pane):
+    return {"CLAUDECODE": "1", "HERDR_PANE_ID": pane}
+
+
+@posix_only
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        patch = mock.patch("stile.leads.state_file", lambda p: os.path.join(self.dir, "state", "leads.json"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.tabs_file = os.path.join(self.dir, "tabs.json")
+        script = "import sys; sys.stdout.write(open(sys.argv[1]).read())"
+        raw = min_raw()
+        raw["agents"] = {"tabs": [sys.executable, "-c", script, self.tabs_file]}
+        self.m = machine_from_raw(raw)
+        self.tabs(tab("t1", "app-lead"), tab("t2", "other-lead"))
+
+    def tabs(self, *rows):
+        Path(self.tabs_file).write_text(json.dumps(list(rows)))
+
+    def broken(self):
+        os.unlink(self.tabs_file)  # the command now exits non-zero
+
+    def stored(self):
+        return leads.load(leads.state_file("wsl"))
+
+    def reg(self, claim, tab_=None, env=OWNER, take_over=False):
+        return leads.register(self.m, "wsl", claim, tab=tab_, take_over=take_over, env=env)
+
+    def who(self, repo="r", issue=None):
+        return leads.lead_for(self.m, "wsl", repo, issue)
+
+
+class RegisterTest(Base):
+    def test_the_calling_tab_is_found_from_its_pane(self):
+        lead, old = self.reg("r", env=agent_in("p-t1"))
+        self.assertEqual((lead.tab, lead.name, lead.pane, old), ("t1", "app-lead", "p-t1", None))
+
+    def test_the_owner_names_another_tab_by_id_or_name(self):
+        self.assertEqual(self.reg("r", "t2")[0].name, "other-lead")
+        self.assertEqual(self.reg("r#1", "app-lead")[0].tab, "t1")
+        with self.assertRaises(Refused):
+            self.reg("r#2", "nobody")
+
+    def test_no_pane_and_no_tab_is_refused(self):
+        for env in (OWNER, {"HERDR_PANE_ID": "p-gone"}):
+            with self.assertRaises(Refused):
+                self.reg("r", env=env)
+
+    def test_an_issue_wins_over_its_repo_even_when_its_lead_is_gone(self):
+        self.reg("r", "t1")
+        self.reg("r#7", "t2")
+        self.assertEqual((self.who(issue=7).name, self.who(issue=8).name, self.who().name),
+                         ("other-lead", "app-lead", "app-lead"))
+        self.tabs(tab("t1", "app-lead"))
+        got = self.who(issue=7)
+        self.assertEqual((got.name, got.pane), ("other-lead", None))  # not the repo's lead: never a guess
+        self.assertIn("no tab has its name", got.problem)
+        self.assertIsNone(self.who("elsewhere"))
+
+    def test_a_live_lead_is_taken_over_only_on_request_and_says_from_whom(self):
+        self.reg("r", "t1")
+        with self.assertRaises(Refused) as ctx:
+            self.reg("r", "t2")
+        self.assertIn("'app-lead' (tab t1)", str(ctx.exception))
+        self.assertEqual(self.stored()["r"]["tab"], "t1")
+        _, old = self.reg("r", "t2", take_over=True)
+        self.assertEqual((old.name, self.stored()["r"]["tab"]), ("app-lead", "t2"))
+
+    def test_a_gone_lead_needs_no_take_over(self):
+        self.reg("r", "t1")
+        self.tabs(tab("t2", "other-lead"))
+        self.assertEqual(self.reg("r", "t2")[1].name, "app-lead")
+
+    def test_unregister(self):
+        self.reg("r", "t1")
+        with self.assertRaises(Refused):
+            leads.unregister(self.m, "wsl", "r", take_over=False, env=OWNER)
+        leads.unregister(self.m, "wsl", "r", take_over=False, env=agent_in("p-t1"))  # its own
+        self.assertEqual(self.stored(), {})
+        with self.assertRaises(Refused):
+            leads.unregister(self.m, "wsl", "r", take_over=False, env=OWNER)
+
+    def test_the_owner_can_unregister_while_the_tabs_command_fails(self):
+        self.reg("r", "t1")
+        self.broken()
+        leads.unregister(self.m, "wsl", "r", take_over=False, env=OWNER)
+        self.assertEqual(self.stored(), {})
+
+    def test_an_agent_that_leads_nothing_cannot_act_on_another_tab(self):
+        with self.assertRaises(Refused):
+            self.reg("r", "t2", env=agent_in("p-t1"))
+        with self.assertRaises(Refused):
+            self.reg("r", "t2", env={"CLAUDE_PID": "1"})  # in no tab
+        self.reg("r#1", env=agent_in("p-t1"))  # now it leads something
+        self.reg("r", "t2", env=agent_in("p-t1"))
+        self.assertEqual(self.stored()["r"]["tab"], "t2")
+
+    def test_the_claim_is_one_of_three_kinds_and_the_repo_must_be_declared(self):
+        def claim(target=None, path=None, default=False):
+            return leads.claim_of(self.m, Namespace(target=target, path=path, default=default), declared=True)
+        self.assertEqual((claim("r"), claim("r#12"), claim(path="/work/x/"), claim(default=True)),
+                         ("r", "r#12", "path:/work/x", "default:"))
+        for bad in ({}, {"target": "r", "default": True}, {"target": "r#0"}, {"target": "r#x"}, {"path": "rel"}):
+            with self.assertRaises(Usage):
+                claim(**bad)
+        with self.assertRaises(UnknownRepo):
+            claim("nope")
+
+    def test_two_registrations_racing_keep_both_and_give_one_claim_to_one_tab(self):
+        def race(calls):
+            gate, out = threading.Barrier(len(calls)), []
+
+            def go(call):
+                gate.wait()
+                try:
+                    out.append(self.reg(*call))
+                except Refused as e:
+                    out.append(e)
+            threads = [threading.Thread(target=go, args=(c,)) for c in calls]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            return out
+        race([(f"r#{n}", "t1") for n in range(1, 9)])
+        self.assertEqual(len(self.stored()), 8)
+        out = race([("r", "t1"), ("r", "t2")])
+        self.assertEqual(sum(isinstance(x, Refused) for x in out), 1)
+        self.assertEqual(len(self.stored()), 9)
+
+
+class ResolveTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.reg("r", "t1")
+
+    def test_the_id_decides_and_a_new_name_is_kept(self):
+        self.tabs(tab("t1", "renamed", "p-new"), tab("t3", "app-lead"))
+        got = self.who()
+        self.assertEqual((got.tab, got.name, got.pane), ("t1", "renamed", "p-new"))
+        self.assertEqual(self.stored()["r"], {"tab": "t1", "name": "renamed", "pane": "p-new"})
+
+    def test_a_vanished_tab_is_replaced_by_the_one_tab_with_its_name(self):
+        self.tabs(tab("t9", "app-lead"))
+        got = self.who()
+        self.assertEqual((got.tab, got.pane, got.problem), ("t9", "p-t9", ""))
+        self.assertEqual(self.stored()["r"]["tab"], "t9")
+
+    def test_with_none_or_several_of_that_name_it_is_unresolved_and_unchanged(self):
+        before = self.stored()
+        for rows, why in (((tab("t2", "other-lead"),), "no tab has its name"),
+                          ((tab("t8", "app-lead"), tab("t9", "app-lead")), "2 tabs have its name")):
+            self.tabs(*rows)
+            got = self.who()
+            self.assertEqual((got.pane, got.there), (None, False))
+            self.assertIn(why, got.problem)
+            self.assertEqual(self.stored(), before)
+        with self.assertRaises(Refused):
+            self.reg("r", "t8")  # one of the two may be it
+
+    def test_a_failing_or_empty_tabs_command_changes_nothing(self):
+        before = self.stored()
+        for fail, why in ((self.broken, "exit 1"), (self.tabs, "listed no tabs")):
+            fail()
+            got = self.who()
+            self.assertEqual((got.tab, got.name, got.pane, got.there), ("t1", "app-lead", None, None))
+            self.assertIn(why, got.problem)
+            self.assertEqual(self.stored(), before)
+            with self.assertRaises(StileError):
+                self.reg("r", "t2", take_over=True)
+            self.assertEqual(self.stored(), before)
+
+    def test_a_tab_with_several_agents_keeps_the_registered_pane(self):
+        self.tabs(tab("t1", "app-lead", "p-worker"), tab("t1", "app-lead", "p-t1"))
+        self.assertEqual(self.who().pane, "p-t1")
+        self.tabs(tab("t1", "app-lead", "p-a"), tab("t1", "app-lead", "p-b"))
+        self.assertIn("2 agent panes", self.who().problem)
+
+    def test_the_file_is_private_and_an_unreadable_one_is_an_error(self):
+        path = leads.state_file("wsl")
+        for f in (path, os.path.join(os.path.dirname(path), "leads.lock")):
+            self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        for text in ("{", "[]", '{"r": {"tab": 1}}'):
+            Path(path).write_text(text)
+            with self.assertRaises(StileError):
+                self.who()
+            with self.assertRaises(StileError):
+                self.reg("r#1", "t1")
+            self.assertEqual(Path(path).read_text(), text)
+
+
+class ListTest(Base):
+    def test_one_row_per_tab_with_what_it_leads_and_whether_it_is_there(self):
+        self.reg("r", "t1")
+        self.reg("r#3", "t1")
+        self.reg("default:", "t2")
+        self.tabs(tab("t1", "app-lead"))
+        out = leads.cmd_list(self.m, "wsl", Namespace())
+        self.assertEqual([(r["name"], r["tab"], r["pane"], r["leads"], r["there"]) for r in out["leads"]],
+                         [("app-lead", "t1", "p-t1", ["r", "r#3"], True),
+                          ("other-lead", "t2", None, ["default"], False)])
+        self.assertIn("unresolved: tab 'other-lead' (t2) is gone", out["text"])
+
+    def test_windows_is_refused(self):
+        with self.assertRaises(Usage):
+            leads.cmd_list(self.m, "windows", Namespace())
+
+
+if __name__ == "__main__":
+    unittest.main()
