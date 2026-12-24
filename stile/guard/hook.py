@@ -16,6 +16,7 @@ from datetime import datetime
 
 from .. import cli
 from ..errors import Refused, StileError, Unreachable, Usage
+from ..leads import QUEUE_ENV
 from ..machine import Machine, Placement, load
 from ..paths import Paths, paths_for
 from ..placement import detect, other, other_placement_argv
@@ -117,6 +118,11 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
             poll = tool_input.get("run_in_background") is not True and polling.polls(command)
             session = data.get("session_id")
             powershell = tool == "PowerShell"
+        caller = os.environ if env is None else env
+        if caller.get(QUEUE_ENV):  # a queue agent's limits hold in every guard mode (docs/queue.md, "Guardrails")
+            from ..queue_guard import check_command, deny
+            if why := check_command(command, caller):
+                return (json.dumps({"decision": "deny", "reason": why}) if fmt == "agy" else deny(why)), 0
         m = m or load()
         guard = m.guardrails
         call = Call(enforcer="claude", placement=p, argv=None, command=command,
