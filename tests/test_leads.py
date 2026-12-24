@@ -261,6 +261,36 @@ class UseTest(Base):
             os.utime(path, (1, 1_000_000))
             return agents.survey(self.m, "wsl", config_dirs=[config], now=1_100_000, procs={})
 
+    def test_a_lost_agent_goes_to_the_lead_of_the_worktree_it_worked_in_not_of_its_cwd(self):
+        self.tabs(tab("t1", "app-lead"), tab("t2", "research-lead"))
+        self.reg("r", "t1")
+        self.reg("path:/wt/research-", "t2")  # one prefix, before any such worktree exists
+        self.reg("path:/wt/research-old", "t1")
+        repo = self.m.repos[0]
+
+        def used(tool, **inp):
+            return {"type": "assistant", "cwd": "/clones/r", "message": {"content": [
+                {"type": "tool_use", "id": "x", "name": tool, "input": inp}]}}
+        work = {"edited": [used("Edit", file_path="/wt/research-new/src/a.py"), used("Bash", command="cd /clones/r && git log")],
+                "changed": [used("Bash", command="cd /wt/research-new && ls")],
+                "longer": [used("Bash", command="cd /wt/research-old && ls")],
+                "stayed": [used("Bash", command="ls")]}
+        with tempfile.TemporaryDirectory() as config:
+            sub = Path(config, "projects", "p", "dead", "subagents")
+            sub.mkdir(parents=True)
+            for name, entries in work.items():
+                path = sub / f"agent-{name}.jsonl"
+                path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+                os.utime(path, (1, 1_000_000))
+            with mock.patch.object(machine_mod.Machine, "repo_at",
+                                   lambda self, x, p: repo if x.startswith("/clones/r") else None):
+                result = agents.survey(self.m, "wsl", config_dirs=[config], now=1_100_000, procs={})
+        self.assertEqual({r["id"]: r["responsible"] for r in result["items"] if r["class"] == "lost-subagent"},
+                         {"edited": "p-t2", "changed": "p-t2", "longer": "p-t1", "stayed": "p-t1"})
+        self.reg("r#4", "t1")
+        self.assertEqual(leads.lead_for(self.m, "wsl", "r", 4, "/wt/research-new").name, "research-lead")
+        self.assertEqual(leads.lead_for(self.m, "wsl", "r", 4, "/wt/other").name, "app-lead")
+
     def test_a_notice_goes_to_the_leads_present_pane_and_waits_while_unresolved(self):
         self.reg("default:", "t2")
         notify = machine_mod.AgentsFacts(notify=("send", "wsl:{pane}", "{text}"))

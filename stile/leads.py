@@ -175,14 +175,29 @@ class Directory:
             if new != entries:
                 _save(path, new)
 
-    def for_issue(self, repo: str, issue: int | None = None) -> Lead | None:
-        """An issue's own registration wins over its repo's, also when it is unresolved."""
+    def for_path(self, path: str, home: str) -> tuple[str, Lead] | None:
+        """(prefix, lead) of the longest registered path prefix that covers `path`. A prefix covers its folder and what
+        is under it; one that ends in `-` or `_` covers every name that starts with it, folders made later too."""
+        real, best = os.path.realpath(path), None
+        for claim, lead in self.leads.items():
+            if not claim.startswith(PATH):
+                continue
+            prefix = claim[len(PATH):]
+            full = os.path.realpath(home + prefix[1:] if prefix.startswith("~/") else prefix)
+            partial = full.endswith(("-", "_"))
+            if (real == full or real.startswith(full if partial else full.rstrip("/") + "/")) \
+                    and (best is None or len(full) > best[0]):
+                best = (len(full), prefix, lead)
+        return best and best[1:]
+
+    def for_issue(self, repo: str, issue: int | None = None, path: str | None = None) -> Lead | None:
+        """A path prefix that covers the work's folder wins, then an issue's own registration, then its repo's; each
+        also when it is unresolved."""
+        if path is not None and (claimed := self.for_path(path, os.environ.get("HOME", ""))) is not None:
+            return claimed[1]
         if issue is not None and (own := self.leads.get(f"{repo}#{issue}")) is not None:
             return own
         return self.leads.get(repo)
-
-    def paths(self) -> dict[str, Lead]:
-        return {c[len(PATH):]: lead for c, lead in self.leads.items() if c.startswith(PATH)}
 
     def default(self) -> Lead | None:
         return self.leads.get(DEFAULT)
@@ -196,10 +211,11 @@ class Directory:
         return sorted(out.values(), key=lambda x: (x[0].name, x[0].tab))
 
 
-def lead_for(m: Machine, p: Placement, repo: str, issue: int | None = None) -> Lead | None:
-    """Who leads this repo (or this issue of it), and in which pane now. None: nobody is registered. A Lead with a
+def lead_for(m: Machine, p: Placement, repo: str, issue: int | None = None, path: str | None = None) -> Lead | None:
+    """Who leads this repo (or this issue of it, or the folder `path` the work is in), and in which pane now. None: nobody
+    is registered. A Lead with a
     `problem` cannot be reached now; its work waits and the owner is told."""
-    return Directory(m, p, persist=True).for_issue(repo, issue)
+    return Directory(m, p, persist=True).for_issue(repo, issue, path)
 
 
 def show(claim: str) -> str:

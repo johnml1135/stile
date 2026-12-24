@@ -223,7 +223,8 @@ rules and into `reap.jsonl`. Builds, tests and batches are reported, never kille
 
 Responsibility follows the domain, never the pane or session that started the work: the lead registered for it
 ([Registered leads](#registered-leads)). The longest registered path prefix that holds the work wins, then the lead of
-its repo, then the default lead. The optional `[agents]` table:
+its repo, then the default lead. A subagent's work is where it last edited, else where it `cd`ed, else its cwd (which is
+its parent's). The optional `[agents]` table:
 
 ```toml
 [agents]
@@ -255,6 +256,10 @@ stile lead register example-lib --tab lib-lead   # another tab, by ID or name
 stile lead list                            # who leads what, their present panes, and whether each tab is there
 stile lead unregister example-app
 ```
+
+A path prefix covers its folder and everything under it. One that ends in `-` or `_` covers every name that starts
+with it, so `--path ~/work/app.worktrees/research-` takes in worktrees created later. For a piece of work, a path prefix
+that covers its folder wins, then the issue's lead, then the repo's.
 
 A renamed tab keeps its registrations. A tab that is gone is replaced by the one tab with the same name; with none or
 several the lead is unresolved, with the reason, and nothing is guessed. A tabs command that fails or lists nothing
