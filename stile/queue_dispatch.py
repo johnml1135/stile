@@ -220,8 +220,8 @@ class Dispatcher:
 def check_dq1(m: Machine, p: Placement, ctx):
     """D-Q1: with a repo enabled, the dispatcher passed lately and its last pass had no failures."""
     from .doctor import _res
-    if not m.queue.repos:
-        return _res("D-Q1", p, "ok", "the queue is off (no [queue] repos)")
+    if not _needed(m, queue_state.state_dir(p)):
+        return _res("D-Q1", p, "ok", "the queue is off (no [queue] repos, nothing unfinished)")
     state = load_state(queue_state.state_dir(p))
     fix = "systemctl --user status stile-queue.timer stile-queue.service; stile queue status"
     if state["last"] is None:
@@ -239,10 +239,20 @@ def check_dq1(m: Machine, p: Placement, ctx):
 CHECKS = [("D-Q1", "wsl", check_dq1)]
 
 
-def units(m: Machine, home_bin: str):
-    """The timer and its service, only while a repo is enabled."""
+def _needed(m: Machine, folder: str) -> bool:
+    """A repo is enabled, or an entry still has an agent or a merge request that a pass must look after."""
+    if m.queue.repos:
+        return True
+    try:
+        return any(map(queue_state.unfinished, queue_state.load_ledger(folder).entries.values()))
+    except (StileError, OSError):
+        return True  # an unreadable ledger may hold anything
+
+
+def units(m: Machine, home_bin: str, state: str):
+    """The timer and its service, while there is something for a pass to do."""
     from .units import BUILTIN_OWNER, Unit
-    if not m.queue.repos:
+    if not _needed(m, state):
         return []
     from .install import _template
     service = _template("stile-queue.service").replace("@@STILE@@", posixpath.join(home_bin, "stile"))

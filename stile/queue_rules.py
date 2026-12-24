@@ -23,9 +23,10 @@ MAX_FAILURES = 3  # of one effect in a row
 DAY = 86400.0
 # A wait that no time limit ends needs someone, who is told once: {what it needs: (who, after how long)}.
 WAITS = {"holds file": ("owner", 0.0), "approval": ("lead", 0.0), "reviewer": ("lead", 0.0),
-         "machine file": ("owner", DAY), "hold": ("lead", DAY), "blocker": ("lead", DAY), "place": ("lead", DAY),
+         "hold": ("lead", DAY), "blocker": ("lead", DAY), "place": ("lead", DAY),
          "agent slot": ("lead", DAY), "pool": ("lead", DAY)}
 FINAL = ("done", "failed", "hung", "ask", "limit")  # agent states that cannot change any more
+MAX_LIMITS = 3  # agents in a row of one entry that stop at a usage limit
 LOW_POOL = 0.15  # below this share left in a pool that leads use, no new issue starts there
 
 
@@ -295,6 +296,8 @@ def _agent_at_work(entry: Entry, facts: Facts) -> Action | None:
         if a.state == "running":
             return _wait(f"the {ROLES.get(entry.stage, 'agent')} is running")
         if a.state == "limit":
+            if entry.failures.get("limit", 0) + 1 >= MAX_LIMITS:
+                return _ask(f"the agent stopped at a usage limit {MAX_LIMITS} times in a row")
             return _enter(entry.stage, "the pool's usage limit was reached", refund=True)
         if a.state in ("failed", "hung"):
             return _enter(entry.stage, f"the agent {'hung' if a.state == 'hung' else 'failed'}"
@@ -468,11 +471,7 @@ def _finished(entry, facts, limits):
 
 
 def _disabled(entry, facts, limits):
-    if facts.enabled:
-        return None
-    if entry.agent and (why := _over(entry, facts, limits)):
-        return _ask(why)
-    return _wait(f"the queue is not enabled for {entry.repo}", "machine file")
+    return None if facts.enabled else _ask(f"the queue is not enabled for {entry.repo}")
 
 
 def _why_unread(facts: Facts) -> str:
@@ -527,7 +526,7 @@ def _queued_early(entry, facts, limits):
     return Action("dequeue", "it may not merge now")
 
 
-_GUARDS = (_finished, _disabled, _unread, _merged, _armed, _changed_text, _closed, _queued_early)
+_GUARDS = (_finished, _merged, _disabled, _unread, _armed, _changed_text, _closed, _queued_early)
 
 
 def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
@@ -546,7 +545,7 @@ def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     if (action.kind == "needs-lead" or stuck) and pull is not None:  # out of GitHub's hands first; the next step asks the lead
         if pull.in_queue and _ours(entry, facts):
             return Action("dequeue", action.reason)
-        if pull.auto and (facts.holds != 0 or entry.failures.get("disarm")):
+        if pull.auto and (facts.holds != 0 or not facts.enabled or entry.failures.get("disarm")):
             return Action("disarm", action.reason)
     return action
 
@@ -647,6 +646,7 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
             changes.update(rounds=entry.rounds + 1,
                            starts={k: n for k, n in entry.starts.items() if k not in (REVIEWING, FIXING)})
         if action.refund:
+            failures["limit"] = entry.failures.get("limit", 0) + 1
             stage_starts = changes.get("starts", entry.starts)
             changes.update(total=max(0, entry.total - 1),
                            starts={**stage_starts, entry.stage: max(0, stage_starts.get(entry.stage, 0) - 1)})
@@ -670,4 +670,6 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
             changes["pinged"] = ""
     if entry.agent and changes.get("agent", entry.agent) != entry.agent:
         failures.pop("stop", None)  # the handle is dropped only once the agent is stopped
+        if not action.refund:
+            failures.pop("limit", None)
     return replace(entry, failures=failures, **changes)

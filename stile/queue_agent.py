@@ -59,29 +59,30 @@ def read_report(path: str, role: str, sha: str, text: str, handle: str) -> dict 
 
 def usage_limit(stdout: str, stderr: str, code: int) -> tuple[bool, float | None]:
     """(the program stopped at the pool's usage limit, when the limit resets if it said)."""
-    said, resets, failed = [], None, code != 0
+    said, failed, rejected, resets = [], code != 0, False, None
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
-            said.append(line)
-            continue
+            continue  # prose may talk about limits
         if not isinstance(event, dict):
             continue
         info = event.get("rate_limit_info")
         if event.get("type") == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
             at = info.get("resetsAt")
-            return True, float(at) if isinstance(at, (int, float)) else None
+            rejected, resets = True, float(at) if isinstance(at, (int, float)) else None
         if event.get("type") == "result" and event.get("is_error"):
             said.append(str(event.get("result") or ""))
             failed = True
     if not failed:
         return False, None
+    if rejected:
+        return True, resets
     text = "\n".join([*said, stderr])
     if not _LIMIT.search(text):
         return False, None
     stamp = re.search(r"limit reached\|(\d{9,})", text)
-    return True, float(stamp.group(1)) if stamp else resets
+    return True, float(stamp.group(1)) if stamp else None
 
 
 def judge(spec: dict, code: int, stdout: str, stderr: str) -> dict:

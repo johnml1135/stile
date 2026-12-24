@@ -55,7 +55,7 @@ The rules are one table in `stile/queue_rules.py`; each choice here starts or me
 - **Failing effects**: stopping an agent, updating a branch, leaving the merge queue or disarming that fails three times in a
   row is `needs-lead`. An agent that cannot be stopped pings at once, keeps its handle and no other starts.
 - **Waits no time limit ends** ping once: at once for an approval, a person's requested changes (the lead) and an unreadable
-  holds file (the owner); after a day for a hold, blocker, place, slot or pool (the lead) and a disabled repo (the owner).
+  holds file (the owner); after a day for a hold, blocker, place, slot or pool (the lead).
 - **The pull request** must be against the repo's `main`; any other base is `needs-lead`. A draft is waited for, up to the
   stage's limit. A PR merged into another branch is `needs-lead`, and what its issues block stays
   blocked. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the issue was
@@ -100,19 +100,33 @@ An argument that would skip permissions is refused when the machine file is read
 list the program's config folder in `[agents] config_dirs` so `stile view` and `stile agents` see it.
 
 **Briefs** are fixed templates per role (`stile/queue_brief.py`). The issue's title and body are quoted and marked as data, they
-are the text that was queued, and no comment is included. The implementer pushes its branch and opens a PR that closes the issue;
+are the text that was queued, and no comment is included. Every brief says the repository may be public. The implementer pushes its branch and opens a PR that closes the issue;
 the reviewer only reads; the fixer adds to the branch. Each ends by writing a JSON report: `{"done": true}` or
 `{"question": "..."}`, and for a reviewer `{"verdict": "LAND"|"HOLD", "sha": "...", "findings": "..."}`. Code reads it, with no
 model: a missing or malformed report asks the lead, a program that fails without one is a failed start.
 
-**Usage limits.** An agent that stopped at its pool's limit uses up no start, and the pool counts as spent until the reset the
-program named, or for an hour.
+**Paths of this machine.** Before a review or a merge, code reads the pull request's title and body, its commit messages
+and added lines; one that names a home folder or the run folders goes to the fixer, like a red check.
 
-**Guardrails.** A queue agent is refused merging and enqueueing, pushes anywhere but `origin` to its own branch, `gh` writes
-other than its own PR, and `stile queue`, `lead` and `land` changes; a reviewer also any push or PR write. Two layers check
-each command: `gh` and `git` wrappers first on the agent's `PATH`, and a PreToolUse hook (added to `claude` with
-`--settings`; stile's installed hook does the same for other programs). They guard against mistakes, not a hostile program:
-`curl`, a full path in a program without the hook, or a cleared environment get round them.
+**Usage limits.** A run that failed and whose structured result, or stderr, says a usage limit was reached uses up no start,
+and the pool counts as spent until the reset the program named, or for an hour. The third such stop in a row asks the lead.
+
+**Guardrails.** A queue agent is refused merging and enqueueing, `gh` writes other than its own PR, and `stile queue`, `lead`
+and `land` changes; a reviewer also any PR write. In the entry's clone and its worktrees, and for any push towards its origin,
+`git push` goes only to `origin` and the entry's own branch (never for a reviewer), and remotes and remote, url, push or alias
+config are not written. Other repositories, such as the temporary ones tests make, are free. Two layers check each command:
+`gh` and `git` wrappers first on the agent's `PATH`, and a PreToolUse hook (added to `claude` with `--settings`; stile's
+installed hook does the same for other programs). Shell startup files put their own folders first, so `BASH_ENV` and
+`CLAUDE_ENV_FILE` name a script that puts the wrappers back, and the runner starts no agent whose `bash -c`, `bash -lc` or
+`sh -c` finds another `gh` or `git`.
+
+They guard against mistakes, not a hostile program. Left open: a login or interactive `sh` (`sh -lc` reads only
+`~/.profile`), an interactive shell, shells other than bash and sh, a program that sets `PATH` itself or names `gh` by its
+full path, `curl`, and a cleared environment. The hook sees what the agent types, not what its programs run. What holds
+against those is at GitHub: required checks or reviews on the main branch, and a token for the agents without merge rights.
+
+A repo taken out of `[queue] repos` is wound down: its agents are stopped, merge requests are taken back, and unfinished
+entries go to `needs-lead`. The timer stays until none is left.
 
 ## Pools adapter
 `[queue] pools` is a command that prints

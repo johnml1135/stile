@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from stile.queue_github import check_states
 from stile.queue_rules import (ACTIVE, DAY, DONE, FIXING, IMPLEMENTING, MAX_STARTS, MAX_TOTAL_STARTS, MERGING, NEEDS_LEAD,
-                               QUEUED, REVIEWING, STAGES, Action, Agent, Blocker, Check, Entry, Facts, Limits, Pool,
+                               LEAK, MAX_LIMITS, QUEUED, REVIEWING, STAGES, Action, Agent, Blocker, Check, Entry, Facts, Limits, Pool,
                                Pull, Room, Verdict, WAITS, advance, choose_pool, cycles, decide, due_ping, failed,
                                handle_for, plan)
 
@@ -183,7 +183,7 @@ class LimitTest(Base):
     def test_unread_github_is_bounded_too(self):
         hung = entry(stage=IMPLEMENTING, agent="h", spent=4 * 3600 + 1)
         self.kind(hung, "needs-lead", "403", unknown="403", agent=Agent("running"))
-        self.kind(hung, "needs-lead", "took more than", enabled=False, agent=Agent("running"))
+        self.kind(hung, "needs-lead", "not enabled", enabled=False, agent=Agent("running"))
         for e in (entry(), merging()):
             f = facts(unknown="403")
             e = advance(e, self.act(e, f), f)
@@ -262,8 +262,31 @@ class GuardTest(Base):
             a = self.kind(entry(stage=stage, agent="h"), "stop-agent")
             self.assertEqual(advance(entry(stage=stage, agent="h"), a, facts()).agent, "")
 
-    def test_a_repo_that_is_not_enabled_is_left_alone(self):
-        self.kind(entry(), "wait", "not enabled", enabled=False)
+    def test_a_repo_taken_out_of_the_queue_is_wound_down(self):
+        self.kind(entry(), "needs-lead", "not enabled", enabled=False)
+        self.kind(reviewing(), "needs-lead", "not enabled", enabled=False, agent=Agent("running"))
+        self.kind(merging(enqueued=HEAD), "dequeue", "not enabled", enabled=False, pull=pull(in_queue=True))
+        self.kind(merging(), "disarm", "not enabled", enabled=False, pull=pull(auto=True))
+
+    def test_a_third_usage_limit_in_a_row_asks_the_lead(self):
+        e = entry()
+        for _ in range(MAX_LIMITS - 1):
+            e = advance(e, self.act(e), facts())
+            a = self.kind(e, "enter", "usage limit", agent=Agent("limit"))
+            e = advance(e, a, facts(agent=Agent("limit")))
+            self.assertEqual(e.total, 0)
+        e = advance(e, self.act(e), facts())
+        self.kind(e, "needs-lead", "3 times in a row", agent=Agent("limit"))
+        ended = advance(e, Action("enter", to=REVIEWING), facts())
+        self.assertNotIn("limit", ended.failures)
+
+    def test_a_leaking_pull_request_goes_to_a_fixer_and_a_title_fix_needs_no_commit(self):
+        leaking = pull(leak=LEAK)
+        self.kind(entry(stage=REVIEWING), "enter", "path of this machine", pull=leaking)
+        self.kind(merging(), "enter", "path of this machine", pull=leaking)
+        fixing = entry(stage=FIXING, agent="h", start_sha=HEAD, reason=LEAK)
+        self.assertEqual(self.kind(fixing, "enter", pull=pull(), agent=Agent("done")).to, REVIEWING)
+        self.assertEqual(self.kind(fixing, "enter", pull=leaking, agent=Agent("done")).to, FIXING)
 
     def test_a_failed_read_neither_starts_nor_merges(self):
         for e in (entry(), merging(), reviewing()):
@@ -354,7 +377,7 @@ class GuardTest(Base):
         for e, kw, who, after in (
                 (merging(), dict(holds=None), "owner", 0), (merging(), dict(holds=1), "lead", DAY),
                 (merging(), {"pull": pull(objectors=("someone",))}, "lead", 0),
-                (merging(ask_before_merge=True), {}, "lead", 0), (entry(), {"enabled": False}, "owner", DAY)):
+                (merging(ask_before_merge=True), {}, "lead", 0)):
             kw.setdefault("pull", pull())
             f = facts(**kw)
             e = advance(e, self.act(e, **kw), f)

@@ -73,7 +73,8 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
         out[e.key] = Facts(now, e.repo in m.queue.repos, holds=holds, approved=approved,
                            ask_repo=e.repo in m.queue.ask_before_merge, main=known.main if known else "", agent=agent,
                            paused=paused)
-        if e.stage != DONE and out[e.key].enabled:
+        # a repo taken out of [queue] is still read while the queue may hold something of it
+        if e.stage != DONE and known is not None and (out[e.key].enabled or queue_state.unfinished(e)):
             repos.setdefault(e.repo, []).append(e)
     done = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stage == DONE and e.repo in m.queue.repos
             for n in e.numbers}
@@ -377,7 +378,7 @@ def cmd_show(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
             ("not read" if facts.pull.checks is None else "none required")
         lines.append(f"PR https://github.com/{here}/pull/{facts.pull.number} at {facts.pull.head}; checks: {checks}")
     if entry.report:
-        lines.append(f"last report ({entry.report.handle}): {entry.report.state} {entry.report.note}".rstrip())
+        lines.append(f"last report (the agent's own text, {entry.report.handle}): {entry.report.state} {entry.report.note}".rstrip())
     if entry.verdict:
         lines.append(f"review of {entry.verdict.sha}: {'LAND' if entry.verdict.land else 'objects'}")
         if entry.stage == MERGING and entry.verdict.land:

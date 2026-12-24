@@ -18,7 +18,7 @@ from .admit import LockBusy, _flock
 from .errors import Refused, StileError
 from .machine import Placement
 from .paths import paths_for
-from .queue_rules import STAGES, WAITS, Agent, Entry, Verdict
+from .queue_rules import DONE, NEEDS_LEAD, STAGES, WAITS, Agent, Entry, Verdict
 
 LOCK_S = 30.0
 _TYPES = {"repo": str, "queued_by": str, "queued_at": (int, float), "text": str, "batch": int, "ask_before_merge": bool,
@@ -207,3 +207,8 @@ def paused(folder: str) -> bool:
 
 def set_paused(folder: str, who: str | None) -> None:
     _write(os.path.join(folder, "queue-paused.json"), {"by": who})
+
+
+def unfinished(entry: Entry) -> bool:
+    """Whether the queue still has something to do for it: an agent, a request at GitHub, or a stage to work through."""
+    return entry.stage != DONE and (entry.stage != NEEDS_LEAD or bool(entry.agent or entry.enqueued))
