@@ -272,8 +272,9 @@ read as empty.
 
 ### The queue
 
-`stile queue` takes GitHub issues of repos that land by pull request ([docs/queue.md](docs/queue.md)). WSL only. So far it
-records them and shows what it would do: no agent is started, nothing is merged and nothing is written to GitHub.
+`stile queue` takes GitHub issues of repos that land by pull request ([docs/queue.md](docs/queue.md)), starts headless
+agents that implement, review and fix them, merges what a reviewer passed with green required checks, and pings the lead only
+for a decision. WSL only.
 
 ```sh
 stile queue add example-lib 101 102 then 104   # 104 after both have merged; --one-pr, --ask-before-merge
@@ -281,7 +282,9 @@ stile queue status [example-lib | 101]
 stile queue show 101
 stile queue approve 101 --sha 1a2b3c4         # the commit `show` prints
 stile queue retry 101; stile queue stop 101; stile queue remove 101
+stile queue show 101 watch                    # or summary, diff
 stile queue step --dry-run                     # what the dispatcher would do now, and why
+stile queue pause; stile queue resume          # nothing new starts or merges; running agents finish
 ```
 
 Each takes `--json`. Only the owner and the registered lead may change the queue. A repo is off until the machine file
@@ -294,6 +297,7 @@ repos = ["example-lib"]           # each with merge = "pr"
 # per_repo = 3                    # issues at once per repo, at most 3
 # max_agents = 3                  # agents on the machine
 # implement_hours = 4             # time limits; also review_hours = 1, fix_hours = 2, merge_hours = 6
+# pools = ["queue-pools"]         # and one [queue.agents.<pool>] table per pool: docs/queue.md, "Enabling a repo"
 ```
 
 The ledger is `<state>/queue.json`; holds and approvals are `<state>/queue-marks.json`, and while that cannot be read

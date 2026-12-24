@@ -17,7 +17,8 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 | `stile queue approve <issue> --sha <commit>`, `retry <issue>` | allow a merge that waits for approval, for the commit that `show` prints (7 characters or more); start again after `needs-lead` with fresh limits |
 | `stile queue remove <issue>` | drop the entry when no agent of it is live; its branch, worktree and PR stay |
 | `stile queue stop <issue>` | stops the agent now; its branch, worktree and uncommitted work stay (ADR 0002) |
-| `stile queue step --dry-run` | what the dispatcher would do now for each issue, and why, from real reads and with no effects |
+| `stile queue step [--dry-run]` | one dispatcher pass; with `--dry-run`, what it would do now and why, from real reads and with no effects |
+| `stile queue pause`, `resume` | nothing new starts or merges, in any repo, and running agents finish. The owner or any registered lead |
 | `stile owner-log [--lead <name>] [--since <time>]` | what the owner told leads and agents |
 
 Only the owner and the registered lead may change the queue: `add`, `tell`, `approve`, `retry`, `stop` and `register` refuse a queue agent, known by
@@ -79,8 +80,77 @@ The rules are one table in `stile/queue_rules.py`; each choice here starts or me
   branch is reviewed afresh. It refuses while an agent of the issue is live.
 - **Branch**: an entry works on `queue/issue-<first number>`.
 
-Built so far: the ledger, the commands, the decisions and the reads. Starting agents, labels, links, merging and pings are behind
-`stile/queue_effects.py` and not switched on, so `step` runs only with `--dry-run`, and pools are not read.
+`show <issue> summary|diff|watch` is built; `tell`, notes and the owner log are not yet (#196).
+
+## The dispatcher
+`stile queue step` does one pass: read GitHub, decide, act, ping. `stile install` adds `stile-queue.timer`, which runs it a
+minute after the last pass ended, only while `[queue] repos` names a repo. A second pass at the same time does nothing. Before
+each effect that starts something it saves what it is about to do, so a pass that dies is taken over by the next one: the agent
+it started is found by its scope name and none is started twice.
+
+`stile queue status` shows the last pass, what failed in it, and `PAUSED`. Doctor check D-Q1 fails when no pass happened for
+10 minutes and warns when the last one had failures.
+
+## Agents
+Each agent runs without a pane in its own scope in the agents' slice, after `stile run --class normal` admission, in the
+entry's stile worktree (a reviewer in a detached one at the commit). Its command is the pool's argv for the role from the
+machine file; it reads the brief on stdin and must end by itself. `{session}` in an argument becomes a session ID derived from
+the agent's name and `{run}` the agent's run folder, `<state>/queue-runs/<name>`, which holds its brief, output and result.
+An argument that would skip permissions is refused when the machine file is read. A transcript is where the program writes it:
+list the program's config folder in `[agents] config_dirs` so `stile view` and `stile agents` see it.
+
+**Briefs** are fixed templates per role (`stile/queue_brief.py`). The issue's title and body are quoted and marked as data, they
+are the text that was queued, and no comment is included. The implementer pushes its branch and opens a PR that closes the issue;
+the reviewer only reads; the fixer adds to the branch. Each ends by writing a JSON report: `{"done": true}` or
+`{"question": "..."}`, and for a reviewer `{"verdict": "LAND"|"HOLD", "sha": "...", "findings": "..."}`. Code reads it, with no
+model: a missing or malformed report asks the lead, a program that fails without one is a failed start.
+
+**Usage limits.** An agent that stopped at its pool's limit uses up no start, and the pool counts as spent until the reset the
+program named, or for an hour.
+
+**Guardrails.** A queue agent is refused merging and enqueueing, pushes anywhere but `origin` to its own branch, `gh` writes
+other than its own PR, and `stile queue`, `lead` and `land` changes; a reviewer also any push or PR write. Two layers check
+each command: `gh` and `git` wrappers first on the agent's `PATH`, and a PreToolUse hook (added to `claude` with
+`--settings`; stile's installed hook does the same for other programs). They guard against mistakes, not a hostile program:
+`curl`, a full path in a program without the hook, or a cleared environment get round them.
+
+## Pools adapter
+`[queue] pools` is a command that prints
+
+```json
+{"pools": [{"name": "claude", "left": 0.4, "resets": 1798452000, "leads": true, "spent": false}]}
+```
+
+`name` matches a `[queue.agents.<name>]` table. `left` is the share left, 0 to 1, or null when the pool does not say; `resets`
+is a Unix time or null; `leads` marks a pool that leads draw on. Without the command every configured pool is usable. When
+the command fails, nothing starts. For a tool that prints `{"pools": {"<name>": {"available_pct", "resets_at",
+"weekly_reset", "spent"}}}`, as `herdr-x account recommend` does, the adapter is:
+
+```sh
+#!/bin/sh
+herdr-x account recommend | jq '{pools: [.pools | to_entries[] | {name: .key, spent: .value.spent,
+  left: (if .value.available_pct == null then null else .value.available_pct / 100 end),
+  resets: (.value.resets_at // .value.weekly_reset), leads: (.key | startswith("claude"))}]}'
+```
+
+## Enabling a repo
+In the machine file, then `stile install --user`; the dispatcher starts with the timer:
+
+```toml
+[queue]
+repos = ["example-lib"]                   # each with merge = "pr"
+pools = ["/home/you/bin/queue-pools"]     # the adapter above; optional
+# ask_before_merge = []
+# merge_method = "squash"                 # without a GitHub merge queue: merge, squash or rebase
+
+[queue.agents.claude]
+implementer = ["claude", "-p", "--agent", "implementer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+reviewer = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+fixer = ["claude", "-p", "--agent", "implementer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+# env = { CLAUDE_CONFIG_DIR = "~/.claude-second" }   # for a second account
+```
+
+Register a default lead (`stile lead register --default`) and set `[agents] tabs` and `notify`, or pings have nowhere to go.
 
 ## The owner's notes
 The owner reviews agents' work, whether or not anyone else did, and must be able to say "change this" from wherever they are looking.
