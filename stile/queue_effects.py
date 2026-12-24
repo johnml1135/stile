@@ -10,8 +10,9 @@ The contract of the dispatcher that drives these, safe after a crash at any line
    until the next step.
 2. `start`: save the entry, which names the handle, BEFORE `start`, and hold `queue_state.locked` from that save until
    `start` returns, so `queue stop` cannot find no unit and then see the agent appear. `start` therefore returns as soon
-   as the scope exists (admission is waited for inside it). Then save the worktree. A crash in between leaves a handle
-   with no unit and no report, which `agent` answers `failed`: one start is used, none is doubled.
+   as the scope exists; admission is waited for by the process inside the scope, never by `start`. Then save the
+   worktree. A crash in between leaves a handle with no unit and no report, which `agent` answers `failed`: one start is
+   used, none is doubled.
 3. `start` is idempotent per handle: called again it starts nothing and returns the existing worktree. The agent runs in
    the scope named `handle` with STILE_QUEUE_AGENT set to it.
 4. `agent` tells "finished and gone" from "never started" by a report that the process running the agent writes to disk
@@ -19,19 +20,23 @@ The contract of the dispatcher that drives these, safe after a crash at any line
    is `failed`; anything it cannot tell is `unknown`. `done` only for a clean carry-on; an unsure report is `ask`. A
    reviewer's `done` carries Verdict(handle, sha reviewed, the entry.text given in its brief, land).
 5. `stop` succeeds on an agent that finished or never started, and returns only when no unit of that name runs. Call it
-   before saving an entry that drops or replaces its handle; when it fails, do not save.
-6. `merge`: save `merge_sha` and `enqueued` BEFORE the call, so no request to GitHub is ever untracked (a crash costs one
-   counted merge failure). With a merge queue use `enqueuePullRequest` with `expectedHeadOid`, else merge only if the
+   before saving an entry that drops or replaces its handle; when it raises, save `failed(entry, "stop", facts)` instead,
+   which keeps the handle.
+6. `merge`: take `queue_state.locked`, read again the entry, the marks, the issue text and the pull request's head, and
+   run `decide` on them; go on only if it still answers `merge` with the same sha. Still under that lock, save `merge_sha`
+   and `enqueued` BEFORE the call, so no request to GitHub is ever untracked, then call `merge`: a `queue stop` or a new
+   hold cannot slip in between. With a merge queue use `enqueuePullRequest` with `expectedHeadOid`, else merge only if the
    head is the sha. NEVER arm auto-merge (`gh pr merge` does while checks are pending, and it outlives a hold). Return
-   only once GitHub shows the pull request merged or in the queue; raise otherwise.
+   only once GitHub shows the pull request merged or in the queue; raise otherwise (the rules count it on the next step).
 7. `update_branch`: save `updated_sha` AFTER it succeeds, so a failed or crashed update is asked for again (the expected
-   head makes a repeat harmless). `dequeue`: take it out of the merge queue AND disable auto-merge; save after success.
-   `disarm`: disable auto-merge. Both succeed when there is nothing to undo.
-8. `ping` when an entry needs the lead, waits for approval, or its batch is finished, to `lead_for(..., path=worktree)`,
-   and tell the owner when that lead has a problem. Save `pinged` (what was said) AFTER it succeeds and do not repeat it:
-   a crash pings twice rather than never.
-9. An agent's guardrails refuse `gh pr merge` and the enqueue mutation: the rules take back only a merge request the
-   queue made itself (or any, while the issue is held), so one an agent made by hand would go through.
+   head makes a repeat harmless). `dequeue`: take it out of the merge queue AND disable auto-merge; `disarm`: disable
+   auto-merge. Both succeed when there is nothing to undo, return only once GitHub shows it undone, and are saved after
+   success. When any of the three raises, save `failed(entry, kind, facts)`.
+8. After each save, `due_ping(entry)` says who to tell and what: `lead` is `lead_for(..., path=worktree)`, and tell the
+   owner when that lead has a problem. `ping` it, then save `pinged` = what, AFTER success: a crash pings twice rather
+   than never. Also ping once when a batch is finished.
+9. An agent's guardrails refuse `gh pr merge` and the enqueue mutation. The rules take back a request the queue did not
+   make, but with green checks GitHub may merge it before the next step.
 10. `label` after the save; labels and links are idempotent and never decide anything.
 """
 from __future__ import annotations

@@ -340,6 +340,17 @@ class BlockerTest(Base):
         self.put(stage="done")
         self.assertEqual(self.step()["lib#102"]["action"], "start")
 
+    def test_what_was_merged_into_another_branch_still_blocks(self):
+        self.gh.issue(SLUG, 102, blockers=(BlockedBy(SLUG, 101, False, True),))
+        self.add("101", "102")
+        self.gh.issue(SLUG, 101, open=False, merged=True)
+        self.open_pull(state="merged", base="feature")
+        for stray in ("", "feature"):  # before the step that saves it, and after, when the pull request is not found
+            self.put(stray=stray, stage="needs-lead" if stray else "queued")
+            got = self.step()["lib#102"]
+            self.assertEqual((got["action"], got["reason"]), ("wait", f"blocked by {SLUG}#101"), stray)
+            self.gh.pull_of.clear()
+
     def test_a_cycle_among_queued_issues_goes_to_the_lead_and_one_outside_waits_by_name(self):
         self.gh.issue(SLUG, 101, blockers=(BlockedBy(SLUG, 102, True, False),))
         self.gh.issue(SLUG, 102, blockers=(BlockedBy(SLUG, 101, True, False),))

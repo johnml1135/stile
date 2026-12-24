@@ -75,6 +75,7 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
             repos.setdefault(e.repo, []).append(e)
     done = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stage == DONE and e.repo in m.queue.repos
             for n in e.numbers}
+    stray = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stray and e.repo in m.queue.repos for n in e.numbers}
     nodes: dict[str, str] = {}  # issue ref -> the entry key
     blockers: dict[str, dict[str, str]] = {}
 
@@ -97,8 +98,7 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                 nodes[ref] = e.key
             blockers[e.key] = {ref: "merged" if ref in done else state for ref, state in found.items()}
             out[e.key] = dataclasses.replace(
-                out[e.key], unknown="", open=all(i.open for i in issues), text=text_hash(issues), pull=pulls.get(e.key),
-                blockers=tuple(Blocker(ref, state) for ref, state in sorted(blockers[e.key].items())))
+                out[e.key], unknown="", open=all(i.open for i in issues), text=text_hash(issues), pull=pulls.get(e.key))
 
     for repo, mine in repos.items():
         try:
@@ -111,6 +111,14 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                     out[e.key] = dataclasses.replace(out[e.key],
                                                      unknown=f"GitHub could not be read: {one_line(error, 200)}")
     # a cycle among queued issues; one through an issue that is not queued shows as a wait for that blocker
+    for e in entries:  # merged into a wrong branch this step, before `stray` is saved
+        f = out[e.key]
+        if f.pull is not None and f.pull.state == "merged" and f.pull.base != f.main:
+            stray |= {_issue_ref(slug(m, e.repo), n) for n in e.numbers}
+    for found in blockers.values():
+        found.update({ref: "open" for ref in stray & found.keys()})
+    for key in blockers:
+        out[key] = dataclasses.replace(out[key], blockers=tuple(Blocker(*b) for b in sorted(blockers[key].items())))
     on_cycle = cycles({key: [nodes.get(ref, ref) for ref, state in found.items() if state != "merged"]
                        for key, found in blockers.items()})
     return {k: dataclasses.replace(f, cycle=k in on_cycle) for k, f in out.items()}
@@ -400,7 +408,8 @@ def cmd_retry(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         ledger.put(dataclasses.replace(
             entry, stage=QUEUED, text=text, queued_at=now, spent=0.0, seen=now, unread=None, rounds=0, starts={},
             total=0, agent="", pr=None, past=gh.last_pull(here, entry.branch), head="", verdict=None, merge_sha="",
-            updated_sha="", queue_failures=0, report=None, pinged="", reason=""))
+            updated_sha="", queue_failures=0, report=None, pinged="", waiting="", waited=0.0, failures={}, stray="",
+            reason=""))
         queue_state.save_ledger(folder, ledger)
     note = "; its title or body had changed and the new text is now the queued one" if changed else ""
     return {"issue": entry.key, "text_changed": changed, "text": f"{entry.key}: queued again{note}\n"}

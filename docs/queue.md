@@ -51,10 +51,15 @@ The rules are one table in `stile/queue_rules.py`; each choice here starts or me
   or from entering `merging`; passing one is `needs-lead`, not another start. The clock does not run while the issue waits
   for a place, a pool, a blocker, a hold, an approval or a person who requested changes. A clock that goes back adds no time.
 - **GitHub unread**: an agent's time limit still applies; after 2 h without a read the lead is asked.
+- **Failing effects**: stopping an agent, updating a branch, leaving the merge queue or disarming that fails three times in a
+  row is `needs-lead`. An agent that cannot be stopped pings at once, keeps its handle and no other starts.
+- **Waits no time limit ends** ping once: at once for an approval, a person's requested changes (the lead) and an unreadable
+  holds file (the owner); after a day for a hold, blocker, place, slot or pool (the lead) and a disabled repo (the owner).
 - **The pull request** must be against the repo's `main`; any other base is `needs-lead`. A draft is waited for, up to the
-  stage's limit. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the
+  stage's limit. A PR merged into another branch is `needs-lead`, and what its issues block stays blocked. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the
   issue was queued.
-- **Checks**: of each workflow's runs of a required check only the latest counts. Green is `success`. With a merge queue on
+- **Checks**: of each workflow's runs (per event) only the newest counts, and every job of the required name in it: one
+  failure is red. Green is `success`. With a merge queue on
   the base, `skipped` is good enough to enter it, because GitHub runs and enforces the check in the merge group (CI that
   defers jobs to the merge group skips them on the PR); without one it is `needs-lead`. Missing or pending waits. Required
   checks are those of the base branch's protection and rulesets; a failed read of either means unknown.
@@ -62,9 +67,9 @@ The rules are one table in `stile/queue_rules.py`; each choice here starts or me
 - **A review** also names the issue text it was made against, so a changed and accepted text needs a new one.
 - **Holds**: any hold on any of the entry's issues stops the merge, whatever commit it names. A marks file that is missing while
   the ledger has entries counts as unreadable.
-- **Merge queue**: only the `merging` stage asks for a merge. The queue takes out of GitHub's merge queue what it put
-  there, or anything while the issue is held; a merge a person asked for is theirs. It never arms auto-merge, and disarms
-  it on an entry it is working on.
+- **Merge queue**: only the `merging` stage asks for a merge. A request anyone else made (an agent's) is taken out again,
+  also out of auto-merge. Once an entry is `needs-lead` and not held, a merge the lead asks for is theirs; only what the queue
+  itself asked for is still taken back.
 - **Blockers** are GitHub's links and the `then` order together. An outside blocker is done when it is closed and a PR that
   closes it has merged.
 - **`then` and `--one-pr`** do not combine. `add` needs the lead for every issue it names; an agent counts as the lead only

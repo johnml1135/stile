@@ -16,14 +16,14 @@ from .admit import _flock
 from .errors import StileError
 from .machine import Placement
 from .paths import paths_for
-from .queue_rules import STAGES, Agent, Entry, Verdict
+from .queue_rules import STAGES, WAITS, Agent, Entry, Verdict
 
 LOCK_S = 30.0
 _TYPES = {"repo": str, "queued_by": str, "queued_at": (int, float), "text": str, "batch": int, "ask_before_merge": bool,
           "branch": str, "stage": str, "spent": (int, float), "seen": (int, float), "unread": (int, float, type(None)),
           "rounds": int, "total": int, "serial": int, "agent": str, "worktree": str, "pool": str,
           "pr": (int, type(None)), "past": int, "head": str, "start_sha": str, "merge_sha": str, "updated_sha": str,
-          "enqueued": str, "pinged": str, "queue_failures": int, "reason": str}
+          "enqueued": str, "pinged": str, "waiting": str, "waited": (int, float), "stray": str, "queue_failures": int, "reason": str}
 _REQUIRED = ("repo", "numbers", "queued_by", "queued_at", "text", "batch", "stage")
 
 
@@ -98,15 +98,20 @@ def entry_from(d: dict) -> Entry:
         raise ValueError("after must be a list of references")
     if not (isinstance(starts, dict) and all(type(n) is int for n in starts.values())):
         raise ValueError("starts must count per stage")
+    failures = d.get("failures", {})
+    if not (isinstance(failures, dict) and all(type(n) is int for n in failures.values())):
+        raise ValueError("failures must count per effect")
+    if d.get("waiting", "") not in ("", *WAITS):
+        raise ValueError(f"unknown wait {d['waiting']!r}")
     if d["stage"] not in STAGES:
         raise ValueError(f"unknown stage {d['stage']!r}")
-    return Entry(**{**d, "numbers": tuple(numbers), "after": tuple(after), "starts": dict(starts),
+    return Entry(**{**d, "numbers": tuple(numbers), "after": tuple(after), "starts": dict(starts), "failures": dict(failures),
                     "verdict": _verdict(d.get("verdict")), "report": _report(d.get("report"))})
 
 
 def entry_dict(e: Entry) -> dict:
     d = dataclasses.asdict(e)  # the verdict and the report become dicts
-    d.update(numbers=list(e.numbers), after=list(e.after), starts=dict(e.starts))
+    d.update(numbers=list(e.numbers), after=list(e.after), starts=dict(e.starts), failures=dict(e.failures))
     return d
 
 

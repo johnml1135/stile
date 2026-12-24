@@ -19,6 +19,12 @@ MAX_STARTS = 3  # agent starts per stage and review round
 MAX_TOTAL_STARTS = 12  # agent starts per issue, whatever the rounds, until `retry`
 MAX_QUEUE_FAILURES = 2  # merge attempts that may fail before the lead is asked
 UNREAD_HOURS = 2.0  # GitHub unread for longer than this asks the lead
+MAX_FAILURES = 3  # of one effect in a row
+DAY = 86400.0
+# A wait that no time limit ends needs someone, who is told once: {what it needs: (who, after how long)}.
+WAITS = {"holds file": ("owner", 0.0), "approval": ("lead", 0.0), "reviewer": ("lead", 0.0),
+         "machine file": ("owner", DAY), "hold": ("lead", DAY), "blocker": ("lead", DAY), "place": ("lead", DAY),
+         "agent slot": ("lead", DAY), "pool": ("lead", DAY)}
 FINAL = ("done", "failed", "hung", "ask")  # agent states that cannot change any more
 LOW_POOL = 0.15  # below this share left in a pool that leads use, no new issue starts there
 
@@ -71,7 +77,11 @@ class Entry:
     updated_sha: str = ""  # the commit a branch update was asked for
     enqueued: str = ""  # the commit the queue asked to merge, while GitHub may still hold that request
     report: Agent | None = None  # the last final report of an agent; `handle` says whose
-    pinged: str = ""  # what the lead was last told, so it is told once
+    pinged: str = ""  # what the lead or owner was last told, so they are told once
+    waiting: str = ""  # who or what it needs (a key of WAITS)
+    waited: float = 0.0  # seconds it has needed someone or something without moving
+    failures: Mapping[str, int] = field(default_factory=dict)  # effects that failed in a row, per kind
+    stray: str = ""  # the wrong branch its pull request was merged into; nothing blocked by it may start
     queue_failures: int = 0
     reason: str = ""  # why it needs the lead, or the last failure
     @property
@@ -430,9 +440,10 @@ def _over(entry: Entry, facts: Facts, limits: Limits) -> str:
 
 
 def _ours(entry: Entry, facts: Facts) -> bool:
-    """Whether the queue may take the pull request back from GitHub: it asked for the merge itself, or the issue is held.
-    A merge a person asked for is theirs."""
-    return bool(entry.enqueued) or facts.holds != 0
+    """Whether the queue may take the pull request back from GitHub: whatever asked for the merge, it may, unless the
+    entry has left the queue's hands (needs-lead) and is not held; then only the queue's own request. So an agent's
+    request is taken back and a lead's own decision stays."""
+    return entry.stage not in (DONE, NEEDS_LEAD) or bool(entry.enqueued) or facts.holds != 0
 
 
 def _finished(entry, facts, limits):
@@ -469,6 +480,8 @@ def _unread(entry, facts, limits):
 def _merged(entry, facts, limits):
     if facts.pull is None or facts.pull.state != "merged":
         return None
+    if facts.pull.base != facts.main:
+        return _ask(f"pull request #{facts.pull.number} was merged into {facts.pull.base or '?'}, not {facts.main}")
     how = "merged" if entry.merge_sha == facts.pull.head else "merged outside the queue"
     return Action("done", f"pull request #{facts.pull.number} {how}")
 
@@ -511,13 +524,13 @@ def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     else:
         rule = _STAGE_RULES.get(entry.stage)
         action = rule(entry, facts, room, limits) if rule else _wait(f"unknown stage {entry.stage!r}")
-    if action.kind == "wait" and not action.on and (over := _over(entry, facts, limits)):
+    if action.kind in ("wait", "update-branch") and not action.on and (over := _over(entry, facts, limits)):
         action = _ask(f"{over}: {action.reason}")
     pull = facts.pull
     if action.kind == "needs-lead" and pull is not None:  # out of GitHub's hands first; the next step asks the lead
         if pull.in_queue and _ours(entry, facts):
             return Action("dequeue", action.reason)
-        if pull.auto and facts.holds != 0:
+        if pull.auto and (facts.holds != 0 or entry.failures.get("disarm")):
             return Action("disarm", action.reason)
     return action
 
@@ -548,18 +561,50 @@ def plan(entries: Sequence[Entry], facts: Mapping[str, Facts], limits: Limits,
     return out
 
 
+def due_ping(entry: Entry) -> tuple[str, str] | None:
+    """(who, what) to tell now, from the saved entry alone; the dispatcher saves `what` as `pinged` once it is told."""
+    who, what = "lead", ""
+    if entry.stage == NEEDS_LEAD:
+        what = f"needs the lead: {entry.reason}"
+    elif entry.failures.get("stop"):
+        what = "an agent could not be stopped"
+    elif entry.waiting and entry.waited >= WAITS[entry.waiting][1]:
+        who, what = WAITS[entry.waiting][0], f"waiting on: {entry.waiting}"
+    return (who, what) if what and what != entry.pinged else None
+
+
+def failed(entry: Entry, kind: str, facts: Facts) -> Entry:
+    """The entry once an effect of `kind` ("stop", "update-branch", "dequeue" or "disarm") has raised: nothing else of
+    the action happened, so the handle stays and no second agent starts. The third failure in a row asks the lead."""
+    passed = max(0.0, facts.now - entry.seen) if entry.seen else 0.0
+    count = entry.failures.get(kind, 0) + 1
+    changes: dict = {"seen": facts.now, "spent": entry.spent + passed, "failures": {**entry.failures, kind: count}}
+    if kind == "dequeue":  # it stays the queue's to take back, also once the lead is asked
+        changes["enqueued"] = entry.enqueued or entry.head or (facts.pull.head if facts.pull else "")
+    if count >= MAX_FAILURES and entry.stage not in (DONE, NEEDS_LEAD):
+        changes.update(stage=NEEDS_LEAD, reason=f"{kind} failed {count} times in a row")
+    return replace(entry, **changes)
+
+
 def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
-    """The entry once `action` has been carried out. The dispatcher saves it for every action, waits included: the clocks
+    """The entry once `action` has been carried out (`failed` when its effect raised). The dispatcher saves it for every action, waits included: the clocks
     are kept here. `queue_effects` says which saves come before the effect."""
     passed = max(0.0, facts.now - entry.seen) if entry.seen else 0.0
     changes: dict = {"seen": facts.now, "spent": entry.spent + passed, "unread": None}
     if facts.enabled and entry.stage not in (DONE, NEEDS_LEAD) and _why_unread(facts):
         changes["unread"] = 0.0 if entry.unread is None else entry.unread + passed
     pull = None if facts.unknown else facts.pull
+    failures = dict(entry.failures)
+    failures.pop(action.kind, None)
     if pull is not None:
         changes.update(pr=pull.number, head=pull.head)
         if pull.in_queue is False:
             changes["enqueued"] = ""
+            failures.pop("dequeue", None)
+        if not pull.auto:
+            failures.pop("disarm", None)
+        if pull.state == "merged" and pull.base != facts.main:
+            changes["stray"] = pull.base or "?"
     if entry.agent and facts.agent is not None and facts.agent.state in FINAL:
         changes["report"] = replace(facts.agent, handle=entry.agent)
     if action.kind == "wait":
@@ -567,6 +612,8 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
         # one would extend every limit
         if action.on not in ("", "GitHub") and not entry.agent:
             changes["spent"] = 0.0
+        if action.on in WAITS:
+            changes.update(waiting=action.on, waited=entry.waited + passed if entry.waiting else 0.0)
     elif action.kind == "start":
         changes.update(stage=action.to, spent=0.0, agent=action.handle, pool=action.pool, serial=entry.serial + 1,
                        total=entry.total + 1,
@@ -597,4 +644,10 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
         changes.update(stage=NEEDS_LEAD, reason=action.reason, agent="")
     elif action.kind == "done":
         changes.update(stage=DONE, reason=action.reason, agent="")
-    return replace(entry, **changes)
+    if action.on != "GitHub" and not (action.kind == "wait" and action.on in WAITS):  # it moved, or time ends it
+        changes.update(waiting="", waited=0.0)
+        if entry.pinged.startswith("waiting on:"):
+            changes["pinged"] = ""
+    if entry.agent and changes.get("agent", entry.agent) != entry.agent:
+        failures.pop("stop", None)  # the handle is dropped only once the agent is stopped
+    return replace(entry, failures=failures, **changes)

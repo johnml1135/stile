@@ -78,23 +78,22 @@ def _context_state(c: dict) -> str:
 
 
 def _latest(runs: Sequence[dict]) -> list[dict]:
-    """The runs that count: of each workflow's runs the latest, so a run that was cancelled or replaced is not judged.
-    One that has not started is newer than any that has. Commit statuses come one per context."""
-    groups: dict[object, list[dict]] = {}
+    """The runs that count: every job of the newest check suite of each workflow and event, so a suite that was cancelled
+    or replaced is not judged and one failure among the jobs of a name is. An attempt that stays in the newest suite next
+    to its re-run cannot be told apart, so it counts too. Commit statuses come one per context."""
+    groups: dict[object, dict[int, list[dict]]] = {}
     for c in runs:
         suite = c.get("checkSuite") or {}
-        workflow = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("id")
-        groups.setdefault((c.get("__typename"), (suite.get("app") or {}).get("databaseId"), workflow), []).append(c)
-    out = []
-    for group in groups.values():
-        newest = max((c.get("startedAt") or "9" for c in group))  # ISO times in one zone sort as text
-        out += [c for c in group if (c.get("startedAt") or "9") == newest]
-    return out
+        run = suite.get("workflowRun") or {}
+        key = (c.get("__typename"), (suite.get("app") or {}).get("databaseId"),
+               (run.get("workflow") or {}).get("id"), run.get("event"))
+        groups.setdefault(key, {}).setdefault(suite.get("databaseId") or 0, []).append(c)
+    return [c for suites in groups.values() for c in suites[max(suites)]]
 
 
 def check_states(required: Sequence[tuple[str, int | None]], contexts: Sequence[dict]) -> tuple[Check, ...]:
     """Each required check against what is registered for the commit: missing when nothing is; green only when the
-    latest run of every workflow with that name (and app, when one is required) succeeded."""
+    newest suite of every workflow with that name (and app, when one is required) succeeded."""
     out = []
     for name, app in required:
         found = [_context_state(c) for c in _latest([
@@ -137,8 +136,8 @@ def run_gh(argv: list[str]) -> str:
 _PULL = ("number state headRefName headRefOid baseRefName isCrossRepository isInMergeQueue mergeable isDraft "
          "autoMergeRequest{enabledAt} latestOpinionatedReviews(first:50,writersOnly:true){pageInfo{hasNextPage} "
          "nodes{state author{__typename login}}}")
-_CONTEXTS = ("pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name status conclusion startedAt "
-             "checkSuite{app{databaseId} workflowRun{workflow{id}}}} ... on StatusContext{context state}}")
+_CONTEXTS = ("pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name status conclusion "
+             "checkSuite{databaseId app{databaseId} workflowRun{event workflow{id}}}} ... on StatusContext{context state}}")
 
 
 def _complete(connection: dict, what: str) -> list:
