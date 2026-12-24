@@ -853,7 +853,7 @@ def builtin_units(m: Machine, p: Placement, paths: Paths) -> list[Unit]:
     out.append(Unit("stile-heal.service", own, "wsl-system", service, enabled=False))
     out.append(Unit("stile-heal.timer", own, "wsl-system", _template("stile-heal.timer")))
     out.extend(slices.units())  # the priority-class slices (ADR 0012)
-    out.extend(queue_dispatch.units(m, paths.bin))
+    out.extend(queue_dispatch.units(m, paths.bin, paths.state))
     out.extend(sccacheunit.units(m, p, paths.home))
     out.extend(agentscope.units(posixpath.join(paths.bin, "stile")))  # the 2-minute re-adopt timer
     out.append(Unit("stile-claude-update.service", own, "wsl-user",  # `stile claude update`, run by the timer (issue 130)

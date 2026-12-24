@@ -108,6 +108,9 @@ class JudgeTest(unittest.TestCase):
         # an agent that only talks about limits is not at one
         talk = json.dumps({"type": "assistant", "message": "the usage limit code"})
         self.assertEqual(self.judge(None, stdout=talk)["state"], "ask")
+        rejected = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 9}})
+        self.assertEqual(self.judge(None, stdout=rejected)["state"], "ask")  # the run did not fail
+        self.assertEqual(self.judge(None, code=1, stdout="I fixed the usage limit code")["state"], "failed")
         allowed = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 5000}})
         self.assertEqual(self.judge(None, stdout=allowed)["state"], "ask")
 
