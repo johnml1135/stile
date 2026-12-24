@@ -38,6 +38,7 @@ from .paths import paths_for
 CLASSES = ("lost-subagent", "orphan-process", "idle-session", "pinned-worktree", "stale-record", "idle-subagent", "quiet",
            "waiting", "working")
 BURN_CPU_PCT = 25.0  # an orphan tree whose lifetime average CPU is at least this is "burning" (doctor D-A1)
+UNLED_NAMED, UNLED_CHARS = 3, 400  # how much of the items without a lead a doctor line names
 NOTIFY_KEEP_S = 30 * 24 * 3600  # how long a sent item id is remembered (a lost subagent leaves the survey window long before)
 TAIL_BYTES = 1 << 20
 DEAD_TAIL_BYTES = 64 << 10
@@ -1126,7 +1127,7 @@ def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
            run: Callable[[list[str]], str | None] | None = None) -> dict:
     """Append the digest block for items not yet digested, then send each responsible pane one message listing its
     items not yet sent (when a notify command is configured). An item is sent at most once, whatever the age; one with no
-    registered lead is digest only. A send failure, an unresolved lead or unreadable registrations are recorded in
+    registered lead is only digested. A send failure, such an item, an unresolved lead or unreadable registrations are recorded in
     <state>/agents/notify-failed.json (doctor D-A2) and never raise; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success.
 
     The first run with a notify command (no ledger yet) only seeds: every current item is marked sent and nothing is
@@ -1171,15 +1172,23 @@ def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
     elif cfg.notify:
         runner = run or _run_notify
         by_target: dict[str, list[dict]] = {}
+        unled: list[dict] = []
         for r in rows:
             if not r.get("responsible"):
                 skipped.append(item_key(r))  # nobody to reach: it stays in the digest; the starter's pane is never it
                 lead = r.get("lead")
+                if not lead and not result.get("leads_error") and item_key(r) not in seen:
+                    unled.append(r)
                 if lead and lead["problem"] and item_key(r) not in seen:  # its notices wait, and the owner is told
                     entry = failed.setdefault(f"lead of {lead['claim']}", {"at": now, "error": lead["problem"], "items": 0})
                     entry["items"] += 1
             else:
                 by_target.setdefault(r["responsible"], []).append(r)
+        if unled:  # said by doctor D-A2, or a forgotten registration would stop every notice without a word
+            named = ", ".join(item_line(r) for r in unled[:UNLED_NAMED])
+            more = f" and {len(unled) - UNLED_NAMED} more" if len(unled) > UNLED_NAMED else ""
+            failed["(no lead)"] = {"at": now, "items": len(unled), "error": _clip(
+                f"nobody is registered for {named}{more}; `stile lead register`", UNLED_CHARS)}
         save()
         for target, items in by_target.items():
             fresh, fstate = _load_ledger(seen_path, now)  # another run may have sent some since we started
@@ -1269,8 +1278,6 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         return agentscope.cmd_adopt(m, p, args)
     now = time.time()
     result = survey(m, p, config_dirs=_resolve_roots(args), now=now)
-    if args.notify and not result["leads_error"]:
-        leads.Directory(m, p, persist=True)  # a tab that took over by name keeps the registration
     payload: dict = {"agents": result}
     notes: list[str] = []
     if args.reap_orphans:
@@ -1284,6 +1291,8 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if args.notify:
         payload["notify"] = notify(result, m.agents, p, now)
         n = payload["notify"]
+        if not result["leads_error"] and (stuck := leads.keep_current(m, p)):
+            notes.append(stuck)
         notes.append(f"digest: {n['digest_items']} item(s) written, {len(n['sent'])} sent"
                      + (f"; seeded {n['seeded']} item(s), only later items are sent" if n["seeded"] else "")
                      + "".join(f"; send to {t} failed: {f['error']}" for t, f in n["failed"].items()))

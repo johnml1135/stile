@@ -752,9 +752,9 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
                         detail += ": " + "; ".join(x["detail"] for x in res if x["status"] == "failed")[:200]
                     acts.append(_act("*", "agents-stale-records", "fixed" if st == "deleted" else "failed", detail))
         if not dry and m.agents.notify:
-            if not result.get("leads_error"):
-                leads.Directory(m, p, persist=True)  # a tab that took over by name keeps the registration
             n = agents.notify(result, m.agents, p, time.time())
+            if not result.get("leads_error") and (stuck := leads.keep_current(m, p)):
+                acts.append(_act("*", "agents-leads", "failed", stuck))
             if n["sent"]:
                 acts.append(_act("*", "agents-notify", "fixed", f"sent {len(n['sent'])} item(s) to the responsible pane(s)"))
             for t, f in n["failed"].items():

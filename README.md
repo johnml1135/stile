@@ -238,8 +238,8 @@ tabs = ["my-tabs-adapter"]           # prints the lane runner's tabs as JSON (be
 `--notify` (and `stile heal`, when `notify` is set) appends new items to `<state>/agents/digest.md` (items without a lead
 included) and runs `notify` once per lead's pane with one short message: its new lost subagents and orphans (kind,
 age, id, repo or path) and the suggested action. Each item is sent once, whatever its age (ids are remembered in
-`<state>/agents/notified.json` for 30 days); `idle-subagent` items and items without a lead are never sent; those of an unresolved lead wait and are reported
-as a failed send. The command is yours (stile
+`<state>/agents/notified.json` for 30 days); `idle-subagent` items are never sent. Items without a lead, and those of an unresolved lead, wait and are reported
+as a failed send (D-A2), which names them. The command is yours (stile
 has no dependency on any terminal multiplexer); a failure never stops stile: it is printed, written to
 `<state>/agents/notify-failed.json`, reported by `stile doctor` D-A2, and the items are sent again next run.
 
@@ -261,8 +261,10 @@ A path prefix covers its folder and everything under it. One that ends in `-` or
 with it, so `--path ~/work/app.worktrees/research-` takes in worktrees created later. For a piece of work, a path prefix
 that covers its folder wins, then the issue's lead, then the repo's.
 
-A renamed tab keeps its registrations. A tab that is gone is replaced by the one tab with the same name; with none or
-several the lead is unresolved, with the reason, and nothing is guessed. A tabs command that fails or lists nothing
+A renamed tab keeps its registrations. A tab that is gone is replaced by the one tab with the same name, which
+`lead list` says until someone registers again; with none or several the lead is unresolved, with the reason, and nothing
+is guessed. A lead is also unresolved while its registered pane has no agent: another agent in the same tab never
+inherits it. An account hand-off restarts the agent in the same pane, so it needs nothing. A tabs command that fails or lists nothing
 changes nothing. Taking over, or removing, what another live tab leads needs `--take-over`. An agent (`CLAUDECODE` and
 the like are set) may act on its own tab, and on others only when it leads something; this is a guard against mistakes,
 not a security boundary. The registrations are in `<state>/leads.json`; if it cannot be read, that is an error and never
@@ -307,8 +309,9 @@ summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "
 
 `tabs` prints one JSON list: `[{"tab": "id", "name": "tab name", "pane": "pane id", "session": "Claude session id",
 "program": "agent program", "status": "working|blocked|idle|done"}]`. `tab` and `name` are required. A session is matched
-by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with several agents is listed once per agent; a tab
-it does not list cannot be registered and counts as gone. A tab with a `program` and no matching session is listed
+by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with several agents is listed once per agent. The
+command must list every tab, one without an agent too (`pane`, `session`, `program` and `status` null): a tab it leaves
+out cannot be registered and counts as gone, so another tab with its name takes over. A tab with a `program` and no matching session is listed
 with what the tab says, so agents of other programs show too. A summary is kept until its subject's transcript grows; a
 summary of many is made from the summaries of its parts, at most 4 calls at once and one pass per subject: `s` again
 shows the pass that runs, leaving the pane starts no further calls, and quitting ends the running ones.

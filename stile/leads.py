@@ -3,9 +3,10 @@
 A registration is keyed on a tab of the lane runner, so agent restarts and account or program switches change nothing.
 The tabs come from the machine file's `[agents] tabs` command. The tab's ID decides and its name is refreshed; a tab
 that is gone is replaced by the one tab with the same name; with none or several the lead is unresolved, with the reason,
-never guessed. A tabs command that fails or lists nothing changes nothing.
+never guessed. So is a lead whose registered pane has no agent in its tab: another agent's pane there is not the lead. A
+tabs command that fails or lists nothing changes nothing.
 
-The file `<state>/leads.json` maps a claim to {"tab", "name", "pane"}. A claim is `repo`, `repo#issue`, `path:<prefix>`
+The file `<state>/leads.json` maps a claim to {"tab", "name", "pane"} and, after a replacement by name, "was". A claim is `repo`, `repo#issue`, `path:<prefix>`
 or `default:`. It is written under a lock, mode 0600; unreadable is an error, never "no registrations".
 
 The queue's question, "who leads repo X, issue N, and in which pane now?", is `lead_for`."""
@@ -20,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
 from . import cli, spawn
-from .admit import _flock
+from .admit import LockBusy, _flock
 from .errors import Refused, StileError, Usage
 from .machine import Machine, Placement
 from .paths import paths_for
@@ -41,6 +42,8 @@ class Lead:
     pane: str | None  # where to reach it now; None when `problem` says why
     there: bool | None  # is the tab there; None when the tabs could not be read
     problem: str = ""
+    last_pane: str | None = None  # the registered pane, whether or not it can be reached now
+    was: str = ""  # the tab ID this one replaced by having its name
 
 
 # ---------------------------------------------------------------- tabs
@@ -82,39 +85,51 @@ def listing(m: Machine) -> tuple[list[dict], str]:
 
 
 def by_id(tabs: list[dict]) -> dict[str, dict]:
-    """{tab ID: {"name", "panes"}}; a tab with several agents is listed once per agent."""
+    """{tab ID: {"name", "panes"}}; a tab with several agents is listed once per agent. A name that is the ID says the tab
+    has no label, or none was read."""
     out: dict[str, dict] = {}
     for t in tabs:
         tab = out.setdefault(t["tab"], {"name": t["name"], "panes": []})
+        if tab["name"] == t["tab"]:
+            tab["name"] = t["name"]
         if "pane" in t and t["pane"] not in tab["panes"]:
             tab["panes"].append(t["pane"])
     return out
 
 
 def resolve(claim: str, entry: Mapping, tabs: list[dict], why: str) -> tuple[Lead, dict]:
-    """(the lead now, the entry as it should be stored). With the tabs unknown (`why`) the entry is returned as it was."""
-    tab, name, kept = entry["tab"], entry["name"], entry.get("pane")
+    """(the lead now, the entry as it should be stored). With the tabs unknown (`why`) the entry is returned as it was.
+    A lone pane is taken only when none is stored or the tab was just replaced by name."""
+    tab, name, kept, was = entry["tab"], entry["name"], entry.get("pane"), entry.get("was") or ""
+    new = dict(entry)  # keys this version does not know are kept
     if why:
-        return Lead(claim, tab, name, None, None, why), dict(entry)
+        return Lead(claim, tab, name, None, None, why, kept, was), new
     known = by_id(tabs)
-    now = tab
     if tab not in known:
         same = [i for i, t in known.items() if t["name"] == name]
         if len(same) != 1:
             found = "no tab has its name" if not same else f"{len(same)} tabs have its name ({', '.join(sorted(same))})"
-            return Lead(claim, tab, name, None, False, f"tab {name!r} ({tab}) is gone and {found}"), dict(entry)
-        now = same[0]
-    name, panes = known[now]["name"], known[now]["panes"]
+            return Lead(claim, tab, name, None, False, f"tab {name!r} ({tab}) is gone and {found}", kept, was), new
+        was, tab, kept = tab, same[0], None  # the old pane belonged to the old tab
+        new["was"] = was
+    if known[tab]["name"] != tab:  # never store the ID over a real name: the name is what a replacement is found by
+        name = known[tab]["name"]
+    panes = known[tab]["panes"]
     pane, problem = None, ""
-    if len(panes) == 1:
-        pane = panes[0]
-    elif kept in panes:
-        pane = kept
+    if kept is not None:
+        if kept in panes:
+            pane = kept
+        else:
+            problem = (f"no agent is listed in pane {kept}, registered in tab {name!r}; "
+                       "if the lead moved, register again from its pane")
+    elif len(panes) == 1:
+        pane = kept = panes[0]
     elif panes:
-        problem = f"tab {name!r} has {len(panes)} agent panes and none is the registered one; register again from the lead's pane"
+        problem = f"tab {name!r} has {len(panes)} agent panes and none is registered; register again from the lead's pane"
     else:
         problem = f"the tabs command lists no pane for tab {name!r}"
-    return Lead(claim, now, name, pane, True, problem), {"tab": now, "name": name, "pane": pane or kept}
+    new.update(tab=tab, name=name, pane=kept)
+    return Lead(claim, tab, name, pane, True, problem, kept, was), new
 
 
 # ---------------------------------------------------------------- the file
@@ -203,11 +218,11 @@ class Directory:
         return self.leads.get(DEFAULT)
 
     def by_tab(self) -> list[tuple[Lead, list[str]]]:
-        """One (lead, claims) per tab, by name."""
-        out: dict[str, tuple[Lead, list[str]]] = {}
+        """One (lead, claims) per tab, by name; claims of one tab that resolve differently are listed apart."""
+        out: dict[tuple, tuple[Lead, list[str]]] = {}
         for claim in sorted(self.leads):
             lead = self.leads[claim]
-            out.setdefault(lead.tab, (lead, []))[1].append(claim)
+            out.setdefault((lead.tab, lead.last_pane, lead.problem, lead.was), (lead, []))[1].append(claim)
         return sorted(out.values(), key=lambda x: (x[0].name, x[0].tab))
 
 
@@ -216,6 +231,16 @@ def lead_for(m: Machine, p: Placement, repo: str, issue: int | None = None, path
     is registered. A Lead with a
     `problem` cannot be reached now; its work waits and the owner is told."""
     return Directory(m, p, persist=True).for_issue(repo, issue, path)
+
+
+def keep_current(m: Machine, p: Placement) -> str:
+    """Write refreshed names and replaced tabs back, so a later lookup still finds them. "" or why it could not: a
+    notice must go out either way."""
+    try:
+        Directory(m, p, persist=True)
+    except (StileError, OSError, LockBusy) as e:
+        return f"the lead registrations could not be updated: {one_line(e, 200)}"
+    return ""
 
 
 def show(claim: str) -> str:
@@ -364,9 +389,11 @@ def cmd_list(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     for lead, claims in Directory(m, p, persist=True).by_tab():
         claims = [show(c) for c in claims]
         rows.append({"name": lead.name, "tab": lead.tab, "pane": lead.pane, "leads": claims, "there": lead.there,
-                     "problem": lead.problem})
+                     "problem": lead.problem, "replaced_tab": lead.was})
         state = "there" if lead.there else "gone" if lead.there is False else "unknown"
         lines.append(f"{lead.name}  tab {lead.tab} ({state})  pane {lead.pane or '-'}  leads {', '.join(claims)}")
+        if lead.was:
+            lines.append(f"  took over from tab {lead.was} by having its name; register again to confirm")
         if lead.problem:
             lines.append(f"  unresolved: {lead.problem}")
     return {"leads": rows, "text": "\n".join(lines or ["no lead is registered"]) + "\n"}
