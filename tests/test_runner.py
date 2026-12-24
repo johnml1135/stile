@@ -24,6 +24,14 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(run.select(["tests/test_other.py", "stile/templates/heal.timer", "tests/test_gone.py"], TESTS),
                          (["test_install", "test_other"], ["tests/test_gone.py"]))
 
+    def test_a_changed_module_also_runs_the_tests_that_read_the_whole_tree(self):
+        tests = {**TESTS, **dict.fromkeys(run.TREE_SCANS, "")}
+        self.assertEqual(run.select(["stile/new.py"], tests), (sorted(run.TREE_SCANS), ["stile/new.py"]))
+        self.assertEqual(run.select(["native/x.c"], tests), ([], ["native/x.c"]))
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in run.TREE_SCANS:
+            self.assertTrue(os.path.isfile(os.path.join(here, name + ".py")), name)
+
     def test_every_unmapped_file_is_reported_a_template_too(self):
         changed = ["native/x.c", "stile/templates/profile.md"]
         self.assertEqual(run.select(changed, TESTS), ([], changed))

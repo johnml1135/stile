@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 HOME_VARS = ('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA',
              'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME')
 RAM_DIR = '/dev/shm'
+# they read every module of stile/, which no import or file name shows
+TREE_SCANS = {'test_single_owner', 'test_spawn', 'test_windows_import'}
 NEED_AVAILABLE = 2 * 1024 ** 3  # MemAvailable before a module starts
 NEED_SHM_FREE = 1024 ** 3
 MEMORY_WAIT_S = 600
@@ -120,7 +122,8 @@ def select(changed, tests):
     """(test modules for the changed repo paths, the paths no test maps to); `tests` is {module name: source}.
 
     A .py file maps to its name (stile/guard/rules.py: test_rules, test_guard_rules) and to the tests that import it
-    directly; any other file to the tests that mention its file name."""
+    directly; any other file to the tests that mention its file name. A change under stile/ also runs TREE_SCANS, which
+    does not count as testing the changed file."""
     imports = {name: imported(source) for name, source in tests.items()}
     chosen, unmapped = set(), []
     for path in changed:
@@ -136,6 +139,8 @@ def select(changed, tests):
             names = {f'test_{parts[-1]}', 'test_' + '_'.join(parts[1:])}
             found = {n for n in tests if n in names or module in imports[n]}
         chosen |= found
+        if parts[0] == 'stile' and path.endswith('.py'):
+            chosen |= TREE_SCANS & tests.keys()
         if not found:
             unmapped.append(path)
     return sorted(chosen), unmapped
