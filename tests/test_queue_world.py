@@ -9,8 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from stile import queue_cmd, queue_state, queue_world
-from stile.errors import StileError
+from stile import leads, queue_cmd, queue_state, queue_view, queue_world
+from stile.errors import Refused, StileError
 from stile.queue_rules import Entry
 from tests.fixtures import machine_from_raw, posix_only
 from tests.queue_fakes import FakeReader
@@ -204,6 +204,49 @@ class PingTest(Base):
         with mock.patch("stile.leads.state_file", lambda p: str(self.dir / "leads.json")):
             with self.assertRaisesRegex(StileError, "nobody to tell"):
                 self.world.ping(None, "owner", "hello")
+
+    def test_the_default_lead_is_told_through_the_notify_command(self):
+        r = raw({"repos": ["lib"]})
+        said = self.dir / "said"
+        tabs = self.dir / "tabs.json"
+        tabs.write_text(json.dumps([{"tab": "t1", "name": "l", "pane": "p1"}]))
+        write = f"import sys; open({str(said)!r},'w').write(' '.join(sys.argv[1:]))"
+        r["agents"] = {"tabs": [sys.executable, "-c", f"print(open({str(tabs)!r}).read())"],
+                       "notify": [sys.executable, "-c", write, "{pane}", "{text}"]}
+        self.m = machine_from_raw(r)
+        world = queue_world.World(self.m, "wsl", reader=self.gh, folder=str(self.dir), system=self.scopes, gh=self.api)
+        with mock.patch("stile.leads.state_file", lambda p: str(self.dir / "leads.json")):
+            leads.register(self.m, "wsl", leads.DEFAULT, tab="t1", take_over=False, env={})
+            world.ping(self.entry(), "lead", "hello")
+        self.assertEqual(said.read_text(), "p1 hello")
+
+
+class ShowTest(Base):
+    def test_watch_follows_the_log_until_the_agent_ends(self):
+        log = self.dir / "stdout.log"
+        step = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}})
+        log.write_text('{"type":"system"}\n' + step[:10])
+        alive = iter([True, False])
+
+        def running():
+            now = next(alive)
+            if not now:
+                with log.open("a") as f:
+                    f.write(step[10:] + "\n")
+            return now
+
+        self.assertIn("working", "".join(queue_view.follow(str(log), running, sleep=lambda s: None)))
+
+    def test_summary_gives_the_command_the_entry_as_data(self):
+        r = raw({"repos": ["lib"]})
+        r["agents"] = {"summarise": [sys.executable, "-c", "import sys; print('seen', 'Stage: merging' in sys.stdin.read())"]}
+        entry = replace(self.entry(), agent="")
+        got = queue_view.show_part(machine_from_raw(r), "wsl", str(self.dir), entry, "summary")
+        self.assertIn("seen True", got["text"])
+        with self.assertRaises(Refused):
+            queue_view.show_part(self.m, "wsl", str(self.dir), entry, "summary")
+        with self.assertRaises(Refused):
+            queue_view.show_part(self.m, "wsl", str(self.dir), entry, "watch")
 
 
 if __name__ == "__main__":
