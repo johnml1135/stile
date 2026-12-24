@@ -10,12 +10,11 @@ from stile.queue_rules import Check, Entry, Facts, Limits, Room, Verdict, decide
 SHA = "a" * 40
 
 
-def run_(name="build", conclusion="SUCCESS", status="COMPLETED", app=1, at="2026-01-02T00:00:00Z", workflow=1):
-    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "startedAt": at,
-            "checkSuite": {"app": {"databaseId": app}, "workflowRun": {"workflow": {"id": workflow}}}}
+def run_(name="build", conclusion="SUCCESS", status="COMPLETED", app=1, suite=1, workflow=1, event="pull_request"):
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
+            "checkSuite": {"databaseId": suite, "app": {"databaseId": app},
+                           "workflowRun": {"event": event, "workflow": {"id": workflow}}}}
 
-
-LATER = "2026-01-02T00:05:00Z"
 
 
 def status(context="ci", state="SUCCESS"):
@@ -38,17 +37,22 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.state(run_("other")), "missing")
         self.assertEqual(self.state(run_(app=2), app=1), "missing")
 
-    def test_only_the_latest_run_of_a_workflow_counts(self):
+    def test_only_the_newest_suite_of_a_workflow_counts(self):
         cancelled = run_(conclusion="CANCELLED")
-        self.assertEqual(self.state(cancelled, run_(at=LATER)), "green")
-        self.assertEqual(self.state(run_(at=LATER), cancelled), "green")
-        self.assertEqual(self.state(run_(), run_(conclusion="FAILURE", at=LATER)), "red")
-        self.assertEqual(self.state(run_(), run_(conclusion="SKIPPED", at=LATER)), "skipped")
-        self.assertEqual(self.state(run_(), run_(status="QUEUED", at=None)), "pending")  # not started: the newest
+        self.assertEqual(self.state(cancelled, run_(suite=2)), "green")
+        self.assertEqual(self.state(run_(suite=2), cancelled), "green")
+        self.assertEqual(self.state(run_(), run_(conclusion="FAILURE", suite=2)), "red")
+        self.assertEqual(self.state(run_(), run_(conclusion="SKIPPED", suite=2)), "skipped")
+        self.assertEqual(self.state(run_(), run_(status="QUEUED", suite=2)), "pending")
 
-    def test_runs_of_different_workflows_with_one_name_all_count(self):
-        self.assertEqual(self.state(run_(conclusion="FAILURE"), run_(workflow=2, at=LATER)), "red")
-        self.assertEqual(self.state(run_(conclusion="SKIPPED"), run_(workflow=2, at=LATER)), "skipped")
+    def test_every_job_of_a_name_in_one_suite_counts(self):
+        for runs in ((run_(conclusion="FAILURE"), run_()), (run_(), run_(conclusion="FAILURE"))):
+            self.assertEqual(self.state(*runs), "red")
+
+    def test_runs_of_different_workflows_or_events_with_one_name_all_count(self):
+        self.assertEqual(self.state(run_(conclusion="FAILURE"), run_(workflow=2, suite=2)), "red")
+        self.assertEqual(self.state(run_(conclusion="FAILURE", event="push"), run_(suite=2)), "red")
+        self.assertEqual(self.state(run_(conclusion="SKIPPED"), run_(workflow=2, suite=2)), "skipped")
 
     def test_commit_statuses(self):
         got = check_states([("a", None), ("b", None), ("c", None)],
@@ -87,13 +91,12 @@ class DeferredChecksTest(unittest.TestCase):
         gh = Gh()
         gh.merge_queue = {"id": "q"}
         gh.required = [{"context": n} for n in ("lint", "test", "sandbox", "smoke")]
-        first, again = "2026-01-02T06:21:00Z", "2026-01-02T06:23:00Z"
         gh.rollup = {"contexts": nodes(
-            run_("lint", "CANCELLED", at=first), run_("lint", at=again),
-            run_("test", "CANCELLED", at=first), run_("test", at=again),
-            run_("sandbox", "SKIPPED", at=first),
-            run_("sandbox", "SKIPPED", at=again),
-            run_("smoke", "SKIPPED", at=again))}
+            run_("lint", "CANCELLED"), run_("lint", suite=2),
+            run_("test", "CANCELLED"), run_("test", suite=2),
+            run_("sandbox", "SKIPPED"),
+            run_("sandbox", "SKIPPED", suite=2),
+            run_("smoke", "SKIPPED", suite=2))}
         pull = GhReader("gh", gh).pulls("o/r", [Want("k", 7, "queue/issue-1")])["k"]
         self.assertEqual([c.state for c in pull.checks], ["green", "skipped", "skipped", "green"])
         entry = Entry("r", (1,), "owner", 0.0, "x", 1, stage="merging", verdict=Verdict("h", SHA, "x", True))

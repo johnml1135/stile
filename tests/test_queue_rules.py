@@ -4,9 +4,10 @@ import unittest
 from dataclasses import replace
 
 from stile.queue_github import check_states
-from stile.queue_rules import (ACTIVE, DONE, FIXING, IMPLEMENTING, MAX_STARTS, MAX_TOTAL_STARTS, MERGING, NEEDS_LEAD,
+from stile.queue_rules import (ACTIVE, DAY, DONE, FIXING, IMPLEMENTING, MAX_STARTS, MAX_TOTAL_STARTS, MERGING, NEEDS_LEAD,
                                QUEUED, REVIEWING, STAGES, Action, Agent, Blocker, Check, Entry, Facts, Limits, Pool,
-                               Pull, Room, Verdict, advance, choose_pool, cycles, decide, handle_for, plan)
+                               Pull, Room, Verdict, WAITS, advance, choose_pool, cycles, decide, due_ping, failed,
+                               handle_for, plan)
 
 NOW = 1_000_000.0
 HEAD = "a" * 40
@@ -288,12 +289,68 @@ class GuardTest(Base):
         for e in (reviewing(enqueued=HEAD), entry(stage=NEEDS_LEAD, reason="r", enqueued=HEAD),
                   entry(stage=FIXING, enqueued=HEAD)):
             self.kind(e, "dequeue", pull=inside, agent=Agent("running"))
-        # a lead merging by hand is left alone
+        # whatever an agent asked for is taken back too: only a lead's decision on a needs-lead entry stays
+        for e in (reviewing(), entry(), entry(stage=IMPLEMENTING, agent="h"), entry(stage=FIXING, agent="h")):
+            self.kind(e, "dequeue", pull=inside, agent=Agent("running"))
+        self.kind(merging(), "dequeue", pull=inside, text="other")
         self.kind(entry(stage=NEEDS_LEAD, reason="r"), "needs-lead", pull=inside)
         self.kind(entry(stage=NEEDS_LEAD, reason="r"), "dequeue", pull=inside, holds=1)
-        self.kind(reviewing(), "wait", pull=inside, agent=Agent("running"))
-        self.kind(entry(stage=MERGING), "wait", "merge queue", pull=inside)
-        self.kind(entry(stage=MERGING), "needs-lead", "changed", pull=inside, text="other")
+        self.kind(merging(), "wait", "merge queue", pull=inside)
+
+    def test_a_merge_into_another_branch_is_not_done(self):
+        stray = pull(state="merged", base="feature")
+        a = self.kind(merging(), "needs-lead", "merged into feature, not main", pull=stray)
+        self.assertEqual(advance(merging(), a, facts(pull=stray)).stray, "feature")
+
+    def test_the_third_failure_of_an_effect_in_a_row_asks_the_lead(self):
+        for kind, e in (("update-branch", merging()), ("disarm", reviewing()), ("dequeue", reviewing()),
+                        ("stop", entry(stage=FIXING, agent="h"))):
+            for n in (1, 2):
+                e = failed(e, kind, facts(pull=pull()))
+                self.assertEqual((e.failures, e.stage != NEEDS_LEAD), ({kind: n}, True), kind)
+            e = failed(e, kind, facts(pull=pull()))
+            self.assertEqual((e.stage, e.reason), (NEEDS_LEAD, f"{kind} failed 3 times in a row"))
+            self.assertEqual(due_ping(e)[0], "lead")
+
+    def test_a_failed_stop_keeps_the_handle_pings_and_is_tried_again(self):
+        e = failed(entry(stage=FIXING, agent="h"), "stop", facts())
+        self.assertEqual((e.agent, due_ping(e)), ("h", ("lead", "an agent could not be stopped")))
+        for _ in range(2):
+            e = failed(e, "stop", facts())
+        a = self.kind(e, "stop-agent", agent=Agent("running"))
+        after = advance(e, a, facts())
+        self.assertEqual((after.agent, after.failures), ("", {}))
+
+    def test_what_could_not_be_taken_back_is_still_tried_once_the_lead_is_asked(self):
+        for kind, state in (("dequeue", dict(in_queue=True)), ("disarm", dict(auto=True))):
+            e = reviewing()
+            for _ in range(3):
+                e = failed(e, kind, facts(pull=pull(**state)))
+            e = replace(e, agent="")
+            self.kind(e, kind, pull=pull(**state))
+            self.assertEqual(advance(e, Action("wait"), facts(pull=pull())).failures, {})
+
+    def test_an_update_that_stays_asked_for_has_a_time_limit(self):
+        self.kind(merging(spent=1e6), "needs-lead", "took more than", pull=pull(behind=True))
+
+    def test_who_is_told_of_a_wait_and_when(self):
+        for e, kw, who, after in (
+                (merging(), dict(holds=None), "owner", 0), (merging(), dict(holds=1), "lead", DAY),
+                (merging(), {"pull": pull(objectors=("someone",))}, "lead", 0),
+                (merging(ask_before_merge=True), {}, "lead", 0), (entry(), {"enabled": False}, "owner", DAY)):
+            kw.setdefault("pull", pull())
+            f = facts(**kw)
+            e = advance(e, self.act(e, **kw), f)
+            if after:
+                self.assertIsNone(due_ping(e), kw)
+                later = facts(now=NOW + after + 1, **kw)
+                e = advance(e, self.act(e, now=later.now, **kw), later)
+            told = due_ping(e)
+            self.assertEqual(told[0], who, kw)
+            e = replace(e, pinged=told[1])
+            self.assertIsNone(due_ping(e), kw)
+        moved = advance(e, Action("enter", to=REVIEWING), facts())
+        self.assertEqual((moved.waiting, moved.waited, moved.pinged), ("", 0.0, ""))
 
     def test_a_request_the_queue_made_is_forgotten_once_github_no_longer_holds_it(self):
         e = advance(merging(), self.act(merging(), pull=pull()), facts(pull=pull()))
@@ -406,16 +463,16 @@ class PoolTest(Base):
             self.kind(entry(), "wait", "pool", room=Room(pools=pools))
 
 
-def run(conclusion, at, workflow=1):
+def run(conclusion, suite, workflow=1):
     return {"__typename": "CheckRun", "name": "b", "status": "COMPLETED" if conclusion else "IN_PROGRESS",
-            "conclusion": conclusion, "startedAt": f"2026-01-01T00:00:{at:02}Z",
-            "checkSuite": {"app": {"databaseId": 1}, "workflowRun": {"workflow": {"id": workflow}}}}
+            "conclusion": conclusion,
+            "checkSuite": {"databaseId": suite, "app": {"databaseId": 1}, "workflowRun": {"workflow": {"id": workflow}}}}
 
 
 class WalkTest(unittest.TestCase):
     """Random entries in random worlds. The world is mostly healthy, so entries reach every end."""
 
-    SEEDS = 900
+    SEEDS = 1200
     STEPS = 60
 
     def world(self, rng, e, entries, old):
@@ -430,9 +487,14 @@ class WalkTest(unittest.TestCase):
         if old.get("pr") or (e.agent and rng.random() < 0.8) or rng.random() < 0.05:
             old["pr"] = True
             inside = bool(e.merge_sha) and rng.random() < 0.5 or rng.random() < 0.03
-            # one to three runs of the required check, as a rollup lists them after reruns and cancellations
-            runs = [run(pick("SUCCESS", "FAILURE", "CANCELLED", "SKIPPED", None, p=0.35), at, pick(1, 2, p=0.1))
-                    for at in range(rng.randint(1, 3))]
+            # up to three suites of one or two jobs of the required check's name, as a rollup lists them after reruns,
+            # cancellations and matrices
+            runs = []
+            for suite in range(1, rng.randint(2, 4)):
+                workflow = pick(1, 2, p=0.1)
+                runs += [run(pick("SUCCESS", "FAILURE", "CANCELLED", "SKIPPED", None, p=0.25), suite, workflow)
+                         for _ in range(pick(1, 2, p=0.25))]
+            rng.shuffle(runs)
             checks = check_states([("b", 1)], runs)
             checks = pick(checks, None, (), (Check("b", "missing"),), p=0.06)
             p = pull(head=head, state=pick("open", "merged", "closed", p=0.04), checks=checks, in_queue=pick(inside, None),
@@ -463,8 +525,13 @@ class WalkTest(unittest.TestCase):
         self.assertTrue(p.checks)
         passed = {"SUCCESS", "SKIPPED"} if p.merge_queue else {"SUCCESS"}
         if p.checks[0].state != "missing":  # judged from the runs themselves: the latest of each workflow
-            latest = {r["checkSuite"]["workflowRun"]["workflow"]["id"]: r["conclusion"] for r in runs}
-            self.assertLessEqual(set(latest.values()), passed, runs)
+            newest: dict = {}
+            for r in runs:
+                workflow, suite = r["checkSuite"]["workflowRun"]["workflow"]["id"], r["checkSuite"]["databaseId"]
+                newest[workflow] = max(newest.get(workflow, 0), suite)
+            judged = {r["conclusion"] for r in runs
+                      if r["checkSuite"]["databaseId"] == newest[r["checkSuite"]["workflowRun"]["workflow"]["id"]]}
+            self.assertLessEqual(judged, passed, runs)
         self.assertTrue(all(c.state.upper() in ("GREEN", "SKIPPED") if p.merge_queue else c.state == "green"
                             for c in p.checks), p.checks)
         self.assertTrue(v.land and v.agent in reviewers)
@@ -475,11 +542,20 @@ class WalkTest(unittest.TestCase):
             self.assertIn(p.head, f.approved)
 
     def check_no_silent_stall(self, e, a, f, limits, where):
-        """A wait names the person or event it needs, or time alone ends it."""
-        if not a.on:
-            saved = advance(e, a, f)
-            later = decide(saved, replace(f, now=f.now + 3.6e6), Room(pools=(Pool("one"),)), limits)
-            self.assertTrue(later.kind != "wait" or later.on, (*where, later))
+        """From the wait's data: it needs someone, who is told once, or time alone ends it."""
+        saved = advance(e, a, f)
+        later = replace(f, now=f.now + 3.6e6)
+        if a.on in WAITS:
+            aged = advance(saved, a, later)
+            told = due_ping(aged)
+            self.assertIsNotNone(told, where)
+            # an agent that cannot be stopped is said first, to the lead
+            self.assertEqual(told[0], "lead" if aged.failures.get("stop") else WAITS[a.on][0], where)
+            self.assertIsNone(due_ping(replace(aged, pinged=told[1])), where)
+        else:
+            self.assertIn(a.on, ("", "GitHub"), where)
+            after = decide(saved, later, Room(pools=(Pool("one"),)), limits)
+            self.assertTrue(after.kind != "wait" or after.on in WAITS, (*where, after))
 
     def test_invariants(self):
         seen: dict[str, int] = {}
@@ -509,9 +585,17 @@ class WalkTest(unittest.TestCase):
                         self.assertTrue(a.reason, where)
                     if a.kind == "wait":
                         self.check_no_silent_stall(e, a, f, limits, where)
+                    # a request anyone made stays in GitHub's queue only for a reviewed commit, or once the lead has it
+                    if (e.stage not in (NEEDS_LEAD, DONE) and f.enabled and not f.unknown and f.text and f.pull
+                            and f.pull.state == "open" and f.pull.in_queue and a.kind not in ("dequeue", "disarm")):
+                        self.assertEqual((e.stage, a.kind, e.verdict and e.verdict.sha, e.verdict and e.verdict.text),
+                                         (MERGING, "wait", f.pull.head, f.text), where)
                     if a.kind == "dequeue":
-                        self.assertTrue(e.enqueued or f.holds != 0, where)
+                        self.assertTrue(e.stage not in (NEEDS_LEAD, DONE) or e.enqueued or f.holds != 0, where)
+                    if a.kind == "done" and e.stage != DONE:
+                        self.assertEqual(f.pull.base, "main", where)
                     if a.kind == "start":
+                        self.assertFalse(e.agent, where)
                         self.assertEqual((f.unknown, f.text, f.open, f.enabled), ("", e.text, True, True), where)
                         self.assertTrue(all(b.state == "merged" for b in f.blockers), where)
                         if e.stage == QUEUED:
@@ -523,6 +607,15 @@ class WalkTest(unittest.TestCase):
                     if a.kind == "merge":
                         self.check_merge(e, f, a, reviewers, worlds[e.key]["runs"])
                     after = advance(e, a, f)
+                    # an effect that raises: nothing else of the action happens
+                    effect = "stop" if e.agent and after.agent != e.agent else \
+                        a.kind if a.kind in ("update-branch", "dequeue", "disarm") else ""
+                    if effect and rng.random() < 0.4:
+                        after = failed(e, effect, f)
+                        self.assertEqual(after.agent, e.agent, where)
+                        seen["failed"] = seen.get("failed", 0) + 1
+                        if after.failures[effect] >= 3:
+                            self.assertIn(after.stage, (NEEDS_LEAD, DONE), where)
                     self.assertIn(after.stage, STAGES)
                     self.assertLessEqual(started[e.key], MAX_TOTAL_STARTS, where)
                     self.assertLessEqual(max(after.starts.values(), default=0), MAX_STARTS, where)
@@ -538,7 +631,7 @@ class WalkTest(unittest.TestCase):
             self.settle(entries, {k: self.world(rng, next(e for e in entries if e.key == k), entries, w)
                                   for k, w in worlds.items()}, limits, seed)
         for kind in ("start", "enter", "merge", "needs-lead", "done", "wait", "update-branch", "dequeue", "disarm",
-                     "stop-agent"):
+                     "stop-agent", "failed"):
             self.assertGreater(seen.get(kind, 0), 20, kind)
 
     def settle(self, entries, world, limits, seed):
