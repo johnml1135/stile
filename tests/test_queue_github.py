@@ -95,7 +95,7 @@ class DeferredChecksTest(unittest.TestCase):
             run_("sandbox", "SKIPPED", at=again),
             run_("smoke", "SKIPPED", at=again))}
         pull = GhReader("gh", gh).pulls("o/r", [Want("k", 7, "queue/issue-1")])["k"]
-        self.assertEqual([c.state for c in pull.checks], ["green", "green", "skipped", "skipped"])
+        self.assertEqual([c.state for c in pull.checks], ["green", "skipped", "skipped", "green"])
         entry = Entry("r", (1,), "owner", 0.0, "x", 1, stage="merging", verdict=Verdict("h", SHA, "x", True))
         action = decide(entry, Facts(0.0, text="x", pull=pull), Room(), Limits())
         self.assertEqual((action.kind, action.sha), ("merge", SHA))
