@@ -53,7 +53,7 @@ class Want:
     key: str
     number: int | None  # the pull request, once known
     branch: str
-    since: float = 0.0  # a closed or merged pull request on the branch counts only if created after this
+    past: int = 0  # a closed or merged pull request on the branch counts only with a higher number
 
 
 class Reader(Protocol):
@@ -62,6 +62,9 @@ class Reader(Protocol):
     def pulls(self, slug: str, wants: Sequence[Want]) -> dict[str, Pull | None]: ...
 
     def branch_exists(self, slug: str, branch: str) -> bool: ...
+
+    def last_pull(self, slug: str, branch: str) -> int:
+        """The highest number of a pull request, open or not, from this repository's branch; 0 for none."""
 
 
 # ---------------------------------------------------------------- checks
@@ -74,14 +77,29 @@ def _context_state(c: dict) -> str:
     return {"SUCCESS": "green", "PENDING": "pending", "EXPECTED": "pending"}.get(c.get("state"), "red")
 
 
+def _latest(runs: Sequence[dict]) -> list[dict]:
+    """The runs that count: of each workflow's runs the latest, so a run that was cancelled or replaced is not judged.
+    One that has not started is newer than any that has. Commit statuses come one per context."""
+    groups: dict[object, list[dict]] = {}
+    for c in runs:
+        suite = c.get("checkSuite") or {}
+        workflow = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("id")
+        groups.setdefault((c.get("__typename"), (suite.get("app") or {}).get("databaseId"), workflow), []).append(c)
+    out = []
+    for group in groups.values():
+        newest = max((c.get("startedAt") or "9" for c in group))  # ISO times in one zone sort as text
+        out += [c for c in group if (c.get("startedAt") or "9") == newest]
+    return out
+
+
 def check_states(required: Sequence[tuple[str, int | None]], contexts: Sequence[dict]) -> tuple[Check, ...]:
-    """Each required check against what is registered for the commit: missing when nothing is; green only when every
-    run of that name (and app, when one is required) succeeded."""
+    """Each required check against what is registered for the commit: missing when nothing is; green only when the
+    latest run of every workflow with that name (and app, when one is required) succeeded."""
     out = []
     for name, app in required:
-        found = [_context_state(c) for c in contexts
-                 if (c.get("name") or c.get("context")) == name
-                 and (app is None or ((c.get("checkSuite") or {}).get("app") or {}).get("databaseId") == app)]
+        found = [_context_state(c) for c in _latest([
+            c for c in contexts if (c.get("name") or c.get("context")) == name
+            and (app is None or ((c.get("checkSuite") or {}).get("app") or {}).get("databaseId") == app)])]
         state = next((s for s in ("red", "pending", "skipped", "green") if s in found), "missing")
         out.append(Check(name, state))
     return tuple(out)
@@ -116,9 +134,11 @@ def run_gh(argv: list[str]) -> str:
     return r.stdout.decode("utf-8", "replace")
 
 
-_PULL = ("number state createdAt headRefName headRefOid baseRefName isCrossRepository isInMergeQueue mergeable")
-_CONTEXTS = ("pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name status conclusion "
-             "checkSuite{app{databaseId}}} ... on StatusContext{context state}}")
+_PULL = ("number state headRefName headRefOid baseRefName isCrossRepository isInMergeQueue mergeable isDraft "
+         "autoMergeRequest{enabledAt} latestOpinionatedReviews(first:50,writersOnly:true){pageInfo{hasNextPage} "
+         "nodes{state author{__typename login}}}")
+_CONTEXTS = ("pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name status conclusion startedAt "
+             "checkSuite{app{databaseId} workflowRun{workflow{id}}}} ... on StatusContext{context state}}")
 
 
 def _complete(connection: dict, what: str) -> list:
@@ -180,7 +200,7 @@ class GhReader:
                     f"orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{{_PULL}}}}}"
                     for k, w in enumerate(chunk)))
                 for k, w in enumerate(chunk):
-                    node = got[f"p{k}"] if w.number else _pick(got[f"p{k}"]["nodes"], w.since)
+                    node = got[f"p{k}"] if w.number else _pick(got[f"p{k}"]["nodes"], w.past)
                     out[w.key] = node and self._pull(slug, node, bases)
         except (KeyError, TypeError, AttributeError) as e:
             raise ReadFailed(f"GitHub's answer for {slug} is incomplete ({one_line(e, 100)})") from e
@@ -188,7 +208,11 @@ class GhReader:
 
     def _pull(self, slug: str, x: dict, bases: dict) -> Pull:
         pull = Pull(x["number"], x["headRefOid"], {"OPEN": "open", "MERGED": "merged"}.get(x["state"], "closed"),
-                    {"CONFLICTING": True, "MERGEABLE": False}.get(x["mergeable"]), in_queue=x["isInMergeQueue"])
+                    {"CONFLICTING": True, "MERGEABLE": False}.get(x["mergeable"]), in_queue=x["isInMergeQueue"],
+                    base=x["baseRefName"], draft=x["isDraft"], auto=x["autoMergeRequest"] is not None,
+                    objectors=tuple(sorted(
+                        r["author"]["login"] for r in _complete(x["latestOpinionatedReviews"], "reviews")
+                        if r["state"] == "CHANGES_REQUESTED" and (r["author"] or {}).get("__typename") == "User")))
         if pull.state != "open":
             return pull
         base = x["baseRefName"]
@@ -220,6 +244,15 @@ class GhReader:
             after = f",after:{json.dumps(page['endCursor'])}"
         raise ReadFailed(f"{sha[:12]} has more checks than stile reads")
 
+    def last_pull(self, slug, branch):
+        try:
+            nodes = self._repo(slug, f"pullRequests(headRefName:{json.dumps(branch)},first:20,"
+                                     "orderBy:{field:CREATED_AT,direction:DESC}){nodes{number isCrossRepository}}"
+                               )["pullRequests"]["nodes"]
+            return max((n["number"] for n in nodes if not n["isCrossRepository"]), default=0)
+        except (KeyError, TypeError) as e:
+            raise ReadFailed(f"GitHub's answer for {slug} is incomplete ({one_line(e, 100)})") from e
+
     def branch_exists(self, slug, branch):
         refs = self._json(f"repos/{slug}/git/matching-refs/heads/{quote(branch, safe='/')}")
         if not isinstance(refs, list):
@@ -227,10 +260,9 @@ class GhReader:
         return any(r.get("ref") == f"refs/heads/{branch}" for r in refs)
 
 
-def _pick(nodes: list, since: float) -> dict | None:
-    """The pull request of a queue branch: the newest open one of this repository, else the newest one made since the
-    issue was queued."""
-    from datetime import datetime
+def _pick(nodes: list, past: int) -> dict | None:
+    """The pull request of a queue branch: the newest open one of this repository, else the newest one opened after the
+    issue was queued. Numbers, not clocks: this machine's time may differ from GitHub's."""
     own = [n for n in nodes if not n["isCrossRepository"]]
     return next((n for n in own if n["state"] == "OPEN"), None) or next(
-        (n for n in own if datetime.fromisoformat(n["createdAt"].replace("Z", "+00:00")).timestamp() >= since), None)
+        (n for n in own if n["number"] > past), None)

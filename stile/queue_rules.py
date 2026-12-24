@@ -15,8 +15,11 @@ STAGES = (QUEUED, IMPLEMENTING, REVIEWING, FIXING, MERGING, DONE, NEEDS_LEAD)
 ACTIVE = (IMPLEMENTING, REVIEWING, FIXING, MERGING)  # the stages that hold one of a repo's places
 ROLES = {IMPLEMENTING: "implementer", REVIEWING: "reviewer", FIXING: "fixer"}
 MAX_ROUNDS = 2  # fix rounds after a review that objects
-MAX_STARTS = 3  # agent starts per stage, over the issue's whole time in the queue
+MAX_STARTS = 3  # agent starts per stage and review round
+MAX_TOTAL_STARTS = 12  # agent starts per issue, whatever the rounds, until `retry`
 MAX_QUEUE_FAILURES = 2  # merge attempts that may fail before the lead is asked
+UNREAD_HOURS = 2.0  # GitHub unread for longer than this asks the lead
+FINAL = ("done", "failed", "hung", "ask")  # agent states that cannot change any more
 LOW_POOL = 0.15  # below this share left in a pool that leads use, no new issue starts there
 
 
@@ -26,6 +29,14 @@ class Verdict:
     sha: str  # the commit it reviewed
     text: str  # the hash of the issue text it reviewed against
     land: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Agent:
+    state: str  # running, done, failed, hung, ask or unknown
+    note: str = ""
+    verdict: Verdict | None = None
+    handle: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,23 +52,28 @@ class Entry:
     after: tuple[str, ...] = ()  # "owner/name#n" this entry waits for (`then`)
     branch: str = ""
     stage: str = QUEUED
-    since: float = 0.0  # when the stage was entered or its latest agent started
+    spent: float = 0.0  # seconds on the clock of the stage or its latest agent; a clock that goes back adds none
+    seen: float = 0.0  # this machine's time when the entry was last written by a step
+    unread: float | None = None  # seconds GitHub has not been read; None: the last step read it
     rounds: int = 0
-    starts: Mapping[str, int] = field(default_factory=dict)
+    starts: Mapping[str, int] = field(default_factory=dict)  # per stage, in this review round
+    total: int = 0  # agents started since it was queued or retried
     serial: int = 0  # agents ever started for this entry; never reset, so handles are unique
     agent: str = ""  # handle of the agent now running, else ""
     worktree: str = ""
     pool: str = ""
     pr: int | None = None
+    past: int = 0  # the highest pull request number on the branch when queued; no older one is this entry's
     head: str = ""
     start_sha: str = ""  # the head when the current agent was started
     verdict: Verdict | None = None
     merge_sha: str = ""  # the commit a merge was asked for
     updated_sha: str = ""  # the commit a branch update was asked for
+    enqueued: str = ""  # the commit the queue asked to merge, while GitHub may still hold that request
+    report: Agent | None = None  # the last final report of an agent; `handle` says whose
+    pinged: str = ""  # what the lead was last told, so it is told once
     queue_failures: int = 0
     reason: str = ""  # why it needs the lead, or the last failure
-    extra: Mapping[str, object] = field(default_factory=dict)  # keys this version does not know
-
     @property
     def key(self) -> str:
         return f"{self.repo}#{self.numbers[0]}"
@@ -79,13 +95,10 @@ class Pull:
     in_queue: bool | None = None
     merge_queue: bool | None = None  # the base branch has a GitHub merge queue
     checks: tuple[Check, ...] | None = None  # the required checks only; () means none are configured
-
-
-@dataclass(frozen=True, slots=True)
-class Agent:
-    state: str  # running, done, failed, hung, ask or unknown
-    note: str = ""
-    verdict: Verdict | None = None
+    base: str = ""  # the branch it merges into
+    draft: bool | None = None
+    auto: bool = False  # GitHub's auto-merge is armed
+    objectors: tuple[str, ...] = ()  # people with write access whose latest review requests changes
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +130,7 @@ class Facts:
     holds: int | None = 0  # None: the holds file cannot be read
     approved: frozenset[str] = frozenset()  # commits approved for merge
     ask_repo: bool = False  # the machine file wants approval for this repo
+    main: str = "main"  # the only base a pull request of the queue may have
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +151,7 @@ class Room:
 
 @dataclass(frozen=True, slots=True)
 class Action:
-    """kind: wait, start, enter, merge, update-branch, dequeue, stop-agent, needs-lead or done."""
+    """kind: wait, start, enter, merge, update-branch, dequeue, disarm, stop-agent, needs-lead or done."""
     kind: str
     reason: str = ""
     to: str = ""  # the stage, for start and enter
@@ -145,13 +159,14 @@ class Action:
     pool: str = ""
     handle: str = ""  # the name the new agent must get
     sha: str = ""  # the commit to merge or update
+    on: str = ""  # of a wait: the person or event it needs; "" when the stage's time limit ends it
     verdict: Verdict | None = None
     new_round: bool = False
     merge_failed: bool = False
 
 
-def _wait(reason: str) -> Action:
-    return Action("wait", reason)
+def _wait(reason: str, on: str = "") -> Action:
+    return Action("wait", reason, on=on)
 
 
 def _ask(reason: str) -> Action:
@@ -170,11 +185,12 @@ def _numbers(entry: Entry) -> str:
     return ", ".join(f"#{n}" for n in entry.numbers)
 
 
-def handle_for(entry: Entry, role: str) -> str:
+def handle_for(entry: Entry, role: str, now: float) -> str:
     """The unit name the next agent of this entry runs in. Known before the start, so after a crash the dispatcher finds
-    the agent by it instead of starting a second one. `leads.queue_agent` knows queue agents by the prefix."""
+    the agent by it instead of starting a second one. `leads.queue_agent` knows queue agents by the prefix. The time
+    keeps a name apart from those of a ledger that was lost."""
     repo = re.sub(r"[^A-Za-z0-9]", "_", entry.repo)
-    return f"stile-queue-{repo}-{entry.numbers[0]}-{entry.batch}-{role}-{entry.serial + 1}.scope"
+    return f"stile-queue-{repo}-{entry.numbers[0]}-{entry.batch}-{role}-{entry.serial + 1}-{int(now):x}.scope"
 
 
 def cycles(graph: Mapping[str, Sequence[str]]) -> set[str]:
@@ -217,7 +233,7 @@ def _order(facts: Facts) -> Action | None:
         if b.state == "closed":
             return _ask(f"blocker {b.ref} was closed without a merge")
     waiting = [b.ref for b in facts.blockers if b.state != "merged"]
-    return _wait(f"blocked by {', '.join(waiting)}") if waiting else None
+    return _wait(f"blocked by {', '.join(waiting)}", "blocker") if waiting else None
 
 
 def _approval_missing(entry: Entry, facts: Facts) -> bool:
@@ -227,18 +243,20 @@ def _approval_missing(entry: Entry, facts: Facts) -> bool:
 def _start(entry: Entry, facts: Facts, room: Room, limits: Limits, stage: str) -> Action:
     if (blocked := _order(facts)) is not None:
         return blocked
+    last = f" (last: {entry.reason})" if entry.reason else ""
     if entry.starts.get(stage, 0) >= MAX_STARTS:
-        last = f" (last: {entry.reason})" if entry.reason else ""
         return _ask(f"{stage}: all {MAX_STARTS} starts are used{last}")
+    if entry.total >= MAX_TOTAL_STARTS:
+        return _ask(f"all {MAX_TOTAL_STARTS} starts of the issue are used{last}")
     if room.repo_agents >= limits.per_repo:
-        return _wait(f"{limits.per_repo} agents already run for {entry.repo}")
+        return _wait(f"{limits.per_repo} agents already run for {entry.repo}", "agent slot")
     if room.machine_agents >= limits.max_agents:
-        return _wait(f"{limits.max_agents} agents already run on this machine")
+        return _wait(f"{limits.max_agents} agents already run on this machine", "agent slot")
     pool, why = choose_pool(room.pools, entry.pool, entry.stage == QUEUED)
     if why:
-        return _wait(why)
+        return _wait(why, "pool")
     return Action("start", f"start the {ROLES[stage]}", to=stage, role=ROLES[stage], pool=pool,
-                  handle=handle_for(entry, ROLES[stage]))
+                  handle=handle_for(entry, ROLES[stage], facts.now))
 
 
 # ---------------------------------------------------------------- stages
@@ -247,7 +265,7 @@ def _queued(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     if (blocked := _order(facts)) is not None:
         return blocked
     if room.places >= limits.per_repo:
-        return _wait(f"{limits.per_repo} issues of {entry.repo} are already in progress")
+        return _wait(f"{limits.per_repo} issues of {entry.repo} are already in progress", "place")
     if facts.pull is not None and facts.pull.state == "open":
         return _enter(REVIEWING, f"pull request #{facts.pull.number} is open on its branch")
     return _start(entry, facts, room, limits, IMPLEMENTING)
@@ -287,11 +305,25 @@ def _broken(pull: Pull) -> str:
     return f"required checks failed: {', '.join(red)}" if red else ""
 
 
+def _wrong_base(pull: Pull, facts: Facts) -> Action:
+    return _ask(f"pull request #{pull.number} is against {pull.base or '?'}, not {facts.main}")
+
+
+def _draft(pull: Pull) -> Action | None:
+    if pull.draft is None:
+        return _wait("cannot tell whether the pull request is a draft")
+    return _wait(f"pull request #{pull.number} is a draft") if pull.draft else None
+
+
 def _reviewing(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     pull = facts.pull
     if pull is None:
         return _ask("there is no open pull request to review")
+    if pull.base != facts.main:
+        return _wrong_base(pull, facts)
     if not entry.agent:
+        if (draft := _draft(pull)) is not None:
+            return draft
         if why := _broken(pull):
             return _enter(FIXING, why)
         return _start(entry, facts, room, limits, REVIEWING)
@@ -324,11 +356,14 @@ def _merging(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     pull, v = facts.pull, entry.verdict
     if pull is None:
         return _ask("there is no pull request to merge")
+    if pull.base != facts.main:
+        return _wrong_base(pull, facts)
     if pull.in_queue is None:
         return _wait("cannot tell whether the pull request is in the merge queue")
     reviewed = v is not None and v.land and v.sha == pull.head and v.text == entry.text
     if pull.in_queue:
-        if facts.holds is None or facts.holds or not reviewed or _approval_missing(entry, facts):
+        stop = facts.holds != 0 or not reviewed or pull.objectors or _approval_missing(entry, facts)
+        if stop and _ours(entry, facts):
             return Action("dequeue", "it may not merge now")
         return _wait("in the merge queue")
     if not reviewed:
@@ -338,27 +373,34 @@ def _merging(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
             return _ask(f"the merge of {short(pull.head)} failed {MAX_QUEUE_FAILURES} times")
         return _enter(MERGING, "the merge did not go through", merge_failed=True)
     if facts.holds is None:
-        return _wait("the holds and approvals file cannot be read, so nothing merges")
+        return _wait("the holds and approvals file cannot be read, so nothing merges", "holds file")
     if facts.holds:
-        return _wait("held")
+        return _wait("held", "hold")
     if (blocked := _order(facts)) is not None:
         return blocked
+    if (draft := _draft(pull)) is not None:
+        return draft
+    if pull.objectors:
+        return _wait(f"{', '.join(pull.objectors)} requested changes", "reviewer")
     if pull.checks is None:
         return _wait("the required checks could not be read")
     if not pull.checks:
         return _ask("the base branch has no required checks, so stile cannot merge")
     if why := _broken(pull):
         return _enter(FIXING, why)
-    if skipped := [c.name for c in pull.checks if c.state == "skipped"]:
+    if pull.merge_queue is None:
+        return _wait("cannot tell whether the base branch has a merge queue")
+    # with a merge queue GitHub runs and enforces the required checks again in the merge group, where a job deferred
+    # on the pull request runs; without one a skipped check was never run
+    passed = ("green", "skipped") if pull.merge_queue else ("green",)
+    if not pull.merge_queue and (skipped := [c.name for c in pull.checks if c.state == "skipped"]):
         return _ask(f"required checks were skipped: {', '.join(skipped)}")
-    if waiting := [c for c in pull.checks if c.state != "green"]:
+    if waiting := [c for c in pull.checks if c.state not in passed]:
         return _wait("required checks are not green yet: " + ", ".join(f"{c.name} ({c.state})" for c in waiting))
     if pull.conflicting is None:
         return _wait("GitHub has not said whether the branch merges")
     if _approval_missing(entry, facts):
-        return _wait(f"waits for approval to merge {short(pull.head)}")
-    if pull.merge_queue is None:
-        return _wait("cannot tell whether the base branch has a merge queue")
+        return _wait(f"waits for approval to merge {short(pull.head)}", "approval")
     if not pull.merge_queue:
         if pull.behind is None:
             return _wait("cannot tell whether the branch is behind its base")
@@ -375,6 +417,24 @@ _STAGE_RULES = {QUEUED: _queued, IMPLEMENTING: _implementing, REVIEWING: _review
 
 # ---------------------------------------------------------------- the rules before the stage's own, in order
 
+def _spent(entry: Entry, facts: Facts) -> float:
+    """The seconds on the stage's clock now."""
+    return entry.spent + (max(0.0, facts.now - entry.seen) if entry.seen else 0.0)
+
+
+def _over(entry: Entry, facts: Facts, limits: Limits) -> str:
+    """Why the stage is out of time, or ""."""
+    hours = limits.hours.get(entry.stage)
+    return f"{entry.stage} took more than {hours:g} h" if hours is not None and _spent(entry, facts) > hours * 3600 \
+        else ""
+
+
+def _ours(entry: Entry, facts: Facts) -> bool:
+    """Whether the queue may take the pull request back from GitHub: it asked for the merge itself, or the issue is held.
+    A merge a person asked for is theirs."""
+    return bool(entry.enqueued) or facts.holds != 0
+
+
 def _finished(entry, facts, limits):
     if entry.stage not in (DONE, NEEDS_LEAD):
         return None
@@ -384,11 +444,26 @@ def _finished(entry, facts, limits):
 
 
 def _disabled(entry, facts, limits):
-    return None if facts.enabled else _wait(f"the queue is not enabled for {entry.repo}")
+    if facts.enabled:
+        return None
+    if entry.agent and (why := _over(entry, facts, limits)):
+        return _ask(why)
+    return _wait(f"the queue is not enabled for {entry.repo}", "machine file")
+
+
+def _why_unread(facts: Facts) -> str:
+    return facts.unknown or ("" if facts.text else "the issue text could not be read")
 
 
 def _unread(entry, facts, limits):
-    return _wait(facts.unknown) if facts.unknown else None
+    why = _why_unread(facts)
+    if not why:
+        return None
+    if entry.agent and (over := _over(entry, facts, limits)):
+        return _ask(f"{over}, and {why}")
+    if entry.unread is not None and entry.unread + max(0.0, facts.now - entry.seen) > UNREAD_HOURS * 3600:
+        return _ask(f"unread for more than {UNREAD_HOURS:g} h: {why}")
+    return _wait(why, "GitHub")
 
 
 def _merged(entry, facts, limits):
@@ -398,11 +473,17 @@ def _merged(entry, facts, limits):
     return Action("done", f"pull request #{facts.pull.number} {how}")
 
 
+def _armed(entry, facts, limits):
+    """The queue never arms auto-merge, and one that is armed would merge past every rule here."""
+    if facts.pull is None or facts.pull.state != "open" or not facts.pull.auto:
+        return None
+    return Action("disarm", "auto-merge is armed")
+
+
 def _changed_text(entry, facts, limits):
     if facts.text == entry.text:
         return None
-    return _ask(f"the title or body of {_numbers(entry)} changed since it was queued") if facts.text else \
-        _wait("the issue text could not be read")
+    return _ask(f"the title or body of {_numbers(entry)} changed since it was queued")
 
 
 def _closed(entry, facts, limits):
@@ -413,28 +494,14 @@ def _closed(entry, facts, limits):
     return None
 
 
-def _out_of_time(entry, facts, limits):
-    """A stage's clock runs while its agent does, and while a merge is under way; never while waiting for a place, a
-    pool, a blocker, a hold or an approval."""
-    hours = limits.hours.get(entry.stage)
-    if hours is None or facts.now - entry.since <= hours * 3600:
+def _queued_early(entry, facts, limits):
+    """The queue asks for a merge only in the merging stage; its own request found elsewhere is taken back."""
+    if entry.stage == MERGING or facts.pull is None or not facts.pull.in_queue or not _ours(entry, facts):
         return None
-    if entry.stage == MERGING:
-        if facts.holds != 0 or _approval_missing(entry, facts) or _order(facts) is not None:
-            return None
-    elif not entry.agent or (facts.agent is not None and facts.agent.state == "done"):
-        return None
-    return _ask(f"{entry.stage} took more than {hours:g} h")
+    return Action("dequeue", "it may not merge now")
 
 
-def _queued_unasked(entry, facts, limits):
-    """Only the merging stage may have the pull request in GitHub's merge queue."""
-    if entry.stage == MERGING or facts.pull is None or not facts.pull.in_queue:
-        return None
-    return Action("dequeue", "the queue did not ask for this merge")
-
-
-_GUARDS = (_finished, _disabled, _unread, _merged, _changed_text, _closed, _queued_unasked, _out_of_time)
+_GUARDS = (_finished, _disabled, _unread, _merged, _armed, _changed_text, _closed, _queued_early)
 
 
 def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
@@ -444,8 +511,14 @@ def decide(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     else:
         rule = _STAGE_RULES.get(entry.stage)
         action = rule(entry, facts, room, limits) if rule else _wait(f"unknown stage {entry.stage!r}")
-    if action.kind == "needs-lead" and facts.pull is not None and facts.pull.in_queue:
-        return Action("dequeue", action.reason)  # out of GitHub's queue first; the next step asks the lead
+    if action.kind == "wait" and not action.on and (over := _over(entry, facts, limits)):
+        action = _ask(f"{over}: {action.reason}")
+    pull = facts.pull
+    if action.kind == "needs-lead" and pull is not None:  # out of GitHub's hands first; the next step asks the lead
+        if pull.in_queue and _ours(entry, facts):
+            return Action("dequeue", action.reason)
+        if pull.auto and facts.holds != 0:
+            return Action("disarm", action.reason)
     return action
 
 
@@ -476,32 +549,48 @@ def plan(entries: Sequence[Entry], facts: Mapping[str, Facts], limits: Limits,
 
 
 def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
-    """The entry once `action` has been carried out. A start is recorded before the agent is started."""
-    changes: dict = {}
-    if facts.pull is not None and not facts.unknown:
-        changes.update(pr=facts.pull.number, head=facts.pull.head)
-    if action.kind == "start":
-        changes.update(stage=action.to, since=facts.now, agent=action.handle, pool=action.pool, serial=entry.serial + 1,
+    """The entry once `action` has been carried out. The dispatcher saves it for every action, waits included: the clocks
+    are kept here. `queue_effects` says which saves come before the effect."""
+    passed = max(0.0, facts.now - entry.seen) if entry.seen else 0.0
+    changes: dict = {"seen": facts.now, "spent": entry.spent + passed, "unread": None}
+    if facts.enabled and entry.stage not in (DONE, NEEDS_LEAD) and _why_unread(facts):
+        changes["unread"] = 0.0 if entry.unread is None else entry.unread + passed
+    pull = None if facts.unknown else facts.pull
+    if pull is not None:
+        changes.update(pr=pull.number, head=pull.head)
+        if pull.in_queue is False:
+            changes["enqueued"] = ""
+    if entry.agent and facts.agent is not None and facts.agent.state in FINAL:
+        changes["report"] = replace(facts.agent, handle=entry.agent)
+    if action.kind == "wait":
+        # the clock does not run while it needs someone or something else; an unread GitHub is not that, or a flaky
+        # one would extend every limit
+        if action.on not in ("", "GitHub") and not entry.agent:
+            changes["spent"] = 0.0
+    elif action.kind == "start":
+        changes.update(stage=action.to, spent=0.0, agent=action.handle, pool=action.pool, serial=entry.serial + 1,
+                       total=entry.total + 1,
                        starts={**entry.starts, action.to: entry.starts.get(action.to, 0) + 1},
                        start_sha=facts.pull.head if facts.pull else "")
     elif action.kind == "enter":
         changes.update(stage=action.to, agent="", reason=action.reason)
         if action.to != entry.stage:
-            changes["since"] = facts.now
+            changes["spent"] = 0.0
         if action.verdict is not None:
             changes["verdict"] = action.verdict
         elif action.to == REVIEWING:
             changes["verdict"] = None
-        if action.new_round:
-            changes["rounds"] = entry.rounds + 1
+        if action.new_round:  # only here do the reviewer's and the fixer's starts begin again
+            changes.update(rounds=entry.rounds + 1,
+                           starts={k: n for k, n in entry.starts.items() if k not in (REVIEWING, FIXING)})
         if action.merge_failed:
             changes.update(queue_failures=entry.queue_failures + 1, merge_sha="")
     elif action.kind == "merge":
-        changes["merge_sha"] = action.sha
+        changes.update(merge_sha=action.sha, enqueued=action.sha)
     elif action.kind == "update-branch":
         changes["updated_sha"] = action.sha
     elif action.kind == "dequeue":
-        changes["merge_sha"] = ""
+        changes.update(merge_sha="", enqueued="")
     elif action.kind == "stop-agent":
         changes["agent"] = ""
     elif action.kind == "needs-lead":

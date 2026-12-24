@@ -11,6 +11,7 @@ class FakeReader:
         self.numbers: dict[tuple[str, int], Issue] = {}
         self.pull_of: dict[str, object] = {}  # branch -> Pull
         self.branches: set[str] = set()
+        self.last: dict[str, int] = {}
         self.calls: list[str] = []
 
     def issue(self, slug, number, title="t", body="b", open=True, **more):
@@ -32,6 +33,10 @@ class FakeReader:
         self._call(f"pulls {slug}")
         return {w.key: self.pull_of.get(w.branch) for w in wants}
 
+    def last_pull(self, slug, branch):
+        self._call(f"last {slug}")
+        return self.last.get(branch, 0)
+
     def branch_exists(self, slug, branch):
         self._call(f"branch {slug}")
         return branch in self.branches
@@ -40,6 +45,7 @@ class FakeReader:
 class FakeEffects:
     def __init__(self, on: bool = True):
         self.on, self.writes, self.agents, self.found, self.pool_list = on, [], {}, "", None
+        self.running: tuple[str, ...] = ()
 
     def _write(self, *what):
         if not self.on:
@@ -55,6 +61,9 @@ class FakeEffects:
 
     def existing(self, repo, number):
         return self.found
+
+    def live(self, repo, number):
+        return self.running
 
     def pools(self):
         return self.pool_list

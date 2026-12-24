@@ -2,7 +2,7 @@
 
 `queue.json` is the run ledger: {"batches": n, "entries": {"repo#n": entry}}. `queue-marks.json` holds what only a person
 or lead sets: {"issues": {"repo#n": {"holds": [{"sha"}], "approvals": [sha]}}}. Both are written under one lock, mode
-0600, atomically; keys this version does not know are kept. Unreadable is an error, never "nothing": a missing ledger is
+0600, atomically; a key stile does not know is an error (ADR 0006). Unreadable is an error, never "nothing": a missing ledger is
 an empty queue, but a missing marks file beside a ledger with entries is unreadable, so a lost hold never lets a merge
 through."""
 from __future__ import annotations
@@ -16,13 +16,14 @@ from .admit import _flock
 from .errors import StileError
 from .machine import Placement
 from .paths import paths_for
-from .queue_rules import STAGES, Entry, Verdict
+from .queue_rules import STAGES, Agent, Entry, Verdict
 
 LOCK_S = 30.0
 _TYPES = {"repo": str, "queued_by": str, "queued_at": (int, float), "text": str, "batch": int, "ask_before_merge": bool,
-          "branch": str, "stage": str, "since": (int, float), "rounds": int, "serial": int, "agent": str,
-          "worktree": str, "pool": str, "pr": (int, type(None)), "head": str, "start_sha": str, "merge_sha": str,
-          "updated_sha": str, "queue_failures": int, "reason": str}
+          "branch": str, "stage": str, "spent": (int, float), "seen": (int, float), "unread": (int, float, type(None)),
+          "rounds": int, "total": int, "serial": int, "agent": str, "worktree": str, "pool": str,
+          "pr": (int, type(None)), "past": int, "head": str, "start_sha": str, "merge_sha": str, "updated_sha": str,
+          "enqueued": str, "pinged": str, "queue_failures": int, "reason": str}
 _REQUIRED = ("repo", "numbers", "queued_by", "queued_at", "text", "batch", "stage")
 
 
@@ -34,7 +35,6 @@ def state_dir(p: Placement) -> str:
 class Ledger:
     entries: dict[str, Entry] = field(default_factory=dict)
     batches: int = 0
-    extra: dict = field(default_factory=dict)
 
     def covering(self, repo: str, number: int) -> Entry | None:
         return next((e for e in self.entries.values() if e.repo == repo and number in e.numbers), None)
@@ -64,10 +64,30 @@ def _write(path: str, data) -> None:
     _write_json_atomic(path, data, mode=0o600)
 
 
+def _verdict(v) -> Verdict | None:
+    if v is None:
+        return None
+    if not (isinstance(v, dict) and set(v) == {"agent", "sha", "text", "land"} and isinstance(v["land"], bool)
+            and all(isinstance(v[k], str) for k in ("agent", "sha", "text"))):
+        raise ValueError("verdict is not {agent, sha, text, land}")
+    return Verdict(v["agent"], v["sha"], v["text"], v["land"])
+
+
+def _report(r) -> Agent | None:
+    if r is None:
+        return None
+    if not (isinstance(r, dict) and set(r) == {"state", "note", "verdict", "handle"}
+            and all(isinstance(r[k], str) for k in ("state", "note", "handle"))):
+        raise ValueError("report is not {handle, state, note, verdict}")
+    return Agent(r["state"], r["note"], _verdict(r["verdict"]), r["handle"])
+
+
 def entry_from(d: dict) -> Entry:
-    """ValueError when a field is missing or has another type."""
+    """ValueError when a field is missing, unknown or of another type."""
     if not isinstance(d, dict) or any(k not in d for k in _REQUIRED):
         raise ValueError("an entry lacks a required key")
+    if unknown := set(d) - {f.name for f in dataclasses.fields(Entry)}:
+        raise ValueError(f"unknown key {sorted(unknown)[0]!r}")
     for k, t in _TYPES.items():
         if k in d and (not isinstance(d[k], t) or (isinstance(d[k], bool) and t is not bool)):
             raise ValueError(f"{k} has the wrong type")
@@ -80,23 +100,14 @@ def entry_from(d: dict) -> Entry:
         raise ValueError("starts must count per stage")
     if d["stage"] not in STAGES:
         raise ValueError(f"unknown stage {d['stage']!r}")
-    v = d.get("verdict")
-    if v is not None:
-        if not (isinstance(v, dict) and all(isinstance(v.get(k), str) for k in ("agent", "sha", "text"))
-                and isinstance(v.get("land"), bool)):
-            raise ValueError("verdict is not {agent, sha, text, land}")
-        v = Verdict(v["agent"], v["sha"], v["text"], v["land"])
-    known = {f.name for f in dataclasses.fields(Entry)} - {"extra"}
-    got = {k: d[k] for k in known if k in d}
-    got.update(numbers=tuple(numbers), after=tuple(after), starts=dict(starts), verdict=v)
-    return Entry(**got, extra={k: x for k, x in d.items() if k not in known})
+    return Entry(**{**d, "numbers": tuple(numbers), "after": tuple(after), "starts": dict(starts),
+                    "verdict": _verdict(d.get("verdict")), "report": _report(d.get("report"))})
 
 
 def entry_dict(e: Entry) -> dict:
-    d = {f.name: getattr(e, f.name) for f in dataclasses.fields(Entry) if f.name != "extra"}
-    d.update(numbers=list(e.numbers), after=list(e.after), starts=dict(e.starts),
-             verdict=e.verdict and dataclasses.asdict(e.verdict))
-    return {**e.extra, **d}
+    d = dataclasses.asdict(e)  # the verdict and the report become dicts
+    d.update(numbers=list(e.numbers), after=list(e.after), starts=dict(e.starts))
+    return d
 
 
 def load_ledger(folder: str) -> Ledger:
@@ -105,25 +116,26 @@ def load_ledger(folder: str) -> Ledger:
     if data is None:
         return Ledger()
     try:
-        if not (isinstance(data, dict) and isinstance(data.get("entries"), dict) and type(data.get("batches")) is int):
+        if not (isinstance(data, dict) and set(data) == {"batches", "entries"} and isinstance(data["entries"], dict)
+                and type(data["batches"]) is int):
             raise ValueError("not {batches, entries}")
         entries = {k: entry_from(v) for k, v in data["entries"].items()}
     except ValueError as e:
         raise StileError(f"the queue ledger {path} is damaged ({e}); fix or delete it") from e
-    return Ledger(entries, data["batches"], {k: v for k, v in data.items() if k not in ("entries", "batches")})
+    return Ledger(entries, data["batches"])
 
 
 def save_ledger(folder: str, ledger: Ledger) -> None:
-    _write(os.path.join(folder, "queue.json"), {**ledger.extra, "batches": ledger.batches,
-                                               "entries": {k: entry_dict(e) for k, e in ledger.entries.items()}})
+    _write(os.path.join(folder, "queue.json"),
+           {"batches": ledger.batches, "entries": {k: entry_dict(e) for k, e in ledger.entries.items()}})
 
 
 def load_marks(folder: str) -> dict:
     """The whole marks file. A StileError when it cannot be read, a missing one included."""
     path = os.path.join(folder, "queue-marks.json")
     data = _read(path, "the holds and approvals file")
-    ok = isinstance(data, dict) and isinstance(data.get("issues"), dict) and all(
-        isinstance(m, dict) and isinstance(m.get("holds", []), list) and isinstance(m.get("approvals", []), list)
+    ok = isinstance(data, dict) and set(data) == {"issues"} and isinstance(data["issues"], dict) and all(
+        isinstance(m, dict) and set(m) <= {"holds", "approvals"} and isinstance(m.get("holds", []), list) and isinstance(m.get("approvals", []), list)
         and all(isinstance(s, str) for s in m.get("approvals", [])) for m in data["issues"].values())
     if not ok:
         what = "is missing" if data is None else "is not {issues: {issue: {holds, approvals}}}"

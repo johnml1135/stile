@@ -2,16 +2,20 @@
 import json
 import re
 import unittest
+from dataclasses import replace
 
 from stile.queue_github import GhReader, ReadFailed, Want, check_states, required_names
-from stile.queue_rules import Check
+from stile.queue_rules import Check, Entry, Facts, Limits, Room, Verdict, decide
 
 SHA = "a" * 40
 
 
-def run_(name="build", conclusion="SUCCESS", status="COMPLETED", app=1):
-    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
-            "checkSuite": {"app": {"databaseId": app}}}
+def run_(name="build", conclusion="SUCCESS", status="COMPLETED", app=1, at="2026-01-02T00:00:00Z", workflow=1):
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "startedAt": at,
+            "checkSuite": {"app": {"databaseId": app}, "workflowRun": {"workflow": {"id": workflow}}}}
+
+
+LATER = "2026-01-02T00:05:00Z"
 
 
 def status(context="ci", state="SUCCESS"):
@@ -34,10 +38,17 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.state(run_("other")), "missing")
         self.assertEqual(self.state(run_(app=2), app=1), "missing")
 
-    def test_of_several_runs_the_worst_counts(self):
-        self.assertEqual(self.state(run_(), run_(conclusion="SKIPPED")), "skipped")
-        self.assertEqual(self.state(run_(), run_(status="QUEUED")), "pending")
-        self.assertEqual(self.state(run_(status="QUEUED"), run_(conclusion="FAILURE")), "red")
+    def test_only_the_latest_run_of_a_workflow_counts(self):
+        cancelled = run_(conclusion="CANCELLED")
+        self.assertEqual(self.state(cancelled, run_(at=LATER)), "green")
+        self.assertEqual(self.state(run_(at=LATER), cancelled), "green")
+        self.assertEqual(self.state(run_(), run_(conclusion="FAILURE", at=LATER)), "red")
+        self.assertEqual(self.state(run_(), run_(conclusion="SKIPPED", at=LATER)), "skipped")
+        self.assertEqual(self.state(run_(), run_(status="QUEUED", at=None)), "pending")  # not started: the newest
+
+    def test_runs_of_different_workflows_with_one_name_all_count(self):
+        self.assertEqual(self.state(run_(conclusion="FAILURE"), run_(workflow=2, at=LATER)), "red")
+        self.assertEqual(self.state(run_(conclusion="SKIPPED"), run_(workflow=2, at=LATER)), "skipped")
 
     def test_commit_statuses(self):
         got = check_states([("a", None), ("b", None), ("c", None)],
@@ -63,9 +74,34 @@ def nodes(*items):
 
 
 def pull_node(number=7, **kw):
-    return {**dict(number=number, state="OPEN", createdAt="2026-01-02T00:00:00Z", headRefName="queue/issue-1",
-                   headRefOid=SHA, baseRefName="main", isCrossRepository=False, isInMergeQueue=False,
-                   mergeable="MERGEABLE"), **kw}
+    return {**dict(number=number, state="OPEN", headRefName="queue/issue-1", headRefOid=SHA, baseRefName="main",
+                   isCrossRepository=False, isInMergeQueue=False, mergeable="MERGEABLE", isDraft=False,
+                   autoMergeRequest=None, latestOpinionatedReviews=nodes()), **kw}
+
+
+class DeferredChecksTest(unittest.TestCase):
+    """A pull request of a repo whose CI cancels superseded runs, defers some required jobs to the merge group and
+    merges through a merge queue."""
+
+    def test_it_reads_as_passed_and_enters_the_merge_queue(self):
+        gh = Gh()
+        gh.merge_queue = {"id": "q"}
+        gh.required = [{"context": n} for n in ("lint", "test", "sandbox", "smoke")]
+        first, again = "2026-01-02T06:21:00Z", "2026-01-02T06:23:00Z"
+        gh.rollup = {"contexts": nodes(
+            run_("lint", "CANCELLED", at=first), run_("lint", at=again),
+            run_("test", "CANCELLED", at=first), run_("test", at=again),
+            run_("sandbox", "SKIPPED", at=first),
+            run_("sandbox", "SKIPPED", at=again),
+            run_("smoke", "SKIPPED", at=again))}
+        pull = GhReader("gh", gh).pulls("o/r", [Want("k", 7, "queue/issue-1")])["k"]
+        self.assertEqual([c.state for c in pull.checks], ["green", "green", "skipped", "skipped"])
+        entry = Entry("r", (1,), "owner", 0.0, "x", 1, stage="merging", verdict=Verdict("h", SHA, "x", True))
+        action = decide(entry, Facts(0.0, text="x", pull=pull), Room(), Limits())
+        self.assertEqual((action.kind, action.sha), ("merge", SHA))
+        without = decide(entry, Facts(0.0, text="x", pull=replace(pull, merge_queue=False, behind=False)), Room(),
+                         Limits())
+        self.assertEqual(without.kind, "needs-lead")
 
 
 class Gh:
@@ -77,6 +113,7 @@ class Gh:
         self.rollup = {"contexts": nodes(run_())}
         self.required = [{"context": "build"}]
         self.fail = ""
+        self.merge_queue = None
 
     def __call__(self, argv):
         self.argv.append(argv)
@@ -105,8 +142,10 @@ class Gh:
             repo[alias] = {"nodes": self.pulls}
         for alias in re.findall(r"(p\d+):pullRequest\(", query):
             repo[alias] = self.pulls[0]
+        if "{pullRequests(" in query:
+            repo["pullRequests"] = {"nodes": self.pulls}
         if "mergeQueue(" in query:
-            repo["mergeQueue"] = None
+            repo["mergeQueue"] = self.merge_queue
         if "object(" in query:
             repo["object"] = {"statusCheckRollup": self.rollup}
         return json.dumps({"data": {"repository": repo}})
@@ -117,8 +156,8 @@ class ReaderTest(unittest.TestCase):
         self.gh = Gh()
         self.reader = GhReader("gh", self.gh)
 
-    def pull(self, number=None, since=0.0):
-        return self.reader.pulls("o/r", [Want("k", number, "queue/issue-1", since)])["k"]
+    def pull(self, number=None, past=0):
+        return self.reader.pulls("o/r", [Want("k", number, "queue/issue-1", past)])["k"]
 
     def test_issues_are_read_in_one_query_with_their_blockers(self):
         got = self.reader.issues("o/r", [1, 2, 1])
@@ -145,7 +184,20 @@ class ReaderTest(unittest.TestCase):
         self.assertIsNone(self.pull())
         self.gh.pulls = [pull_node(state="MERGED")]
         self.assertEqual(self.pull().state, "merged")
-        self.assertIsNone(self.pull(since=4e9))
+        self.assertIsNone(self.pull(past=7))  # it was there when the issue was queued
+        self.assertEqual(self.reader.last_pull("o/r", "queue/issue-1"), 7)
+        self.gh.pulls = []
+        self.assertEqual(self.reader.last_pull("o/r", "queue/issue-1"), 0)
+
+    def test_the_base_draft_auto_merge_and_who_requests_changes(self):
+        def review(login, kind="User", state="CHANGES_REQUESTED"):
+            return {"state": state, "author": {"__typename": kind, "login": login}}
+
+        self.gh.pulls = [pull_node(baseRefName="release", isDraft=True, autoMergeRequest={"enabledAt": "x"},
+                                   latestOpinionatedReviews=nodes(review("zed"), review("bot", "Bot"),
+                                                                  review("ann", state="APPROVED")))]
+        got = self.pull()
+        self.assertEqual((got.base, got.draft, got.auto, got.objectors), ("release", True, True, ("zed",)))
 
     def test_a_failed_or_short_answer_is_an_error(self):
         for fail in ("graphql", "/rules/", "/branches/", "/compare/"):

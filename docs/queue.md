@@ -14,7 +14,8 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 | `stile queue status [<repo>\|<issue>]` | stage, agent, pool, PR, what it waits for |
 | `stile queue show <issue>` | everything needed to discuss it: last report, change, review, notes; `summary`, `diff` and `watch` (live transcript) give one part |
 | `stile queue tell <issue> "<text>"` | a running agent reads it at its next step; otherwise the issue goes to fixing with it; also answers an agent's question |
-| `stile queue approve <issue>`, `retry <issue>` | allow a merge that waits for approval, for the commit shown; start again after `needs-lead` with fresh limits |
+| `stile queue approve <issue> --sha <commit>`, `retry <issue>` | allow a merge that waits for approval, for the commit that `show` prints (7 characters or more); start again after `needs-lead` with fresh limits |
+| `stile queue remove <issue>` | drop the entry when no agent of it is live; its branch, worktree and PR stay |
 | `stile queue stop <issue>` | stops the agent now; its branch, worktree and uncommitted work stay (ADR 0002) |
 | `stile queue step --dry-run` | what the dispatcher would do now for each issue, and why, from real reads and with no effects |
 | `stile owner-log [--lead <name>] [--since <time>]` | what the owner told leads and agents |
@@ -31,7 +32,7 @@ agent's report only to choose carry on, retry or ask the lead; unsure means ask.
   said LAND for exactly that commit (`--match-head-commit`). No required checks means `needs-lead`. A new commit needs a new review.
   With a GitHub merge queue the PR enters it; without one stile updates the branch, and the checks and review run again if that changed it.
   An issue or a whole repo can be marked to wait for approval. An agent that merges by itself is a known limit, since agents share one GitHub account; its brief forbids it.
-- **Limits**: every start goes through stile's admission and agent slices. Per issue: two fix rounds, three starts and a time limit per
+- **Limits**: every start goes through stile's admission and agent slices. Per issue: two fix rounds, three starts per agent and round, twelve in all, and a time limit per
   stage; a crash, a hang, red checks or a conflict use up a start, and running out ends in `needs-lead`. Machine-wide cap on agents beside
   the cap per repo. One dispatcher at a time, under a lock; after a restart it finds its running agents before it starts any.
 - **Order**: issues run in parallel unless a GitHub "blocked by" link says otherwise; a blocker counts as done when its PR has merged. A cycle, or a blocker closed without a merge, goes to `needs-lead`.
@@ -44,23 +45,32 @@ agent's report only to choose carry on, retry or ask the lead; unsure means ask.
 The rules are one table in `stile/queue_rules.py`; each choice here starts or merges less.
 
 - **Enabled**: the queue is off until `[queue] repos` names a repo (`per_repo` 1 to 3, `max_agents` 3 by default).
-- **Starts and rounds** count over the issue's whole time in the queue: three starts of the implementer, three of the reviewer
-  and three of the fixer, until `retry`. Red checks and conflicts use a fixer start, not a fix round.
-- **Time limits** (4 h implementing, 1 h reviewing, 2 h fixing, 6 h merging) run from the latest start of the stage's agent, or
-  from entering `merging`. Passing one is `needs-lead`, not another start. The clock does not run while the issue waits for a
-  place, a pool, a blocker, a hold or an approval.
-- **Checks**: only `success` is green. Skipped or neutral is `needs-lead`; missing or pending waits. Required checks are those of
-  the base branch's protection and rulesets; a failed read of either means unknown.
+- **Starts and rounds**: three starts of each agent; the reviewer's and the fixer's count again from zero only after a fix
+  round, and an issue gets twelve starts in all until `retry`. Red checks and conflicts use a fixer start, not a fix round.
+- **Time limits** (4 h implementing, 1 h reviewing, 2 h fixing, 6 h merging) count from the latest start of the stage's agent,
+  or from entering `merging`; passing one is `needs-lead`, not another start. The clock does not run while the issue waits
+  for a place, a pool, a blocker, a hold, an approval or a person who requested changes. A clock that goes back adds no time.
+- **GitHub unread**: an agent's time limit still applies; after 2 h without a read the lead is asked.
+- **The pull request** must be against the repo's `main`; any other base is `needs-lead`. A draft is waited for, up to the
+  stage's limit. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the
+  issue was queued.
+- **Checks**: of each workflow's runs of a required check only the latest counts. Green is `success`. With a merge queue on
+  the base, `skipped` is good enough to enter it, because GitHub runs and enforces the check in the merge group (CI that
+  defers jobs to the merge group skips them on the PR); without one it is `needs-lead`. Missing or pending waits. Required
+  checks are those of the base branch's protection and rulesets; a failed read of either means unknown.
+- **A person's review** requesting changes (write access) is waited for.
 - **A review** also names the issue text it was made against, so a changed and accepted text needs a new one.
 - **Holds**: any hold on any of the entry's issues stops the merge, whatever commit it names. A marks file that is missing while
   the ledger has entries counts as unreadable.
-- **Merge queue**: only the `merging` stage may have the PR in it; a hold, a changed text or any other stop takes it out first.
+- **Merge queue**: only the `merging` stage asks for a merge. The queue takes out of GitHub's merge queue what it put
+  there, or anything while the issue is held; a merge a person asked for is theirs. It never arms auto-merge, and disarms
+  it on an entry it is working on.
 - **Blockers** are GitHub's links and the `then` order together. An outside blocker is done when it is closed and a PR that
   closes it has merged.
 - **`then` and `--one-pr`** do not combine. `add` needs the lead for every issue it names; an agent counts as the lead only
   from the pane stored in the registration.
 - **`retry`** queues the issue again, behind the others, with fresh limits and the present title and body; an open PR on its
-  branch is reviewed afresh.
+  branch is reviewed afresh. It refuses while an agent of the issue is live.
 - **Branch**: an entry works on `queue/issue-<first number>`.
 
 Built so far: the ledger, the commands, the decisions and the reads. Starting agents, labels, links, merging and pings are behind
