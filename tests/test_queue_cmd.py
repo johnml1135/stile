@@ -1,0 +1,328 @@
+"""`stile queue` commands (stile/queue_cmd.py), with GitHub and the effects faked."""
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from argparse import Namespace
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from stile import cli, leads, queue_cmd, queue_effects, queue_state
+from stile.errors import MachineError, Refused, StileError, Usage
+from stile.queue_github import BlockedBy
+from stile.queue_rules import Check, Pull, Verdict
+from tests.fixtures import machine_from_raw, min_raw, posix_only
+from tests.queue_fakes import FakeEffects, FakeReader
+
+SLUG = "example/lib"
+HEAD = "a" * 40
+OWNER: dict = {}
+
+
+def raw(queue=None, tabs_cmd=()):
+    r = min_raw()
+    r["repos"].append({"name": "lib", "merge": "pr", "placements": ["wsl"], "origin": f"https://github.com/{SLUG}.git"})
+    r["queue"] = {"repos": ["lib"]} if queue is None else queue
+    r["agents"] = {"tabs": list(tabs_cmd)} if tabs_cmd else {}
+    return r
+
+
+class MachineKeyTest(unittest.TestCase):
+    def test_off_unless_a_repo_is_enabled(self):
+        r = raw()
+        del r["queue"]
+        q = machine_from_raw(r).queue
+        self.assertEqual((q.repos, q.per_repo, q.max_agents, q.implement_hours, q.merge_hours), ((), 3, 3, 4.0, 6.0))
+
+    def test_only_pr_repos_and_at_most_three_per_repo(self):
+        for bad in ({"repos": ["r"]}, {"repos": ["nope"]}, {"ask_before_merge": ["r"]}, {"per_repo": 4},
+                    {"max_agents": 0}, {"review_hours": 0}, {"rounds": 3}):
+            with self.assertRaises(MachineError, msg=bad):
+                machine_from_raw(raw(bad))
+
+
+@posix_only
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.state = os.path.join(self.dir, "state")
+        self.gh, self.world = FakeReader(), FakeEffects()
+        for n in (101, 102, 104):
+            self.gh.issue(SLUG, n, title=f"issue {n}")
+        for target, value in (("stile.queue_state.state_dir", lambda p: self.state),
+                              ("stile.leads.state_file", lambda p: os.path.join(self.state, "leads.json")),
+                              ("stile.leads.queue_agent", self.queue_agent),
+                              ("stile.queue_cmd.reader", lambda m, p: self.gh),
+                              ("stile.queue_cmd.effects", lambda m, p: self.world)):
+            patch = mock.patch(target, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.tabs_file = os.path.join(self.dir, "tabs.json")
+        self.tabs(("t1", "lib-lead", "p1"), ("t2", "other", "p2"), ("t1", "lib-lead", "p-worker"))
+        script = "import sys; sys.stdout.write(open(sys.argv[1]).read())"
+        self.m = machine_from_raw(raw(tabs_cmd=[sys.executable, "-c", script, self.tabs_file]))
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in (*leads.AGENT_ENV, *self.m.guardrails.agent_env, "HERDR_PANE_ID", leads.QUEUE_ENV):
+            os.environ.pop(k, None)
+
+    def queue_agent(self, env, proc_cgroup=None):
+        return bool(env.get(leads.QUEUE_ENV))
+
+    def tabs(self, *rows):
+        Path(self.tabs_file).write_text(json.dumps([{"tab": t, "name": n, "pane": p} for t, n, p in rows]))
+
+    def add(self, *words, one_pr=False, ask=False, env=OWNER, repo="lib"):
+        return queue_cmd.add(self.m, "wsl", repo, words, one_pr=one_pr, ask=ask, env=env)
+
+    def run_cmd(self, fn, **args):
+        return fn(self.m, "wsl", Namespace(**args))
+
+    def ledger(self):
+        return queue_state.load_ledger(self.state)
+
+    def put(self, key="lib#101", **kw):
+        import dataclasses
+        ledger = self.ledger()
+        ledger.put(dataclasses.replace(ledger.entries[key], **kw))
+        queue_state.save_ledger(self.state, ledger)
+
+    def open_pull(self, n=101, **kw):
+        base = dict(number=7, head=HEAD, state="open", conflicting=False, behind=False, in_queue=False,
+                    merge_queue=False, checks=(Check("build", "green"),))
+        self.gh.pull_of[f"queue/issue-{n}"] = Pull(**{**base, **kw})
+
+
+class AddTest(Base):
+    def test_a_batch_with_then_records_the_order_and_writes_labels_and_links(self):
+        new, missed = self.add("101", "#102", "then", "104")
+        self.assertEqual(missed, [])
+        self.assertEqual([(e.key, e.stage, e.after, e.batch) for e in new], [
+            ("lib#101", "queued", (), 1), ("lib#102", "queued", (), 1),
+            ("lib#104", "queued", ("example/lib#101", "example/lib#102"), 1)])
+        self.assertEqual((new[0].queued_by, new[0].branch), ("owner", "queue/issue-101"))
+        self.assertIn(("link", "lib", 104, 101), self.world.writes)
+        self.assertIn(("label", "lib", 101, "queued"), self.world.writes)
+        self.assertEqual(queue_state.load_marks(self.state), {"issues": {}})
+
+    def test_without_effects_the_issues_are_queued_and_the_answer_says_what_was_not_written(self):
+        self.world = queue_effects.NotSwitchedOn()
+        new, missed = self.add("101", "then", "102")
+        self.assertEqual(len(new), 2)
+        self.assertEqual(missed, ["writing labels is not switched on yet",
+                                  'writing "blocked by" links is not switched on yet'])
+
+    def test_one_pr_is_one_entry_and_takes_no_then(self):
+        new, _ = self.add("101", "102", one_pr=True, ask=True)
+        self.assertEqual([(e.numbers, e.ask_before_merge) for e in new], [((101, 102), True)])
+        with self.assertRaises(Usage):
+            self.add("104", "then", "101", one_pr=True)
+
+    def test_refuses_a_repo_that_does_not_land_by_pull_request_or_is_not_enabled(self):
+        with self.assertRaisesRegex(Refused, 'merge = "pr"'):
+            self.add("101", repo="r")
+        self.m = machine_from_raw(raw({"repos": []}))
+        with self.assertRaisesRegex(Refused, "not enabled"):
+            self.add("101")
+
+    def test_refuses_closed_and_already_queued_issues_and_reads_nothing_into_the_ledger_on_failure(self):
+        self.gh.issue(SLUG, 103, open=False)
+        with self.assertRaisesRegex(Refused, "#103 is closed"):
+            self.add("101", "103")
+        self.gh.fail = True
+        with self.assertRaises(StileError):
+            self.add("101")
+        self.assertEqual(self.ledger().entries, {})
+        self.gh.fail = False
+        self.add("101", "102", one_pr=True)
+        for words in (["101"], ["102"]):
+            with self.assertRaisesRegex(Refused, "already queued"):
+                self.add(*words)
+
+    def test_bad_words(self):
+        for words in (["x"], ["0"], ["then", "101"], ["101", "then"], ["101", "101"]):
+            with self.assertRaises(Usage, msg=words):
+                self.add(*words)
+
+    def test_what_exists_already_goes_to_the_lead_instead_of_a_second_start(self):
+        self.gh.issue(SLUG, 101, open_pulls=(9,))
+        self.gh.branches.add("queue/issue-102")
+        new, _ = self.add("101", "102")
+        self.assertEqual([e.stage for e in new], ["needs-lead", "needs-lead"])
+        self.assertIn("#9", new[0].reason)
+        self.assertIn("branch queue/issue-102", new[1].reason)
+        self.world.found = "a local worktree"
+        self.assertEqual(self.add("104")[0][0].reason, "found a local worktree")
+
+    def test_a_queue_agent_may_not_and_an_agent_must_be_the_registered_lead_in_its_pane(self):
+        with self.assertRaisesRegex(Refused, "agent of the queue"):
+            self.add("101", env={leads.QUEUE_ENV: "h"})
+        agent = {"CLAUDECODE": "1", "HERDR_PANE_ID": "p1"}
+        with self.assertRaisesRegex(Refused, "no lead is registered"):
+            self.add("101", env=agent)
+        leads.register(self.m, "wsl", "lib", tab="t1", take_over=False, env=OWNER)  # two panes: none stored
+        with self.assertRaises(Refused):
+            self.add("101", env=agent)
+        leads.register(self.m, "wsl", "lib", tab=None, take_over=False, env=agent)
+        for other in ("p2", "p-worker", "p-unknown"):
+            with self.assertRaises(Refused, msg=other):
+                self.add("101", env={**agent, "HERDR_PANE_ID": other})
+        with self.assertRaises(Refused):
+            self.add("101", env={"CODEX_THREAD_ID": "1"})  # any agent program of the machine file
+        self.assertEqual(self.add("101", env=agent)[0][0].queued_by, "lib-lead (tab t1)")
+        leads.register(self.m, "wsl", "lib#102", tab="t2", take_over=False, env=OWNER)
+        with self.assertRaises(Refused):
+            self.add("102", env=agent)  # the issue's own lead wins
+
+
+class CommandTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.add("101", "102")
+
+    def reviewed(self, land=True, **kw):
+        entry = self.ledger().entries["lib#101"]
+        self.put(**{**dict(stage="merging", verdict=Verdict("h", HEAD, entry.text, land), pr=7, since=time.time()), **kw})
+
+    def test_status_says_what_each_waits_for(self):
+        self.open_pull()
+        self.put(stage="merging", verdict=None)
+        got = self.run_cmd(queue_cmd.cmd_status, target=None)
+        self.assertEqual([r["issue"] for r in got["queue"]], ["lib#101", "lib#102"])
+        self.assertIn("no LAND review", got["queue"][0]["waits"])
+        self.assertEqual(len(self.run_cmd(queue_cmd.cmd_status, target="102")["queue"]), 1)
+        self.assertEqual(len(self.run_cmd(queue_cmd.cmd_status, target="lib")["queue"]), 2)
+
+    def test_show_gives_the_entry_the_pull_request_and_the_marks(self):
+        self.open_pull()
+        self.reviewed()
+        got = self.run_cmd(queue_cmd.cmd_show, issue="lib#101")
+        self.assertEqual((got["pull"]["head"], got["entry"]["verdict"]["sha"]), (HEAD, HEAD))
+        for part in ("https://github.com/example/lib/issues/101", "build=green", "LAND"):
+            self.assertIn(part, got["text"])
+        json.dumps(got)
+
+    def test_approve_allows_the_reviewed_commit_only(self):
+        with self.assertRaisesRegex(Refused, "reviewed commit"):
+            self.run_cmd(queue_cmd.cmd_approve, issue="101")
+        self.reviewed(ask_before_merge=True, since=1.0)
+        self.open_pull()
+        self.assertEqual(self.run_cmd(queue_cmd.cmd_approve, issue="101")["approved"], HEAD)
+        self.assertEqual(queue_state.load_marks(self.state)["issues"]["lib#101"]["approvals"], [HEAD])
+        self.assertGreater(self.ledger().entries["lib#101"].since, 1.0)
+        os.unlink(os.path.join(self.state, "queue-marks.json"))
+        with self.assertRaises(StileError):
+            self.run_cmd(queue_cmd.cmd_approve, issue="101")
+
+    def test_retry_queues_again_with_fresh_limits_and_the_present_text(self):
+        with self.assertRaisesRegex(Refused, "needs-lead"):
+            self.run_cmd(queue_cmd.cmd_retry, issue="101")
+        old = self.ledger().entries["lib#101"]
+        self.put(stage="needs-lead", rounds=2, starts={"reviewing": 3}, serial=3, pr=7, reason="x",
+                 verdict=Verdict("h", HEAD, old.text, True))
+        self.gh.issue(SLUG, 101, title="new title")
+        self.assertTrue(self.run_cmd(queue_cmd.cmd_retry, issue="101")["text_changed"])
+        e = self.ledger().entries["lib#101"]
+        self.assertEqual((e.stage, e.rounds, e.starts, e.serial, e.pr, e.verdict, e.reason),
+                         ("queued", 0, {}, 3, None, None, ""))
+        self.assertNotEqual(e.text, old.text)
+
+    def test_stop_marks_the_issue_and_stops_its_agent_or_says_it_could_not(self):
+        self.put(stage="implementing", agent="h")
+        self.assertIsNone(self.run_cmd(queue_cmd.cmd_stop, issue="101")["not_done"])
+        self.assertIn(("stop", "h"), self.world.writes)
+        e = self.ledger().entries["lib#101"]
+        self.assertEqual((e.stage, e.agent, e.reason), ("needs-lead", "", "stopped by owner"))
+        self.world.on = False
+        self.put("lib#102", stage="implementing", agent="g")
+        self.assertIn("not switched on", self.run_cmd(queue_cmd.cmd_stop, issue="102")["not_done"])
+        self.assertEqual(self.ledger().entries["lib#102"].agent, "g")  # it still counts against the caps
+        with self.assertRaisesRegex(Refused, "not switched on"):
+            self.run_cmd(queue_cmd.cmd_retry, issue="102")
+
+    def test_queue_agents_and_strangers_change_nothing(self):
+        self.put(stage="needs-lead")
+        for env in ({leads.QUEUE_ENV: "h"}, {"CLAUDECODE": "1", "HERDR_PANE_ID": "p2"}):
+            with mock.patch.dict(os.environ, env):
+                for fn in (queue_cmd.cmd_stop, queue_cmd.cmd_retry, queue_cmd.cmd_approve):
+                    with self.assertRaises(Refused, msg=(env, fn)):
+                        self.run_cmd(fn, issue="101")
+        self.assertEqual(self.ledger().entries["lib#101"].stage, "needs-lead")
+
+    def test_step_shows_the_next_actions_and_changes_nothing(self):
+        before = {p.name: p.read_bytes() for p in Path(self.state).iterdir()}
+        writes = list(self.world.writes)
+        got = self.run_cmd(queue_cmd.cmd_step, dry_run=True)
+        self.assertEqual([(s["issue"], s["action"], s["role"]) for s in got["steps"]],
+                         [("lib#101", "start", "implementer"), ("lib#102", "start", "implementer")])
+        self.assertIn("pool headroom is not read yet", got["text"])
+        self.assertEqual({p.name: p.read_bytes() for p in Path(self.state).iterdir()}, before)
+        self.assertEqual(self.world.writes, writes)
+        with self.assertRaisesRegex(Refused, "not switched on"):
+            self.run_cmd(queue_cmd.cmd_step, dry_run=False)
+
+    def test_a_failed_read_and_a_missing_holds_file_start_and_merge_nothing(self):
+        self.gh.fail = True
+        got = self.run_cmd(queue_cmd.cmd_step, dry_run=True)
+        self.assertEqual({s["action"] for s in got["steps"]}, {"wait"})
+        self.assertIn("GitHub could not be read", got["text"])
+        self.gh.fail = False
+        self.open_pull()
+        self.reviewed()
+        self.assertEqual(self.run_cmd(queue_cmd.cmd_step, dry_run=True)["steps"][0]["action"], "merge")
+        os.unlink(os.path.join(self.state, "queue-marks.json"))
+        self.assertEqual(self.run_cmd(queue_cmd.cmd_step, dry_run=True)["steps"][0]["action"], "wait")
+
+
+class BlockerTest(Base):
+    def step(self):
+        return {s["issue"]: s for s in self.run_cmd(queue_cmd.cmd_step, dry_run=True)["steps"]}
+
+    def test_a_blocked_by_link_is_waited_for_until_a_pull_request_merged_it(self):
+        for blocker, want in ((BlockedBy("o/x", 3, True, False), "wait"), (BlockedBy("o/x", 3, False, False), "needs-lead"),
+                              (BlockedBy("o/x", 3, False, True), "start")):
+            self.gh.issue(SLUG, 101, blockers=(blocker,))
+            self.gh.issue("o/x", 3, open=blocker.open)
+            if not self.ledger().entries:
+                self.add("101")
+            self.assertEqual(self.step()["lib#101"]["action"], want, blocker)
+
+    def test_one_issue_github_no_longer_answers_for_does_not_stop_the_others(self):
+        self.add("101", "102")
+        del self.gh.numbers[SLUG, 101]
+        got = self.step()
+        self.assertEqual((got["lib#101"]["action"], got["lib#102"]["action"]), ("wait", "start"))
+
+    def test_then_waits_and_a_done_blocker_counts_as_merged(self):
+        self.add("101", "then", "102")
+        self.assertEqual(self.step()["lib#102"]["action"], "wait")
+        self.put(stage="done")
+        self.assertEqual(self.step()["lib#102"]["action"], "start")
+
+    def test_a_cycle_through_an_issue_that_is_not_queued(self):
+        self.gh.issue(SLUG, 101, blockers=(BlockedBy("o/x", 3, True, False),))
+        self.gh.issue("o/x", 3, blockers=(BlockedBy(SLUG, 101, True, False),))
+        self.add("101")
+        self.assertIn("cycle", self.step()["lib#101"]["reason"])
+
+
+class CliTest(Base):
+    def test_the_commands_take_json(self):
+        with mock.patch("stile.cli.detect", lambda: "wsl"), mock.patch("stile.cli.load", lambda: self.m):
+            for argv in (["queue", "add", "lib", "101"], ["queue", "status"], ["queue", "show", "101"],
+                         ["queue", "step", "--dry-run"], ["queue", "stop", "101"], ["queue", "retry", "101"]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(cli.main([*argv, "--json"]), 0, (argv, out.getvalue()))
+                self.assertTrue(json.loads(out.getvalue())["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
