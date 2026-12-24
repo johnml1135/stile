@@ -9,7 +9,7 @@ from .viewdata import Agent, Snapshot
 from .viewtext import clean, clip, pad
 
 GROUPS = ("lead", "repo", "stage")
-STAGES = ("needs you", "working", "quiet", "idle", "unknown")
+STAGES = ("needs you", "working", "waiting", "quiet", "idle", "unknown")
 TOP = "all"
 ACTIONS = {"t": "tail", "v": "view", "d": "diff", "s": "summary"}
 HINT = "arrows move/open  enter  g group  t tail  v view  s summary  d diff  q quit"
@@ -29,11 +29,13 @@ class Row:
 class Body:
     title: str
     pager: object  # window(width, height), scroll(n), home(), end()
+    close: Callable[[], None] = lambda: None  # called when the pane is left
 
 
 def counts(snap: Snapshot) -> str:
     states = [a.state for a in snap.agents]
-    return f"{states.count('working')} working, {states.count('needs you')} need you, {states.count('lost')} lost"
+    return (f"{states.count('working')} working, {states.count('waiting')} waiting, {states.count('needs you')} need you, "
+            f"{states.count('lost')} lost")
 
 
 def _age(seconds) -> str:
@@ -47,10 +49,17 @@ def _age(seconds) -> str:
     return f"{s // 3600}h" if s < 86400 else f"{s // 86400}d"
 
 
-def _text(a: Agent, name: str, width: int) -> str:
-    what = "  ".join(x for x in (a.title if a.kind == "agent" else "", a.step or a.title) if x)
-    wide = max(min(width // 3, 32), 12)
-    return f"{pad(name, wide)} {a.state:<9} {_age(a.idle_s):>4}  {what}"
+def _text(a: Agent, width: int, lead: str = "") -> str:
+    """A lead: name, state, age, what it last did. An agent: its task first (what a person scans for), then model/role
+    (and `lead`, where the tree does not show it), state, age, last action."""
+    if a.kind != "agent":
+        what = a.step or a.title
+        return f"{pad(a.name, max(min(width // 3, 32), 12))} {a.state:<9} {_age(a.idle_s):>4}  {what}"
+    role = a.role or a.name
+    if lead:
+        role = f"{role} @{lead}"
+    task = pad(a.title or "(no description)", max(min(width // 3, 44), 16))
+    return f"{task} {pad(role, 32 if lead else 20)} {a.state:<9} {_age(a.idle_s):>4}  {a.step}"
 
 
 class Model:
@@ -83,16 +92,16 @@ class Model:
             out.append(Row(key, depth, f"{label} ({len(members)})", is_open, TOP))
             if is_open:
                 for a in sorted(members, key=order):
-                    out.append(Row(a.key, depth + 1, _text(a, a.name, width), None, key))
+                    out.append(Row(a.key, depth + 1, _text(a, width), None, key))
 
         if self.group == "lead":
             keys = {a.key for a in every if a.kind == "lead"}
             for lead in sorted((a for a in running if a.kind == "lead"), key=order):
                 mine = sorted((a for a in running if a.parent == lead.key), key=order)
                 is_open = self._open(lead.key) if mine else None
-                out.append(Row(lead.key, 0, _text(lead, lead.name, width), is_open, TOP))
+                out.append(Row(lead.key, 0, _text(lead, width), is_open, TOP))
                 if is_open:
-                    out += [Row(a.key, 1, _text(a, a.name, width), None, lead.key) for a in mine]
+                    out += [Row(a.key, 1, _text(a, width), None, lead.key) for a in mine]
             loose = [a for a in running if a.kind != "lead" and a.parent not in keys]
             if loose:
                 group("loose", "no live lead", loose)
@@ -108,8 +117,7 @@ class Model:
                 out.append(Row(key, 0, f"{value} ({len(members)})", is_open, TOP))
                 if is_open:
                     for a in sorted(members, key=order):
-                        who = a.name if a.parent not in names else f"{names[a.parent]}: {a.name}"
-                        out.append(Row(a.key, 1, _text(a, who, width), None, key))
+                        out.append(Row(a.key, 1, _text(a, width, names.get(a.parent, "")), None, key))
         if lost:
             group("lost", "lost", lost)
         return out
@@ -178,6 +186,7 @@ class Model:
         pager = self.body.pager
         page = max(self._height - 1, 1)
         if name in ("q", "esc", "left"):
+            self.body.close()
             self.body = None
         elif name in ("up", "down"):
             pager.scroll(1 if name == "down" else -1)
