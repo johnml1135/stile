@@ -245,6 +245,12 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(self.state_of("busy", [done, entry("user", text("next"))]), "working")
         self.assertEqual(self.state_of("idle", [done], [sub("one", "aaaaaaaaaa")]), "waiting")
         self.assertEqual(self.state_of("idle", [done]), "quiet")
+        waits = sub("one", "aaaaaaaaaa", "waiting")
+        self.assertEqual(self.state_of("idle", [done], [waits]), "waiting")
+        self.assertEqual(snapshot([session("aaaaaaaaaa"), waits]).agents[1].state, "waiting")
+        calls = [entry("assistant", {"type": "tool_use", "id": i, "name": "Agent", "input": {}}) for i in ("t1", "t2")]
+        one_back = entry("user", {"type": "tool_result", "tool_use_id": "t2", "content": "ok"})
+        self.assertEqual(self.state_of("busy", [entry("user", text("go")), *calls, one_back]), "waiting")
 
     def test_an_agent_row_starts_with_its_task(self):
         with tempfile.TemporaryDirectory() as d:

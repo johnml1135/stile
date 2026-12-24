@@ -199,15 +199,17 @@ _FAMILIES = ("opus", "sonnet", "haiku", "fable")
 def _waits(entries: list[dict]) -> bool:
     """True when the session has nothing to say until something else reports: its turn is over (the last message ended
     it), or it is inside a call that runs an agent."""
-    for e in reversed(entries):
-        if e.get("type") not in ("user", "assistant") or not (parts := agents._content(e)):
-            continue
-        if e["type"] != "assistant":
-            return False
-        if parts[-1].get("type") == "tool_use":
-            return parts[-1].get("name") in AGENT_TOOLS
-        return e["message"].get("stop_reason") == "end_turn"
-    return False
+    returned: set = set()
+    for e in reversed(entries):  # an agent call of this turn that has not returned, whatever came after it
+        parts = agents._content(e)
+        if e.get("type") == "user":
+            if any(p.get("type") == "text" for p in parts):
+                break
+            returned.update(p.get("tool_use_id") for p in parts if p.get("type") == "tool_result")
+        elif e.get("type") == "assistant" and any(p.get("type") == "tool_use" and p.get("name") in AGENT_TOOLS
+                                                  and p.get("id") not in returned for p in parts):
+            return True
+    return agents.turn_ended(entries)
 
 
 def family_of(entries: list[dict]) -> str:
@@ -263,7 +265,8 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
         return repo(cwd)
 
     now = result["now"]
-    busy_parents = {r.get("session") for r in result["items"] if r.get("kind") == "subagent" and r["class"] == "working"}
+    busy_parents = {r.get("session") for r in result["items"]
+                    if r.get("kind") == "subagent" and r["class"] in ("working", "waiting")}
     for r in result["items"]:
         if r.get("kind") != "session" or r["class"] not in ("working", "quiet", "idle-session"):
             continue
@@ -287,9 +290,9 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
             out.append(Agent(f"t:{t['tab']}", "lead", t["name"], _TAB_STATES.get(t.get("status", ""), "unknown"),
                              f"{t['program']}: no Claude session here", repo=repo(None)))
     for r in result["items"]:
-        if r.get("kind") != "subagent" or r["class"] not in ("working", "idle-subagent", "lost-subagent"):
+        if r.get("kind") != "subagent" or r["class"] not in ("working", "waiting", "idle-subagent", "lost-subagent"):
             continue
-        state = {"working": "working", "idle-subagent": "quiet", "lost-subagent": "lost"}[r["class"]]
+        state = {"working": "working", "waiting": "waiting", "idle-subagent": "quiet", "lost-subagent": "lost"}[r["class"]]
         path = r.get("transcript")
         step, _, folders, _, family = reads.file(path, tail_facts) if path else ("", False, (), False, "")
         kind = one_line(r.get("agent_type") or "agent", 40)
