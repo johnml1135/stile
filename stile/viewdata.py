@@ -201,9 +201,20 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
     used: set[str] = set()
     out: list[Agent] = []
     seen: set[str] = set()  # the lead rows' keys
-    claims = {lead.tab: ", ".join(map(leads.show, mine)) for lead, mine in registered}
-    led = {lead.pane: claims[lead.tab] for lead, _ in registered if lead.pane}
-    unpaned = {lead.tab: claims[lead.tab] for lead, _ in registered if not lead.pane}
+    held: dict[tuple[str, str], list[str]] = {}  # ("pane", id) or, with no pane registered, ("tab", id) -> claims
+    names: dict[str, str] = {}  # pane -> the registered name, for when the tabs cannot be read
+    for lead, mine in registered:
+        where = ("pane", lead.last_pane) if lead.last_pane else ("tab", lead.tab)
+        held.setdefault(where, []).extend(map(leads.show, mine))
+        if lead.last_pane:
+            names[lead.last_pane] = lead.name
+    shown: set[tuple[str, str]] = set()
+
+    def leads_of(pane, tab_id) -> str:
+        """What the row in this pane and tab leads, noted as shown."""
+        here = [w for w in (("pane", pane), ("tab", tab_id)) if w in held]
+        shown.update(here)
+        return ", ".join(c for w in here for c in held[w])
 
     def tail_facts(path):
         entries = reads.tail(path)
@@ -227,7 +238,7 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
             used.add(tab["tab"])
         step, asks, folders, waits, _ = (reads.file(r["transcript"], tail_facts) if r.get("transcript")
                                          else ("", False, (), False, ""))
-        name = tab.get("name") or (f"pane {r['pane']}" if r.get("pane") else f"session {sid[:8]}")
+        name = tab.get("name") or names.get(r.get("pane")) or (f"pane {r['pane']}" if r.get("pane") else f"session {sid[:8]}")
         key = f"s:{sid}"
         if key in seen:  # the same session recorded under two config dirs
             continue
@@ -236,17 +247,18 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
         out.append(Agent(key, "lead", one_line(name, 60), _session_state(r, tab, asks, waits, sid in busy_parents), step, one_line(r.get("name") or "", 80),
                          max(now - last, 0) if last else None, worked_in(folders, r.get("cwd")), r.get("cwd"),
                          r.get("transcript"), folders=folders,
-                         leads=led.get(r.get("pane") or tab.get("pane")) or unpaned.get(tab.get("tab"), "")))
+                         leads=leads_of(r.get("pane") or tab.get("pane"), tab.get("tab"))))
     for t in tabs:
         if t["tab"] not in used and "program" in t and t.get("session") not in {k[2:] for k in seen}:
-            used.add(t["tab"])
             out.append(Agent(f"t:{t['tab']}", "lead", t["name"], _TAB_STATES.get(t.get("status", ""), "unknown"),
-                             f"{t['program']}: no Claude session here", repo=repo(None), leads=claims.get(t["tab"], "")))
-    for lead, _ in registered:
-        if lead.tab not in used:  # gone or unreachable needs the owner; unknown tabs say nothing about it
+                             f"{t['program']}: no Claude session here", repo=repo(None), leads=leads_of(t.get("pane"), t["tab"])))
+    for lead, mine in registered:
+        where = ("pane", lead.last_pane) if lead.last_pane else ("tab", lead.tab)
+        if where not in shown:  # gone or unreachable needs the owner; unknown tabs say nothing about it
+            shown.add(where)
             state = "needs you" if lead.problem and lead.there is not None else "unknown"
-            out.append(Agent(f"t:{lead.tab}", "lead", lead.name, state, lead.problem or "no agent session here",
-                             repo=repo(None), leads=claims[lead.tab]))
+            out.append(Agent(f"l:{lead.tab}:{lead.last_pane}", "lead", lead.name, state,
+                             lead.problem or "no agent session here", repo=repo(None), leads=", ".join(held[where])))
     for r in result["items"]:
         if r.get("kind") != "subagent" or r["class"] not in ("working", "waiting", "idle-subagent", "lost-subagent"):
             continue

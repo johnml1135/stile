@@ -9,7 +9,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from stile import agents, leads, machine as machine_mod, viewdata
+from stile import admit, agents, leads, machine as machine_mod, viewdata
 from stile.errors import MachineError, Refused, StileError, UnknownRepo, Usage
 from tests.fixtures import machine_from_raw, min_raw, posix_only, validate
 
@@ -161,10 +161,49 @@ class ResolveTest(Base):
         self.reg("r", "t1")
 
     def test_the_id_decides_and_a_new_name_is_kept(self):
-        self.tabs(tab("t1", "renamed", "p-new"), tab("t3", "app-lead"))
+        self.tabs(tab("t1", "renamed"), tab("t3", "app-lead"))
         got = self.who()
-        self.assertEqual((got.tab, got.name, got.pane), ("t1", "renamed", "p-new"))
-        self.assertEqual(self.stored()["r"], {"tab": "t1", "name": "renamed", "pane": "p-new"})
+        self.assertEqual((got.tab, got.name, got.pane), ("t1", "renamed", "p-t1"))
+        self.assertEqual(self.stored()["r"], {"tab": "t1", "name": "renamed", "pane": "p-t1"})
+
+    def test_a_lead_never_moves_to_another_agent_in_its_tab(self):
+        self.tabs(tab("t1", "app-lead", "p-worker"), tab("t1", "app-lead", "p-t1"))
+        self.assertEqual(self.who().pane, "p-t1")
+        self.tabs(tab("t1", "app-lead", "p-worker"))  # the lead's agent is between processes
+        got = self.who()
+        self.assertEqual((got.pane, got.there), (None, True))
+        self.assertIn("no agent is listed in pane p-t1", got.problem)
+        self.assertEqual(self.stored()["r"]["pane"], "p-t1")
+        self.tabs(tab("t1", "app-lead", "p-worker"), tab("t1", "app-lead", "p-t1"))
+        self.assertEqual((self.who().pane, self.who().problem), ("p-t1", ""))
+
+    def test_a_tab_without_an_agent_registers_and_its_first_agent_is_the_lead(self):
+        self.tabs({"tab": "t4", "name": "idle-lead", "pane": None, "session": None, "program": None, "status": None})
+        lead, _ = self.reg("r#5", "idle-lead")
+        self.assertEqual((lead.tab, lead.pane, lead.there), ("t4", None, True))
+        self.tabs(tab("t4", "idle-lead"))
+        self.assertEqual(self.who(issue=5).pane, "p-t4")
+        self.assertEqual(self.stored()["r#5"]["pane"], "p-t4")
+
+    def test_an_unlabelled_listing_keeps_the_name_and_unknown_keys_stay(self):
+        path = leads.state_file("wsl")
+        data = self.stored()
+        data["r"]["later"] = 1
+        Path(path).write_text(json.dumps(data))
+        self.tabs(tab("t1", "t1", "p-t1"))
+        self.assertEqual(self.who().name, "app-lead")
+        self.tabs(tab("t1", "renamed", "p-t1"))
+        self.who()
+        self.assertEqual(self.stored()["r"], {"tab": "t1", "name": "renamed", "pane": "p-t1", "later": 1})
+
+    def test_list_says_a_tab_took_over_by_name(self):
+        self.tabs(tab("t9", "app-lead"))
+        self.who()
+        out = leads.cmd_list(self.m, "wsl", Namespace())  # a later run, from the stored entry
+        self.assertEqual(out["leads"][0]["replaced_tab"], "t1")
+        self.assertIn("took over from tab t1", out["text"])
+        self.reg("r", "t9")
+        self.assertEqual(leads.cmd_list(self.m, "wsl", Namespace())["leads"][0]["replaced_tab"], "")
 
     def test_a_vanished_tab_is_replaced_by_the_one_tab_with_its_name(self):
         self.tabs(tab("t9", "app-lead"))
@@ -196,10 +235,8 @@ class ResolveTest(Base):
                 self.reg("r", "t2", take_over=True)
             self.assertEqual(self.stored(), before)
 
-    def test_a_tab_with_several_agents_keeps_the_registered_pane(self):
-        self.tabs(tab("t1", "app-lead", "p-worker"), tab("t1", "app-lead", "p-t1"))
-        self.assertEqual(self.who().pane, "p-t1")
-        self.tabs(tab("t1", "app-lead", "p-a"), tab("t1", "app-lead", "p-b"))
+    def test_a_tab_with_several_agents_and_no_registered_pane_is_unresolved(self):
+        self.tabs(tab("t9", "app-lead", "p-a"), tab("t9", "app-lead", "p-b"))  # replaced by name: no pane is known
         self.assertIn("2 agent panes", self.who().problem)
 
     def test_the_file_is_private_and_an_unreadable_one_is_an_error(self):
@@ -306,6 +343,47 @@ class UseTest(Base):
             self.tabs(tab("t5", "other-lead", "p9"))
             agents.notify(self.survey(), notify, "wsl", 1_100_060, run=sent.append)
         self.assertEqual([a[1] for a in sent], ["wsl:p9"])
+
+    def test_items_without_a_lead_are_named_for_doctor(self):
+        notify = machine_mod.AgentsFacts(notify=("send", "{pane}", "{text}"))
+        state = os.path.join(self.dir, "agents")
+        os.makedirs(state)
+        Path(state, "notified.json").write_text(json.dumps({agents.SEEDED: 1}))
+        rows = [{"class": "lost-subagent", "id": f"agent{n}", "session": "s", "idle_s": 9, "last": "x", "description": "d",
+                 "domain": "r", "responsible": None, "lead": None} for n in range(20)]
+        sent = []
+        with mock.patch("stile.agents.state_dir", lambda p: state):
+            out = agents.notify({"items": rows}, notify, "wsl", 1_100_000, run=sent.append)
+            got = agents.notify_failures("wsl")["(no lead)"]
+        self.assertEqual((sent, out["sent"], got["items"]), ([], [], 20))
+        self.assertIn("agent0", got["error"])
+        self.assertIn("and 17 more", got["error"])
+        self.assertLessEqual(len(got["error"]), agents.UNLED_CHARS + 1)
+
+    def test_a_failed_refresh_is_said_and_does_not_raise(self):
+        self.reg("r", "t1")
+        with mock.patch("stile.leads._locked", side_effect=OSError("disk full")):
+            self.assertIn("disk full", leads.keep_current(self.m, "wsl"))
+        with mock.patch("stile.leads._locked", side_effect=admit.LockBusy("held")):
+            self.assertIn("held", leads.keep_current(self.m, "wsl"))
+
+    def test_the_viewer_shows_each_registered_lead_once_when_the_tabs_fail(self):
+        self.reg("r", "t1")
+        self.broken()
+        directory = leads.Directory(self.m, "wsl")
+        row = {"kind": "session", "class": "working", "id": "s1", "pane": "p-t1", "status": "busy"}
+        snap = viewdata.build_snapshot({"now": 0, "items": [row]}, [], lambda cwd: "r", agents.Reads(),
+                                       registered=directory.by_tab())
+        self.assertEqual([(a.name, a.leads) for a in snap.agents], [("app-lead", "r")])
+
+    def test_the_viewer_does_not_give_the_lead_to_a_worker_in_its_tab(self):
+        self.reg("r", "t1")
+        self.tabs(tab("t1", "app-lead", "p-worker", session="s2", program="claude"))
+        directory = leads.Directory(self.m, "wsl")
+        row = {"kind": "session", "class": "working", "id": "s2", "pane": "p-worker", "status": "busy"}
+        snap = viewdata.build_snapshot({"now": 0, "items": [row]}, leads.listing(self.m)[0], lambda cwd: "r",
+                                       agents.Reads(), registered=directory.by_tab())
+        self.assertEqual([(a.leads, a.state) for a in snap.agents], [("", "working"), ("r", "needs you")])
 
     def test_unreadable_registrations_are_said_not_taken_as_none(self):
         self.reg("default:", "t2")
