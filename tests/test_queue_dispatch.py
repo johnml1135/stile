@@ -413,6 +413,25 @@ class ContractTest(Base):
         text = queue_cmd.cmd_status(self.m, "wsl", type("A", (), {"target": None}))["text"]
         self.assertIn("failed: start", text)
 
+    def test_a_label_that_failed_is_written_on_the_next_pass_and_only_until_it_succeeds(self):
+        sim = self.scenario()
+        real, written, down = sim.label, [], [True]
+
+        def label(repo, number, stage):
+            if down:
+                raise StileError("GitHub refused: no")
+            written.append(stage)
+            real(repo, number, stage)
+
+        sim.label = label
+        self.step(sim)
+        self.assertIn("label: GitHub refused: no", queue_dispatch.load_state(sim.folder)["errors"]["lib#101"])
+        down.clear()
+        self.step(sim)  # the stage has not changed since
+        self.assertEqual((written, self.entries(sim)["lib#101"].stage), (["implementing"], "implementing"))
+        self.step(sim)
+        self.assertEqual(written, ["implementing"])
+
     def test_an_agent_that_cannot_be_stopped_goes_to_the_lead_and_keeps_its_handle(self):
         sim = self.scenario()
         self.step(sim)
