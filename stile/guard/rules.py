@@ -671,6 +671,8 @@ def strip_wrappers(words: Sequence[str]) -> list[str]:
         i += 1
         takes = _WRAPPER_ARGS.get(name, set())
         while i < len(w) and (w[i].startswith("-") or (name == "env" and _ASSIGN.match(w[i]))):
+            if name == "command" and not w[i].startswith("--") and ("v" in w[i] or "V" in w[i]):
+                return []  # `command -v x` only says where x is
             i += 2 if w[i] in takes else 1
         if name == "timeout" and i < len(w):
             i += 1  # the duration

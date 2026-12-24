@@ -14,6 +14,7 @@ ENV = {g.ENV_ROLE: "implementer", g.ENV_BRANCH: BRANCH, g.ENV_MAIN: "main"}
 REVIEW = {**ENV, g.ENV_ROLE: "reviewer"}
 
 REFUSED = [
+    "command gh pr merge 1", "command -p gh pr merge 1",
     "gh pr merge", "gh pr merge 5 --auto --squash", "gh -R o/r pr merge 5", "/usr/bin/gh pr merge 5",
     "bash -c 'gh pr merge 5'", 'sh -c "cd /tmp && gh pr merge 5"', "true && gh pr merge 5", "true; gh pr merge 5",
     "echo x | xargs gh pr merge", "env GH_TOKEN=x gh pr merge 1", "(gh pr merge 1)", "echo $(gh pr merge 1)",
@@ -34,6 +35,7 @@ REFUSED = [
     "bash -c 'gh pr merge 1",
 ]
 ALLOWED = [
+    "command -v gh git", "command -V gh; which gh",
     "gh issue view 7", "gh pr view 5 --json state", "gh pr diff 5", "gh pr checks 5", "gh run view 1 --log-failed",
     "gh api repos/o/r/pulls/5", "gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){id}}'",
     f"gh pr create --title t --body 'Closes #7' --base main --head {BRANCH}", "gh pr ready 5",
