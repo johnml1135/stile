@@ -126,11 +126,14 @@ is a Unix time or null; `leads` marks a pool that leads draw on. Without the com
 the command fails, nothing starts. For a tool that prints `{"pools": {"<name>": {"available_pct", "resets_at",
 "weekly_reset", "spent"}}}`, as `herdr-x account recommend` does, the adapter is:
 
-```sh
-#!/bin/sh
-herdr-x account recommend | jq '{pools: [.pools | to_entries[] | {name: .key, spent: .value.spent,
-  left: (if .value.available_pct == null then null else .value.available_pct / 100 end),
-  resets: (.value.resets_at // .value.weekly_reset), leads: (.key | startswith("claude"))}]}'
+```python
+#!/usr/bin/env python3
+import json, subprocess
+got = json.loads(subprocess.run(["herdr-x", "account", "recommend"], capture_output=True, text=True, check=True).stdout)
+print(json.dumps({"pools": [{
+    "name": name, "spent": p["spent"], "leads": name.startswith("claude"),
+    "left": None if p["available_pct"] is None else p["available_pct"] / 100,
+    "resets": p["resets_at"] or p["weekly_reset"]} for name, p in got["pools"].items()]}))
 ```
 
 ## Enabling a repo
