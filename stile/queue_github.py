@@ -147,7 +147,7 @@ def run_gh(argv: list[str]) -> str:
     return r.stdout.decode("utf-8", "replace")
 
 
-_PULL = ("number state headRefName headRefOid baseRefName isCrossRepository isInMergeQueue mergeable isDraft "
+_PULL = ("number state title body headRefName headRefOid baseRefName baseRefOid isCrossRepository isInMergeQueue mergeable isDraft "
          "autoMergeRequest{enabledAt} latestOpinionatedReviews(first:50,writersOnly:true){pageInfo{hasNextPage} "
          "nodes{state author{__typename login}}}")
 _CONTEXTS = ("pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name status conclusion "
@@ -222,7 +222,8 @@ class GhReader:
     def _pull(self, slug: str, x: dict, bases: dict) -> Pull:
         pull = Pull(x["number"], x["headRefOid"], {"OPEN": "open", "MERGED": "merged"}.get(x["state"], "closed"),
                     {"CONFLICTING": True, "MERGEABLE": False}.get(x["mergeable"]), in_queue=x["isInMergeQueue"],
-                    base=x["baseRefName"], draft=x["isDraft"], auto=x["autoMergeRequest"] is not None,
+                    base=x["baseRefName"], title=x["title"], body=x["body"] or "",
+                    base_sha=x["baseRefOid"] or "", draft=x["isDraft"], auto=x["autoMergeRequest"] is not None,
                     objectors=tuple(sorted(
                         r["author"]["login"] for r in _complete(x["latestOpinionatedReviews"], "reviews")
                         if r["state"] == "CHANGES_REQUESTED" and (r["author"] or {}).get("__typename") == "User")))

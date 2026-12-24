@@ -200,37 +200,58 @@ class GitHubTest(Base):
 
 
 class LeakTest(Base):
-    def test_a_path_of_this_machine_in_the_text_messages_or_added_lines_is_a_leak(self):
+    def setUp(self):
+        super().setUp()
         from tests.fixtures import git, two_clones
-        clone, _, m = two_clones(self.dir, self)
+        self.git = git
+        self.clone, _, m = two_clones(self.dir, self)
         repo = m.repos[0]
-        git("checkout", "-b", "queue/issue-101", cwd=clone)
-        said = {"title": "t", "body": "b"}
-        world = queue_world.World(self.m, "wsl", reader=self.gh, folder=str(self.dir / "state"), system=self.scopes,
-                                  gh=lambda *a: said)
-        entry = replace(self.entry(), repo=repo.name)
+        git("checkout", "-b", "queue/issue-101", cwd=self.clone)
+        self.world = queue_world.World(self.m, "wsl", reader=self.gh, folder=str(self.dir / "state"), system=self.scopes,
+                                       gh=lambda *a: self.fail(f"a leak check calls no API: {a}"))
+        self.entry5 = replace(self.entry(), repo=repo.name)
+        for p in (mock.patch.object(type(repo), "clone", lambda *a: self.clone),
+                  mock.patch.object(type(self.m), "repo", lambda s, n: repo),
+                  mock.patch.dict(os.environ, {"HOME": "/home/someone"})):
+            p.start()
+            self.addCleanup(p.stop)
 
-        def commit(text, message):
-            (Path(clone) / "f.txt").write_text(text)
-            git("add", "f.txt", cwd=clone)
-            git("commit", "-m", message, cwd=clone)
-            git("push", "-f", "origin", "queue/issue-101", cwd=clone)
-            head = git("rev-parse", "HEAD", cwd=clone)
-            return Pull(5, head, "open")
+    def commit(self, text, message="clean", **kw):
+        (Path(self.clone) / "f.txt").write_text(text)
+        self.git("add", "f.txt", cwd=self.clone)
+        self.git("commit", "--allow-empty", "-m", message, cwd=self.clone)
+        self.git("push", "-f", "origin", "queue/issue-101", cwd=self.clone)
+        head = self.git("rev-parse", "HEAD", cwd=self.clone).strip()
+        return Pull(5, head, "open", **{"title": "t", "body": "b", "base_sha": "1" * 40, **kw})
 
-        with mock.patch.object(type(repo), "clone", lambda *a: clone), \
-                mock.patch.object(type(self.m), "repo", lambda s, n: repo), \
-                mock.patch.object(queue_world.World, "_slug", lambda s, r: SLUG), \
-                mock.patch.dict(os.environ, {"HOME": "/home/someone"}):
-            pull = commit("clean /home/someoneelse\n", "clean")
-            self.assertEqual(world.leak(entry, pull), "")
-            said["body"] = "wrote /home/someone/x"
-            self.assertEqual(world.leak(entry, pull), LEAK)
-            said["body"] = None
-            self.assertEqual(world.leak(entry, commit(f"see {self.dir}/state/queue-runs/x\n", "clean")), LEAK)
-            self.assertEqual(world.leak(entry, commit("clean\n", "from /home/someone/work")), LEAK)
-            with self.assertRaises(StileError):
-                world.leak(entry, Pull(5, "f" * 40, "open"))
+    def test_a_path_of_this_machine_in_the_text_messages_or_added_lines_is_a_leak(self):
+        leak = lambda pull: self.world.leak(self.entry5, pull)
+        pull = self.commit("clean /home/someoneelse\n")
+        self.assertEqual(leak(pull), "")
+        self.assertEqual(leak(replace(pull, body="wrote /home/someone/x")), LEAK)
+        self.assertEqual(leak(self.commit(f"see {self.dir}/state/queue-runs/x\n")), LEAK)
+        self.assertEqual(leak(self.commit("clean\n", "from /home/someone/work")), LEAK)
+        with self.assertRaises(StileError):
+            leak(Pull(5, "f" * 40, "open"))
+
+    def test_the_diff_is_read_once_for_each_head_base_title_and_body(self):
+        from stile import gitx
+        pull = self.commit("see /home/someone/x\n")
+        real, fetches = gitx.run_git, []
+
+        def run_git(m, p, folder, *args, **kw):
+            fetches.extend(args[:1] if args[0] == "fetch" else ())
+            return real(m, p, folder, *args, **kw)
+
+        with mock.patch.object(gitx, "run_git", run_git):
+            answers = [self.world.leak(self.entry5, pull) for _ in range(3)]
+            self.assertEqual((answers, len(fetches)), ([LEAK] * 3, 1))
+            for changed in (replace(pull, body="c"), replace(pull, title="c"), replace(pull, base_sha="2" * 40),
+                            self.commit("clean\n")):
+                before = len(fetches)
+                self.world.leak(self.entry5, changed)
+                self.world.leak(self.entry5, changed)
+                self.assertEqual(len(fetches), before + 1, changed)
 
 
 class PingTest(Base):

@@ -106,7 +106,9 @@ the reviewer only reads; the fixer adds to the branch. Each ends by writing a JS
 model: a missing or malformed report asks the lead, a program that fails without one is a failed start.
 
 **Paths of this machine.** Before a review or a merge, code reads the pull request's title and body, its commit messages
-and added lines; one that names a home folder or the run folders goes to the fixer, like a red check.
+and added lines; one that names a home folder or the run folders goes to the fixer, like a red check. The answer is kept
+for the head, base commit, title and body, so a pass reads a diff again only when one of them changed. Under the lock that
+`stop` and `pause` wait for, a merge reads only its own issue and pull request.
 
 **Usage limits.** A run that failed and whose structured result, or stderr, says a usage limit was reached uses up no start,
 and the pool counts as spent until the reset the program named, or for an hour. The third such stop in a row asks the lead.

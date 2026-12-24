@@ -111,6 +111,9 @@ class Pull:
     auto: bool = False  # GitHub's auto-merge is armed
     objectors: tuple[str, ...] = ()  # people with write access whose latest review requests changes
     leak: str = ""  # LEAK when its text, commits or added lines name a path of this machine
+    title: str = ""
+    body: str = ""
+    base_sha: str = ""  # the commit of the base branch GitHub compares it with
 
 
 @dataclass(frozen=True, slots=True)
