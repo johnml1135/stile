@@ -880,8 +880,8 @@ CHECKS: list[tuple[str, str, Callable]] = [
 from . import doctor_hosts  # noqa: E402 - registered after CHECKS exists; doctor_hosts imports doctor lazily
 
 CHECKS.extend(doctor_hosts.CHECKS)
-from . import agentscope, slices  # noqa: E402
-CHECKS.extend(slices.CHECKS + agentscope.CHECKS)
+from . import agentscope, queue_dispatch, slices  # noqa: E402
+CHECKS.extend(slices.CHECKS + agentscope.CHECKS + queue_dispatch.CHECKS)
 
 
 def run_checks(m: Machine, p: Placement, ctx: DoctorCtx, only: set[str] | None = None,

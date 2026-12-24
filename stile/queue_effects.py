@@ -1,6 +1,6 @@
 """Everything the queue does to the world. The decisions (queue_rules) never call it; commands and the dispatcher do.
 
-`NotSwitchedOn` is what stile has now: it writes nothing, starts nothing, and says so.
+`queue_world.World` does them; `queue_dispatch` drives them.
 
 The contract of the dispatcher that drives these, safe after a crash at any line:
 
@@ -22,8 +22,8 @@ The contract of the dispatcher that drives these, safe after a crash at any line
 5. `stop` succeeds on an agent that finished or never started, and returns only when no unit of that name runs. Call it
    before saving an entry that drops or replaces its handle; when it raises, save `failed(entry, "stop", facts)` instead,
    which keeps the handle.
-6. `merge`: take `queue_state.locked`, read again the entry, the marks, the issue text and the pull request's head, and
-   run `decide` on them; go on only if it still answers `merge` with the same sha. Still under that lock, save `merge_sha`
+6. `merge`: take `queue_state.locked`, read again the entry, the marks, the issue text and the whole pull request
+   (head, checks, base, draft, reviews, queue state), and run `decide` on them; go on only if it still answers `merge` with the same sha. Still under that lock, save `merge_sha`
    and `enqueued` BEFORE the call, so no request to GitHub is ever untracked, then call `merge`: a `queue stop` or a new
    hold cannot slip in between. With a merge queue use `enqueuePullRequest` with `expectedHeadOid`, else merge only if the
    head is the sha. NEVER arm auto-merge (`gh pr merge` does while checks are pending, and it outlives a hold). Return
@@ -33,9 +33,10 @@ The contract of the dispatcher that drives these, safe after a crash at any line
    auto-merge. Both succeed when there is nothing to undo, return only once GitHub shows it undone, and are saved after
    success. When any of the three raises, save `failed(entry, kind, facts)`.
 8. After each save, `due_ping(entry)` says who to tell and what: `lead` is `lead_for(..., path=worktree)`, and tell the
-   owner when that lead has a problem. `ping` it, then save `pinged` = what, AFTER success: a crash pings twice rather
-   than never. Also ping once when a batch is finished.
-9. An agent's guardrails refuse `gh pr merge` and the enqueue mutation. The rules take back a request the queue did not
+   owner (the default lead) when that lead has a problem. `ping` it, then save `pinged` = what, AFTER success: a crash
+   pings twice rather than never. Also ping once when a batch is finished.
+9. An agent's guardrails (`queue_guard`) refuse `gh pr merge` and every GraphQL mutation, pushes outside its branch and
+   queue changes. The rules take back a request the queue did not
    make, but with green checks GitHub may merge it before the next step.
 10. `label` after the save; labels and links are idempotent and never decide anything.
 """
@@ -43,12 +44,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .errors import Refused
 from .queue_rules import Agent, Entry, Pool
-
-
-class NotOn(Refused):
-    pass
 
 
 class Effects(Protocol):
@@ -88,51 +84,5 @@ class Effects(Protocol):
     def disarm(self, entry: Entry) -> None:
         """Disable auto-merge."""
 
-    def ping(self, entry: Entry, reason: str) -> None:
-        """Tell the registered lead."""
-
-
-class NotSwitchedOn:
-    """Writes raise NotOn; reads answer "nothing" or "unknown"."""
-
-    def _off(self, what: str):
-        raise NotOn(f"{what} is not switched on yet")
-
-    def label(self, repo, number, stage):
-        self._off("writing labels")
-
-    def link(self, repo, number, blocker):
-        self._off('writing "blocked by" links')
-
-    def existing(self, repo, number):
-        return ""  # nothing was ever started
-
-    def live(self, repo, number):
-        return ()
-
-    def pools(self):
-        return None
-
-    def start(self, entry, role, handle, pool):
-        self._off("starting agents")
-
-    def agent(self, handle):
-        return Agent("unknown")
-
-    def stop(self, handle):
-        self._off("stopping agents")
-
-    def merge(self, entry, sha):
-        self._off("merging")
-
-    def update_branch(self, entry, sha):
-        self._off("updating branches")
-
-    def dequeue(self, entry):
-        self._off("leaving the merge queue")
-
-    def disarm(self, entry):
-        self._off("disarming auto-merge")
-
-    def ping(self, entry, reason):
-        self._off("pinging leads")
+    def ping(self, entry: Entry | None, who: str, text: str) -> None:
+        """Tell the registered lead (`who` is "lead") or the owner."""
