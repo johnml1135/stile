@@ -85,6 +85,7 @@ class Entry:
     stray: str = ""  # the wrong branch its pull request was merged into; nothing blocked by it may start
     queue_failures: int = 0
     reason: str = ""  # why it needs the lead, or the last failure
+    fix: str = ""  # what the fixer was entered to fix; a failed fixer does not change it
     @property
     def key(self) -> str:
         return f"{self.repo}#{self.numbers[0]}"
@@ -374,7 +375,7 @@ def _fixing(entry: Entry, facts: Facts, room: Room, limits: Limits) -> Action:
     if (busy := _agent_at_work(entry, facts)) is not None:
         return busy
     unmoved = facts.pull is not None and facts.pull.head == entry.start_sha
-    if facts.pull is None or (unmoved and not (entry.reason == LEAK and not facts.pull.leak)):  # a title needs no commit
+    if facts.pull is None or (unmoved and not (entry.fix == LEAK and not facts.pull.leak)):  # a title needs no commit
         return _enter(FIXING, "the fixer ended without a new commit")
     return _enter(REVIEWING, f"the fixer pushed {short(facts.pull.head)}")
 
@@ -591,6 +592,11 @@ def due_ping(entry: Entry) -> tuple[str, str] | None:
     return (who, what) if what and what != entry.pinged else None
 
 
+def _asks_because(entry: Entry, why: str) -> str:
+    """`why`, and for a fixing entry what was to be fixed, which the lead must know too."""
+    return f"{why}; it was fixing: {entry.fix}" if entry.stage == FIXING and entry.fix and entry.fix not in why else why
+
+
 def failed(entry: Entry, kind: str, facts: Facts) -> Entry:
     """The entry once an effect of `kind` ("stop", "update-branch", "dequeue" or "disarm") has raised: nothing else of
     the action happened, so the handle stays and no second agent starts. The third failure in a row asks the lead."""
@@ -600,7 +606,7 @@ def failed(entry: Entry, kind: str, facts: Facts) -> Entry:
     if kind == "dequeue":  # it stays the queue's to take back, also once the lead is asked
         changes["enqueued"] = entry.enqueued or entry.head or (facts.pull.head if facts.pull else "")
     if count >= MAX_FAILURES and entry.stage not in (DONE, NEEDS_LEAD):
-        changes.update(stage=NEEDS_LEAD, reason=f"{kind} failed {count} times in a row")
+        changes.update(stage=NEEDS_LEAD, reason=_asks_because(entry, f"{kind} failed {count} times in a row"))
     return replace(entry, **changes)
 
 
@@ -639,6 +645,8 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
                        start_sha=facts.pull.head if facts.pull else "")
     elif action.kind == "enter":
         changes.update(stage=action.to, agent="", reason=action.reason)
+        if action.to == FIXING and entry.stage != FIXING:
+            changes["fix"] = action.reason
         if action.to != entry.stage:
             changes["spent"] = 0.0
         if action.verdict is not None:
@@ -664,7 +672,7 @@ def advance(entry: Entry, action: Action, facts: Facts) -> Entry:
     elif action.kind == "stop-agent":
         changes["agent"] = ""
     elif action.kind == "needs-lead":
-        changes.update(stage=NEEDS_LEAD, reason=action.reason, agent="")
+        changes.update(stage=NEEDS_LEAD, reason=_asks_because(entry, action.reason), agent="")
     elif action.kind == "done":
         changes.update(stage=DONE, reason=action.reason, agent="")
     if action.on != "GitHub" and not (action.kind == "wait" and action.on in WAITS):  # it moved, or time ends it

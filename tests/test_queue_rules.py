@@ -284,7 +284,7 @@ class GuardTest(Base):
         leaking = pull(leak=LEAK)
         self.kind(entry(stage=REVIEWING), "enter", "path of this machine", pull=leaking)
         self.kind(merging(), "enter", "path of this machine", pull=leaking)
-        fixing = entry(stage=FIXING, agent="h", start_sha=HEAD, reason=LEAK)
+        fixing = entry(stage=FIXING, agent="h", start_sha=HEAD, fix=LEAK)
         self.assertEqual(self.kind(fixing, "enter", pull=pull(), agent=Agent("done")).to, REVIEWING)
         self.assertEqual(self.kind(fixing, "enter", pull=leaking, agent=Agent("done")).to, FIXING)
 

@@ -105,6 +105,11 @@ class AgentTest(Base):
                          (queue_world.session_of(HANDLE), argv[3], {"X": "1"}, path, "one"))
         self.assertIn("Title: t", (Path(argv[3]) / "brief.txt").read_text())
 
+    def test_a_fixers_brief_says_what_to_fix_also_after_a_fixer_failed(self):
+        path = self.world.start(self.entry(fix=LEAK, reason="the agent failed: boom"), "fixer", HANDLE, "one")
+        self.assertTrue(path)
+        self.assertIn(LEAK, (Path(self.scopes.spawned[0][1][3]) / "brief.txt").read_text())
+
     def test_a_changed_text_or_an_unknown_pool_starts_nothing(self):
         entry = self.entry()
         with self.assertRaisesRegex(StileError, "queue.agents.two"):
