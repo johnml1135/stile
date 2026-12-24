@@ -94,9 +94,11 @@ queue waits for the next reset and carries on by itself.
 
 - Rows: leads, each with the agents it has running now and the queue's agents for its repos. Every agent is shown, with less detail
   where less is known (another placement, another program). Lost agents are folded away. A line on top: working, need you, lost.
-- Keys: up and down move, right and left open and close, `g` groups by lead, repo or stage, `t` tail, `v` view, `s` summary, `d` diff, `q` quit.
+- Keys: up and down move, right and left open and close, `g` groups by lead, repo or stage (the agent's state until the queue
+  exists), `t` tail, `v` view, `s` summary, `d` diff, `q` closes the pane and, in the tree, quits.
 - `t`: the last few steps of the selected agent, live. `v`: what the agent sees, in full: its brief, messages, tool calls and results
-  from its transcript, scrollable and following; what the transcript does not hold (the system prompt) is said to be missing.
+  from its transcript, scrollable and following. The system prompt is shown where the transcript records it, and said to be
+  missing where it does not. `d`: the folder of the agent's latest edit or `cd` against its merge base.
 - `s` is a small-model summary, only on the key: of an agent (what it is doing, what is done, what is in the way), of a lead (its work
   and its agents'), or, on the top line, of everything, leading with what needs the owner. It is reused until its subject does something
   new. A summary of many is made from the summaries of its parts, so only what changed is read again.
