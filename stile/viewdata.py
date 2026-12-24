@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from . import agents, gitx, spawn
 from .errors import StileError
+from .leads import parse_tabs, run_tabs  # noqa: F401 - the viewer's tabs are the registry's
 from .machine import Machine, Placement
 from .viewtext import clean, one_line, pieces, wrap_piece
 
@@ -105,36 +106,6 @@ def without_descendants(procs: dict, me: int) -> dict:
     kids = agents.children_of(procs)
     mine = set(agents.tree_pids(me, kids)) - {me}
     return {pid: pr for pid, pr in procs.items() if pid not in mine}
-
-
-# ---------------------------------------------------------------- tabs
-
-def parse_tabs(text: str) -> list[dict]:
-    """The tabs command's answer: a JSON list of {"tab", "name", "pane"?, "session"?, "program"?, "status"?}. Entries
-    without a tab and a name are dropped; anything else is a ValueError."""
-    data = json.loads(text)
-    if not isinstance(data, list):
-        raise ValueError("expected a JSON list of tabs")
-    out = []
-    for e in data:
-        if not isinstance(e, dict):
-            raise ValueError("expected every tab to be a JSON object")
-        row = {k: one_line(e[k], 120) for k in ("tab", "name", "pane", "session", "program", "status")
-               if isinstance(e.get(k), str) and e[k]}
-        if "tab" in row and "name" in row:
-            out.append(row)
-    return out
-
-
-def run_tabs(argv: tuple[str, ...]) -> tuple[list[dict], str]:
-    """(tabs, "") or ([], why not)."""
-    try:
-        r = subprocess.run(list(argv), capture_output=True, timeout=10, stdin=subprocess.DEVNULL, **spawn.kw())
-        if r.returncode:
-            return [], f"tabs command: exit {r.returncode}"
-        return parse_tabs(r.stdout.decode("utf-8", "replace")), ""
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        return [], f"tabs command: {one_line(e, 120)}"
 
 
 # ---------------------------------------------------------------- rows
