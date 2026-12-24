@@ -16,6 +16,7 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 | `stile queue tell <issue> "<text>"` | a running agent reads it at its next step; otherwise the issue goes to fixing with it; also answers an agent's question |
 | `stile queue approve <issue>`, `retry <issue>` | allow a merge that waits for approval, for the commit shown; start again after `needs-lead` with fresh limits |
 | `stile queue stop <issue>` | stops the agent now; its branch, worktree and uncommitted work stay (ADR 0002) |
+| `stile queue step --dry-run` | what the dispatcher would do now for each issue, and why, from real reads and with no effects |
 | `stile owner-log [--lead <name>] [--since <time>]` | what the owner told leads and agents |
 
 Only the owner and the registered lead may change the queue: `add`, `tell`, `approve`, `retry`, `stop` and `register` refuse a queue agent, known by
@@ -38,6 +39,32 @@ agent's report only to choose carry on, retry or ask the lead; unsure means ask.
 - **Ping** the lead only when: the review still objects after two rounds; the agent has a question or disputes the issue; the PR fails
   twice in the merge queue; a limit is reached; it waits for approval to merge; the batch is finished (one summary). Unanswered for an hour: `status`
   shows it as waiting for the owner.
+
+## Choices where the above leaves room
+The rules are one table in `stile/queue_rules.py`; each choice here starts or merges less.
+
+- **Enabled**: the queue is off until `[queue] repos` names a repo (`per_repo` 1 to 3, `max_agents` 3 by default).
+- **Starts and rounds** count over the issue's whole time in the queue: three starts of the implementer, three of the reviewer
+  and three of the fixer, until `retry`. Red checks and conflicts use a fixer start, not a fix round.
+- **Time limits** (4 h implementing, 1 h reviewing, 2 h fixing, 6 h merging) run from the latest start of the stage's agent, or
+  from entering `merging`. Passing one is `needs-lead`, not another start. The clock does not run while the issue waits for a
+  place, a pool, a blocker, a hold or an approval.
+- **Checks**: only `success` is green. Skipped or neutral is `needs-lead`; missing or pending waits. Required checks are those of
+  the base branch's protection and rulesets; a failed read of either means unknown.
+- **A review** also names the issue text it was made against, so a changed and accepted text needs a new one.
+- **Holds**: any hold on any of the entry's issues stops the merge, whatever commit it names. A marks file that is missing while
+  the ledger has entries counts as unreadable.
+- **Merge queue**: only the `merging` stage may have the PR in it; a hold, a changed text or any other stop takes it out first.
+- **Blockers** are GitHub's links and the `then` order together. An outside blocker is done when it is closed and a PR that
+  closes it has merged.
+- **`then` and `--one-pr`** do not combine. `add` needs the lead for every issue it names; an agent counts as the lead only
+  from the pane stored in the registration.
+- **`retry`** queues the issue again, behind the others, with fresh limits and the present title and body; an open PR on its
+  branch is reviewed afresh.
+- **Branch**: an entry works on `queue/issue-<first number>`.
+
+Built so far: the ledger, the commands, the decisions and the reads. Starting agents, labels, links, merging and pings are behind
+`stile/queue_effects.py` and not switched on, so `step` runs only with `--dry-run`, and pools are not read.
 
 ## The owner's notes
 The owner reviews agents' work, whether or not anyone else did, and must be able to say "change this" from wherever they are looking.

@@ -130,6 +130,17 @@ why = "A hand prune drops registrations whose folders only look missing."
 # tabs = ["my-tabs-adapter"]
 # summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
 
+# Optional: `stile queue` (docs/queue.md). No repo is queued unless it is named here; each needs merge = "pr".
+# [queue]
+# repos = ["example-lib"]
+# ask_before_merge = []
+# per_repo = 3
+# max_agents = 3
+# implement_hours = 4
+# review_hours = 1
+# fix_hours = 2
+# merge_hours = 6
+
 [[guardrails.rules]]
 id = "G-WT-REMOVE"
 match = { argv = ["git", "worktree", "remove"] }

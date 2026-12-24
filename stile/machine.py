@@ -329,6 +329,19 @@ class AgentsFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
+class QueueFacts(_Json):
+    """`stile queue` (the optional `[queue]` table, docs/queue.md). Off: no repo is enabled by default."""
+    repos: tuple[str, ...] = ()  # the repos whose issues may be queued; each needs merge = "pr"
+    ask_before_merge: tuple[str, ...] = ()  # repos whose every merge waits for `stile queue approve`
+    per_repo: int = 3  # issues in progress, and agents, per repo; at most 3
+    max_agents: int = 3  # agents on the machine
+    implement_hours: float = 4.0  # time limit per stage; docs/queue.md
+    review_hours: float = 1.0
+    fix_hours: float = 2.0
+    merge_hours: float = 6.0
+
+
+@dataclass(frozen=True, slots=True)
 class Machine(_Json):
     schema: int
     machine: str
@@ -340,6 +353,7 @@ class Machine(_Json):
     adopt_keep: tuple[str, ...] = ()  # worktree folders stile never removes
     lanes: LaneFacts = LaneFacts()
     agents: AgentsFacts = AgentsFacts()
+    queue: QueueFacts = QueueFacts()
 
     def repo(self, name: str) -> RepoFacts:
         for r in self.repos:
@@ -514,7 +528,7 @@ class _Validator:
 
     # -- top level
     def machine(self, raw: dict, digest: str) -> Machine:
-        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes", "agents"},
+        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes", "agents", "queue"},
                        ("schema", "machine", "placements"))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
@@ -533,13 +547,34 @@ class _Validator:
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
         lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
         agents = self.agents(t.get("agents", {}))
+        queue = self.queue(t.get("queue", {}), {r.name: r for r in repos})
         for pl, facts in placements.items():
             prot = protected_paths(facts, repos, pl)
             for c in facts.build.caches:
                 if (why := cache_path_refusal(pl, c.kind, c.path, prot, facts.build.sccache_dir)):
                     self.fail(f"placements.{pl}.build.caches.{c.name}.path", why)
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
-                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents)
+                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents, queue=queue)
+
+    def queue(self, v, repos: Mapping[str, RepoFacts]) -> QueueFacts:
+        d = QueueFacts()
+        t = self.table(v, "queue", {f.name for f in dataclasses.fields(d)})
+
+        def pr_repos(x, key):
+            names = self.strlist(x, key)
+            for n in names:
+                if n not in repos or repos[n].merge != "pr":
+                    self.fail(key, f'{n!r} is not a declared repo with merge = "pr"')
+            return names
+
+        def hours(x, key):
+            return self.num(x, key, 0, lo_open=True)
+
+        checks = {"repos": pr_repos, "ask_before_merge": pr_repos,
+                  "per_repo": lambda x, key: self.int_(x, key, 1, 3),
+                  "max_agents": lambda x, key: self.int_(x, key, 1)}
+        return QueueFacts(**{f.name: self.get(t, f.name, "queue", checks.get(f.name, hours), getattr(d, f.name))
+                             for f in dataclasses.fields(d)})
 
     def agents(self, v) -> AgentsFacts:
         for key in ("owners", "default_target"):

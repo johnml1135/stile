@@ -270,6 +270,34 @@ the like are set) may act on its own tab, and on others only when it leads somet
 not a security boundary. The registrations are in `<state>/leads.json`; if it cannot be read, that is an error and never
 read as empty.
 
+### The queue
+
+`stile queue` takes GitHub issues of repos that land by pull request ([docs/queue.md](docs/queue.md)). WSL only. So far it
+records them and shows what it would do: no agent is started, nothing is merged and nothing is written to GitHub.
+
+```sh
+stile queue add example-lib 101 102 then 104   # 104 after both have merged; --one-pr, --ask-before-merge
+stile queue status [example-lib | 101]
+stile queue show 101
+stile queue approve 101; stile queue retry 101; stile queue stop 101
+stile queue step --dry-run                     # what the dispatcher would do now, and why
+```
+
+Each takes `--json`. Only the owner and the registered lead may change the queue. A repo is off until the machine file
+enables it:
+
+```toml
+[queue]
+repos = ["example-lib"]           # each with merge = "pr"
+# ask_before_merge = []           # repos whose every merge waits for `stile queue approve`
+# per_repo = 3                    # issues at once per repo, at most 3
+# max_agents = 3                  # agents on the machine
+# implement_hours = 4             # time limits; also review_hours = 1, fix_hours = 2, merge_hours = 6
+```
+
+The ledger is `<state>/queue.json`; holds and approvals are `<state>/queue-marks.json`, and while that cannot be read
+nothing merges.
+
 ### Watching agents
 
 `stile view [--config-dir DIR]...` is a full-screen page over the facts of `stile agents`: each live session as a lead with
