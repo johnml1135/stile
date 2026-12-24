@@ -31,6 +31,8 @@ DEFAULT = "default:"
 PATH = "path:"
 LOCK_S = 30.0
 AGENT_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID")  # what marks a caller as an agent, not the owner
+QUEUE_ENV = "STILE_QUEUE_AGENT"  # set for a queue agent; it survives `stile run`, which leaves the agent's scope
+QUEUE_SCOPE = "stile-queue-"  # the prefix of the scope the queue starts an agent in
 _ISSUE = re.compile(r"([^#]+)#([1-9][0-9]*)")
 
 
@@ -130,6 +132,22 @@ def resolve(claim: str, entry: Mapping, tabs: list[dict], why: str) -> tuple[Lea
         problem = f"the tabs command lists no pane for tab {name!r}"
     new.update(tab=tab, name=name, pane=kept)
     return Lead(claim, tab, name, pane, True, problem, kept, was), new
+
+
+# ---------------------------------------------------------------- queue agents
+
+def queue_agent(env: Mapping[str, str], proc_cgroup: str = "/proc/self/cgroup") -> bool:
+    """Whether the caller is an agent the queue started, by the scope it runs in or the variable it got. A guard against
+    mistakes, not a security boundary."""
+    if env.get(QUEUE_ENV):
+        return True
+    try:
+        with open(proc_cgroup, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return any(seg.startswith(QUEUE_SCOPE) and seg.endswith(".scope")
+               for line in text.splitlines() for seg in line.split("/"))
 
 
 # ---------------------------------------------------------------- the file
@@ -292,6 +310,8 @@ def _guard(env: Mapping[str, str], caller: str | None, others: bool, entries: di
     """An agent may register its own tab. To act on another tab it must lead something. The owner's shell may do both.
     A guard against mistakes only: a lead's subagents share its tab, and an agent of a program that sets none of
     AGENT_ENV looks like the owner."""
+    if queue_agent(env):
+        raise Refused("an agent of the queue cannot change the registrations")
     if not any(env.get(k) for k in AGENT_ENV):
         return
     if caller is None:

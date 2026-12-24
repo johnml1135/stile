@@ -415,5 +415,24 @@ class MachineFileTest(unittest.TestCase):
             self.assertIn("stile lead register", str(ctx.exception))
 
 
+class QueueAgentTest(unittest.TestCase):
+    def test_a_queue_agent_is_known_by_its_scope_or_variable(self):
+        with tempfile.NamedTemporaryFile("w") as f:
+            for path, want in (("/a/stile-agents.slice/stile-queue-r-1-1-fixer-2.scope", True),
+                               ("/a/stile-queue-r.scope/sub", True), ("/a/pane-w1-p1.scope", False),
+                               ("/a/stile-normal.slice/stile-normal-queue-x.scope", False)):
+                f.seek(0)
+                f.truncate()
+                f.write(f"0::{path}\n")
+                f.flush()
+                self.assertEqual(leads.queue_agent({}, f.name), want, path)
+        self.assertTrue(leads.queue_agent({leads.QUEUE_ENV: "h"}, "/nonexistent"))
+        self.assertFalse(leads.queue_agent({}, "/nonexistent"))
+
+    def test_it_cannot_register_a_lead(self):
+        with mock.patch("stile.leads.queue_agent", lambda env: True), self.assertRaises(Refused):
+            leads._guard({}, "t1", False, {})
+
+
 if __name__ == "__main__":
     unittest.main()
