@@ -56,8 +56,9 @@ The rules are one table in `stile/queue_rules.py`; each choice here starts or me
 - **Waits no time limit ends** ping once: at once for an approval, a person's requested changes (the lead) and an unreadable
   holds file (the owner); after a day for a hold, blocker, place, slot or pool (the lead) and a disabled repo (the owner).
 - **The pull request** must be against the repo's `main`; any other base is `needs-lead`. A draft is waited for, up to the
-  stage's limit. A PR merged into another branch is `needs-lead`, and what its issues block stays blocked. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the
-  issue was queued.
+  stage's limit. A PR merged into another branch is `needs-lead`, and what its issues block stays
+  blocked. A closed or merged PR on the branch counts only if it is numbered higher than any that existed when the issue was
+  queued.
 - **Checks**: of each workflow's runs (per event) only the newest counts, and every job of the required name in it: one
   failure is red. Green is `success`. With a merge queue on
   the base, `skipped` is good enough to enter it, because GitHub runs and enforces the check in the merge group (CI that
