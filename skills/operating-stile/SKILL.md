@@ -83,7 +83,7 @@ agents. A refusal names what would satisfy it; exit 7 means the process survived
 
 ## Surveying agents
 
-`stile agents` (WSL) lists idle sessions, lost subagents, orphaned processes and stale session records; read-only. `--reap-orphans` signals only pure wait-loop orphans whose owning session is dead; everything else is reported for its responsible target (the `[agents]` owners map in the machine file). `stile heal` does the safe reap and doctor D-A1 warns on lost subagents. See the README.
+`stile agents` (WSL) lists idle sessions, lost subagents, orphaned processes and stale session records; read-only. `--reap-orphans` signals only pure wait-loop orphans whose owning session is dead; everything else is reported for its lead (`stile lead list`; a lead registers its own tab with `stile lead register <repo>[#issue]`). `stile heal` does the safe reap and doctor D-A1 warns on lost subagents. See the README.
 
 ## Common mistakes
 

@@ -313,22 +313,11 @@ class LaneFacts(_Json):
 
 
 @dataclass(frozen=True, slots=True)
-class AgentOwner(_Json):
-    """Who is responsible for work in one domain: a repo (its clone and worktrees) or a path prefix, never the pane that
-    started it."""
-    target: str  # what `notify` receives as {target}, for example a pane id
-    repo: str | None = None
-    path: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class AgentsFacts(_Json):
     """Where `stile agents` looks and how it judges (the optional `[agents]` table); every field has a default."""
     config_dirs: tuple[str, ...] = ("~/.claude",)  # Claude config roots; a leading ~ is the user's home
     pane_env: tuple[str, ...] = ("HERDR_PANE_ID",)  # environment variables that name the pane (terminal slot) a process runs in, first set wins
     notify: tuple[str, ...] = ()  # argv template for --notify, {target} (or {pane}) and {text} replaced; empty = digest file only
-    owners: tuple[AgentOwner, ...] = ()  # domain -> responsible target; the longest path prefix wins, then the repo
-    default_target: str | None = None  # responsible for items no owner entry claims; with none they are listed as "no owner"
     idle_hours: float = 6.0  # a live session with no write for this long is idle-session
     working_minutes: float = 30.0  # a write or running tool within this long is working
     idle_subagent_hours: float = 1.0  # a subagent with no handback and a live parent is reported as idle-subagent (information only) after this long without a write
@@ -336,7 +325,7 @@ class AgentsFacts(_Json):
     reap_after_minutes: float = 10.0  # a wait-loop orphan must be this old before --reap-orphans signals it
     stale_record_days: float = 7.0  # `stile heal` deletes a stale-record session file only when it and its session's transcript are older than this
     summarise: tuple[str, ...] = ()  # argv for `stile view`'s summaries: prompt on stdin, text on stdout; empty = none
-    tabs: tuple[str, ...] = ()  # argv that prints the lane runner's tabs as JSON, for `stile view`; empty = show panes
+    tabs: tuple[str, ...] = ()  # argv that prints the lane runner's tabs as JSON, for `stile lead` and `stile view`
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,7 +532,7 @@ class _Validator:
         guard = self.guardrails(t.get("guardrails", {}))
         keep = self.strlist(t.get("adopt_keep", []), "adopt_keep", self.any_abs)
         lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
-        agents = self.agents(t.get("agents", {}), {r.name for r in repos})
+        agents = self.agents(t.get("agents", {}))
         for pl, facts in placements.items():
             prot = protected_paths(facts, repos, pl)
             for c in facts.build.caches:
@@ -552,8 +541,14 @@ class _Validator:
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
                        guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents)
 
-    def agents(self, v, repo_names: set[str] = frozenset()) -> AgentsFacts:
-        t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "owners", "default_target", "idle_hours", "working_minutes",
+    def agents(self, v) -> AgentsFacts:
+        for key in ("owners", "default_target"):
+            if isinstance(v, dict) and key in v:
+                self.fail(f"agents.{key}", "was replaced by registered leads: delete the key, then run `stile lead register "
+                                           "<repo>[#issue]`, `--path <prefix>` or `--default` (with `--tab <id or name>` "
+                                           'for another tab). `notify` now gets the lead\'s pane as the tabs command lists '
+                                           'it, so write any prefix in the argument, for example "wsl:{pane}"')
+        t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "idle_hours", "working_minutes",
                                      "idle_subagent_hours", "window_hours", "reap_after_minutes", "stale_record_days",
                                      "summarise", "tabs"})
         d = AgentsFacts()
@@ -578,24 +573,7 @@ class _Validator:
             self.str_(argv[0], f"{key}[0]")  # an argument may be empty (`--tools ""`), the program may not
             return argv
 
-        def owners(x, key):
-            if not isinstance(x, list):
-                self.fail(key, "must be a list of tables")
-            out = []
-            for i, e in enumerate(x):
-                k = f"{key}[{i}]"
-                et = self.table(e, k, {"repo", "path", "target"}, ("target",))
-                if ("repo" in et) == ("path" in et):
-                    self.fail(k, "needs exactly one of repo and path")
-                repo = self.get(et, "repo", k, self.str_, None)
-                if repo is not None and repo not in repo_names:
-                    self.fail(f"{k}.repo", "is not a repo the machine file declares")
-                path = self.get(et, "path", k, home_or_abs, None)
-                out.append(AgentOwner(self.str_(et["target"], f"{k}.target"), repo, path))
-            return tuple(out)
         return AgentsFacts(
-            owners=self.get(t, "owners", "agents", owners, d.owners),
-            default_target=self.get(t, "default_target", "agents", self.str_, d.default_target),
             config_dirs=self.get(t, "config_dirs", "agents", lambda x, key: self.strlist(x, key, home_or_abs, True), d.config_dirs),
             pane_env=self.get(t, "pane_env", "agents", lambda x, key: self.strlist(
                 x, key, lambda y, k: self.str_(y, k, _ENV_KEY, "an environment variable name")), d.pane_env),

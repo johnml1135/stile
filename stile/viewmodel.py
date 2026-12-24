@@ -54,6 +54,8 @@ def _text(a: Agent, width: int, lead: str = "") -> str:
     (and `lead`, where the tree does not show it), state, age, last action."""
     if a.kind != "agent":
         what = a.step or a.title
+        if a.leads:
+            what = f"[{a.leads}] {what}"
         return f"{pad(a.name, max(min(width // 3, 32), 12))} {a.state:<9} {_age(a.idle_s):>4}  {what}"
     role = a.role or a.name
     if lead:

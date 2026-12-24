@@ -66,8 +66,8 @@ GitHub: labels for the stage, "blocked by" links for the order, PRs for the resu
 free text; reports, notes and the owner log stay on this machine.
 
 In stile's state directory:
-- registrations. They replace `[agents] owners` for repos; its path-prefix entries and default target move to `stile lead register` too, and the tab
-  is resolved to its present pane when a message is sent.
+- registrations (`leads.json`): repos, issues, path prefixes and the default, each with its tab. The tab is resolved to its
+  present pane when a message is sent; `stile.leads.lead_for` answers who leads an issue and where.
 - a run ledger: which issues were queued, by whom, with a hash of title and body, batch and options; running agents; rounds and starts used.
   If it is lost, nothing starts until a lead queues the issues again, and `add` finds an existing agent, branch or PR and goes to `needs-lead`
   instead of starting a second one.
@@ -82,6 +82,9 @@ hostile program running as the owner.
 Keyed on the tab's ID, with its name kept for people, so agent restarts and account or program switches change nothing. A renamed
 tab keeps its registration. If the tab is gone, the one tab with the same name takes over; with none or several, the work pauses and
 the owner is told. stile asks the lane runner for tabs through a command in the machine file and names no lane runner in code.
+
+Before the queue starts agents, `stile lead` must refuse queue agents by their scope. Today it can only tell an agent from
+the owner's shell by the agent program's environment variables, and a lead's subagents share its tab.
 
 ## Pools
 Each agent starts in the pool that has room and resets soonest, chosen by a machine-file command, with a model of the same tier

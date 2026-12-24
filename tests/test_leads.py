@@ -9,9 +9,9 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from stile import leads
-from stile.errors import Refused, StileError, UnknownRepo, Usage
-from tests.fixtures import machine_from_raw, min_raw, posix_only
+from stile import agents, leads, machine as machine_mod, viewdata
+from stile.errors import MachineError, Refused, StileError, UnknownRepo, Usage
+from tests.fixtures import machine_from_raw, min_raw, posix_only, validate
 
 OWNER: dict = {}  # the owner's plain shell
 
@@ -231,6 +231,80 @@ class ListTest(Base):
     def test_windows_is_refused(self):
         with self.assertRaises(Usage):
             leads.cmd_list(self.m, "windows", Namespace())
+
+
+class UseTest(Base):
+    """`stile agents` notices and `stile view` go by the registrations."""
+
+    def test_the_longest_path_then_the_repo_then_the_default(self):
+        self.tabs(tab("t1", "app-lead"), tab("t2", "other-lead"), tab("t3", "lane"), tab("t4", "rest"))
+        for claim, t in (("path:/work", "t1"), ("path:/work/lane", "t3"), ("r", "t2"), ("default:", "t4")):
+            self.reg(claim, t)
+        directory = leads.Directory(self.m, "wsl")
+        repo = self.m.repos[0]
+
+        def domain(path):
+            d, lead = agents.domain_of(self.m, "wsl", [path], "/home/you", directory)
+            return d, lead and lead.pane
+        with mock.patch.object(machine_mod.Machine, "repo_at", lambda self, x, p: repo if x.startswith("/clones/r") else None):
+            self.assertEqual(domain("/work/lane/x"), ("path:/work/lane", "p-t3"))
+            self.assertEqual(domain("/work/y"), ("path:/work", "p-t1"))
+            self.assertEqual(domain("/clones/r/sub"), ("r", "p-t2"))
+            self.assertEqual(domain("/srv/x"), (None, "p-t4"))
+
+    def survey(self):
+        with tempfile.TemporaryDirectory() as config:
+            sub = Path(config, "projects", "p", "dead", "subagents")
+            sub.mkdir(parents=True)
+            path = sub / "agent-a.jsonl"
+            path.write_text(json.dumps({"type": "user", "cwd": "/srv/x", "message": {"content": "do it"}}) + "\n")
+            os.utime(path, (1, 1_000_000))
+            return agents.survey(self.m, "wsl", config_dirs=[config], now=1_100_000, procs={})
+
+    def test_a_notice_goes_to_the_leads_present_pane_and_waits_while_unresolved(self):
+        self.reg("default:", "t2")
+        notify = machine_mod.AgentsFacts(notify=("send", "wsl:{pane}", "{text}"))
+        state = os.path.join(self.dir, "agents")
+        os.makedirs(state)
+        Path(state, "notified.json").write_text(json.dumps({agents.SEEDED: 1}))
+        sent = []
+        with mock.patch("stile.agents.state_dir", lambda p: state):
+            self.tabs(tab("t1", "app-lead"))
+            out = agents.notify(self.survey(), notify, "wsl", 1_100_000, run=sent.append)
+            self.assertEqual((sent, out["sent"]), ([], []))
+            self.assertIn("no tab has its name", agents.notify_failures("wsl")["lead of default"]["error"])
+            self.tabs(tab("t5", "other-lead", "p9"))
+            agents.notify(self.survey(), notify, "wsl", 1_100_060, run=sent.append)
+        self.assertEqual([a[1] for a in sent], ["wsl:p9"])
+
+    def test_unreadable_registrations_are_said_not_taken_as_none(self):
+        self.reg("default:", "t2")
+        Path(leads.state_file("wsl")).write_text("{")
+        result = self.survey()
+        self.assertIn("cannot be read", result["leads_error"])
+        self.assertIn("error: the lead registrations", agents.render(result))
+
+    def test_the_viewer_marks_what_a_lead_leads_and_shows_an_absent_one(self):
+        self.reg("r", "t1")
+        self.reg("r#2", "t2")
+        self.tabs(tab("t1", "app-lead", session="s1", program="claude"))
+        directory = leads.Directory(self.m, "wsl")
+        row = {"kind": "session", "class": "working", "id": "s1", "pane": "p-t1", "status": "busy"}
+        snap = viewdata.build_snapshot({"now": 0, "items": [row]}, leads.listing(self.m)[0], lambda cwd: "r",
+                                       agents.Reads(), registered=directory.by_tab())
+        self.assertEqual([(a.name, a.leads, a.state) for a in snap.agents],
+                         [("app-lead", "r", "working"), ("other-lead", "r#2", "needs you")])
+
+
+class MachineFileTest(unittest.TestCase):
+    def test_the_removed_owner_keys_say_what_replaced_them(self):
+        for key, value in (("owners", []), ("default_target", "x")):
+            raw = min_raw()
+            raw["agents"] = {key: value}
+            with self.assertRaises(MachineError) as ctx:
+                validate(raw, source="t")
+            self.assertIn(f"agents.{key}: was replaced by registered leads", str(ctx.exception))
+            self.assertIn("stile lead register", str(ctx.exception))
 
 
 if __name__ == "__main__":

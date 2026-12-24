@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import agents, gitx, spawn
+from . import agents, gitx, leads, spawn
 from .errors import StileError
 from .leads import parse_tabs, run_tabs  # noqa: F401 - the viewer's tabs are the registry's
 from .machine import Machine, Placement
@@ -40,6 +40,7 @@ class Agent:
     parent: str | None = None  # the lead's key
     folders: tuple[str, ...] = ()  # where its latest edits and `cd`s went, newest first (the shell starts over each call)
     role: str = ""  # an agent's model and role, short: sonnet/reviewer
+    leads: str = ""  # what a lead is registered for: "example-app, example-lib#12"
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,13 +218,17 @@ _TAB_STATES = {"blocked": "needs you", "working": "working", "idle": "idle", "do
 
 
 def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], str], reads: agents.Reads,
-                   note: str = "") -> Snapshot:
-    """The rows of one survey: every live session as a lead, its running subagents, and the lost ones."""
+                   note: str = "", registered: list[tuple[leads.Lead, list[str]]] = []) -> Snapshot:
+    """The rows of one survey: every live session as a lead, its running subagents, and the lost ones. `registered` is
+    `leads.Directory.by_tab`: a registered lead with no session here has a row too."""
     by_session = {t["session"]: t for t in tabs if "session" in t}
     by_pane = {t["pane"]: t for t in tabs if "pane" in t}
     used: set[str] = set()
     out: list[Agent] = []
-    leads: set[str] = set()
+    seen: set[str] = set()  # the lead rows' keys
+    claims = {lead.tab: ", ".join(map(leads.show, mine)) for lead, mine in registered}
+    led = {lead.pane: claims[lead.tab] for lead, _ in registered if lead.pane}
+    unpaned = {lead.tab: claims[lead.tab] for lead, _ in registered if not lead.pane}
 
     def tail_facts(path):
         entries = reads.tail(path)
@@ -249,17 +254,24 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
                                          else ("", False, (), False, ""))
         name = tab.get("name") or (f"pane {r['pane']}" if r.get("pane") else f"session {sid[:8]}")
         key = f"s:{sid}"
-        if key in leads:  # the same session recorded under two config dirs
+        if key in seen:  # the same session recorded under two config dirs
             continue
-        leads.add(key)
+        seen.add(key)
         last = r.get("last_activity")
         out.append(Agent(key, "lead", one_line(name, 60), _session_state(r, tab, asks, waits, sid in busy_parents), step, one_line(r.get("name") or "", 80),
                          max(now - last, 0) if last else None, worked_in(folders, r.get("cwd")), r.get("cwd"),
-                         r.get("transcript"), folders=folders))
+                         r.get("transcript"), folders=folders,
+                         leads=led.get(r.get("pane") or tab.get("pane")) or unpaned.get(tab.get("tab"), "")))
     for t in tabs:
-        if t["tab"] not in used and "program" in t and t.get("session") not in {k[2:] for k in leads}:
+        if t["tab"] not in used and "program" in t and t.get("session") not in {k[2:] for k in seen}:
+            used.add(t["tab"])
             out.append(Agent(f"t:{t['tab']}", "lead", t["name"], _TAB_STATES.get(t.get("status", ""), "unknown"),
-                             f"{t['program']}: no Claude session here", repo=repo(None)))
+                             f"{t['program']}: no Claude session here", repo=repo(None), leads=claims.get(t["tab"], "")))
+    for lead, _ in registered:
+        if lead.tab not in used:  # gone or unreachable needs the owner; unknown tabs say nothing about it
+            state = "needs you" if lead.problem and lead.there is not None else "unknown"
+            out.append(Agent(f"t:{lead.tab}", "lead", lead.name, state, lead.problem or "no agent session here",
+                             repo=repo(None), leads=claims[lead.tab]))
     for r in result["items"]:
         if r.get("kind") != "subagent" or r["class"] not in ("working", "waiting", "idle-subagent", "lost-subagent"):
             continue
@@ -272,7 +284,7 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
         parent = f"s:{r['session']}"
         out.append(Agent(f"a:{r['id']}", "agent", kind, state, one_line(step, 200),
                          one_line(r.get("description") or r.get("prompt") or "", 80), r.get("idle_s"),
-                         worked_in(folders, r.get("cwd")), r.get("cwd"), path, parent if parent in leads else None, folders,
+                         worked_in(folders, r.get("cwd")), r.get("cwd"), path, parent if parent in seen else None, folders,
                          short_role(kind, family)))
     return Snapshot(tuple(out), note)
 
@@ -293,10 +305,16 @@ class Collector:
         if self.m.agents.tabs and time.monotonic() - self._tabs_at >= self.TABS_EVERY_S:
             self._tabs, self._tabs_note = run_tabs(self.m.agents.tabs)
             self._tabs_at = time.monotonic()
+        note, directory = self._tabs_note, None
+        try:
+            why = self._tabs_note or ("" if self._tabs else "no tabs listed")
+            directory = leads.Directory(self.m, self.p, tabs=(self._tabs, why))
+        except StileError as e:
+            note = one_line(e, 200)
         result = agents.survey(self.m, self.p, config_dirs=self.config_dirs, trees=NoTrees(), reads=self.reads,
-                               procs=without_descendants(self.procs(), os.getpid()))
+                               procs=without_descendants(self.procs(), os.getpid()), directory=directory)
         snap = build_snapshot(result, self._tabs, lambda cwd: self.reads.memo(("repo", cwd), lambda: repo_of(self.m, self.p, cwd)),
-                              self.reads, self._tabs_note)
+                              self.reads, note, directory.by_tab() if directory else [])
         self.reads.sweep()
         return snap
 

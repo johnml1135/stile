@@ -120,13 +120,13 @@ enforcers = ["shim", "claude", "codex"]
 use = "stile worktree remove <path> for a finished worktree; never prune"
 why = "A hand prune drops registrations whose folders only look missing."
 
-# Optional: where `stile agents` looks and who answers for what it finds. Every key has a default.
+# Optional: where `stile agents` looks and how it reaches a lead. Every key has a default. Who answers for what is not
+# here: leads register themselves with `stile lead register` (README, "Registered leads").
 # [agents]
 # config_dirs = ["~/.claude"]
-# default_target = "lead-a"
-# notify = ["send-tool", "{target}", "{text}"]
-# owners = [{ repo = "example-app", target = "lead-b" }]
-# For `stile view` (README, "Watching agents"): tab names, and summaries by a model with no tools and no saved session.
+# pane_env = ["HERDR_PANE_ID"]
+# notify = ["send-tool", "{pane}", "{text}"]
+# For `stile lead` and `stile view`: the tabs, and summaries by a model with no tools and no saved session.
 # tabs = ["my-tabs-adapter"]
 # summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
 

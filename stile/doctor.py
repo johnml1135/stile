@@ -823,7 +823,7 @@ def check_da2(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
     bad = ctx.agents_notify_failures()
     if bad:
         return _res("D-A2", p, "warn", "; ".join(f"notice to {t} failed: {f.get('error')}" for t, f in sorted(bad.items())),
-                    "fix the [agents] notify command or the target pane; the next run resends", targets=sorted(bad))
+                    "fix the [agents] notify command, the target pane or the lead (`stile lead list`); the next run resends", targets=sorted(bad))
     return _res("D-A2", p, "ok", "the last agents notices were delivered")
 
 
