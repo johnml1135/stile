@@ -73,9 +73,10 @@ class Proc:
     env: dict = field(default_factory=dict, compare=False, hash=False)
 
 
-def scan_procs(env_keys: Iterable[str], root: str = "/proc", uid: int | None = None) -> dict[int, Proc]:
+def scan_procs(env_keys: Iterable[str], root: str = "/proc", uid: int | None = None,
+               seen: dict | None = None) -> dict[int, Proc]:
     """Every readable process of one user (default: this one) from a /proc-shaped directory, with only `env_keys` read from
-    its environment."""
+    its environment. `seen` is kept between calls: a process with the same pid, start and command name is not read again."""
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
     wanted = set(env_keys)
     out: dict[int, Proc] = {}
@@ -103,10 +104,15 @@ def scan_procs(env_keys: Iterable[str], root: str = "/proc", uid: int | None = N
             rss = int(rest[21]) * page_kb
         except (OSError, ValueError, IndexError):
             continue
+        key = (name, ticks, stat[stat.find("(") + 1:stat.rindex(")")])
+        if seen is not None and key in seen:
+            comm, argv, cwd, env = seen[key]
+            out[int(name)] = Proc(int(name), ppid, ticks, btime + ticks / hz, comm, argv, cwd, state, cpu, rss, env)
+            continue
         if (basics := worktree_state.proc_basics(root, name)) is None:
             continue
         comm, argv, cwd = basics
-        env: dict = {}
+        env = {}
         try:
             with open(os.path.join(base, "environ"), "rb") as f:
                 for entry in f.read().split(b"\0"):
@@ -116,6 +122,12 @@ def scan_procs(env_keys: Iterable[str], root: str = "/proc", uid: int | None = N
         except OSError:
             pass
         out[int(name)] = Proc(int(name), ppid, ticks, btime + ticks / hz, comm, tuple(argv), cwd, state, cpu, rss, env)
+        if seen is not None:
+            seen[key] = (comm, tuple(argv), cwd, env)
+    if seen is not None:
+        live = {(str(p.pid), p.start_ticks) for p in out.values()}
+        for key in [k for k in seen if k[:2] not in live]:
+            del seen[key]
     return out
 
 
@@ -297,8 +309,9 @@ class SubFile:
     mtime: float
 
 
-def scan_transcripts(root: str, since: float) -> tuple[dict[str, float], list[SubFile]]:
-    """({sessionId: transcript mtime}, subagent transcripts touched since `since`)."""
+def scan_transcripts(root: str, since: float, paths: dict[str, str] | None = None) -> tuple[dict[str, float], list[SubFile]]:
+    """({sessionId: transcript mtime}, subagent transcripts touched since `since`); `paths` is filled with each session's
+    newest transcript."""
     sessions: dict[str, float] = {}
     subs: list[SubFile] = []
     projects = os.path.join(root, "projects")
@@ -314,7 +327,11 @@ def scan_transcripts(root: str, since: float) -> tuple[dict[str, float], list[Su
         for e in entries:
             try:
                 if e.name.endswith(".jsonl") and e.is_file():
-                    sessions[e.name[:-6]] = max(sessions.get(e.name[:-6], 0.0), e.stat().st_mtime)
+                    mtime = e.stat().st_mtime
+                    if mtime > sessions.get(e.name[:-6], 0.0):
+                        sessions[e.name[:-6]] = mtime
+                        if paths is not None:
+                            paths[e.name[:-6]] = e.path
                 elif e.is_dir():
                     sub = os.path.join(e.path, "subagents")
                     if not os.path.isdir(sub):
@@ -360,13 +377,13 @@ def _content(e: dict) -> list[dict]:
     return [x for x in c if isinstance(x, dict)] if isinstance(c, list) else []
 
 
-def read_tail(path: str) -> list[dict]:
+def read_tail(path: str, limit: int = TAIL_BYTES) -> list[dict]:
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
             size = f.tell()
-            f.seek(max(0, size - TAIL_BYTES))
-            return _entries_from(f.read(), size <= TAIL_BYTES)
+            f.seek(max(0, size - limit))
+            return _entries_from(f.read(), size <= limit)
     except OSError:
         return []
 
@@ -465,6 +482,38 @@ def _entry_cwd(entries: list[dict]) -> tuple[str | None, str | None]:
         if isinstance(e.get("cwd"), str):
             return e["cwd"], e.get("gitBranch") if isinstance(e.get("gitBranch"), str) else None
     return None, None
+
+
+# ---------------------------------------------------------------- what the survey reads from a transcript
+
+class Reads:
+    """How the survey reads what rarely changes. This one reads every time; `stile view` keeps answers by size and mtime."""
+    tail_bytes = TAIL_BYTES
+
+    def file(self, path: str, fn):
+        return fn(path)
+
+    def memo(self, key, fn):
+        return fn()
+
+    def tail(self, path: str) -> list[dict]:
+        """The last `tail_bytes` of a transcript, or a full tail when those hold no message with a folder."""
+        entries = read_tail(path, self.tail_bytes)
+        if self.tail_bytes < TAIL_BYTES and (last_state(entries)[0] == "unknown" or _entry_cwd(entries)[0] is None):
+            return read_tail(path)
+        return entries
+
+
+def _sub_facts(reads: Reads, path: str) -> dict:
+    tail = reads.tail(path)
+    cwd, branch = _entry_cwd(tail)
+    return {"handback": has_handback(tail), "kind": last_state(tail)[0], "cwd": cwd, "branch": branch,
+            "last": last_message(tail)}
+
+
+def _head_facts(path: str) -> dict:
+    head = read_head(path)
+    return {"started": _stamp(head), "prompt": first_prompt_line(head)}
 
 
 # ---------------------------------------------------------------- worktree facts
@@ -613,7 +662,7 @@ def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc) -> bool | None:
 
 
 def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, now: float | None = None,
-           procs: dict[int, Proc] | None = None, trees=None, home: str | None = None) -> dict:
+           procs: dict[int, Proc] | None = None, trees=None, home: str | None = None, reads: Reads | None = None) -> dict:
     """The whole picture as one JSON-ready dict: {"counts", "items", "finished_subagents", ...}. Reads files and /proc,
     changes nothing. `procs`, `trees` (an object with lookup(cwd)) and `home` are for tests."""
     cfg: AgentsFacts = m.agents
@@ -624,6 +673,7 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     procs = scan_procs(env_keys) if procs is None else procs
     kids = children_of(procs)
     trees = trees if trees is not None else Trees(m, p)
+    reads = reads or Reads()
 
     def pane_of(env: dict) -> str | None:
         return next((env[k] for k in cfg.pane_env if env.get(k)), None)
@@ -631,9 +681,10 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     records: list[Record] = []
     transcripts: dict[str, float] = {}
     subs: list[SubFile] = []
+    paths: dict[str, str] = {}
     for root in roots:
         records += read_records(root)
-        t, s = scan_transcripts(root, now - cfg.window_hours * 3600)
+        t, s = scan_transcripts(root, now - cfg.window_hours * 3600, paths)
         for k, v in t.items():
             transcripts[k] = max(transcripts.get(k, 0.0), v)
         subs += s
@@ -702,34 +753,35 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         add(cls, kind="session", id=rec.session_id, pid=rec.pid, account=label, name=rec.name, status=rec.status,
             age_s=round(now - pr.start), last_activity=last or None, idle_s=round(idle_s) if idle_s else None,
             cwd=rec.cwd, branch=info and info["branch"], landed=info and info["landed"], pane=pane,
-            cpu_pct=summary["cpu_pct"], rss_mb=round(pr.rss_kb / 1024, 1), children=summary, detail=why)
+            cpu_pct=summary["cpu_pct"], rss_mb=round(pr.rss_kb / 1024, 1), children=summary, detail=why,
+            transcript=paths.get(rec.session_id or ""))
         if cls != "working":
             pin("session", rec.session_id, rec.cwd, pane, {"pid": rec.pid})
 
     # subagents
     for sf in subs:
-        meta = _read_json(sf.meta_path)
+        meta = reads.file(sf.meta_path, _read_json)
         meta = meta if isinstance(meta, dict) else {}
         if meta.get("finished") is True:
             finished += 1
             continue
-        tail = read_tail(sf.path)
-        if has_handback(tail):
+        facts = reads.file(sf.path, lambda path: _sub_facts(reads, path))
+        if facts["handback"]:
             finished += 1
             continue
         parent_live = sf.session_id in live
         idle_s = now - sf.mtime
-        kind, _ = last_state(tail)
+        kind = facts["kind"]
         parent_unknown = sf.session_id in unknown
         # a live or unknown parent may be holding it on purpose, and a recent write means it is not abandoned yet
         lost = not parent_live and not parent_unknown and idle_s >= cfg.idle_subagent_hours * 3600
-        cwd, branch = _entry_cwd(tail)
+        cwd, branch = facts["cwd"], facts["branch"]
         pane = pane_of_session.get(sf.session_id)
         row = {"kind": "subagent", "id": sf.agent_id, "session": sf.session_id, "account": _label(sf.root),
                "parent_alive": parent_live, "last_activity": sf.mtime, "idle_s": round(idle_s), "cwd": cwd,
                "pane": pane, "agent_type": meta.get("agentType") if isinstance(meta.get("agentType"), str) else None,
                "description": meta.get("description") if isinstance(meta.get("description"), str) else None,
-               "last_entry": kind}
+               "last_entry": kind, "transcript": sf.path}
         if not lost:
             if idle_s >= cfg.idle_subagent_hours * 3600:
                 add("idle-subagent", detail="parent session is " + ("unknown" if parent_unknown else "live")
@@ -737,10 +789,10 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
             else:
                 add("working", detail="subagent running", **row)
             continue
-        head = read_head(sf.path)
+        head = reads.file(sf.path, _head_facts)
         info = trees.lookup(cwd)
-        add("lost-subagent", age_s=round(now - (_stamp(head) or sf.mtime)), branch=branch or (info and info["branch"]),
-            landed=info and info["landed"], prompt=first_prompt_line(head), last=last_message(tail),
+        add("lost-subagent", age_s=round(now - (head["started"] or sf.mtime)), branch=branch or (info and info["branch"]),
+            landed=info and info["landed"], prompt=head["prompt"], last=facts["last"],
             detail="no handback; parent session is dead",
             **row)
         pin("subagent", sf.agent_id, cwd, pane, {"session": sf.session_id})
@@ -781,7 +833,8 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
 
     for row in items:
         extra = [a for a in (row.get("command") or "").split() if a.startswith("/")]
-        row["domain"], row["responsible"] = domain_of(m, p, [row.get("cwd"), row.get("worktree"), *extra], home)
+        where = (row.get("cwd"), row.get("worktree"), *extra)
+        row["domain"], row["responsible"] = reads.memo(("domain", where), lambda: domain_of(m, p, where, home))
 
     order = {c: i for i, c in enumerate(CLASSES)}
     items.sort(key=lambda r: (order[r["class"]], -(r.get("idle_s") or r.get("age_s") or 0)))
