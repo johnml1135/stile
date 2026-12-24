@@ -191,6 +191,47 @@ class SurveyTest(unittest.TestCase):
         self.assertNotIn("quiet", [r["id"] for r in agents.notable(res)])  # never notified as orphaned work
         self.assertEqual([r["id"] for r in self.rows(res, "working") if r["kind"] == "subagent"], ["busy"])
 
+    def unfinished(self, session="live"):
+        """The subagents of one session by what they are doing; the parent record decides whether it is alive."""
+        self.t.record(11, "live", start="110")
+        back = [user("go"), tool_use("sent", "SubagentHandback"),
+                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "delivered"}]}}]
+
+        def ran(task, how="running in background with ID: "):
+            return [user("go"), tool_use("make &"),
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "content":
+                        f"stile run: waiting\nCommand {how}{task}. Output is being written to: /x"}]}},
+                    said("I will look when it ends.")]
+        notice = {"type": "user", "message": {"content": "<task-notification>\n<task-id>b1</task-id>\n</task-notification>"}}
+        cases = {"back": (back, False), "resumed": (back + [user("one more thing"), tool_use("sleep 1")], False),
+                 "bg": (ran("b1"), True), "moved": (ran("b2", "was moved to the background (ID: "), True),
+                 "said": ([user("go"), said("WAITING for the build")], True),
+                 "notified": (ran("b1") + [notice, said("all done")], True),
+                 "done": ([user("go"), said("done")], True)}
+        for name, (entries, ended) in cases.items():
+            self.t.subagent(session, name, entries, finished=ended, mtime=NOW - 120)
+
+    def classes(self, res):
+        return {r["id"]: r["class"] for r in res["items"] if r.get("kind") == "subagent"}
+
+    def test_resumed_and_waiting_agents_are_shown_and_finished_ones_are_not(self):
+        self.unfinished()
+        res = self.survey({11: proc(11)})
+        self.assertEqual(self.classes(res), {"resumed": "working", "bg": "waiting", "moved": "waiting", "said": "waiting"})
+        self.assertEqual(res["finished_subagents"], 3)
+        self.assertIn("waiting (3)", agents.render(res))
+        self.assertEqual(agents.notable(res), [])
+
+    def test_a_wait_expires_under_a_live_parent_and_is_lost_work_under_a_dead_one(self):
+        self.unfinished("dead")
+        late = NOW + 2 * 3600
+        res = agents.survey(self.m, "wsl", config_dirs=[self.root], now=late, procs={}, trees=NoTrees(), home=HOME)
+        self.assertEqual(self.classes(res), dict.fromkeys(("resumed", "bg", "moved", "said"), "lost-subagent"))
+        self.unfinished()
+        res = agents.survey(self.m, "wsl", config_dirs=[self.root], now=late, procs={11: proc(11)}, trees=NoTrees(),
+                            home=HOME)
+        self.assertEqual({k: v for k, v in self.classes(res).items() if v != "lost-subagent"}, {"resumed": "idle-subagent"})
+
     def test_orphans_are_judged_by_claude_pid_never_by_ppid(self):
         self.t.record(11, "live", start="110")
         procs = {

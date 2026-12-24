@@ -5,14 +5,15 @@ Read-only by default. It joins three sources, each read as plain files:
 * session records `<root>/sessions/<pid>.json` (pid, sessionId, procStart): a record is live when /proc/<pid> exists and
   its start time (ticks) equals procStart;
 * transcripts `<root>/projects/*/<sessionId>.jsonl` and `<sessionId>/subagents/agent-*.jsonl` with `agent-*.meta.json`
-  (`finished`): a subagent that never handed back and was not marked finished is lost once its parent is dead or it has
-  been quiet too long;
+  (`finished`, written at the end of each turn): a subagent that neither handed back (and was not resumed since) nor
+  ended its work is lost once its parent is dead and it has been quiet too long; one whose turn ended while it waits for
+  a background command is `waiting`, and dropped after `idle_subagent_hours` when its parent lives;
 * /proc: CLAUDE_PID in a process's environment names the session that owns it. The owner is dead when that pid is gone or
   now started after the process (pid reuse) or its record's procStart differs. The parent pid is never used: the
   harness re-parents live work to a reaper.
 
 Every field the files may lack is treated as unknown, never as a verdict. Classes: working, quiet, idle-session, idle-subagent (live parent, information only),
-lost-subagent, orphan-process, stale-record, pinned-worktree. The only action is `--reap-orphans`, which signals a pure
+lost-subagent, orphan-process, stale-record, pinned-worktree, waiting. The only action is `--reap-orphans`, which signals a pure
 wait loop (sleep, until/while with sleep, tail --pid, timeout around those) whose owner is dead and that is older than
 `reap_after_minutes`, through reap's protected-process rules. No claude process is ever signalled. Claude's own files are
 read only, with one exception: `stile heal` deletes the stale-record files (`<root>/sessions/<pid>.json`, nothing else)
@@ -35,10 +36,11 @@ from .machine import AgentsFacts, Machine, Placement
 from .paths import paths_for
 
 CLASSES = ("lost-subagent", "orphan-process", "idle-session", "pinned-worktree", "stale-record", "idle-subagent", "quiet",
-           "working")
+           "waiting", "working")
 BURN_CPU_PCT = 25.0  # an orphan tree whose lifetime average CPU is at least this is "burning" (doctor D-A1)
 NOTIFY_KEEP_S = 30 * 24 * 3600  # how long a sent item id is remembered (a lost subagent leaves the survey window long before)
 TAIL_BYTES = 1 << 20
+DEAD_TAIL_BYTES = 64 << 10
 HEAD_BYTES = 256 << 10
 LAST_CHARS = 200
 PROMPT_CHARS = 120
@@ -436,9 +438,44 @@ def last_state(entries: list[dict]) -> tuple[str, str]:
     return "unknown", ""
 
 
-def has_handback(entries: list[dict]) -> bool:
-    return any(p.get("type") == "tool_use" and p.get("name") == "SubagentHandback"
-               for e in entries if e.get("type") == "assistant" for p in _content(e))
+def handed_back(entries: list[dict]) -> bool:
+    """True when a SubagentHandback has no user message after it: what resumes an agent is one, the call's result is not."""
+    for e in reversed(entries):
+        if e.get("type") == "user" and any(p.get("type") == "text" for p in _content(e)):
+            return False
+        if e.get("type") == "assistant" and any(p.get("type") == "tool_use" and p.get("name") == "SubagentHandback"
+                                                for p in _content(e)):
+            return True
+    return False
+
+
+# how the harness says a command went on in the background, and how it says that one ended
+_BACKGROUND = re.compile(r"(?m)^Command (?:running in background with ID: |was moved to the background \(ID: )([\w-]+)")
+_NOTIFIED = re.compile(r"<task-id>([\w-]+)</task-id>")
+
+
+def pending_tasks(entries: list[dict]) -> set[str]:
+    """The background commands these entries started and that have no completion notice yet (nor were stopped)."""
+    started: set[str] = set()
+    ended: set[str] = set()
+    for e in entries:
+        if e.get("type") == "assistant":
+            ended.update(str(p["input"].get("task_id")) for p in _content(e)
+                         if p.get("type") == "tool_use" and p.get("name") == "TaskStop" and isinstance(p.get("input"), dict))
+        elif e.get("type") in ("user", "attachment"):
+            for p in _content(e):
+                if p.get("type") == "tool_result":
+                    c = p.get("content")
+                    text = c if isinstance(c, str) else _text_of([x for x in c or [] if isinstance(x, dict)])
+                    started.update(_BACKGROUND.findall(text))
+            # a notice is a message, or an attachment when it arrived while the agent was busy
+            ended.update(_NOTIFIED.findall(json.dumps(e) if e["type"] == "attachment" else _text_of(_content(e))))
+    return started - ended
+
+
+def turn_ended(entries: list[dict]) -> bool:
+    last = next((e for e in reversed(entries) if e.get("type") in ("user", "assistant") and _content(e)), None)
+    return bool(last and last["type"] == "assistant" and last["message"].get("stop_reason") == "end_turn")
 
 
 def last_message(entries: list[dict]) -> str:
@@ -496,19 +533,22 @@ class Reads:
     def memo(self, key, fn):
         return fn()
 
-    def tail(self, path: str) -> list[dict]:
-        """The last `tail_bytes` of a transcript, or a full tail when those hold no message with a folder."""
-        entries = read_tail(path, self.tail_bytes)
-        if self.tail_bytes < TAIL_BYTES and (last_state(entries)[0] == "unknown" or _entry_cwd(entries)[0] is None):
+    def tail(self, path: str, limit: int = TAIL_BYTES) -> list[dict]:
+        """The last `tail_bytes` (at most `limit`) of a transcript, or a full tail when those hold no message with a
+        folder."""
+        size = min(self.tail_bytes, limit)
+        entries = read_tail(path, size)
+        if size < TAIL_BYTES and (last_state(entries)[0] == "unknown" or _entry_cwd(entries)[0] is None):
             return read_tail(path)
         return entries
 
 
-def _sub_facts(reads: Reads, path: str) -> dict:
-    tail = reads.tail(path)
+def _sub_facts(reads: Reads, path: str, limit: int = TAIL_BYTES) -> dict:
+    tail = reads.tail(path, limit)
     cwd, branch = _entry_cwd(tail)
-    return {"handback": has_handback(tail), "kind": last_state(tail)[0], "cwd": cwd, "branch": branch,
-            "last": last_message(tail)}
+    last = last_message(tail)
+    return {"handback": handed_back(tail), "kind": last_state(tail)[0], "cwd": cwd, "branch": branch, "last": last,
+            "ended": turn_ended(tail), "waits": last.startswith("WAITING") or bool(pending_tasks(tail))}
 
 
 def _head_facts(path: str) -> dict:
@@ -762,19 +802,27 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     for sf in subs:
         meta = reads.file(sf.meta_path, _read_json)
         meta = meta if isinstance(meta, dict) else {}
-        if meta.get("finished") is True:
-            finished += 1
-            continue
-        facts = reads.file(sf.path, lambda path: _sub_facts(reads, path))
-        if facts["handback"]:
-            finished += 1
-            continue
         parent_live = sf.session_id in live
-        idle_s = now - sf.mtime
-        kind = facts["kind"]
         parent_unknown = sf.session_id in unknown
+        idle_s = now - sf.mtime
+        old = idle_s >= cfg.idle_subagent_hours * 3600
+        # `finished` is written at the end of every turn, one that waits for a background command too. With a live parent
+        # an old wait has expired, so only the others need their transcript read.
+        ended = meta.get("finished") is True
+        if ended and old and (parent_live or parent_unknown):
+            finished += 1
+            continue
+        # a dead session leaves hundreds of finished agents in the window, so those are read by a short tail; the
+        # launch of a command may lie before it, where a last message of WAITING still tells
+        limit = DEAD_TAIL_BYTES if ended and not parent_live and not parent_unknown else TAIL_BYTES
+        facts = reads.file(sf.path, lambda path: _sub_facts(reads, path, limit))
+        waiting = not facts["handback"] and (ended or facts["ended"]) and facts["waits"]
+        if facts["handback"] or ended and not waiting or waiting and old and (parent_live or parent_unknown):
+            finished += 1
+            continue
+        kind = facts["kind"]
         # a live or unknown parent may be holding it on purpose, and a recent write means it is not abandoned yet
-        lost = not parent_live and not parent_unknown and idle_s >= cfg.idle_subagent_hours * 3600
+        lost = not parent_live and not parent_unknown and old
         cwd, branch = facts["cwd"], facts["branch"]
         pane = pane_of_session.get(sf.session_id)
         row = {"kind": "subagent", "id": sf.agent_id, "session": sf.session_id, "account": _label(sf.root),
@@ -783,7 +831,9 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
                "description": meta.get("description") if isinstance(meta.get("description"), str) else None,
                "last_entry": kind, "transcript": sf.path}
         if not lost:
-            if idle_s >= cfg.idle_subagent_hours * 3600:
+            if waiting:
+                add("waiting", detail="turn ended, waiting for a background command", **row)
+            elif old:
                 add("idle-subagent", detail="parent session is " + ("unknown" if parent_unknown else "live")
                     + "; reported for information, never as lost work", **row)
             else:
@@ -930,6 +980,9 @@ def render(result: dict) -> str:
                 lines.append(f"      last: {r.get('last') or '?'}")
                 if _where(r):
                     lines.append(f"      {_where(r)}")
+            elif cls == "waiting":
+                lines.append(f"  {r['id'][:12]} [{r['account']}] {r.get('agent_type') or '?'} for {_age(r.get('idle_s'))}, "
+                             f"{r['detail']}; {r.get('description') or ''}")
             elif cls == "idle-subagent":
                 lines.append(f"  {r['id'][:12]} [{r['account']}] {r.get('agent_type') or '?'} idle {_age(r.get('idle_s'))}, "
                              f"parent session {r['session'][:8]} is live; {r.get('description') or ''}")
