@@ -417,15 +417,14 @@ class MachineFileTest(unittest.TestCase):
 
 class QueueAgentTest(unittest.TestCase):
     def test_a_queue_agent_is_known_by_its_scope_or_variable(self):
-        with tempfile.NamedTemporaryFile("w") as f:
+        with tempfile.TemporaryDirectory() as d:  # a NamedTemporaryFile cannot be opened a second time on Windows
+            cgroup = os.path.join(d, "cgroup")
             for path, want in (("/a/stile-agents.slice/stile-queue-r-1-1-fixer-2.scope", True),
                                ("/a/stile-queue-r.scope/sub", True), ("/a/pane-w1-p1.scope", False),
                                ("/a/stile-normal.slice/stile-normal-queue-x.scope", False)):
-                f.seek(0)
-                f.truncate()
-                f.write(f"0::{path}\n")
-                f.flush()
-                self.assertEqual(leads.queue_agent({}, f.name), want, path)
+                with open(cgroup, "w", encoding="utf-8") as f:
+                    f.write(f"0::{path}\n")
+                self.assertEqual(leads.queue_agent({}, cgroup), want, path)
         self.assertTrue(leads.queue_agent({leads.QUEUE_ENV: "h"}, "/nonexistent"))
         self.assertFalse(leads.queue_agent({}, "/nonexistent"))
 
