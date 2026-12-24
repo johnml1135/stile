@@ -1,10 +1,11 @@
 """What the queue reads from GitHub. Reads only: GraphQL queries and REST GETs through `gh api`.
 
-A call that fails, or an answer that is not complete, raises `ReadFailed`; the caller then knows nothing and starts and
-merges nothing."""
+A call that gets no answer, or one that is not complete, raises `ReadFailed`; the caller then knows nothing and starts and
+merges nothing. A call GitHub answers with a refusal, a write included, raises `GitHubRefused` with GitHub's message."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -12,7 +13,7 @@ from typing import Protocol
 from urllib.parse import quote
 
 from . import spawn
-from .errors import StileError
+from .errors import Refused, StileError
 from .queue_rules import Check, Pull
 from .viewtext import one_line
 
@@ -23,6 +24,10 @@ MAX_CHECK_PAGES = 5
 class ReadFailed(StileError):
     kind = "unreachable"
     exit_code = 5
+
+
+class GitHubRefused(Refused):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,8 +148,28 @@ def run_gh(argv: list[str]) -> str:
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ReadFailed(f"gh did not answer ({one_line(e, 200)})") from e
     if r.returncode:
-        raise ReadFailed(f"gh api failed: {one_line(r.stderr.decode('utf-8', 'replace'), 200)}")
+        err = r.stderr.decode("utf-8", "replace")
+        if said := _refusal(r.stdout.decode("utf-8", "replace"), err):
+            raise GitHubRefused(f"GitHub refused: {one_line(said, 200)}")
+        raise ReadFailed(f"gh api failed: {one_line(err, 200)}")
     return r.stdout.decode("utf-8", "replace")
+
+
+def _refusal(out: str, err: str) -> str:
+    """GitHub's words when it answered and said no (HTTP 4xx, or a GraphQL error); "" when it did not answer."""
+    try:
+        got = json.loads(out)
+    except ValueError:
+        got = None
+    got = got if isinstance(got, dict) else {}
+    status = re.search(r"\(HTTP 4\d\d\)", err)
+    if not status and re.search(r"\(HTTP \d{3}\)", err):
+        return ""  # a server error
+    errors = got.get("errors") if isinstance(got.get("errors"), list) else []
+    said = [str(e.get("message") or "") if isinstance(e, dict) else str(e) for e in errors]
+    if status:
+        said.insert(0, str(got.get("message") or err))
+    return "; ".join(dict.fromkeys(x for x in said if x)) + (f" {status.group(0)}" if status else "")
 
 
 _PULL = ("number state title body headRefName headRefOid baseRefName baseRefOid isCrossRepository isInMergeQueue mergeable isDraft "
