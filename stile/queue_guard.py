@@ -31,7 +31,11 @@ _GH_READS = {"pr": {"view", "list", "diff", "checks", "status", "checkout"}, "is
 _GH_WRITES = {"pr": {"create", "edit", "ready"}}
 _PUSH_FLAGS = {"-u", "--set-upstream", "-f", "--force", "--force-with-lease", "--force-if-includes", "-q", "--quiet", "-v",
                "--verbose", "--porcelain", "--progress"}
-_GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+_GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--shallow-file",
+              "--super-prefix"}
+# options of `git config` whose next word is a value, not the key
+_CONFIG_FILE = ("-f", "--file")
+_CONFIG_VALUE = {*_CONFIG_FILE, "--blob", "--type", "--default", "--comment", "--value", "--url"}
 # subcommands that can neither push nor write remotes or config: the wrapper passes them on without starting Python
 _GIT_PLAIN = ("status diff log show add commit checkout switch restore branch fetch pull merge rebase rev-parse rev-list "
               "ls-files ls-tree cat-file grep blame describe tag reset rm mv init clone worktree merge-base for-each-ref "
@@ -145,7 +149,8 @@ def _split(args: Sequence[str]) -> tuple[list[str], str, list[str]]:
 
 def _config_write(rest: Sequence[str]) -> str:
     """The remote, url, push or alias key a `git config` writes, or ""."""
-    words = [a for a in rest if not a.startswith("-") and a not in _CONFIG_WRITES]
+    words = [a for a, before in zip(rest, ["", *rest]) if not a.startswith("-") and a not in _CONFIG_WRITES
+             and before not in _CONFIG_VALUE]
     if any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list") for a in rest):
         return ""
     edits = [a for a in rest if a in _CONFIG_WRITES]
@@ -239,6 +244,29 @@ def _url(url: str, folder: str) -> str:
     return os.path.realpath(path) if os.path.exists(path) else url.rstrip("/")
 
 
+def _folder(cwd: str, own: Sequence[str]) -> str:
+    """Where git runs, after its `-C` options."""
+    for a, b in zip(own, own[1:]):
+        if a == "-C":
+            cwd = os.path.join(cwd, b)
+    return cwd
+
+
+def _within(path: str, folder: str) -> bool:
+    return os.path.realpath(path).startswith(os.path.realpath(folder) + os.sep)
+
+
+def _push_instead(url: str, rewrites: Sequence[str]) -> list[str]:
+    """What `git push <url>` goes to by `url.<base>.pushInsteadOf`, which `ls-remote --get-url` does not apply; []
+    when no rule matches. `rewrites` are the `key value` lines of the config."""
+    found = []
+    for line in rewrites:
+        key, _, prefix = line.partition(" ")
+        if prefix and url.startswith(prefix):
+            found.append((len(prefix), key[len("url."):-len(".pushinsteadof")] + url[len(prefix):]))
+    return [max(found)[1]] if found else []
+
+
 def in_entry(git: str, args: Sequence[str], env: Mapping[str, str], cwd: str | None) -> bool:
     """Whether the git command runs in the entry's clone or its worktrees, or pushes to the entry's origin. True when
     that cannot be told."""
@@ -253,15 +281,15 @@ def in_entry(git: str, args: Sequence[str], env: Mapping[str, str], cwd: str | N
         return got.stdout.split("\n")[:-1] if got.returncode == 0 else []
 
     try:
+        if sub == "config" and any(_within(os.path.join(_folder(cwd, own), f), clone)
+                                   for f in _options(rest, *_CONFIG_FILE)):
+            return True
         common = ask("rev-parse", "--path-format=absolute", "--git-common-dir")
         if not common or os.path.realpath(common[0]) == os.path.realpath(clone):
             return True
         if sub not in ("push", "send-pack", "http-push"):
             return False
-        folder = cwd
-        for a, b in zip(own, own[1:]):
-            if a == "-C":
-                folder = os.path.join(folder, b)
+        folder = _folder(cwd, own)
         targets = [a.removeprefix("--repo=") for a in rest if not a.startswith("-") or a.startswith("--repo=")]
         if not targets:
             branch = (ask("rev-parse", "--abbrev-ref", "HEAD") or [""])[0]
@@ -270,7 +298,9 @@ def in_entry(git: str, args: Sequence[str], env: Mapping[str, str], cwd: str | N
                     break
             targets = targets or ["origin"]
         origins = {_url(u, folder) for u in env.get(ENV_ORIGIN, "").split("\n") if u}
-        urls = [u for t in targets for u in ask("remote", "get-url", "--push", "--all", t) or ask("ls-remote", "--get-url", t)]
+        rewrites = ask("config", "--get-regexp", r"^url\..*\.pushinsteadof$")
+        urls = [u for t in targets for u in ask("remote", "get-url", "--push", "--all", t)
+                or ask("ls-remote", "--get-url", t) + _push_instead(t, rewrites)]
         return any(_url(u, folder) in origins for u in urls)
     except OSError:
         return True
@@ -303,7 +333,7 @@ def _fast_path(name: str, real: str) -> str:
         return f'case "$1 $2" in {cases}) exec {real} "$@" ;; esac\n'
     return ('sub=; skip=\nfor a in "$@"; do\n'
             '  if [ -n "$skip" ]; then skip=; case $a in [Aa][Ll][Ii][Aa][Ss].*) sub=alias; break ;; esac; continue; fi\n'
-            '  case $a in -C|-c|--git-dir|--work-tree|--namespace|--config-env) skip=1 ;; -*) ;; *) sub=$a; break ;; esac\n'
+            f'  case $a in {"|".join(sorted(_GIT_VALUE))}) skip=1 ;; -*) ;; *) sub=$a; break ;; esac\n'
             'done\n'
             f'case $sub in \'\'|{"|".join(_GIT_PLAIN)}) exec {real} "$@" ;; esac\n')
 
