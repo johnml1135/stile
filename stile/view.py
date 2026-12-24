@@ -18,6 +18,18 @@ REFRESH_S = 5.0  # between snapshots; never under 2 s
 TICK_MS = 500  # how often the screen looks for news; a key is handled at once
 
 
+def _failure(e: Exception) -> list[str]:
+    from .viewsummary import SummaryError
+    return [one_line(e if isinstance(e, SummaryError) else f"failed: {type(e).__name__}: {e}", 1000)]
+
+
+class _Pass:
+    """One running summary: its pane text, and whether anyone still waits for it."""
+
+    def __init__(self, text: Text, done_before: int):
+        self.text, self.done_before, self.wanted = text, done_before, True
+
+
 class App:
     """The model's panes, and the threads that fill them."""
 
@@ -29,7 +41,9 @@ class App:
         self.command = Command(m.agents.summarise, state, strip=m.agents.pane_env) if m.agents.summarise else None
         self.summaries = Summaries(self.command, os.path.join(state, "summaries.json")) if self.command else None
         self.model = Model(self.open_body)
-        self._busy = None  # the running summary's Text and start counts
+        self._passes: dict = {}  # subject -> the summary pass that runs for it
+        self._lock = threading.Lock()
+        self._shown = None  # the pass the latest summary pane shows
 
     def open_body(self, action: str, key: str, snap: Snapshot) -> Body:
         from .viewdata import ListPager, LogPager, TailSource, diff_lines
@@ -54,38 +68,70 @@ class App:
             job = lead_job(agent, tuple(a for a in snap.agents if a.parent == key and a.state != "lost"))
         else:
             job = agent_job(agent)
-        hit = self.summaries.cached(job)
-        if hit is not None:
-            text = Text(hit.split("\n"))
-        else:
-            text = Text(["summarising..."])
-            self._spawn(text, lambda: self.summaries.get(job).split("\n"), summary=True)
-        return Body(f"summary: {name}", ListPager(text))
+        return Body(f"summary: {name}", ListPager(self._summary(job)), close=self._leave)
 
-    def _spawn(self, text: Text, work, summary: bool = False) -> None:
-        from .viewsummary import SummaryError
-        if summary:
-            self._busy = (text, self.summaries.done)
+    def _summary(self, job) -> Text:
+        """The text of the pane for `job`: the cached summary, the pass already running for this subject, or a new one.
+        Every other pass is told to start no more calls."""
+        from .viewmodel import Text
+        with self._lock:
+            for subject, other in self._passes.items():
+                if subject != job.subject:
+                    other.wanted = False
+            running = self._passes.get(job.subject)
+            if running is not None:
+                running.wanted = True
+                self._shown = running
+                return running.text
+            hit = self.summaries.cached(job)
+            if hit is not None:
+                self._shown = None
+                return Text(hit.split("\n"))
+            self._shown = self._passes[job.subject] = _Pass(Text(["summarising..."]), self.summaries.done)
+        threading.Thread(target=self._run_pass, args=(job, self._shown), daemon=True).start()
+        return self._shown.text
 
+    def _run_pass(self, job, mine) -> None:
+        from .viewsummary import Cancelled
+        while True:
+            try:
+                result = self.summaries.get(job, lambda: not mine.wanted).split("\n")
+            except Cancelled:
+                with self._lock:
+                    if mine.wanted:  # asked for again while it was stopping
+                        continue
+                    del self._passes[job.subject]
+                return
+            except Exception as e:  # noqa: BLE001 - a failed pane says why; the screen lives on
+                result = _failure(e)
+            with self._lock:
+                mine.text.result = result
+                del self._passes[job.subject]
+            return
+
+    def _leave(self) -> None:
+        with self._lock:
+            for running in self._passes.values():
+                running.wanted = False
+            self._shown = None
+
+    def _spawn(self, text: Text, work) -> None:
         def run():
             try:
                 text.result = work()
-            except SummaryError as e:
-                text.result = [one_line(e, 1000)]
-            except Exception as e:  # noqa: BLE001 - a failed pane says why; the screen lives on
-                text.result = [one_line(f"failed: {type(e).__name__}: {e}", 1000)]
+            except Exception as e:  # noqa: BLE001 - as above
+                text.result = _failure(e)
         threading.Thread(target=run, daemon=True).start()
 
     def progress(self) -> None:
-        """Say how far the latest summary has come; called by the screen's thread."""
-        if self._busy:
-            text, before = self._busy
-            if text.result is not None:
-                self._busy = None
-            elif self.summaries.calls > before:
-                text.lines = [f"summarising... {self.summaries.done - before} of {self.summaries.calls - before} calls done"]
+        """Say how far the summary on screen has come; called by the screen's thread."""
+        mine = self._shown
+        if mine and mine.text.result is None and self.summaries.calls > mine.done_before:
+            mine.text.lines = [f"summarising... {self.summaries.done - mine.done_before} of "
+                               f"{self.summaries.calls - mine.done_before} calls done"]
 
     def close(self) -> None:
+        self._leave()
         if self.command:
             self.command.close()
 

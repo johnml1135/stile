@@ -999,11 +999,14 @@ def _argv(template: tuple[str, ...], target: str, text: str) -> list[str]:
 SEEDED = "_seeded"  # ledger marker: the first run has recorded what already existed
 
 
-def _write_json_atomic(path: str, data) -> None:
-    """Write-temp in the same folder, then os.replace: a reader sees the old file or the new, never a torn one."""
+def _write_json_atomic(path: str, data, mode: int | None = None) -> None:
+    """Write-temp in the same folder, then os.replace: a reader sees the old file or the new, never a torn one. With
+    `mode` the file has exactly that mode from before the first byte, whatever the umask."""
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", opener=None if mode is None else lambda p, f: os.open(p, f, mode)) as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)  # a leftover temp file, or a umask, would otherwise decide
             json.dump(data, f)
         os.replace(tmp, path)
     except OSError:

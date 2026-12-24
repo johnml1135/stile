@@ -22,6 +22,7 @@ MAX_PARALLEL = 4
 MAX_INPUT = 24000  # characters of data in one prompt
 BRIEF_CHARS = 4000
 STEP_CHARS = 12000
+LINE_CHARS = 1000
 OUTPUT_CHARS = 4000
 TIMEOUT_S = 180
 KEEP_S = 7 * 24 * 3600
@@ -43,6 +44,16 @@ _ALL = ("The data describes every lead on this machine. Start with 'Needs you:' 
 
 class SummaryError(Exception):
     pass
+
+
+class Cancelled(Exception):
+    """Nobody waits for this summary any more, so no further call was started for it."""
+
+
+def private_dir(path: str) -> None:
+    """The folder, for its owner alone: summaries quote private transcripts. Also narrows one that exists already."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,7 @@ def _agent_data(a: Agent) -> str:
     steps: list[str] = []
     size = 0
     for line in reversed(tail_lines(agents.read_tail(a.transcript))):  # the newest steps that fit
+        line = line[:LINE_CHARS]  # cut a huge line: the newest step must not crowd out all the others, or itself
         size += len(line) + 1
         if size > STEP_CHARS:
             break
@@ -138,7 +150,7 @@ class Command:
             if self._closed:
                 raise SummaryError("stopped")
             try:
-                os.makedirs(self.cwd, exist_ok=True)
+                private_dir(self.cwd)
                 proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         cwd=self.cwd, env=env, start_new_session=True, **spawn.kw())
             except OSError as e:
@@ -176,18 +188,23 @@ class Command:
 
 
 class Summaries:
-    """Cached summaries: {subject: {key, text, at}} in `path`, at most MAX_PARALLEL calls of `run` at once."""
+    """Cached summaries: {subject: {key, text, at}} in `path`, private to their owner; at most MAX_PARALLEL calls of
+    `run` at once, and one at a time for a subject."""
 
     def __init__(self, run: Callable[[str], str], path: str, now: Callable[[], float] = time.time):
         self.run, self.path, self.now = run, path, now
         self._slots = threading.Semaphore(MAX_PARALLEL)
         self._lock = threading.Lock()
         self._subjects: dict[str, threading.Lock] = {}
+        self._made: dict[str, int] = {}  # how many summaries of a subject this process has made
         self._cache = self._load()
         self.calls = self.done = 0
 
     def _load(self) -> dict:
         try:
+            if os.path.exists(self.path):
+                private_dir(os.path.dirname(self.path))
+                os.chmod(self.path, 0o600)
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError):
@@ -204,29 +221,41 @@ class Summaries:
 
     def _store(self, job: Job, text: str) -> None:
         with self._lock:
+            self._made[job.subject] = self._made.get(job.subject, 0) + 1
             self._cache[job.subject] = {"key": job.key, "text": text, "at": self.now()}
             self._cache = {k: v for k, v in self._cache.items()
                            if isinstance(v, dict) and self.now() - v.get("at", 0) < KEEP_S}
             try:
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                agents._write_json_atomic(self.path, self._cache)
+                private_dir(os.path.dirname(self.path))
+                agents._write_json_atomic(self.path, self._cache, mode=0o600)
             except OSError:
                 pass  # an unwritable cache costs a repeated call, never the summary
 
-    def get(self, job: Job) -> str:
-        """The summary of `job`, made now when its subject moved on. Raises SummaryError."""
+    def get(self, job: Job, cancelled: Callable[[], bool] = lambda: False) -> str:
+        """The summary of `job`, made now when its subject moved on. A request for a subject that is being summarised
+        waits and takes that answer. Once `cancelled()` is true no further call is started. Raises SummaryError or
+        Cancelled."""
         with self._lock:
             one = self._subjects.setdefault(job.subject, threading.Lock())
-        with one:  # a second request for a subject waits for the first and takes its answer
+            before = self._made.get(job.subject, 0)
+        with one:
             hit = self.cached(job)
             if hit is not None:
                 return hit
+            with self._lock:
+                if self._made.get(job.subject, 0) != before:  # made while this waited, though the subject moved since
+                    return self._cache[job.subject]["text"]
+            if cancelled():
+                raise Cancelled
             parts: list = [None] * len(job.parts)
             failed: list[str] = []
+            stopped: list[bool] = []
 
             def part(i: int, sub: Job) -> None:
                 try:
-                    parts[i] = (sub.title, self.get(sub))
+                    parts[i] = (sub.title, self.get(sub, cancelled))
+                except Cancelled:
+                    stopped.append(True)
                 except SummaryError as e:
                     failed.append(str(e))
                     parts[i] = (sub.title, "(no summary)")
@@ -235,10 +264,14 @@ class Summaries:
                 t.start()
             for t in threads:
                 t.join()
+            if stopped:
+                raise Cancelled
             if failed and len(failed) == len(job.parts):
                 raise SummaryError(failed[0])
             prompt = prompt_for(job, parts)
             with self._slots:
+                if cancelled():
+                    raise Cancelled
                 self.calls += 1
                 text = self.run(prompt)
                 self.done += 1

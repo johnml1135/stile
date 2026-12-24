@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from . import agents, gitx, spawn
 from .errors import StileError
 from .machine import Machine, Placement
-from .viewtext import clean, one_line, wrap
+from .viewtext import clean, one_line, pieces, wrap_piece
 
 TAIL_BYTES = 128 << 10  # what the list and the tail view read of a transcript that changed
 QUESTION_TOOLS = ("AskUserQuestion", "ExitPlanMode")  # a session whose last step is one of these waits for a person
@@ -29,7 +29,7 @@ class Agent:
     key: str
     kind: str
     name: str
-    state: str  # needs you, working, quiet, idle, lost or unknown
+    state: str  # needs you, working, waiting, quiet, idle, lost or unknown
     step: str = ""  # what it is doing now, one line
     title: str = ""  # an agent's task, a lead's session name
     idle_s: float | None = None
@@ -38,6 +38,7 @@ class Agent:
     transcript: str | None = None
     parent: str | None = None  # the lead's key
     folders: tuple[str, ...] = ()  # where its latest edits and `cd`s went, newest first (the shell starts over each call)
+    role: str = ""  # an agent's model and role, short: sonnet/reviewer
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,11 +192,46 @@ def _asks(entries: list[dict]) -> bool:
     return kind == "tool_use" and text.partition(":")[0] in QUESTION_TOOLS
 
 
-def _session_state(row: dict, tab: dict, asks: bool) -> str:
+AGENT_TOOLS = ("Agent", "Task")  # a call of one of these that has not returned is a wait for the agent
+_FAMILIES = ("opus", "sonnet", "haiku", "fable")
+
+
+def _waits(entries: list[dict]) -> bool:
+    """True when the session has nothing to say until something else reports: its turn is over (the last message ended
+    it), or it is inside a call that runs an agent."""
+    for e in reversed(entries):
+        if e.get("type") not in ("user", "assistant") or not (parts := agents._content(e)):
+            continue
+        if e["type"] != "assistant":
+            return False
+        if parts[-1].get("type") == "tool_use":
+            return parts[-1].get("name") in AGENT_TOOLS
+        return e["message"].get("stop_reason") == "end_turn"
+    return False
+
+
+def family_of(entries: list[dict]) -> str:
+    """opus, sonnet, ... from the model the latest message names."""
+    model = next((str(e["message"].get("model") or "") for e in reversed(entries)
+                  if e.get("type") == "assistant" and isinstance(e.get("message"), dict)), "")
+    return next((f for f in _FAMILIES if f in model), "")
+
+
+def short_role(agent_type: str, family: str) -> str:
+    """model/role from the agent's type and its model's family: sonnet/reviewer."""
+    head, _, rest = agent_type.partition("-")
+    if head in _FAMILIES and rest:
+        family, agent_type = family or head, rest
+    return f"{family}/{agent_type}" if family else agent_type
+
+
+def _session_state(row: dict, tab: dict, asks: bool, waits: bool, has_agents: bool) -> str:
     status = row.get("status")
     if asks or status == "waiting" or tab.get("status") == "blocked":
         return "needs you"
-    if status in ("busy", "shell"):
+    if status == "shell" or status == "busy" and waits or status == "idle" and has_agents:
+        return "waiting"  # on a background command or on its agents; `shell` is a turn that ended with one running
+    if status == "busy":
         return "working"
     if row["class"] == "idle-session":
         return "idle"
@@ -218,7 +254,7 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
 
     def tail_facts(path):
         entries = reads.tail(path)
-        return step_of(entries), _asks(entries), folders_of(entries)
+        return step_of(entries), _asks(entries), folders_of(entries), _waits(entries), family_of(entries)
 
     def worked_in(folders, cwd) -> str:
         for folder in folders:
@@ -227,6 +263,7 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
         return repo(cwd)
 
     now = result["now"]
+    busy_parents = {r.get("session") for r in result["items"] if r.get("kind") == "subagent" and r["class"] == "working"}
     for r in result["items"]:
         if r.get("kind") != "session" or r["class"] not in ("working", "quiet", "idle-session"):
             continue
@@ -234,14 +271,15 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
         tab = by_session.get(sid) or by_pane.get(r.get("pane")) or {}
         if tab:
             used.add(tab["tab"])
-        step, asks, folders = reads.file(r["transcript"], tail_facts) if r.get("transcript") else ("", False, ())
+        step, asks, folders, waits, _ = (reads.file(r["transcript"], tail_facts) if r.get("transcript")
+                                         else ("", False, (), False, ""))
         name = tab.get("name") or (f"pane {r['pane']}" if r.get("pane") else f"session {sid[:8]}")
         key = f"s:{sid}"
         if key in leads:  # the same session recorded under two config dirs
             continue
         leads.add(key)
         last = r.get("last_activity")
-        out.append(Agent(key, "lead", one_line(name, 60), _session_state(r, tab, asks), step, one_line(r.get("name") or "", 80),
+        out.append(Agent(key, "lead", one_line(name, 60), _session_state(r, tab, asks, waits, sid in busy_parents), step, one_line(r.get("name") or "", 80),
                          max(now - last, 0) if last else None, worked_in(folders, r.get("cwd")), r.get("cwd"),
                          r.get("transcript"), folders=folders))
     for t in tabs:
@@ -253,13 +291,15 @@ def build_snapshot(result: dict, tabs: list[dict], repo: Callable[[str | None], 
             continue
         state = {"working": "working", "idle-subagent": "quiet", "lost-subagent": "lost"}[r["class"]]
         path = r.get("transcript")
-        step, _, folders = reads.file(path, tail_facts) if path else ("", False, ())
+        step, _, folders, _, family = reads.file(path, tail_facts) if path else ("", False, (), False, "")
+        kind = one_line(r.get("agent_type") or "agent", 40)
         if state == "lost":
             step = r.get("last") or ""
         parent = f"s:{r['session']}"
-        out.append(Agent(f"a:{r['id']}", "agent", one_line(r.get("agent_type") or "agent", 40), state, one_line(step, 200),
+        out.append(Agent(f"a:{r['id']}", "agent", kind, state, one_line(step, 200),
                          one_line(r.get("description") or r.get("prompt") or "", 80), r.get("idle_s"),
-                         worked_in(folders, r.get("cwd")), r.get("cwd"), path, parent if parent in leads else None, folders))
+                         worked_in(folders, r.get("cwd")), r.get("cwd"), path, parent if parent in leads else None, folders,
+                         short_role(kind, family)))
     return Snapshot(tuple(out), note)
 
 
@@ -365,44 +405,157 @@ def first_text(entries: list[dict]) -> str:
     return ""
 
 
-class ListPager:
-    """Scrolls a list of lines, wrapped to the screen; `follow` keeps the end in view. `source` may return new lines."""
+class Pager:
+    """Scrolls display lines made a block at a time, only for what is on screen. A position is (block key, line within
+    it); following keeps the end in view. A subclass says which blocks there are and what each one's lines are."""
+    KEEP = 256  # wrapped blocks remembered
 
-    def __init__(self, source: Callable[[], list[str]], follow: bool = False):
-        self.source, self.follow = source, follow
-        self.top = 0
-        self._of: tuple = (None, 0, 0)  # the list, its length and the width `_wrapped` was made from
-        self._wrapped: list[str] = []
-        self._height = 1
+    def __init__(self, follow: bool):
+        self.follow = follow
+        self.at: tuple = (None, 0)
+        self._height, self._width = 1, 80
+        self._wrapped: dict = {}
+        self._shown: tuple = (None, [])  # what the last window was made from, and its lines
 
-    def _lines(self, width: int) -> list[str]:
-        lines = self.source()
-        if lines is not self._of[0] or (len(lines), width) != self._of[1:]:
-            self._of = (lines, len(lines), width)
-            self._wrapped = [w for ln in lines for w in wrap(ln, width)]
-        return self._wrapped
+    # -- the blocks
+    def version(self):
+        """Changes when the content does; a subclass forgets what it remembered then."""
+        raise NotImplementedError
 
+    def first(self):
+        raise NotImplementedError
+
+    def last(self):
+        raise NotImplementedError
+
+    def next(self, key):
+        raise NotImplementedError
+
+    def previous(self, key):
+        raise NotImplementedError
+
+    def block(self, key) -> list[str]:
+        """The block's clean lines, each at most viewtext.PIECE characters, before wrapping."""
+        raise NotImplementedError
+
+    def forget(self) -> None:
+        self._wrapped.clear()
+        self._shown = (None, [])
+
+    # -- display lines
+    def _lines(self, key) -> list[str]:
+        hit = self._wrapped.get((key, self._width))
+        if hit is None:
+            hit = [w for line in self.block(key) for w in wrap_piece(line, self._width)]
+            if len(self._wrapped) >= self.KEEP:
+                del self._wrapped[next(iter(self._wrapped))]
+            self._wrapped[(key, self._width)] = hit
+        return hit
+
+    def _back(self, key, line: int, n: int) -> tuple:
+        """The position `n` display lines before (key, line)."""
+        while n > line:
+            prev = self.previous(key)
+            if prev is None:
+                return key, 0
+            n -= line
+            key, line = prev, len(self._lines(prev))
+        return key, line - n
+
+    def _forward(self, key, line: int, n: int) -> tuple:
+        while True:
+            have = len(self._lines(key))
+            if line + n < have:
+                return key, line + n
+            after = self.next(key)
+            if after is None:
+                return key, max(have - 1, 0)
+            n -= max(have - line, 0)
+            key, line = after, 0
+
+    def _last_top(self) -> tuple:
+        end = self.last()
+        return (None, 0) if end is None else self._back(end, len(self._lines(end)), self._height)
+
+    def _take(self, key, line: int, n: int) -> list[str]:
+        out: list[str] = []
+        while key is not None and len(out) < n:
+            out += self._lines(key)[line:n - len(out) + line]
+            key, line = self.next(key), 0
+        return out
+
+    # -- the pager
     def window(self, width: int, height: int) -> list[str]:
-        lines = self._lines(width)
-        self._height = height
-        last = max(len(lines) - height, 0)
-        self.top = last if self.follow else min(self.top, last)
-        return lines[self.top:self.top + height]
+        version = self.version()
+        self._width, self._height = width, height
+        where = (version, width, height, self.follow, None if self.follow else self.at)
+        if where != self._shown[0]:  # nothing is made again while the content and the position stay
+            if self.follow:
+                self.at = self._last_top()
+            elif self.at[0] is None:
+                self.at = (self.first(), 0)
+            self._shown = (where, self._take(*self.at, height))
+        return self._shown[1]
 
     def scroll(self, n: int) -> None:
-        last = max(len(self._wrapped) - self._height, 0)
-        new = min(max((last if self.follow else self.top) + n, 0), last)
+        if self.follow:
+            if n > 0:
+                return
+            self.at = self._last_top()
+        if self.at[0] is None:
+            return
         if n < 0:
             self.follow = False
-        elif new >= last:
+            self.at = self._back(*self.at, -n)
+            return
+        self.at = self._forward(*self.at, n)
+        if not self._below(self.at):
             self.follow = True
-        self.top = new
+
+    def _below(self, at: tuple) -> bool:
+        """True when more than a screen is left from `at`."""
+        return len(self._take(*at, self._height + 1)) > self._height
 
     def home(self) -> None:
-        self.top, self.follow = 0, False
+        self.at, self.follow = (None, 0), False
 
     def end(self) -> None:
         self.follow = True
+
+
+class ListPager(Pager):
+    """Over a list of lines; `source` may return new lines. A block is one piece of a line."""
+
+    def __init__(self, source: Callable[[], list[str]], follow: bool = False):
+        super().__init__(follow)
+        self.source = source
+        self._of: tuple = (None, -1)
+        self._pieces: list[str] = []
+
+    def version(self):
+        lines = self.source()
+        if lines is not self._of[0] or len(lines) != self._of[1]:
+            self._of = (lines, len(lines))
+            self._pieces = [p for line in lines for p in pieces(line)]
+            self.forget()
+            if (self.at[0] or 0) >= len(self._pieces):
+                self.at = (None, 0)
+        return len(self._pieces), id(lines)
+
+    def first(self):
+        return 0 if self._pieces else None
+
+    def last(self):
+        return len(self._pieces) - 1 if self._pieces else None
+
+    def next(self, key):
+        return key + 1 if key + 1 < len(self._pieces) else None
+
+    def previous(self, key):
+        return key - 1 if key > 0 else None
+
+    def block(self, key):
+        return [self._pieces[key]] if key < len(self._pieces) else []
 
 
 class TailSource:
@@ -419,27 +572,49 @@ class TailSource:
         return self.reads.file(self.path, lines)
 
 
-class LogPager:
-    """The whole transcript, read from disk a line at a time around what is on screen. The position is (byte offset of an
-    entry, line within it); following means the last lines of the file."""
+class LogPager(Pager):
+    """The whole transcript, read from disk around what is on screen. A block is (byte offset of an entry, piece number)."""
     CHUNK = 1 << 16
-    KEEP = 256  # formatted entries remembered
+    ENTRIES = 16  # formatted entries remembered
+    SIGN = 64  # bytes compared to tell an appended file from a rewritten one
 
     def __init__(self, path: str):
+        super().__init__(follow=True)
         self.path = path
-        self.follow = True
-        self.offset, self.line = 0, 0
-        self._height, self._width = 1, 80
-        self._cache: dict = {}
-        self._shown: tuple = (None, [])  # what the last window was made from, and its lines
+        self._entries: dict = {}
+        self._seen: tuple = (None, b"", b"")  # (inode, size, mtime), the first and the last bytes then
         self.system_at, self._system_text = self._find_system()
 
     # -- the file
-    def _size(self) -> int:
+    def _stat(self) -> tuple | None:
         try:
-            return os.path.getsize(self.path)
+            st = os.stat(self.path)
         except OSError:
-            return 0
+            return None
+        return st.st_ino, st.st_size, st.st_mtime_ns
+
+    def _bytes(self, at: int, n: int) -> bytes:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(max(at, 0))
+                return f.read(n)
+        except OSError:
+            return b""
+
+    def version(self):
+        now = self._stat()
+        old, head, tail = self._seen
+        if now != old:
+            if old is not None and (now is None or now[0] != old[0] or now[1] < old[1]
+                                    or self._bytes(0, len(head)) != head
+                                    or self._bytes(old[1] - len(tail), len(tail)) != tail):
+                self._entries.clear()  # rewritten: nothing remembered holds, and the old position means nothing
+                self.forget()
+                self.system_at, self._system_text = self._find_system()
+                self.at, self.follow = (None, 0), True
+            size = now[1] if now else 0
+            self._seen = (now, self._bytes(0, min(size, self.SIGN)), self._bytes(size - self.SIGN, min(size, self.SIGN)))
+        return now
 
     def _find_system(self) -> tuple[int | None, str]:
         """(offset of the first system prompt record, its text); (None, "") when the transcript has none."""
@@ -456,7 +631,7 @@ class LogPager:
             pass
         return None, ""
 
-    def _next(self, offset: int) -> int | None:
+    def _after(self, offset: int) -> int | None:
         """The offset after the entry at `offset`; None when no complete line starts there."""
         try:
             with open(self.path, "rb") as f:
@@ -466,42 +641,30 @@ class LogPager:
             return None
         return offset + len(line) if line.endswith(b"\n") else None
 
-    def _previous(self, offset: int) -> int | None:
+    def _before(self, offset: int) -> int | None:
         """Where the complete line ending just before `offset` starts."""
         if offset <= 0:
             return None
-        try:
-            with open(self.path, "rb") as f:
-                end = offset - 1  # the newline that closes that line
-                while end > 0:
-                    start = max(end - self.CHUNK, 0)
-                    f.seek(start)
-                    found = f.read(end - start).rfind(b"\n")
-                    if found >= 0:
-                        return start + found + 1
-                    end = start
-        except OSError:
-            return None
+        end = offset - 1  # the newline that closes that line
+        while end > 0:
+            start = max(end - self.CHUNK, 0)
+            found = self._bytes(start, end - start).rfind(b"\n")
+            if found >= 0:
+                return start + found + 1
+            end = start
         return 0
 
     def _end(self) -> int:
         """The offset just after the last complete line."""
-        size = self._size()
-        if not size:
-            return 0
-        try:
-            with open(self.path, "rb") as f:
-                f.seek(size - 1)
-                if f.read(1) == b"\n":
-                    return size
-        except OSError:
-            return 0
-        at = self._previous(size + 1)
-        return at or 0
+        stat = self._stat()
+        size = stat[1] if stat else 0
+        if not size or self._bytes(size - 1, 1) == b"\n":
+            return size
+        return self._before(size + 1) or 0
 
-    def _entry_lines(self, offset: int) -> list[str]:
-        key = (offset, self._width)
-        hit = self._cache.get(key)
+    def _entry_pieces(self, offset: int) -> list[str]:
+        """The entry's lines; empty for one that shows nothing."""
+        hit = self._entries.get(offset)
         if hit is None:
             try:
                 with open(self.path, "rb") as f:
@@ -511,81 +674,55 @@ class LogPager:
                 line = b""
             hit = []
             if offset == 0 and self.system_at is not None:  # the agent sees it first, wherever it was recorded
-                hit += ["=== system prompt", *wrap(self._system_text, self._width)]
+                hit += ["=== system prompt", *pieces(self._system_text)]
             for head, text in parts_of(_entry(line)):
                 if head == "system prompt" and text == self._system_text:
-                    hit += wrap(f"=== system prompt recorded here (unchanged, shown at the top; {len(text)} characters)",
-                                self._width)
+                    hit.append(f"=== system prompt recorded here (unchanged, shown at the top; {len(text)} characters)")
                     continue
-                hit += [f"=== {head}", *wrap(text, self._width)] if text else [f"=== {head}"]
-            if len(self._cache) >= self.KEEP:
-                del self._cache[next(iter(self._cache))]
-            self._cache[key] = hit
+                hit += pieces(f"=== {head}") + (pieces(text) if text else [])
+            if len(self._entries) >= self.ENTRIES:
+                del self._entries[next(iter(self._entries))]
+            self._entries[offset] = hit
         return hit
 
-    # -- positions
-    def _back(self, offset: int, line: int, n: int) -> tuple[int, int]:
-        """The position `n` display lines before (offset, line)."""
-        while n > line:
-            prev = self._previous(offset)
-            if prev is None:
-                return offset, 0
-            n -= line
-            offset, line = prev, len(self._entry_lines(prev))
-        return offset, line - n
-
-    def _forward(self, offset: int, line: int, n: int) -> tuple[int, int]:
-        while True:
-            have = len(self._entry_lines(offset)) if self._next(offset) is not None else 0
-            if line + n < have:
-                return offset, line + n
-            after = self._next(offset)
-            if after is None or self._next(after) is None:
-                return offset, max(have - 1, 0)
-            n -= max(have - line, 0)
-            offset, line = after, 0
-
-    def _last_top(self) -> tuple[int, int]:
-        return self._back(self._end(), 0, self._height)
-
-    def _take(self, offset: int, line: int, n: int) -> list[str]:
-        out: list[str] = []
-        while len(out) < n:
-            after = self._next(offset)
+    # -- the blocks
+    def _from(self, offset: int | None):
+        """The first block of the first entry at or after `offset` that shows anything."""
+        while offset is not None:
+            after = self._after(offset)
             if after is None:
-                break
-            out += self._entry_lines(offset)[line:n - len(out) + line]
-            offset, line = after, 0
-        return out
+                return None
+            if self._entry_pieces(offset):
+                return offset, 0
+            offset = after
+        return None
 
-    # -- the pager
-    def window(self, width: int, height: int) -> list[str]:
-        self._width, self._height = width, height
-        where = (self._size(), width, height, self.follow, None if self.follow else (self.offset, self.line))
-        if where != self._shown[0]:  # nothing is read again while the file and the position stay
-            if self.follow:
-                self.offset, self.line = self._last_top()
-            self._shown = (where, self._take(self.offset, self.line, height))
-        return self._shown[1]
+    def _until(self, offset: int | None):
+        """The last block of the last entry before `offset` that shows anything."""
+        while offset is not None and (offset := self._before(offset)) is not None:
+            if found := self._entry_pieces(offset):
+                return offset, len(found) - 1
+        return None
 
-    def scroll(self, n: int) -> None:
-        if self.follow:
-            if n > 0:
-                return
-            self.offset, self.line = self._last_top()
-        if n < 0:
-            self.follow = False
-            self.offset, self.line = self._back(self.offset, self.line, -n)
-            return
-        self.offset, self.line = self._forward(self.offset, self.line, n)
-        if (self.offset, self.line) >= self._last_top():
-            self.follow = True
+    def first(self):
+        return self._from(0)
 
-    def home(self) -> None:
-        self.offset, self.line, self.follow = 0, 0, False
+    def last(self):
+        return self._until(self._end())
 
-    def end(self) -> None:
-        self.follow = True
+    def next(self, key):
+        offset, i = key
+        if i + 1 < len(self._entry_pieces(offset)):
+            return offset, i + 1
+        return self._from(self._after(offset))
+
+    def previous(self, key):
+        offset, i = key
+        return (offset, i - 1) if i > 0 else self._until(offset)
+
+    def block(self, key):
+        offset, i = key
+        return self._entry_pieces(offset)[i:i + 1]
 
     def system_note(self) -> str:
         return ("system prompt: recorded in the transcript (home shows the start)" if self.system_at is not None
@@ -604,11 +741,14 @@ def _entry(line: bytes) -> dict:
 
 # ---------------------------------------------------------------- diff
 
-_DIFF_ENV = {"GIT_OPTIONAL_LOCKS": "0"}
+# A folder comes from a transcript, so its content is not trusted: a bare repository committed into a subfolder is not
+# discovered (its config could name programs), nothing is fetched on demand, and no index is refreshed.
+_DIFF_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+_UNTRUSTED = ("-c", "safe.bareRepository=explicit")
 
 
 def _git(m: Machine, p: Placement, folder: str, *args: str) -> gitx.GitResult:
-    return gitx.run_git(m, p, folder, *gitx.SAFETY, *args, env=_DIFF_ENV, check=False, timeout_s=60)
+    return gitx.run_git(m, p, folder, *gitx.SAFETY, *_UNTRUSTED, *args, env=_DIFF_ENV, check=False, timeout_s=60)
 
 
 def toplevel(m: Machine, p: Placement, folder: str | None) -> str | None:

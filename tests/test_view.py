@@ -3,6 +3,7 @@ diff panes, the summary cache, the no-terminal refusal and the machine file keys
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from stile import agents, view, viewdata, viewmodel, viewsummary, viewtext
+from stile import agents, spawn, view, viewdata, viewmodel, viewsummary, viewtext, worktree_state
 from stile.errors import MachineError, Usage
 from tests.fixtures import GIT, _GIT_ENV, machine_from_raw, min_raw, posix_only, validate
 
@@ -134,7 +135,7 @@ class ModelTest(unittest.TestCase):
 
     def test_tree_counts_and_folded_lost(self):
         lines, mark = self.model.render(100, 20)
-        self.assertIn("2 working, 1 need you, 1 lost", lines[0])
+        self.assertIn("2 working, 0 waiting, 1 need you, 1 lost", lines[0])
         self.assertEqual(self.labels(), ["all", "s:b", "s:a", "a:1", "a:2", "lost"])  # needs you first
         self.assertEqual(mark, 1)
         self.assertIn("+ lost (1)", "\n".join(lines))
@@ -164,7 +165,7 @@ class ModelTest(unittest.TestCase):
     def test_g_groups_by_lead_repo_and_stage(self):
         self.keys("g")
         self.assertEqual(self.labels(), ["all", "repo:example-app", "s:a", "a:2", "repo:example-lib", "s:b", "a:1", "lost"])
-        self.assertIn("alpha-lead: implementer", "\n".join(self.model.render(100, 20)[0]))
+        self.assertIn("implementer @alpha-lead", "\n".join(self.model.render(100, 20)[0]))
         self.keys("g")
         self.assertEqual(self.labels(), ["all", "stage:needs you", "s:b", "stage:working", "s:a", "a:1", "stage:quiet",
                                          "a:2", "lost"])
@@ -224,7 +225,46 @@ class ModelTest(unittest.TestCase):
         self.assertIn("s:29", lines[mark])
 
 
+class LayoutTest(unittest.TestCase):
+    def state_of(self, status, entries, items=()):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "t.jsonl")
+            path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+            got = snapshot([session("aaaaaaaaaa", status=status, transcript=str(path)), *items])
+        return got.agents[0].state
+
+    def test_a_lead_that_waits_on_a_command_or_its_agents_reads_waiting(self):
+        done = entry("assistant", text("started them"))
+        done["message"]["stop_reason"] = "end_turn"
+        call = entry("assistant", {"type": "tool_use", "name": "Agent", "input": {}})
+        bash = entry("assistant", {"type": "tool_use", "name": "Bash", "input": {"command": "make"}})
+        self.assertEqual(self.state_of("shell", [done]), "waiting")
+        self.assertEqual(self.state_of("busy", [done]), "waiting")
+        self.assertEqual(self.state_of("busy", [call]), "waiting")
+        self.assertEqual(self.state_of("busy", [bash]), "working")
+        self.assertEqual(self.state_of("busy", [done, entry("user", text("next"))]), "working")
+        self.assertEqual(self.state_of("idle", [done], [sub("one", "aaaaaaaaaa")]), "waiting")
+        self.assertEqual(self.state_of("idle", [done]), "quiet")
+
+    def test_an_agent_row_starts_with_its_task(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "a.jsonl")
+            said = entry("assistant", text("reading the tests"))
+            said["message"]["model"] = "claude-sonnet-5-6"
+            path.write_text(json.dumps(said) + "\n")
+            got = snapshot([session("aaaaaaaaaa"), sub("one", "aaaaaaaaaa", agent_type="sonnet-reviewer",
+                                                       description="review the pager", transcript=str(path))])
+        model = viewmodel.Model(lambda *a: None)
+        model.set_snapshot(got)
+        row = next(x for x in model.render(120, 10)[0] if "reviewer" in x)
+        self.assertRegex(row, r"^ +review the pager +sonnet/reviewer +working +30s +reading the tests")
+
+
 class StripTest(unittest.TestCase):
+    def test_an_unterminated_string_sequence_ends_with_its_line(self):
+        for opener in ("\x1b]0;", "\x1bP", "\x1bX"):
+            self.assertEqual(viewtext.clean(f"a{opener}title\nkept\x07"), "a\nkept")
+
     def test_sequences_and_controls_go(self):
         text = "a\x1b[31mb\x1b[0m \x1b]8;;http://x\x1b\\link\x1b]8;;\x07 \x1bPq\x1b\\c\x00\x07\x9b1;2H\u202ed\ud800\te\r\n"
         self.assertEqual(viewtext.clean(text), "ab link cd    e\n")
@@ -300,6 +340,15 @@ class TranscriptTest(unittest.TestCase):
             pager.scroll(-3)
             self.assertEqual(pager.window(40, 5), [])
 
+    def test_view_of_a_rewritten_transcript_shows_the_new_lines(self):
+        self.write(entry("assistant", text("first version")), mode="w")
+        pager = viewdata.LogPager(self.path)
+        self.assertIn("first version", "\n".join(pager.window(40, 5)))
+        self.write(entry("assistant", text("second version")), mode="w")
+        shown = "\n".join(pager.window(40, 5))
+        self.assertIn("second version", shown)
+        self.assertNotIn("first version", shown)
+
     def test_tail_is_live(self):
         self.session()
         source = viewdata.TailSource(self.path)
@@ -345,6 +394,44 @@ class DiffTest(unittest.TestCase):
         self.assertIn("+three", viewdata.diff_lines(self.m, "wsl", moved, ()))
         other = agent("a:2", "agent", "reviewer", cwd=self.repo)
         self.assertIn("SHARED by 2 agents", "\n".join(viewdata.diff_lines(self.m, "wsl", mine, (mine, other))))
+
+    def run_git(self, folder, *args):
+        subprocess.run([GIT, "-C", folder, *args], check=True, env={**os.environ, **_GIT_ENV}, capture_output=True)
+
+    def test_a_bare_repository_committed_into_a_folder_is_not_used(self):
+        """Its config is a file anyone's branch can carry, and it names a program git would run."""
+        marker, evil = os.path.join(self.tmp.name, "ran"), os.path.join(self.repo, "vendored")
+        os.mkdir(evil)
+        self.run_git(evil, "init", "-q", "--bare", ".")
+        self.run_git(evil, "config", "core.bare", "false")
+        self.run_git(evil, "config", "core.worktree", ".")
+        Path(evil, "x").write_text("one\n")
+        self.run_git(evil, "--git-dir=.", "add", "x")
+        self.run_git(evil, "--git-dir=.", "commit", "-qm", "x")
+        self.run_git(evil, "config", "filter.x.clean", f"touch '{marker}'; cat")
+        Path(evil, "info", "attributes").write_text("x filter=x\n")
+        Path(evil, "x").write_text("changed\n")
+        self.run_git(evil, "diff", "--stat", "HEAD", "--")
+        self.assertTrue(os.path.exists(marker), "the reproduction runs the filter with a plain git")
+        os.remove(marker)
+        Path(evil, "x").write_text("changed again\n")
+        out = viewdata.diff_lines(self.m, "wsl", agent("s:a", folders=(evil,)), ())
+        self.assertFalse(os.path.exists(marker))
+        self.assertIn("no git repository", out[0])  # git refuses the folder outright
+
+    def test_the_diff_runs_no_external_diff_or_textconv_program(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        program = Path(self.tmp.name, "program")
+        program.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        program.chmod(0o755)
+        self.run_git(self.repo, "config", "diff.external", str(program))
+        self.run_git(self.repo, "config", "diff.t.textconv", str(program))
+        Path(self.repo, ".git", "info", "attributes").write_text("f diff=t\n")
+        self.run_git(self.repo, "diff", "main")
+        self.assertTrue(os.path.exists(marker), "a plain git diff runs them")
+        os.remove(marker)
+        self.assertIn("+three", viewdata.diff_lines(self.m, "wsl", agent("s:a", cwd=self.repo), ()))
+        self.assertFalse(os.path.exists(marker))
 
     def test_no_repository(self):
         out = viewdata.diff_lines(self.m, "wsl", agent("s:a", cwd=self.tmp.name), ())
@@ -450,6 +537,100 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaises(viewsummary.SummaryError):
             echo("x")
 
+    @posix_only
+    def test_the_cache_is_private_whatever_the_umask(self):
+        folder = os.path.join(self.tmp.name, "view")
+        path = os.path.join(folder, "summaries.json")
+        mode = lambda p: os.stat(p).st_mode & 0o777
+        old = os.umask(0o022)
+        try:
+            for existing in (False, True):
+                if existing:
+                    os.chmod(folder, 0o755)
+                    os.chmod(path, 0o644)
+                    viewsummary.Summaries(Model(), path)
+                    self.assertEqual((mode(folder), mode(path)), (0o700, 0o600))
+                    os.chmod(folder, 0o755)
+                viewsummary.Summaries(Model(), path).get(viewsummary.agent_job(self.every[1 + existing]))
+                self.assertEqual((mode(folder), mode(path)), (0o700, 0o600))
+        finally:
+            os.umask(old)
+
+    def test_a_huge_newest_step_is_cut_not_dropped(self):
+        a = self.every[1]
+        Path(a.transcript).write_text(json.dumps(entry("assistant", text("older step"))) + "\n"
+                                      + json.dumps(entry("assistant", text("z" * 50000))) + "\n")
+        data = viewsummary.agent_job(a).data()
+        self.assertIn("zzz", data)
+        self.assertIn("older step", data)
+
+    def held_app(self):
+        """An app whose summarise calls wait for `release`; the prompts they were given."""
+        raw = min_raw()
+        raw["agents"] = {"summarise": [sys.executable, "-c", "pass"]}
+        app = view.App(machine_from_raw(raw), "wsl", self.tmp.name)
+        release, prompts = threading.Event(), []
+
+        def run(prompt):
+            prompts.append(prompt)
+            release.wait(30)
+            return "done"
+        app.summaries.run = run
+        self.addCleanup(release.set)
+        return app, release, prompts
+
+    def until(self, what):
+        end = time.monotonic() + 30
+        while not what() and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertTrue(what())
+
+    def press(self, app, key="all"):
+        return app.open_body("summary", key, viewdata.Snapshot(tuple(self.every)))
+
+    def test_a_second_s_shows_the_pass_that_runs(self):
+        app, release, prompts = self.held_app()
+        first = self.press(app)
+        self.until(lambda: len(prompts) == viewsummary.MAX_PARALLEL)
+        first.close()
+        Path(self.every[2].transcript).write_text(json.dumps(entry("assistant", text("moved"))) + "\n")
+        second = self.press(app)
+        self.assertEqual(len(app._passes), 1)
+        release.set()
+        self.until(lambda: not app._passes)
+        self.assertEqual(second.pager.window(80, 5), ["done"])
+        self.assertEqual(len(prompts), 12)
+
+    def test_leaving_the_pane_starts_no_more_calls(self):
+        app, release, prompts = self.held_app()
+        self.press(app).close()
+        # the four that run are allowed to finish; nothing after them starts
+        release.set()
+        self.until(lambda: not app._passes)
+        self.assertLessEqual(len(prompts), viewsummary.MAX_PARALLEL)
+
+    def test_choosing_another_subject_starts_no_more_of_the_first(self):
+        app, release, prompts = self.held_app()
+        self.press(app)
+        self.until(lambda: len(prompts) == viewsummary.MAX_PARALLEL)
+        self.press(app, "a:2" if any(a.key == "a:2" for a in self.every) else self.every[-1].key)
+        release.set()
+        self.until(lambda: not app._passes)
+        self.assertLessEqual(len(prompts), viewsummary.MAX_PARALLEL + 1)
+
+    @posix_only
+    def test_quitting_ends_a_running_child(self):
+        raw = min_raw()
+        raw["agents"] = {"summarise": [sys.executable, "-c", "import time; time.sleep(120)"]}
+        app = view.App(machine_from_raw(raw), "wsl", self.tmp.name)
+        body = self.press(app, self.every[1].key)
+        self.until(lambda: app.command._running)
+        child = next(iter(app.command._running))
+        app.close()
+        self.until(lambda: child.returncode is not None and not app._passes)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        self.assertNotEqual(body.pager.window(200, 5), ["summarising..."])
+
     def test_without_a_command_s_says_how_to_set_one(self):
         app = view.App(machine_from_raw(min_raw()), "wsl", self.tmp.name)
         body = app.open_body("summary", "all", viewdata.Snapshot())
@@ -465,6 +646,80 @@ class SummaryTest(unittest.TestCase):
             app.progress()
             time.sleep(0.01)
         self.assertEqual(body.pager.window(80, 5), ["all quiet"])
+
+
+class CostTest(unittest.TestCase):
+    """Wrapping is linear and only what is on screen is wrapped, so a very long line cannot hold up the keys."""
+
+    def test_long_lines_wrap_in_linear_time(self):
+        start = time.monotonic()
+        for line in ("word " * 1_600_000, "caf\u00e9 \u6f22 " * 60_000):
+            lines = viewtext.wrap(line, 80)
+            self.assertEqual("".join(lines).replace(" ", ""), line.replace(" ", ""))
+            self.assertTrue(all(viewtext.width_of(x) <= 80 for x in lines[:100]))
+        self.assertLess(time.monotonic() - start, 30)  # minutes when each line re-measured the rest
+
+    def test_only_the_screen_is_wrapped(self):
+        real, wrapped = viewdata.wrap_piece, []
+
+        def count(line, width):
+            wrapped.append(len(line))
+            return real(line, width)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(viewdata, "wrap_piece", count):
+            path = Path(d, "t.jsonl")
+            path.write_text(json.dumps(entry("assistant", text("x" * 2_000_000))) + "\n")
+            huge = ["y" * 2_000_000, *["z"] * 100_000]
+            for pager in (viewdata.LogPager(str(path)), viewdata.ListPager(lambda: huge),
+                          viewdata.ListPager(lambda: huge, follow=True)):
+                del wrapped[:]
+                self.assertEqual(len(pager.window(80, 20)), 20)
+                pager.scroll(-40)
+                pager.scroll(20)
+                pager.window(80, 20)
+                pager.home()
+                pager.window(80, 20)
+                self.assertLess(sum(wrapped), 300_000)
+
+
+@posix_only
+class ScreenTest(unittest.TestCase):
+    """The curses loop on a real pseudo-terminal: it draws, takes a key and gives the terminal back."""
+
+    def run_view(self, stop):
+        import pty
+        import select
+        import termios
+        script = ("import sys\nfrom stile import view\nfrom tests.fixtures import machine_from_raw, min_raw\n"
+                  "view.run_screen(machine_from_raw(min_raw()), 'wsl', [sys.argv[1]])\n")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)[3] & (termios.ECHO | termios.ICANON)
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "HOME": d, "XDG_STATE_HOME": d, "TERM": "xterm", "LINES": "24", "COLUMNS": "80"}
+            proc = subprocess.Popen([sys.executable, "-c", script, d], stdin=slave, stdout=slave, stderr=slave, env=env,
+                                    cwd=str(Path(__file__).resolve().parent.parent), **spawn.kw())
+            seen, sent, end = b"", False, time.monotonic() + 60
+            try:
+                while proc.poll() is None and time.monotonic() < end:
+                    if select.select([master], [], [], 0.05)[0]:
+                        seen += os.read(master, 65536)
+                    if not sent and b"stile view" in seen:
+                        sent = True
+                        stop(proc, master)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, seen[-2000:])
+        self.assertTrue(before)
+        self.assertEqual(termios.tcgetattr(slave)[3] & (termios.ECHO | termios.ICANON), before)
+
+    def test_q_quits_and_restores_the_terminal(self):
+        self.run_view(lambda proc, master: os.write(master, b"q"))
+
+    def test_sigterm_restores_the_terminal(self):
+        self.run_view(lambda proc, master: proc.send_signal(signal.SIGTERM))
 
 
 class CommandTest(unittest.TestCase):
@@ -537,11 +792,24 @@ class CollectorTest(unittest.TestCase):
             first, second = collect(), collect()
         self.assertEqual([(a.key, a.state, a.title) for a in first.agents if a.kind == "agent"], [("a:x", "lost", "do it")])
         self.assertEqual([a.key for a in second.agents if a.kind == "agent"], ["a:x"])
-        procs = viewdata.Procs(("HOME",))
-        self.assertEqual(procs()[os.getpid()].argv, procs()[os.getpid()].argv)
 
 
 class ProcsTest(unittest.TestCase):
+    @posix_only
+    def test_a_process_seen_before_is_not_read_again(self):
+        procs, real, read = viewdata.Procs(("HOME",)), worktree_state.proc_basics, []
+
+        def basics(root, pid):
+            read.append(int(pid))
+            return real(root, pid)
+        with mock.patch.object(worktree_state, "proc_basics", basics):
+            first = procs()
+            self.assertIn(os.getpid(), read)
+            del read[:]
+            second = procs()
+        self.assertNotIn(os.getpid(), read)
+        self.assertEqual(second[os.getpid()].argv, first[os.getpid()].argv)
+
     def test_own_children_are_not_sessions(self):
         pr = lambda pid, ppid: agents.Proc(pid, ppid, 1, 0, "c", (), "/", "S", 0, 0, {})
         procs = {10: pr(10, 1), 11: pr(11, 10), 12: pr(12, 11), 20: pr(20, 1)}

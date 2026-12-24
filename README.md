@@ -244,8 +244,10 @@ has no dependency on any terminal multiplexer); a failure never stops stile: it 
 ### Watching agents
 
 `stile view [--config-dir DIR]...` is a full-screen page over the facts of `stile agents`: each live session as a lead with
-its running subagents, lost ones folded at the bottom, and a top line counting working, waiting for you, and lost
-([docs/queue.md](docs/queue.md), "The viewer"). It refreshes every 5 s and writes nothing but its summary cache.
+its running subagents, lost ones folded at the bottom, and a top line counting working, waiting, needing you, and lost
+([docs/queue.md](docs/queue.md), "The viewer"). An agent's row starts with its task, then model/role, state, age and last
+action. A lead reads "waiting" while it waits on a background command or on its agents. It refreshes every 5 s and writes
+nothing but its summary cache, a folder and file only their owner can read.
 
 | Key | Does |
 |---|---|
@@ -254,9 +256,13 @@ its running subagents, lost ones folded at the bottom, and a top line counting w
 | `g` | group by lead, repo or stage |
 | `t` | the last steps of the selected lead or agent, live |
 | `v` | its transcript in full: system prompt where recorded, brief, messages, tool calls and results; follows at the end |
-| `d` | `git diff` of the folder of its latest edit or `cd` against the merge base with the default branch, saying when others share it |
+| `d` | `git diff` of the folder of its latest edit or `cd` against the merge base with the default branch, saying when others share it (see below) |
 | `s` | a summary: of an agent, of a lead and its agents, or (top line) of everything |
 | `q` | close the pane; in the tree, quit |
+
+`d` reads a folder that a transcript named, so it treats it as untrusted: no external diff or textconv program, no lazy
+fetch, and no bare repository found inside a folder. A normal repository's own filters (git-lfs, say) still run, and may
+write under its `.git`; setting one up takes write access to that repository.
 
 "Needs you" means a session waiting at a prompt or question, or a tab the lane runner reports as blocked. Two optional
 machine file commands feed it; both are argv lists run without a shell:
@@ -275,7 +281,8 @@ summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "
 "program": "agent program", "status": "working|blocked|idle|done"}]`. `tab` and `name` are required. A session is matched
 by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with a `program` and no matching session is listed
 with what the tab says, so agents of other programs show too. A summary is kept until its subject's transcript grows; a
-summary of many is made from the summaries of its parts, at most 4 calls at once.
+summary of many is made from the summaries of its parts, at most 4 calls at once and one pass per subject: `s` again
+shows the pass that runs, leaving the pane starts no further calls, and quitting ends the running ones.
 
 ### Creating worktrees
 
