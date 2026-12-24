@@ -523,6 +523,31 @@ def _entry_cwd(entries: list[dict]) -> tuple[str | None, str | None]:
 
 # ---------------------------------------------------------------- what the survey reads from a transcript
 
+_CD = re.compile(r"""(?:^|&&|;|\n)[ \t]*cd[ \t]+("[^"\n]+"|'[^'\n]+'|[^\s;&|]+)""")
+EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
+
+
+def folders_of(entries: list[dict], limit: int = 8, *, edits_only: bool = False) -> tuple[str, ...]:
+    """The absolute folders the agent last edited in or (without `edits_only`) changed to, newest first."""
+    out: list[str] = []
+    for e in reversed(entries):
+        if e.get("type") != "assistant":
+            continue
+        for part in reversed(_content(e)):
+            inp = part.get("input")
+            if part.get("type") != "tool_use" or not isinstance(inp, dict):
+                continue
+            path = None
+            if part.get("name") in EDIT_TOOLS and isinstance(inp.get("file_path"), str):
+                path = os.path.dirname(inp["file_path"])
+            elif not edits_only and part.get("name") == "Bash" and isinstance(inp.get("command"), str) and (found := _CD.search(inp["command"])):
+                path = found.group(1).strip("\"'")
+            if path and path.startswith("/") and "$" not in path and path not in out:
+                out.append(path)
+                if len(out) >= limit:
+                    return tuple(out)
+    return tuple(out)
+
 class Reads:
     """How the survey reads what rarely changes. This one reads every time; `stile view` keeps answers by size and mtime."""
     tail_bytes = TAIL_BYTES
@@ -547,7 +572,10 @@ def _sub_facts(reads: Reads, path: str, limit: int = TAIL_BYTES) -> dict:
     tail = reads.tail(path, limit)
     cwd, branch = _entry_cwd(tail)
     last = last_message(tail)
-    return {"handback": handed_back(tail), "kind": last_state(tail)[0], "cwd": cwd, "branch": branch, "last": last,
+    # where the agent itself worked: its shell's cwd is its parent's, and an edit says more than a `cd` to look around
+    edited = folders_of(tail, edits_only=True)
+    folders = edited + tuple(x for x in folders_of(tail) if x not in edited)
+    return {"folders": list(folders), "handback": handed_back(tail), "kind": last_state(tail)[0], "cwd": cwd, "branch": branch, "last": last,
             "ended": turn_ended(tail), "waits": last.startswith("WAITING") or bool(pending_tasks(tail))}
 
 
@@ -612,26 +640,18 @@ def is_tool_server(pr: Proc) -> bool:
     return pr.comm in ("sccache", "VBCSCompiler") or any(t in cmd for t in TOOL_SERVERS[2:])
 
 
-def _under(path: str, prefix: str) -> bool:
-    prefix = prefix.rstrip("/")
-    return path == prefix or path.startswith(prefix + "/")
-
-
 def domain_of(m: Machine, p: Placement, paths: Iterable[str | None], home: str,
               directory: leads.Directory) -> tuple[str | None, leads.Lead | None]:
     """(domain, registered lead) for the first path that falls in a registered path prefix or a configured repo. The
     longest prefix wins; then the repo's lead; what neither covers goes to the default lead. Responsibility follows the
     work's place on disk, never the pane or session that started it."""
-    prefixes = directory.paths()
     for raw in paths:
         if not raw or not raw.startswith("/"):
             continue
-        real = os.path.realpath(raw)
-        best = max((x for x in prefixes if _under(real, os.path.realpath(expand(x, home)))), key=len, default=None)
-        if best is not None:
-            return f"path:{best}", prefixes[best]
+        if (claimed := directory.for_path(raw, home)) is not None:
+            return f"path:{claimed[0]}", claimed[1]
         try:
-            repo = m.repo_at(real, p)
+            repo = m.repo_at(os.path.realpath(raw), p)
         except Exception:  # noqa: BLE001 - an unreadable repo table is "no domain", not a crash
             repo = None
         if repo is not None:
@@ -826,6 +846,7 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
         pane = pane_of_session.get(sf.session_id)
         row = {"kind": "subagent", "id": sf.agent_id, "session": sf.session_id, "account": _label(sf.root),
                "parent_alive": parent_live, "last_activity": sf.mtime, "idle_s": round(idle_s), "cwd": cwd,
+               "folders": facts["folders"],
                "pane": pane, "agent_type": meta.get("agentType") if isinstance(meta.get("agentType"), str) else None,
                "description": meta.get("description") if isinstance(meta.get("description"), str) else None,
                "last_entry": kind, "transcript": sf.path}
@@ -889,7 +910,7 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
     domains: dict = {}  # for this pass only: a registration may change between a viewer's passes
     for row in items:
         extra = [a for a in (row.get("command") or "").split() if a.startswith("/")]
-        where = (row.get("cwd"), row.get("worktree"), *extra)
+        where = (*row.get("folders", ()), row.get("cwd"), row.get("worktree"), *extra)
         if where not in domains:
             domains[where] = domain_of(m, p, where, home, directory) if directory else (None, None)
         row["domain"], lead = domains[where]

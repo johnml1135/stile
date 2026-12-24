@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import agents, gitx, leads, spawn
+from .agents import folders_of
 from .errors import StileError
 from .leads import parse_tabs, run_tabs  # noqa: F401 - the viewer's tabs are the registry's
 from .machine import Machine, Placement
@@ -131,32 +132,6 @@ def step_of(entries: list[dict]) -> str:
     if kind == "prompt":
         return one_line("asked: " + text, 200)
     return one_line(text, 200)
-
-
-_CD = re.compile(r"""(?:^|&&|;|\n)[ \t]*cd[ \t]+("[^"\n]+"|'[^'\n]+'|[^\s;&|]+)""")
-EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
-
-
-def folders_of(entries: list[dict], limit: int = 8) -> tuple[str, ...]:
-    """The absolute folders the agent last edited in or changed to, newest first."""
-    out: list[str] = []
-    for e in reversed(entries):
-        if e.get("type") != "assistant":
-            continue
-        for part in reversed(agents._content(e)):
-            inp = part.get("input")
-            if part.get("type") != "tool_use" or not isinstance(inp, dict):
-                continue
-            path = None
-            if part.get("name") in EDIT_TOOLS and isinstance(inp.get("file_path"), str):
-                path = os.path.dirname(inp["file_path"])
-            elif part.get("name") == "Bash" and isinstance(inp.get("command"), str) and (found := _CD.search(inp["command"])):
-                path = found.group(1).strip("\"'")
-            if path and path.startswith("/") and "$" not in path and path not in out:
-                out.append(path)
-                if len(out) >= limit:
-                    return tuple(out)
-    return tuple(out)
 
 
 def _asks(entries: list[dict]) -> bool:

@@ -67,7 +67,8 @@ free text; reports, notes and the owner log stay on this machine.
 
 In stile's state directory:
 - registrations (`leads.json`): repos, issues, path prefixes and the default, each with its tab. The tab is resolved to its
-  present pane when a message is sent; `stile.leads.lead_for` answers who leads an issue and where.
+  present pane when a message is sent; `stile.leads.lead_for` answers who leads an issue and where: the longest path prefix
+  that covers the work's folder, then the issue, then the repo.
 - a run ledger: which issues were queued, by whom, with a hash of title and body, batch and options; running agents; rounds and starts used.
   If it is lost, nothing starts until a lead queues the issues again, and `add` finds an existing agent, branch or PR and goes to `needs-lead`
   instead of starting a second one.
