@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -136,6 +137,13 @@ class RunTest(unittest.TestCase):
         got = self.run_agent(f"import sys; print({event!r}); sys.exit(1)")
         self.assertEqual(got["state"], "limit")
         self.assertEqual(queue_state.spent_pools(str(self.dir / "state"), 0), {"one": 4_000_000_000})
+
+    def test_a_reset_already_past_and_a_busy_ledger_still_keep_the_pool_spent(self):
+        event = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1}})
+        with queue_state.locked(str(self.dir / "state")):
+            got = self.run_agent(f"import sys; print({event!r}); sys.exit(1)")
+        self.assertEqual(got["state"], "limit")
+        self.assertIn("one", queue_state.spent_pools(str(self.dir / "state"), time.time() + 200))
 
     def test_a_program_that_is_not_there_leaves_a_failed_result(self):
         with mock.patch.object(queue_agent, "command", lambda spec: ["/nowhere/agent"]):

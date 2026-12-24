@@ -13,6 +13,7 @@ import time
 
 from . import cli  # noqa: F401 - first: it loads the modules in an order without cycles
 from . import gitx, queue_guard, queue_state, runclass, spawn, worktrees
+from .admit import _flock
 from .agents import _write_json_atomic
 from .guard.rules import norm0
 from .machine import Machine, Placement, load
@@ -171,8 +172,10 @@ def finish(folder: str, rundir: str, spec: dict, result: dict) -> None:
     """Keep what later agents need, then write the result: its presence says the agent finished."""
     resets = result.pop("resets", None)
     if result["state"] == "limit":
-        with queue_state.locked(folder):
-            queue_state.mark_spent(folder, spec["pool"], resets or time.time() + 3600)
+        # its own lock: a dispatcher holding the ledger's must not cost the result. At least 5 min, so that a reset
+        # time already past cannot make a refunded start repeat every pass
+        with _flock(folder, "queue-spent.lock", 60):
+            queue_state.mark_spent(folder, spec["pool"], max(resets or time.time() + 3600, time.time() + 300))
     if result["verdict"] is not None and not result["verdict"]["land"]:
         with open(spec["findings"], "w", encoding="utf-8") as f:
             f.write(result["note"])
