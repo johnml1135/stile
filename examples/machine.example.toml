@@ -126,6 +126,9 @@ why = "A hand prune drops registrations whose folders only look missing."
 # default_target = "lead-a"
 # notify = ["send-tool", "{target}", "{text}"]
 # owners = [{ repo = "example-app", target = "lead-b" }]
+# For `stile view` (README, "Watching agents"): tab names, and summaries by a model with no tools and no saved session.
+# tabs = ["my-tabs-adapter"]
+# summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]
 
 [[guardrails.rules]]
 id = "G-WT-REMOVE"

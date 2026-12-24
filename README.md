@@ -157,6 +157,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 | `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
 | `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
+| `view` | Full-screen terminal page of every agent by lead, with transcripts, diffs and summaries (WSL only, read-only). |
 
 ### Session profile and the polling refusal
 The SessionStart hook injects a short profile (under 450 words): placement and the other side being off limits, the
@@ -239,6 +240,42 @@ age, id, repo or path) and the suggested action. Each item is sent once, whateve
 `<state>/agents/notified.json` for 30 days); `idle-subagent` and unmapped items are never sent. The command is yours (stile
 has no dependency on any terminal multiplexer); a failure never stops stile: it is printed, written to
 `<state>/agents/notify-failed.json`, reported by `stile doctor` D-A2, and the items are sent again next run.
+
+### Watching agents
+
+`stile view [--config-dir DIR]...` is a full-screen page over the facts of `stile agents`: each live session as a lead with
+its running subagents, lost ones folded at the bottom, and a top line counting working, waiting for you, and lost
+([docs/queue.md](docs/queue.md), "The viewer"). It refreshes every 5 s and writes nothing but its summary cache.
+
+| Key | Does |
+|---|---|
+| up, down, page up, page down, home, end | move |
+| right, left, enter | open, close, go to the lead; enter on an agent is `t` |
+| `g` | group by lead, repo or stage |
+| `t` | the last steps of the selected lead or agent, live |
+| `v` | its transcript in full: system prompt where recorded, brief, messages, tool calls and results; follows at the end |
+| `d` | `git diff` of the folder of its latest edit or `cd` against the merge base with the default branch, saying when others share it |
+| `s` | a summary: of an agent, of a lead and its agents, or (top line) of everything |
+| `q` | close the pane; in the tree, quit |
+
+"Needs you" means a session waiting at a prompt or question, or a tab the lane runner reports as blocked. Two optional
+machine file commands feed it; both are argv lists run without a shell:
+
+```toml
+[agents]
+# prints the lane runner's tabs as JSON, so leads read as their tab names; without it they show as panes or sessions
+tabs = ["my-tabs-adapter"]
+# makes the summaries: prompt on stdin, text on stdout. The prompt holds transcript text, which is untrusted:
+# give the model no tools and save no session
+summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "--strict-mcp-config",
+             "--disable-slash-commands", "--no-session-persistence"]
+```
+
+`tabs` prints one JSON list: `[{"tab": "id", "name": "tab name", "pane": "pane id", "session": "Claude session id",
+"program": "agent program", "status": "working|blocked|idle|done"}]`. `tab` and `name` are required. A session is matched
+by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with a `program` and no matching session is listed
+with what the tab says, so agents of other programs show too. A summary is kept until its subject's transcript grows; a
+summary of many is made from the summaries of its parts, at most 4 calls at once.
 
 ### Creating worktrees
 
