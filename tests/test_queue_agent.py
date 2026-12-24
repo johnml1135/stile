@@ -57,7 +57,6 @@ class ShellTest(unittest.TestCase):
             self.assertIn(str(other / "gh"), queue_agent.unguarded(tmp, env, str(bin_)))
             queue_agent.shell_setup(tmp, str(bin_), env)
             self.assertEqual(queue_agent.unguarded(tmp, env, str(bin_)), "")
-            self.assertEqual(env["CLAUDE_ENV_FILE"], env["BASH_ENV"])
             a, b = socket.socketpair()  # an agent's shell may have a socket for stdin
             with a, b:
                 for command in (["bash", "-c"], ["bash", "-lc"]):
@@ -68,6 +67,25 @@ class ShellTest(unittest.TestCase):
             script.write_text(f'export PATH={other}:/usr/bin:/bin\n. "$CLAUDE_ENV_FILE"\ncommand -v gh\n')
             got = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
             self.assertEqual(got.stdout.strip(), str(bin_ / "gh"))
+
+    def test_a_scripts_own_path_wins_over_the_wrappers(self):
+        """A repository's test puts its fake `gh` first and runs a bash script."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, bin_, run = (Path(tmp) / n for n in ("fake", "bin", "run"))
+            for folder in (fake, bin_, run):
+                folder.mkdir()
+            for folder in (fake, bin_):
+                (folder / "gh").write_text("#!/bin/sh\n")
+                (folder / "gh").chmod(0o700)
+            (Path(tmp) / "script").write_text("command -v gh\n")
+            (Path(tmp) / "before").write_text(":\n")
+            for before in (None, str(Path(tmp) / "before")):
+                env = {"HOME": tmp, "PATH": f"{bin_}:/usr/bin:/bin", **({"BASH_ENV": before} if before else {})}
+                queue_agent.shell_setup(str(run), str(bin_), env)
+                env["PATH"] = f"{fake}:{env['PATH']}"
+                for command in (["bash", str(Path(tmp) / "script")], ["bash", "-c", "command -v gh"]):
+                    got = subprocess.run(command, env=env, capture_output=True, text=True, check=True, **spawn.kw())
+                    self.assertEqual(got.stdout.strip(), str(fake / "gh"), (before, command))
 
 
 class JudgeTest(unittest.TestCase):

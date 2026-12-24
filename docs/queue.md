@@ -118,13 +118,16 @@ and `land` changes; a reviewer also any PR write. In the entry's clone and its w
 `git push` goes only to `origin` and the entry's own branch (never for a reviewer), and remotes and remote, url, push or alias
 config are not written. Other repositories, such as the temporary ones tests make, are free. Two layers check each command:
 `gh` and `git` wrappers first on the agent's `PATH`, and a PreToolUse hook (added to `claude` with `--settings`; stile's
-installed hook does the same for other programs). Shell startup files put their own folders first, so `BASH_ENV` and
-`CLAUDE_ENV_FILE` name a script that puts the wrappers back, and the runner starts no agent whose `bash -c`, `bash -lc` or
-`sh -c` finds another `gh` or `git`.
+installed hook does the same for other programs). Shell startup files put their own folders first, so `CLAUDE_ENV_FILE`
+names a script that puts the wrappers back before each Bash call, and `BASH_ENV` one that does so in a login shell; any
+other bash keeps the `PATH` it was given, so a repository's tests can put their own `gh` or `git` first. The runner starts
+no agent whose `bash -c`, `bash -lc` or `sh -c` finds another `gh` or `git`.
 
 They guard against mistakes, not a hostile program. Left open: a login or interactive `sh` (`sh -lc` reads only
-`~/.profile`), an interactive shell, shells other than bash and sh, a program that sets `PATH` itself or names `gh` by its
-full path, `curl`, and a cleared environment. The hook sees what the agent types, not what its programs run. What holds
+`~/.profile`), an interactive shell, shells other than bash and sh, a program that sets `PATH` itself (a shell file it
+sources included) or names `gh` by its full path, what a `rebase -x`, a git hook or `git submodule foreach` runs, since
+git puts its own folder first there, `curl`, and a cleared environment. A test that puts a fake first and then runs
+`bash -lc` gets the wrappers, not the fake. The hook sees what the agent types, not what its programs run. What holds
 against those is at GitHub: required checks or reviews on the main branch, and a token for the agents without merge rights.
 
 A repo taken out of `[queue] repos` is wound down: its agents are stopped, merge requests are taken back, and unfinished
