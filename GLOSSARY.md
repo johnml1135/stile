@@ -107,8 +107,7 @@ issue's stage, "blocked by" links give the order, and pull requests hold the res
 _Avoid_: Admission queue (that is `stile run` waiting for capacity), merge queue (GitHub's own), backlog
 
 **Queued issue**:
-An issue a registered lead or the owner has put in the queue. The label alone does not make it one: it counts only when the owner's
-GitHub account applied it.
+An issue a registered lead or the owner has put in the queue with stile. A label shows its stage but never makes it one.
 _Avoid_: Job, task, ticket
 
 **Batch**:
@@ -127,3 +126,11 @@ _Avoid_: Notification, alert
 **Pool**:
 One subscription that agents can draw on, with its own limit and reset time.
 _Avoid_: Account (a pool may be one of several on the same account), licence
+
+**Note**:
+Something the owner says about a piece of work after looking at it. It goes to the registered lead, which has the same agent act on it.
+_Avoid_: Comment (that is GitHub's), review (an agent's verdict)
+
+**Owner log**:
+The record, on this machine only, of every message the owner sent to a lead or agent and what came of it.
+_Avoid_: History, transcript

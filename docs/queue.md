@@ -1,7 +1,8 @@
 # The queue and the viewer
 
 Design, agreed with the owner 2026-12-23. Terms: [GLOSSARY.md](../GLOSSARY.md). Why it is built this way: [ADR 0013](adr/0013-code-routes-agents-judge.md).
-Built in this order, one reviewed PR each: viewer, registered leads and queue, a ten-issue trial, steering from the viewer.
+Built in this order, one reviewed PR each: viewer; registered leads, queue, notes and the owner log; a ten-issue trial.
+The queue, its dispatcher and the viewer run on WSL. The queue takes only repos that land by pull request (`merge = "pr"`).
 
 ## What it does
 A lead names GitHub issues. stile starts the agents that implement, review, fix and merge them, and calls the lead only for a decision.
@@ -11,28 +12,62 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 | `stile lead register <repo>[#issue]` | this tab answers for the repo, or for one issue (an issue wins over its repo); `unregister`, `list` |
 | `stile queue add <repo> 101 102 then 104` | queues a batch: 101 and 102 together, 104 after both have merged. `--one-pr`: one implementer and one PR. `--ask-before-merge` |
 | `stile queue status [<repo>\|<issue>]` | stage, agent, pool, PR, what it waits for |
-| `stile queue summary <issue>`, `diff <issue>`, `watch <issue>` | last reports; the code change; the live transcript |
-| `stile queue tell <issue> "<text>"` | the agent reads it at its next step |
-| `stile queue stop <issue>` | stops the agent now and keeps its branch |
+| `stile queue show <issue>` | everything needed to discuss it: last report, change, review, notes; `summary`, `diff` and `watch` (live transcript) give one part |
+| `stile queue tell <issue> "<text>"` | a running agent reads it at its next step; otherwise the issue goes to fixing with it; also answers an agent's question |
+| `stile queue approve <issue>`, `retry <issue>` | allow a merge that waits for approval, for the commit shown; start again after `needs-lead` with fresh limits |
+| `stile queue stop <issue>` | stops the agent now; its branch, worktree and uncommitted work stay (ADR 0002) |
+| `stile owner-log [--lead <name>] [--since <time>]` | what the owner told leads and agents |
 
 ## Stages
 `queued → implementing → reviewing → (fixing → reviewing, at most two rounds) → merging → done`, or `needs-lead` from any of them.
 Code decides every transition it can check: exit codes, required checks, the review verdict, the merge. A small model reads an
 agent's report only to choose carry on, retry or ask the lead; unsure means ask.
 
-- **Merge**: every required check green and an independent review of that exact commit says so. `--ask-before-merge` waits for the lead.
-- **Order**: issues run in parallel unless a GitHub "blocked by" link says otherwise; a blocker counts as done when its PR has merged.
+- **Merge**: only code merges, and only when the repo has required checks, all are green, and the reviewer process stile itself started
+  said LAND for exactly that commit (`--match-head-commit`). No required checks means `needs-lead`. A new commit needs a new review.
+  With a GitHub merge queue the PR enters it; without one stile updates the branch, and the checks and review run again if that changed it.
+  An issue or a whole repo can be marked to wait for approval. An agent that merges by itself is a known limit, since agents share one GitHub account; its brief forbids it.
+- **Limits**: every start goes through stile's admission and agent slices. Per issue: two fix rounds, three starts and a time limit per
+  stage; a crash, a hang, red checks or a conflict use up a start, and running out ends in `needs-lead`. Machine-wide cap on agents beside
+  the cap per repo. One dispatcher at a time, under a lock; after a restart it finds its running agents before it starts any.
+- **Order**: issues run in parallel unless a GitHub "blocked by" link says otherwise; a blocker counts as done when its PR has merged. A cycle, or a blocker closed without a merge, goes to `needs-lead`.
   At most 3 at once per repo. A PR in the merge queue frees its place. A stuck issue is set aside; only issues blocked by it wait.
 - **Ping** the lead only when: the review still objects after two rounds; the agent has a question or disputes the issue; the PR fails
-  twice in the merge queue; it waits for approval to merge; the batch is finished (one summary). Unanswered for an hour: `status`
+  twice in the merge queue; a limit is reached; it waits for approval to merge; the batch is finished (one summary). Unanswered for an hour: `status`
   shows it as waiting for the owner.
 
-## Where the state lives
-GitHub: labels for the stage, "blocked by" links for the order, PRs for the result. Only short status notes are posted; full
-reports stay on this machine. Registrations are the one local store, in stile's state directory; they replace `[agents] owners`.
+## The owner's notes
+The owner reviews agents' work, whether or not anyone else did, and must be able to say "change this" from wherever they are looking.
 
-**Trust.** Anyone can write an issue in a public repo. A queued label counts only when the owner's GitHub account applied it. An
-issue text edited by someone else after that goes to `needs-lead`, and other people's comments are never given to an agent as instructions.
+- **Through the lead**: the owner asks, the lead reads `stile queue show`, and passes the change on with `tell`.
+- **From the viewer**: `m` on a row sends the note to the registered lead with a link to what was on screen (issue, commit, agent). The lead
+  turns it into instructions, since it knows the wider plan. `M` sends it straight to the agent and copies the lead.
+- Either way the same agent gets it, with its context; the issue goes back to fixing, is reviewed again, and cannot merge before that.
+  The note is kept with the issue, on this machine, so later agents and reviewers of it get it too. An owner's note does not use up a fix round.
+- **After the merge**: the lead opens a linked follow-up issue with the note and queues it. The viewer lists "merged, not yet looked at by
+  the owner"; opening its change and pressing `k` clears it.
+- **Repeated notes**: when the owner makes the same kind of note again, the lead proposes one line for the repo's agent instructions. The
+  owner says yes or no.
+
+**The owner log** holds every message the owner sends to a lead or agent, in a session or from the viewer: when, to whom, about which
+issue, the text, and what came of it (fix commit, follow-up issue, rule). It is for the owner to read back and for retros. It is taken from the
+session transcripts and viewer notes, not written by agents; messages from other agents, hooks and timers are left out. It stays on this machine, is never
+posted, and outlives the transcripts.
+
+## Where the state lives
+GitHub: labels for the stage, "blocked by" links for the order, PRs for the result. Status notes there are fixed templates with no
+free text; reports, notes and the owner log stay on this machine.
+
+In stile's state directory:
+- registrations. They replace `[agents] owners` for repos; its path-prefix entries and default target move to `stile lead register` too, and the tab
+  is resolved to its present pane when a message is sent.
+- a run ledger: which issues were queued, by whom, with a hash of title and body, batch and options; running agents; rounds and starts used.
+  If it is lost, no work is: nothing starts until a lead queues the issues again.
+
+**Trust.** Anyone can write an issue in a public repo, and any agent can set a label through the shared account. So a label only shows
+the stage: only an issue in the ledger runs, and only while its title and body match the hash, checked before every start and before the merge. A changed text
+goes to `needs-lead`. Other people's comments are never given to an agent as instructions. This guards against strangers and mistakes, not against a
+hostile program running as the owner.
 
 ## Registered leads
 Keyed on the tab's ID, with its name kept for people, so agent restarts and account or program switches change nothing. A renamed
@@ -56,7 +91,7 @@ queue waits for the next reset and carries on by itself.
 - `s` is a small-model summary, only on the key: of an agent (what it is doing, what is done, what is in the way), of a lead (its work
   and its agents'), or, on the top line, of everything, leading with what needs the owner. It is reused until its subject does something
   new. A summary of many is made from the summaries of its parts, so only what changed is read again.
-- It only shows. Messaging (`m`) and stopping a queue agent (`x`, confirmed) come after the trial.
+- The first version only shows. Notes (`m`, `M`), looked-at (`k`), the owner log (`l`) and stopping a queue agent (`x`, confirmed) come with the queue.
 
 ## The trial
 Ten issues picked by one repo's lead, against ten similar recent ones done the present way. Keep it if cost per merged PR is at least
