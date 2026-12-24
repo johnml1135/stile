@@ -573,8 +573,8 @@ class _Validator:
         checks = {"repos": pr_repos, "ask_before_merge": pr_repos,
                   "per_repo": lambda x, key: self.int_(x, key, 1, 3),
                   "max_agents": lambda x, key: self.int_(x, key, 1)}
-        return QueueFacts(**{f.name: self.get(t, f.name, "queue", checks.get(f.name, hours), getattr(d, f.name))
-                             for f in dataclasses.fields(d)})
+        return QueueFacts(**{key: self.get(t, key, "queue", checks.get(key, hours), default)
+                             for key, default in dataclasses.asdict(d).items()})
 
     def agents(self, v) -> AgentsFacts:
         for key in ("owners", "default_target"):
