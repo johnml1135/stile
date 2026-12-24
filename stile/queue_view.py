@@ -99,6 +99,8 @@ def show_part(m: Machine, p: Placement, folder: str, entry: Entry, part: str) ->
     elif part == "summary":
         try:
             text = summary(m, folder, entry)
+        except StileError:
+            raise
         except Exception as e:  # noqa: BLE001 - viewsummary's errors are not stile's
             raise StileError(f"no summary: {e}") from e
     else:

@@ -16,7 +16,6 @@ from datetime import datetime
 
 from .. import cli
 from ..errors import Refused, StileError, Unreachable, Usage
-from ..leads import QUEUE_ENV
 from ..machine import Machine, Placement, load
 from ..paths import Paths, paths_for
 from ..placement import detect, other, other_placement_argv
@@ -119,6 +118,7 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
             session = data.get("session_id")
             powershell = tool == "PowerShell"
         caller = os.environ if env is None else env
+        from ..leads import QUEUE_ENV  # leads imports cli, which imports this module
         if caller.get(QUEUE_ENV):  # a queue agent's limits hold in every guard mode (docs/queue.md, "Guardrails")
             from ..queue_guard import check_command, deny
             if why := check_command(command, caller):
