@@ -9,7 +9,7 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 
 | Command | Does |
 |---|---|
-| `stile lead register <repo>[#issue]` | this tab answers for the repo, or for one issue (an issue wins over its repo); `unregister`, `list` |
+| `stile lead register <repo>[#issue]` | this tab answers for the repo, or for one issue (an issue wins over its repo); `--path <prefix>` and `--default` for notices that no repo covers; `unregister`, `list` |
 | `stile queue add <repo> 101 102 then 104` | queues a batch: 101 and 102 together, 104 after both have merged. `--one-pr`: one implementer and one PR. `--ask-before-merge` |
 | `stile queue status [<repo>\|<issue>]` | stage, agent, pool, PR, what it waits for |
 | `stile queue show <issue>` | everything needed to discuss it: last report, change, review, notes; `summary`, `diff` and `watch` (live transcript) give one part |
@@ -17,6 +17,9 @@ A lead names GitHub issues. stile starts the agents that implement, review, fix 
 | `stile queue approve <issue>`, `retry <issue>` | allow a merge that waits for approval, for the commit shown; start again after `needs-lead` with fresh limits |
 | `stile queue stop <issue>` | stops the agent now; its branch, worktree and uncommitted work stay (ADR 0002) |
 | `stile owner-log [--lead <name>] [--since <time>]` | what the owner told leads and agents |
+
+Only the owner and the registered lead may change the queue: `add`, `tell`, `approve`, `retry`, `stop` and `register` refuse a queue agent, known by
+the scope stile started it in. It is a guard against mistakes, not a security boundary.
 
 ## Stages
 `queued → implementing → reviewing → (fixing → reviewing, at most two rounds) → merging → done`, or `needs-lead` from any of them.
@@ -42,16 +45,20 @@ The owner reviews agents' work, whether or not anyone else did, and must be able
 - **Through the lead**: the owner asks, the lead reads `stile queue show`, and passes the change on with `tell`.
 - **From the viewer**: `m` on a row sends the note to the registered lead with a link to what was on screen (issue, commit, agent). The lead
   turns it into instructions, since it knows the wider plan. `M` sends it straight to the agent and copies the lead.
-- Either way the same agent gets it, with its context; the issue goes back to fixing, is reviewed again, and cannot merge before that.
+- Either way the note holds the issue at once, before anyone has read it, and takes its PR out of the merge queue. The same agent then makes the
+  change, with its context, and only a new review releases the hold. The lead may release it when the note asked for no change.
   The note is kept with the issue, on this machine, so later agents and reviewers of it get it too. An owner's note does not use up a fix round.
-- **After the merge**: the lead opens a linked follow-up issue with the note and queues it. The viewer lists "merged, not yet looked at by
+- **After the merge**: the lead opens a linked follow-up issue and queues it. The viewer lists "merged, not yet looked at by
   the owner"; opening its change and pressing `k` clears it.
+- **Never public**: a note's text is not put in issues, PRs, comments or commits. The lead writes a neutral description of the change.
 - **Repeated notes**: when the owner makes the same kind of note again, the lead proposes one line for the repo's agent instructions. The
   owner says yes or no.
 
 **The owner log** holds every message the owner sends to a lead or agent, in a session or from the viewer: when, to whom, about which
 issue, the text, and what came of it (fix commit, follow-up issue, rule). It is for the owner to read back and for retros. It is taken from the
-session transcripts and viewer notes, not written by agents; messages from other agents, hooks and timers are left out. It stays on this machine, is never
+session transcripts and viewer notes, not written by agents; messages from other agents, hooks and timers are left out. A message counts as
+the owner's when the agent program marks it as typed by a person and it does not start with one of the texts lane tools type into panes (a machine-file list); an answer
+to an agent's question counts too. `stile owner-log` says which programs it cannot read yet. It stays on this machine, is never
 posted, and outlives the transcripts.
 
 ## Where the state lives
@@ -62,7 +69,9 @@ In stile's state directory:
 - registrations. They replace `[agents] owners` for repos; its path-prefix entries and default target move to `stile lead register` too, and the tab
   is resolved to its present pane when a message is sent.
 - a run ledger: which issues were queued, by whom, with a hash of title and body, batch and options; running agents; rounds and starts used.
-  If it is lost, no work is: nothing starts until a lead queues the issues again.
+  If it is lost, nothing starts until a lead queues the issues again, and `add` finds an existing agent, branch or PR and goes to `needs-lead`
+  instead of starting a second one.
+- notes, holds and approvals, in a file of their own. If it cannot be read, nothing merges.
 
 **Trust.** Anyone can write an issue in a public repo, and any agent can set a label through the shared account. So a label only shows
 the stage: only an issue in the ledger runs, and only while its title and body match the hash, checked before every start and before the merge. A changed text
