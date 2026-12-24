@@ -1,6 +1,7 @@
 """The process that runs one queue agent (stile/queue_agent.py) and the brief it gets (stile/queue_brief.py)."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import queue_agent, queue_brief, queue_state
+from stile import spawn, queue_agent, queue_brief, queue_state
 from stile.queue_github import Issue
 from tests.fixtures import posix_only
 
@@ -36,6 +37,37 @@ class BriefTest(unittest.TestCase):
         fix = self.build("fixer", reason="a check is red", findings="rename it")
         self.assertIn("a check is red", fix)
         self.assertIn("rename it", fix)
+
+
+@posix_only
+class ShellTest(unittest.TestCase):
+    """Startup files that put another `gh` first."""
+
+    def test_the_wrappers_are_first_again_in_the_agents_shells_and_an_unguarded_shell_is_seen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, other, bin_ = (Path(tmp) / n for n in ("home", "other", "bin"))
+            for folder in (home, other, bin_):
+                folder.mkdir()
+            for folder in (other, bin_):
+                (folder / "gh").write_text("#!/bin/sh\n")
+                (folder / "gh").chmod(0o700)
+            for name in (".profile", ".bashrc", "before"):
+                (home / name).write_text(f'export PATH={other}:"$PATH"\n')
+            env = {"HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin", "BASH_ENV": str(home / "before")}
+            self.assertIn(str(other / "gh"), queue_agent.unguarded(tmp, env, str(bin_)))
+            queue_agent.shell_setup(tmp, str(bin_), env)
+            self.assertEqual(queue_agent.unguarded(tmp, env, str(bin_)), "")
+            self.assertEqual(env["CLAUDE_ENV_FILE"], env["BASH_ENV"])
+            a, b = socket.socketpair()  # an agent's shell may have a socket for stdin
+            with a, b:
+                for command in (["bash", "-c"], ["bash", "-lc"]):
+                    got = subprocess.run([*command, "command -v gh"], env=env, capture_output=True, text=True, check=True,
+                                         stdin=a.fileno(), **spawn.kw())
+                    self.assertEqual(got.stdout.strip(), str(bin_ / "gh"), command)
+            script = Path(tmp) / "script"
+            script.write_text(f'export PATH={other}:/usr/bin:/bin\n. "$CLAUDE_ENV_FILE"\ncommand -v gh\n')
+            got = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(got.stdout.strip(), str(bin_ / "gh"))
 
 
 class JudgeTest(unittest.TestCase):
@@ -103,7 +135,7 @@ class RunTest(unittest.TestCase):
                 "env": {"EXTRA": "~/x"}, "scoped": False}
         (self.rundir / "spec.json").write_text(json.dumps(spec))
         with mock.patch.multiple(queue_agent, load=lambda: None, detect=lambda: "wsl",
-                                 prepare=lambda m, p, s: s["worktree"]), \
+                                 prepare=lambda m, p, s: s["worktree"], scope=lambda m, p, s: {}), \
                 mock.patch("stile.runclass.admit_wait", lambda *a: None), \
                 mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "caller", "HERDR_PANE_ID": "p"}):
             self.assertEqual(queue_agent.main([str(self.rundir)]), 0)

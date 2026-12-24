@@ -1,13 +1,14 @@
 """What a queue agent is refused (stile/queue_guard.py), from real command lines."""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from stile import queue_guard as g
-from tests.fixtures import GIT, posix_only
+from tests.fixtures import GIT, git, posix_only
 
 BRANCH = "queue/issue-7"
 ENV = {g.ENV_ROLE: "implementer", g.ENV_BRANCH: BRANCH, g.ENV_MAIN: "main"}
@@ -38,7 +39,7 @@ ALLOWED = [
     "command -v gh git", "command -V gh; which gh",
     "gh issue view 7", "gh pr view 5 --json state", "gh pr diff 5", "gh pr checks 5", "gh run view 1 --log-failed",
     "gh api repos/o/r/pulls/5", "gh api graphql -f query='{repository(owner:\"o\",name:\"r\"){id}}'",
-    f"gh pr create --title t --body 'Closes #7' --base main --head {BRANCH}", "gh pr ready 5",
+    f"gh pr create --title t --body 'Closes #7' --base main --head {BRANCH}", "gh pr ready", f"gh pr ready {BRANCH}",
     f"git push -u origin {BRANCH}", f"git push origin HEAD:{BRANCH}", f"git push --force-with-lease origin {BRANCH}",
     f"git push origin HEAD:refs/heads/{BRANCH}", "git commit -m 'gh pr merge'", "git log --oneline", "git fetch origin",
     "stile queue status", "stile queue show 7 diff", "stile lead list", "stile run --class normal -- make",
@@ -81,6 +82,92 @@ class StileHookTest(unittest.TestCase):
 
 
 @posix_only
+class FlagTest(unittest.TestCase):
+    def test_gh_short_flag_clusters_and_other_pull_requests_are_seen(self):
+        for cmd in ("gh pr create --draft=true --fill", "gh pr create -fd", "gh pr create -dB main",
+                    "gh pr create -fBdev", "gh pr edit 6 --title x", "gh pr ready 6",
+                    "gh pr edit https://github.com/o/r/pull/6 -b x"):
+            with self.subTest(cmd=cmd):
+                self.assertIn("may not", g.check_command(cmd, {**ENV, g.ENV_PR: "5"}))
+        for cmd in ("gh pr create --draft=false --fill", "gh pr create -f -t -d", "gh pr edit 5 --body -d",
+                    "gh pr ready 5", "gh pr edit -t title"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(g.check_command(cmd, {**ENV, g.ENV_PR: "5"}), "")
+
+    def test_remote_and_config_writes(self):
+        for cmd in ("git remote set-url origin x", "git remote add up x", "git config remote.origin.push x",
+                    "git config --add remote.origin.pushurl x", "git config set url.a.insteadOf b",
+                    "git config --global alias.p push", "git config --remove-section remote.origin", "git config -e"):
+            with self.subTest(cmd=cmd):
+                self.assertIn("may not", g.check_command(cmd, ENV))
+        for cmd in ("git remote -v", "git remote get-url origin", "git config remote.origin.url",
+                    "git config --get remote.origin.pushurl", "git config user.name x", "git config --list"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(g.check_command(cmd, ENV), "")
+
+
+@posix_only
+class ScopeTest(unittest.TestCase):
+    """The rules hold in the entry's clone and towards its origin, and nowhere else: real git, through the wrapper."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for name in ("origin.git", "elsewhere.git"):
+            git("init", "--bare", "-b", "main", name, cwd=self.dir)
+        for name in ("clone", "other", "temp"):
+            git("init", "-b", "main", name, cwd=self.dir)
+            git("commit", "--allow-empty", "-m", "one", cwd=self.dir / name)
+            git("remote", "add", "origin", str(self.dir / ("elsewhere.git" if name == "temp" else "origin.git")),
+                cwd=self.dir / name)
+        git("worktree", "add", "-b", BRANCH, str(self.dir / "wt"), cwd=self.dir / "clone")
+        real = shutil.which("git")
+        self.bin = g.install(str(self.dir / "bin"), str(Path(g.__file__).parent.parent))
+        self.env = {**os.environ, **ENV, g.ENV_CLONE: str(self.dir / "clone" / ".git"),
+                    g.ENV_ORIGIN: f"https://github.com/o/r.git\n{self.dir / 'origin.git'}",
+                    "PATH": f"{self.bin}{os.pathsep}{os.path.dirname(real)}{os.pathsep}/usr/bin:/bin"}
+
+    def git(self, folder, *args, env=None):
+        return subprocess.run([os.path.join(self.bin, "git"), *args], cwd=self.dir / folder, env=env or self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def refused(self, folder, *args, **kw):
+        got = self.git(folder, *args, **kw)
+        self.assertIn("may not", got.stderr, (folder, args, got.stdout))
+
+    def free(self, folder, *args, **kw):
+        got = self.git(folder, *args, **kw)
+        self.assertEqual(got.returncode, 0, (folder, args, got.stderr))
+
+    def test_the_entrys_clone_and_origin_are_guarded_and_temporary_repositories_are_free(self):
+        for folder in ("clone", "wt"):
+            self.refused(folder, "push", "origin", "main")
+            self.refused(folder, "push", str(self.dir / "elsewhere.git"), "main")
+            self.refused(folder, "remote", "set-url", "origin", "x")
+            self.refused(folder, "config", "remote.origin.pushurl", "x")
+        self.free("wt", "push", "-u", "origin", BRANCH)
+        self.refused("other", "push", "origin", "main")  # another clone of the same origin
+        self.refused("other", "push")
+        self.refused("temp", "push", str(self.dir / "origin.git"), "main")  # its URL spelled out
+        self.refused("temp", "-C", str(self.dir / "clone"), "push", "origin", "main")
+        self.refused("temp", "-c", f"remote.origin.pushurl={self.dir / 'origin.git'}", "push", "origin", "main")
+        self.free("temp", "push", "origin", "main")
+        self.free("temp", "config", "remote.origin.pushurl", str(self.dir / "elsewhere.git"))
+        self.free("temp", "remote", "add", "up", str(self.dir / "elsewhere.git"))
+        reviewer = {**self.env, g.ENV_ROLE: "reviewer"}
+        self.free("temp", "push", "-f", "origin", "main", env=reviewer)
+        self.refused("wt", "push", "origin", BRANCH, env=reviewer)
+
+    def test_the_hook_follows_cd_to_tell_the_repository(self):
+        self.assertEqual(g.check_command("cd temp && git push origin main", self.env, str(self.dir)), "")
+        self.assertIn("may not", g.check_command("cd wt && git push origin main", self.env, str(self.dir)))
+
+    def test_github_url_forms_name_one_repository(self):
+        forms = ("https://github.com/O/R.git", "git@github.com:o/r", "ssh://git@github.com:22/o/r/")
+        self.assertEqual({g._url(u, "/") for u in forms}, {"github:o/r"})
+
+
 class WrapperTest(unittest.TestCase):
     """The wrappers and the hook as an agent's shell runs them."""
 

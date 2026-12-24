@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -136,11 +137,51 @@ def prepare(m: Machine, p: Placement, spec: dict) -> str:
 
 # ---------------------------------------------------------------- the run
 
+def scope(m: Machine, p: Placement, spec: dict) -> dict[str, str]:
+    """What tells the guard which repository is the entry's. Read before the agent can change the clone's config."""
+    facts = m.repo(spec["repo"])
+    clone = facts.clone(m, p)
+    common = gitx.run_git(m, p, clone, "rev-parse", "--path-format=absolute", "--git-common-dir").out.strip()
+    urls = [facts.origin]
+    for extra in ((), ("--push",)):
+        urls += gitx.run_git(m, p, clone, "remote", "get-url", *extra, "--all", "origin", check=False).out.split()
+    return {queue_guard.ENV_CLONE: common, queue_guard.ENV_ORIGIN: "\n".join(dict.fromkeys(urls))}
+
+
+def shell_setup(rundir: str, wrappers: str, env: dict[str, str]) -> None:
+    """Shell startup files put their own folders before what the agent's process was given, so the wrappers' folder is
+    put first again in every command shell: Claude sources CLAUDE_ENV_FILE before each Bash call, bash reads BASH_ENV."""
+    path = os.path.join(rundir, "env.sh")
+    before = env.get("BASH_ENV")
+    with open(path, "w", encoding="utf-8") as f:
+        if before:
+            f.write(f". {shlex.quote(before)}\n")
+        f.write(f'PATH={shlex.quote(wrappers)}:"$PATH"\nexport PATH\nhash -r 2>/dev/null\n')
+    # a `bash -c` with a socket for stdin and no SHLVL takes itself for a remote shell: .bashrc, and no BASH_ENV
+    env.update(BASH_ENV=path, CLAUDE_ENV_FILE=path, SHLVL=env.get("SHLVL") or "1")
+
+
+def unguarded(folder: str, env: dict[str, str], wrappers: str) -> str:
+    """Why `gh` or `git` in a command shell of the agent would not be the wrapper, or "". A login or interactive `sh`
+    reads only its own startup files, so it cannot be put right and is not asked."""
+    for shell in (["bash", "-c"], ["bash", "-lc"], ["sh", "-c"]):
+        for name in queue_guard.WRAPPED:
+            if not os.path.exists(os.path.join(wrappers, name)):
+                continue
+            got = subprocess.run([*shell, f"command -v {name}"], cwd=folder, env=env, capture_output=True, text=True,
+                                 check=False, timeout=30, stdin=subprocess.DEVNULL, **spawn.kw()).stdout.strip()
+            if got != os.path.join(wrappers, name):
+                return f"`{name}` in `{' '.join(shell)}` is {got or 'not found'}, not the guardrail wrapper"
+    return ""
+
+
 def environment(spec: dict, rundir: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(_STRIP)}
     env.update({k: os.path.expanduser(v) for k, v in spec["env"].items()})
     path = queue_guard.install(os.path.join(rundir, "bin"), PACKAGE_ROOT)
+    shell_setup(rundir, path, env)
     env.update({"STILE_QUEUE_AGENT": spec["handle"], queue_guard.ENV_ROLE: spec["role"],
+                queue_guard.ENV_PR: str(spec.get("pr") or ""),
                 queue_guard.ENV_BRANCH: spec["branch"], queue_guard.ENV_MAIN: spec["main"],
                 "PATH": path + os.pathsep + env.get("PATH", os.defpath)})
     return env
@@ -157,8 +198,11 @@ def run(m: Machine, p: Placement, rundir: str, spec: dict) -> dict:
     runclass.admit_wait(m, p, "normal", f"stile queue {spec['role']}")
     folder = prepare(m, p, spec)
     out, err = os.path.join(rundir, "stdout.log"), os.path.join(rundir, "stderr.log")
+    env = {**environment(spec, rundir), **scope(m, p, spec)}
+    if why := unguarded(folder, env, os.path.join(rundir, "bin")):
+        return {"state": "failed", "note": f"not started: {why}", "verdict": None}
     with open(os.path.join(rundir, "brief.txt"), "rb") as brief, open(out, "wb") as o, open(err, "wb") as e:
-        code = subprocess.run(command(spec), cwd=folder, env=environment(spec, rundir), stdin=brief, stdout=o,
+        code = subprocess.run(command(spec), cwd=folder, env=env, stdin=brief, stdout=o,
                               stderr=e, check=False, **spawn.kw()).returncode
 
     def text(path: str) -> str:

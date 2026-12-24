@@ -121,7 +121,7 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
         from ..leads import QUEUE_ENV  # leads imports cli, which imports this module
         if caller.get(QUEUE_ENV):  # a queue agent's limits hold in every guard mode (docs/queue.md, "Guardrails")
             from ..queue_guard import check_command, deny
-            if why := check_command(command, caller):
+            if why := check_command(command, caller, data.get("cwd") if isinstance(data.get("cwd"), str) else None):
                 return (json.dumps({"decision": "deny", "reason": why}) if fmt == "agy" else deny(why)), 0
         m = m or load()
         guard = m.guardrails
