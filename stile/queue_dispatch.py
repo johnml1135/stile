@@ -58,10 +58,10 @@ class Dispatcher:
             return ["another dispatcher is running"]
         return self.did
 
-    def _facts(self, entries: list[Entry]) -> dict[str, Facts]:
+    def _facts(self, entries: list[Entry], only: set[str] | None = None) -> dict[str, Facts]:
         from .queue_cmd import _marks, gather
         return gather(self.m, entries, self.gh, self.world, _marks(self.folder), self.clock(),
-                      paused=queue_state.paused(self.folder))
+                      paused=queue_state.paused(self.folder), only=only)
 
     def _step(self) -> None:
         from .queue_cmd import limits
@@ -121,7 +121,7 @@ class Dispatcher:
         if action.kind == "start":
             return self._start(entry, action, facts)
         if action.kind == "merge":
-            return self._merge(entry, action)
+            return self._merge(entry, action, facts)
         new = advance(entry, action, facts)
         # the pull request just read: the ledger may not name it yet
         target = dataclasses.replace(entry, pr=facts.pull.number) if facts.pull else entry
@@ -165,13 +165,18 @@ class Dispatcher:
                 self._put(started, new)
         self._label(entry, new)
 
-    def _merge(self, entry: Entry, action: Action) -> None:
-        from .queue_cmd import limits
+    def _merge(self, entry: Entry, action: Action, planned: Facts) -> None:
+        from .queue_cmd import limits, slug
         with queue_state.locked(self.folder):  # contract 6
             ledger = queue_state.load_ledger(self.folder)
             if ledger.entries.get(entry.key) != entry:
                 return
-            facts = self._facts(list(ledger.entries.values()))[entry.key]
+            # read only what decides this merge, as commands wait for the lock: the entry, and any queued issue it was
+            # blocked by, which may since have merged into another branch
+            blockers = {b.ref for b in planned.blockers}
+            only = {entry.key} | {e.key for e in ledger.entries.values()
+                                  if e.repo in self.m.queue.repos and any(f"{slug(self.m, e.repo)}#{n}".lower() in blockers for n in e.numbers)}
+            facts = self._facts(list(ledger.entries.values()), only)[entry.key]
             again = decide(entry, facts, Room(), limits(self.m))
             if (again.kind, again.sha) != ("merge", action.sha):
                 return

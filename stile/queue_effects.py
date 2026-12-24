@@ -23,7 +23,8 @@ The contract of the dispatcher that drives these, safe after a crash at any line
    before saving an entry that drops or replaces its handle; when it raises, save `failed(entry, "stop", facts)` instead,
    which keeps the handle.
 6. `merge`: take `queue_state.locked`, read again the entry, the marks, the issue text and the whole pull request
-   (head, checks, base, draft, reviews, queue state), and run `decide` on them; go on only if it still answers `merge` with the same sha. Still under that lock, save `merge_sha`
+   (head, checks, base, draft, reviews, queue state) of that entry only, as commands wait for this lock, and run `decide`
+   on them; go on only if it still answers `merge` with the same sha. Still under that lock, save `merge_sha`
    and `enqueued` BEFORE the call, so no request to GitHub is ever untracked, then call `merge`: a `queue stop` or a new
    hold cannot slip in between. With a merge queue use `enqueuePullRequest` with `expectedHeadOid`, else merge only if the
    head is the sha. NEVER arm auto-merge (`gh pr merge` does while checks are pending, and it outlives a hold). Return
@@ -74,7 +75,7 @@ class Effects(Protocol):
 
     def leak(self, entry: Entry, pull: Pull) -> str:
         """`queue_rules.LEAK` when the open pull request's title, body, commit messages or added lines name a path of
-        this machine, else "". Raises when it cannot tell."""
+        this machine, else "". Raises when it cannot tell. The diff is read once for each head, base, title and body."""
 
     def merge(self, entry: Entry, sha: str) -> None:
         """Merge, or enter the merge queue, only if the head is `sha` (contract 6)."""

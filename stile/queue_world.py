@@ -1,6 +1,7 @@
 """The effects of the queue on this machine and GitHub: `queue_effects.Effects`, whose docstring is the contract."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -217,23 +218,31 @@ class World:
     # ---- the pull request
 
     def leak(self, entry: Entry, pull: Pull) -> str:
+        """The answer is kept in `queue-leaks.json`, so the diff is read once for each head, base, title and body."""
+        homes = {os.path.expanduser("~"), self.folder, *(os.path.expanduser(dict(a.env).get("HOME", "~"))
+                                                         for a in self.m.queue.agents)}
+        pattern = "(?:" + "|".join(re.escape(h.rstrip("/")) for h in sorted(homes)) + r")(?![\w-])"
+        said = json.dumps([pull.title, pull.body, pattern])
+        seen = [pull.number, pull.head, pull.base_sha, hashlib.sha256(said.encode()).hexdigest()]
+        path = os.path.join(self.folder, "queue-leaks.json")
+        if (got := _kept(path).get(entry.key)) and got[:-1] == seen:
+            return got[-1]
         facts = self.m.repo(entry.repo)
         clone = facts.clone(self.m, self.p)
         try:
-            text = self.api(f"repos/{self._slug(entry.repo)}/pulls/{int(pull.number)}")
-            found = [str(text["title"]), str(text["body"] or "")]
             base, head = f"refs/remotes/origin/{facts.main}", pull.head
             gitx.run_git(self.m, self.p, clone, "fetch", "origin", f"+refs/heads/{facts.main}:{base}",
                          f"+refs/heads/{entry.branch}:refs/remotes/origin/{entry.branch}")
-            found.append(gitx.run_git(self.m, self.p, clone, "log", "--format=%B", f"{base}..{head}").out)
+            found = [pull.title, pull.body, gitx.run_git(self.m, self.p, clone, "log", "--format=%B", f"{base}..{head}").out]
             diff = gitx.run_git(self.m, self.p, clone, "diff", "--no-ext-diff", "--text", f"{base}...{head}").out
-        except (StileError, KeyError, TypeError) as e:
+        except StileError as e:
             raise StileError(f"the text of pull request #{pull.number} was not read ({one_line(e, 100)})") from e
         found += [line[1:] for line in diff.splitlines() if line.startswith("+")]
-        homes = {os.path.expanduser("~"), self.folder, *(os.path.expanduser(dict(a.env).get("HOME", "~"))
-                                                         for a in self.m.queue.agents)}
-        paths = re.compile("(?:" + "|".join(re.escape(h.rstrip("/")) for h in homes) + r")(?![\w-])")
-        return LEAK if any(paths.search(t) for t in found) else ""
+        paths = re.compile(pattern)
+        answer = LEAK if any(paths.search(t) for t in found) else ""
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        _write_json_atomic(path, {**_kept(path), entry.key: [*seen, answer]}, mode=0o600)
+        return answer
 
     def _query(self, query: str) -> dict:
         got = self.api("graphql", "-f", f"query={query}")
@@ -306,6 +315,15 @@ class World:
             raise StileError("nobody to tell: the machine file has no [agents] notify command")
         if why := agents._run_notify(agents._argv(self.m.agents.notify, lead.pane, text)):
             raise StileError(f"telling {lead.name!r} failed: {why}")
+
+
+def _kept(path: str) -> dict:
+    """The leak answers already found; an unreadable file only means they are found again."""
+    try:
+        got = read_json(path)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
 
 
 def role_argv(cfg: PoolAgents, role: str) -> tuple[str, ...]:

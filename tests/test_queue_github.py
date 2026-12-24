@@ -84,7 +84,7 @@ def nodes(*items):
 
 
 def pull_node(number=7, **kw):
-    return {**dict(number=number, state="OPEN", headRefName="queue/issue-1", headRefOid=SHA, baseRefName="main",
+    return {**dict(number=number, state="OPEN", title="T", body="B", baseRefOid="b" * 40, headRefName="queue/issue-1", headRefOid=SHA, baseRefName="main",
                    isCrossRepository=False, isInMergeQueue=False, mergeable="MERGEABLE", isDraft=False,
                    autoMergeRequest=None, latestOpinionatedReviews=nodes()), **kw}
 
@@ -180,6 +180,7 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual((got.number, got.head, got.state, got.conflicting, got.behind, got.in_queue, got.merge_queue),
                          (7, SHA, "open", False, True, False, False))
         self.assertEqual(got.checks, (Check("build", "green"),))
+        self.assertEqual((got.title, got.body, got.base_sha), ("T", "B", "b" * 40))
         self.assertEqual(self.pull(number=7).number, 7)
 
     def test_no_checks_registered_is_missing_and_none_configured_is_empty(self):

@@ -11,7 +11,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 from . import cli, leads, queue_dispatch, queue_effects, queue_state
 from .errors import Refused, StileError, Usage
@@ -59,14 +59,16 @@ def _issue_ref(repo_slug: str, n: int) -> str:
 # ---------------------------------------------------------------- facts
 
 def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effects.Effects, marks: dict | None,
-           now: float, *, paused: bool = False) -> dict[str, Facts]:
-    """The facts of every entry, with one batch of reads per repo. A done entry is not read."""
+           now: float, *, paused: bool = False, only: Collection[str] | None = None) -> dict[str, Facts]:
+    """The facts of every entry, with one batch of reads per repo. A done entry is not read, nor one that `only`, when
+    given, does not name."""
     out: dict[str, Facts] = {}
     repos: dict[str, list[Entry]] = {}
     for e in entries:
         holds, approved = queue_state.holds_and_approvals(marks, e)
         agent = None
-        if e.agent:  # a final report that is already saved is not asked for again
+        wanted = only is None or e.key in only
+        if e.agent and wanted:  # a final report that is already saved is not asked for again
             saved = e.report
             agent = saved if saved and saved.handle == e.agent and saved.state in FINAL else world.agent(e.agent)
         known = next((r for r in m.repos if r.name == e.repo), None)
@@ -74,7 +76,7 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
                            ask_repo=e.repo in m.queue.ask_before_merge, main=known.main if known else "", agent=agent,
                            paused=paused)
         # a repo taken out of [queue] is still read while the queue may hold something of it
-        if e.stage != DONE and known is not None and (out[e.key].enabled or queue_state.unfinished(e)):
+        if wanted and e.stage != DONE and known is not None and (out[e.key].enabled or queue_state.unfinished(e)):
             repos.setdefault(e.repo, []).append(e)
     done = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stage == DONE and e.repo in m.queue.repos
             for n in e.numbers}

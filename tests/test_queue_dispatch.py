@@ -1,5 +1,6 @@
 """The dispatcher (stile/queue_dispatch.py) over a fake GitHub and fake agents: each contract point, a crash at every
 save and effect, and a random walk."""
+import contextlib
 import itertools
 import os
 import random
@@ -349,6 +350,31 @@ class ContractTest(Base):
         sim.gh.pulls = pulls
         self.step(sim)
         self.assertEqual((sim.merges, sim.wrong, len(calls) >= 2), ([], [], True))
+
+    def test_under_the_merge_lock_only_the_pull_request_to_merge_is_read(self):
+        sim = self.scenario(numbers=("101", "102"))
+        real, held, reads = sim.gh.pulls, [], []
+        locked = queue_state.locked
+
+        @contextlib.contextmanager
+        def watched(folder):
+            with locked(folder):
+                held.append(1)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def pulls(slug, wants):
+            if held:
+                reads.append(sorted(w.key for w in wants))
+            return real(slug, wants)
+
+        sim.gh.pulls = pulls
+        self.patch("stile.queue_state.locked", watched)
+        self.run_to_end(sim)
+        self.assertEqual(len(sim.merges), 2)
+        self.assertEqual({tuple(r) for r in reads}, {("lib#101",), ("lib#102",)})
 
     def test_a_usage_limit_uses_no_start_and_the_agent_starts_again(self):
         sim = self.scenario()
