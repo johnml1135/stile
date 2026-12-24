@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -10,13 +11,13 @@ import uuid
 from collections.abc import Callable
 from dataclasses import replace
 
-from . import agents, leads, queue_brief, queue_state, spawn, worktrees
+from . import agents, gitx, leads, queue_brief, queue_state, spawn, worktrees
 from .agents import _write_json_atomic
 from .errors import StileError
 from .machine import Machine, Placement, PoolAgents
 from .queue_agent import PACKAGE_ROOT, read_json
 from .queue_github import GhReader, Reader
-from .queue_rules import Agent, Entry, Pool, Verdict
+from .queue_rules import LEAK, Agent, Entry, Pool, Pull, Verdict
 from .slices import AGENTS_SLICE
 from .viewtext import one_line
 
@@ -214,6 +215,25 @@ class World:
             raise StileError(f"the agent's scope {handle} still runs")
 
     # ---- the pull request
+
+    def leak(self, entry: Entry, pull: Pull) -> str:
+        facts = self.m.repo(entry.repo)
+        clone = facts.clone(self.m, self.p)
+        try:
+            text = self.api(f"repos/{self._slug(entry.repo)}/pulls/{int(pull.number)}")
+            found = [str(text["title"]), str(text["body"] or "")]
+            base, head = f"refs/remotes/origin/{facts.main}", pull.head
+            gitx.run_git(self.m, self.p, clone, "fetch", "origin", f"+refs/heads/{facts.main}:{base}",
+                         f"+refs/heads/{entry.branch}:refs/remotes/origin/{entry.branch}")
+            found.append(gitx.run_git(self.m, self.p, clone, "log", "--format=%B", f"{base}..{head}").out)
+            diff = gitx.run_git(self.m, self.p, clone, "diff", "--no-ext-diff", "--text", f"{base}...{head}").out
+        except (StileError, KeyError, TypeError) as e:
+            raise StileError(f"the text of pull request #{pull.number} was not read ({one_line(e, 100)})") from e
+        found += [line[1:] for line in diff.splitlines() if line.startswith("+")]
+        homes = {os.path.expanduser("~"), self.folder, *(os.path.expanduser(dict(a.env).get("HOME", "~"))
+                                                         for a in self.m.queue.agents)}
+        paths = re.compile("(?:" + "|".join(re.escape(h.rstrip("/")) for h in homes) + r")(?![\w-])")
+        return LEAK if any(paths.search(t) for t in found) else ""
 
     def _query(self, query: str) -> dict:
         got = self.api("graphql", "-f", f"query={query}")

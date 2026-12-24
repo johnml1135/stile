@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .queue_rules import Agent, Entry, Pool
+from .queue_rules import Agent, Entry, Pool, Pull
 
 
 class Effects(Protocol):
@@ -71,6 +71,10 @@ class Effects(Protocol):
 
     def stop(self, handle: str) -> None:
         """Stop it (contract 5). Its branch and worktree stay."""
+
+    def leak(self, entry: Entry, pull: Pull) -> str:
+        """`queue_rules.LEAK` when the open pull request's title, body, commit messages or added lines name a path of
+        this machine, else "". Raises when it cannot tell."""
 
     def merge(self, entry: Entry, sha: str) -> None:
         """Merge, or enter the merge queue, only if the head is `sha` (contract 6)."""
