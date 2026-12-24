@@ -117,6 +117,7 @@ _Avoid_: Epic, wave
 **Registered lead**:
 The lane that answers for a repo's queued issues, or for one issue, which wins over the repo. It gets the pings and may steer the work.
 It is known by its tab, not by its agent session or account, so it outlives restarts and account switches.
+A lead may also register for a path prefix, or as the default, for `stile agents` notices that no repo covers.
 _Avoid_: Owner (that is the person), director, assignee
 
 **Ping**:

@@ -157,6 +157,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 | `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
 | `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
+| `lead register\|unregister\|list` | Which tab answers for a repo, an issue, a path or the rest (WSL only; [Registered leads](#registered-leads)). |
 | `view` | Full-screen terminal page of every agent by lead, with transcripts, diffs and summaries (WSL only, read-only). |
 
 ### Session profile and the polling refusal
@@ -220,34 +221,55 @@ responsible target. `--reap-orphans` signals only pure wait-loop trees (sleep, `
 rules and into `reap.jsonl`. Builds, tests and batches are reported, never killed; a `claude` process is never signalled.
 `stile heal` runs the same reap and reports lost subagents; `stile doctor` D-A1 warns on lost subagents or CPU-burning orphans.
 
-Responsibility follows the domain, never the pane or session that started the work. The optional `[agents]` table:
+Responsibility follows the domain, never the pane or session that started the work: the lead registered for it
+([Registered leads](#registered-leads)). The longest registered path prefix that holds the work wins, then the lead of
+its repo, then the default lead. The optional `[agents]` table:
 
 ```toml
 [agents]
 config_dirs = ["~/.claude"]          # Claude config roots
-pane_env = ["HERDR_PANE_ID"]         # informational only: where the work started
-notify = ["send-tool", "{target}", "{text}"]   # argv, no shell; run once per responsible target per run; {target} or {pane}, {text}
-default_target = "lead-a"            # for items no owner entry claims; with none they show as "no owner"
-owners = [                           # a path prefix (longest wins) or a repo name
-  { repo = "example-app", target = "lead-b" },
-  { path = "/home/you/work/lane-x", target = "lead-c" },
-]
+pane_env = ["HERDR_PANE_ID"]         # the variables that name the pane a process runs in
+notify = ["send-tool", "{pane}", "{text}"]     # argv, no shell; run once per lead per run; {pane} is the lead's present pane
+tabs = ["my-tabs-adapter"]           # prints the lane runner's tabs as JSON (below)
 # idle_hours = 6, working_minutes = 30, idle_subagent_hours = 1, window_hours = 72, reap_after_minutes = 10, stale_record_days = 7
 ```
 
-`--notify` (and `stile heal`, when `notify` is set) appends new items to `<state>/agents/digest.md` (unowned items
-included) and runs `notify` once per responsible target with one short message: its new lost subagents and orphans (kind,
+`--notify` (and `stile heal`, when `notify` is set) appends new items to `<state>/agents/digest.md` (items without a lead
+included) and runs `notify` once per lead's pane with one short message: its new lost subagents and orphans (kind,
 age, id, repo or path) and the suggested action. Each item is sent once, whatever its age (ids are remembered in
-`<state>/agents/notified.json` for 30 days); `idle-subagent` and unmapped items are never sent. The command is yours (stile
+`<state>/agents/notified.json` for 30 days); `idle-subagent` items and items without a lead are never sent; those of an unresolved lead wait and are reported
+as a failed send. The command is yours (stile
 has no dependency on any terminal multiplexer); a failure never stops stile: it is printed, written to
 `<state>/agents/notify-failed.json`, reported by `stile doctor` D-A2, and the items are sent again next run.
+
+### Registered leads
+
+A lead registers its tab for what it answers for. The registration is keyed on the tab's ID, so restarting the agent or
+switching its account or program changes nothing. WSL only; needs `[agents] tabs`.
+
+```sh
+stile lead register example-app            # this tab leads the repo
+stile lead register 'example-app#12'       # and this one issue of it: an issue wins over its repo
+stile lead register --path ~/work/lane-x   # work under a folder, and --default for what nothing else covers
+stile lead register example-lib --tab lib-lead   # another tab, by ID or name
+stile lead list                            # who leads what, their present panes, and whether each tab is there
+stile lead unregister example-app
+```
+
+A renamed tab keeps its registrations. A tab that is gone is replaced by the one tab with the same name; with none or
+several the lead is unresolved, with the reason, and nothing is guessed. A tabs command that fails or lists nothing
+changes nothing. Taking over, or removing, what another live tab leads needs `--take-over`. An agent (`CLAUDECODE` and
+the like are set) may act on its own tab, and on others only when it leads something; this is a guard against mistakes,
+not a security boundary. The registrations are in `<state>/leads.json`; if it cannot be read, that is an error and never
+read as empty.
 
 ### Watching agents
 
 `stile view [--config-dir DIR]...` is a full-screen page over the facts of `stile agents`: each live session as a lead with
 its running subagents, lost ones folded at the bottom, and a top line counting working, waiting, needing you, and lost
 ([docs/queue.md](docs/queue.md), "The viewer"). An agent's row starts with its task, then model/role, state, age and last
-action. A lead reads "waiting" while it waits on a background command or on its agents. It refreshes every 5 s and writes
+action, and a registered lead's row what it leads; a registered lead with no session has a row too, "needs you" when it
+is unresolved. A lead reads "waiting" while it waits on a background command or on its agents. It refreshes every 5 s and writes
 nothing but its summary cache, a folder and file only their owner can read.
 
 | Key | Does |
@@ -266,7 +288,7 @@ fetch, and no bare repository found inside a folder. A normal repository's own f
 write under its `.git`; setting one up takes write access to that repository.
 
 "Needs you" means a session waiting at a prompt or question, or a tab the lane runner reports as blocked. Two optional
-machine file commands feed it; both are argv lists run without a shell:
+machine file commands feed it (`tabs` also serves `stile lead`); both are argv lists run without a shell:
 
 ```toml
 [agents]
@@ -280,7 +302,8 @@ summarise = ["claude", "-p", "--model", "haiku", "--tools", "", "--safe-mode", "
 
 `tabs` prints one JSON list: `[{"tab": "id", "name": "tab name", "pane": "pane id", "session": "Claude session id",
 "program": "agent program", "status": "working|blocked|idle|done"}]`. `tab` and `name` are required. A session is matched
-by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with a `program` and no matching session is listed
+by `session`, else by `pane` (the value of `[agents] pane_env`). A tab with several agents is listed once per agent; a tab
+it does not list cannot be registered and counts as gone. A tab with a `program` and no matching session is listed
 with what the tab says, so agents of other programs show too. A summary is kept until its subject's transcript grows; a
 summary of many is made from the summaries of its parts, at most 4 calls at once and one pass per subject: `s` again
 shows the pass that runs, leaving the pane starts no further calls, and quitting ends the running ones.

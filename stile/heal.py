@@ -729,7 +729,7 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
     record files (`<root>/sessions/<pid>.json` only) older than `[agents] stale_record_days`; see agents.stale_record_deletable."""
     if p != "wsl":
         return []
-    from . import agents
+    from . import agents, leads
     acts: list[dict] = []
     try:
         result = (survey or agents.survey)(m, p)
@@ -752,6 +752,8 @@ def heal_agents(m: Machine, p: Placement, dry: bool, *, survey=None, reaper=None
                         detail += ": " + "; ".join(x["detail"] for x in res if x["status"] == "failed")[:200]
                     acts.append(_act("*", "agents-stale-records", "fixed" if st == "deleted" else "failed", detail))
         if not dry and m.agents.notify:
+            if not result.get("leads_error"):
+                leads.Directory(m, p, persist=True)  # a tab that took over by name keeps the registration
             n = agents.notify(result, m.agents, p, time.time())
             if n["sent"]:
                 acts.append(_act("*", "agents-notify", "fixed", f"sent {len(n['sent'])} item(s) to the responsible pane(s)"))

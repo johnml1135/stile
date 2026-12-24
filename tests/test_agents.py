@@ -42,11 +42,9 @@ class AgentsConfigTest(unittest.TestCase):
         self.assertEqual((m.agents.config_dirs, m.agents.pane_env, m.agents.notify), (("~/.claude",), ("HERDR_PANE_ID",), ()))
         raw = min_raw()
         raw["agents"] = {"config_dirs": ["~/.a", "/opt/b"], "pane_env": ["PANE"], "notify": ["send", "{target}", "{text}"],
-                         "idle_hours": 2, "default_target": "t0",
-                         "owners": [{"repo": "r", "target": "t1"}, {"path": "/work/lane", "target": "t2"}]}
+                         "idle_hours": 2}
         m = machine_from_raw(raw)
-        self.assertEqual((m.agents.idle_hours, m.agents.default_target, len(m.agents.owners)), (2.0, "t0", 2))
-        self.assertEqual(m.agents.owners[1].path, "/work/lane")
+        self.assertEqual(m.agents.idle_hours, 2.0)
 
     def test_bad_values_are_refused_by_key(self):
         bad(self, lambda r: r.update(agents={"colour": 1}), "agents.colour")
@@ -54,9 +52,6 @@ class AgentsConfigTest(unittest.TestCase):
         bad(self, lambda r: r.update(agents={"notify": ["send", "no text"]}), "{text}")
         bad(self, lambda r: r.update(agents={"idle_hours": 0}), "agents.idle_hours")
         bad(self, lambda r: r.update(agents={"pane_env": ["not a name"]}), "agents.pane_env")
-        bad(self, lambda r: r.update(agents={"owners": [{"target": "x"}]}), "exactly one")
-        bad(self, lambda r: r.update(agents={"owners": [{"repo": "nope", "target": "x"}]}), "owners[0].repo")
-        bad(self, lambda r: r.update(agents={"owners": [{"repo": "r", "path": "/a", "target": "x"}]}), "exactly one")
 
 
 class WaitLoopTest(unittest.TestCase):
@@ -286,27 +281,6 @@ class SurveyTest(unittest.TestCase):
         self.assertTrue(by[33]["burning"])
         self.assertEqual(by[30]["children"]["processes"], 2)
 
-    def test_domain_attribution_follows_the_path_not_the_pane(self):
-        raw = min_raw()
-        raw["agents"] = {"default_target": "t-default", "owners": [
-            {"path": "/work", "target": "t-work"}, {"path": "/work/lane", "target": "t-lane"}]}
-        m = machine_from_raw(raw)
-        self.t.subagent("dead", "a", [user("x"), tool_use("ls")], mtime=NOW - 7200)
-        res = self.survey({}, m)
-        row = self.rows(res, "lost-subagent")[0]
-        self.assertEqual((row["domain"], row["responsible"]), ("path:/work/lane", "t-lane"))
-        self.assertEqual(agents.domain_of(m, "wsl", ["/work/other"], HOME), ("path:/work", "t-work"))
-        self.assertEqual(agents.domain_of(m, "wsl", ["/srv/x"], HOME), (None, "t-default"))
-
-    def test_the_repo_entry_claims_its_clone_and_worktrees(self):
-        raw = min_raw()
-        raw["agents"] = {"owners": [{"repo": "r", "target": "t-r"}]}
-        m = machine_from_raw(raw)
-        repo = m.repos[0]
-        with mock.patch.object(machine_mod.Machine, "repo_at", lambda self, path, p: repo if path.startswith("/clones/r") else None):
-            self.assertEqual(agents.domain_of(m, "wsl", ["/clones/r/sub"], HOME), ("r", "t-r"))
-            self.assertEqual(agents.domain_of(m, "wsl", ["/other"], HOME), (None, None))
-
 
 class NotifyTest(unittest.TestCase):
     def setUp(self):
@@ -335,7 +309,7 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(len(out["sent"]), 1)
         digest = Path(self.tmp.name, "agents", "digest.md").read_text()
         self.assertIn("responsible t-mapped", digest)
-        self.assertIn("responsible no owner", digest)  # unmapped items are listed, not dropped
+        self.assertIn("responsible no lead", digest)  # unmapped items are listed, not dropped
 
     def test_unmapped_items_go_to_no_pane(self):
         sent = []

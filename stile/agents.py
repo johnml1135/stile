@@ -30,8 +30,8 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from . import cli, reap, spawn, worktree_state
-from .errors import Refused, Usage
+from . import cli, leads, reap, spawn, worktree_state
+from .errors import Refused, StileError, Usage
 from .machine import AgentsFacts, Machine, Placement
 from .paths import paths_for
 
@@ -617,30 +617,26 @@ def _under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
-def domain_of(m: Machine, p: Placement, paths: Iterable[str | None], home: str) -> tuple[str | None, str | None]:
-    """(domain, responsible target) for the first path that falls in a declared owner path or a configured repo. The
-    longest owner path prefix wins; then the repo's own entry; an unmapped domain falls to `default_target`. Responsibility
-    follows the work's place on disk, never the pane or session that started it."""
-    cfg = m.agents
+def domain_of(m: Machine, p: Placement, paths: Iterable[str | None], home: str,
+              directory: leads.Directory) -> tuple[str | None, leads.Lead | None]:
+    """(domain, registered lead) for the first path that falls in a registered path prefix or a configured repo. The
+    longest prefix wins; then the repo's lead; what neither covers goes to the default lead. Responsibility follows the
+    work's place on disk, never the pane or session that started it."""
+    prefixes = directory.paths()
     for raw in paths:
         if not raw or not raw.startswith("/"):
             continue
         real = os.path.realpath(raw)
-        best = None
-        for o in cfg.owners:
-            if o.path and _under(real, os.path.realpath(expand(o.path, home))):
-                if best is None or len(o.path) > len(best.path):
-                    best = o
+        best = max((x for x in prefixes if _under(real, os.path.realpath(expand(x, home)))), key=len, default=None)
         if best is not None:
-            return f"path:{best.path}", best.target
+            return f"path:{best}", prefixes[best]
         try:
             repo = m.repo_at(real, p)
         except Exception:  # noqa: BLE001 - an unreadable repo table is "no domain", not a crash
             repo = None
         if repo is not None:
-            hit = next((o for o in cfg.owners if o.repo == repo.name), None)
-            return repo.name, (hit.target if hit else cfg.default_target)
-    return None, cfg.default_target
+            return repo.name, directory.for_issue(repo.name) or directory.default()
+    return None, directory.default()
 
 
 # ---------------------------------------------------------------- the survey
@@ -702,9 +698,12 @@ def _owner_dead(env: dict, procs: dict[int, Proc], pr: Proc) -> bool | None:
 
 
 def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, now: float | None = None,
-           procs: dict[int, Proc] | None = None, trees=None, home: str | None = None, reads: Reads | None = None) -> dict:
+           procs: dict[int, Proc] | None = None, trees=None, home: str | None = None, reads: Reads | None = None,
+           directory: leads.Directory | None = None) -> dict:
     """The whole picture as one JSON-ready dict: {"counts", "items", "finished_subagents", ...}. Reads files and /proc,
-    changes nothing. `procs`, `trees` (an object with lookup(cwd)) and `home` are for tests."""
+    changes nothing. `directory` is the registered leads, read here when not given; if they cannot be read, the result says
+    so in "leads_error" and no item has a responsible pane. `procs`, `trees` (an object with lookup(cwd)) and `home` are
+    for tests."""
     cfg: AgentsFacts = m.agents
     now = time.time() if now is None else now
     home = home or os.environ.get("HOME", "")
@@ -881,15 +880,26 @@ def survey(m: Machine, p: Placement, *, config_dirs: list[str] | None = None, no
                     "a pure wait loop whose owner is gone" if pure else "owner session is gone; reported, never killed"))
         pin("process", str(pid), pr.cwd, pane, {"pid": pid})
 
+    leads_error = ""
+    if directory is None:
+        try:
+            directory = leads.Directory(m, p)
+        except StileError as e:
+            leads_error = str(e)
+    domains: dict = {}  # for this pass only: a registration may change between a viewer's passes
     for row in items:
         extra = [a for a in (row.get("command") or "").split() if a.startswith("/")]
         where = (row.get("cwd"), row.get("worktree"), *extra)
-        row["domain"], row["responsible"] = reads.memo(("domain", where), lambda: domain_of(m, p, where, home))
+        if where not in domains:
+            domains[where] = domain_of(m, p, where, home, directory) if directory else (None, None)
+        row["domain"], lead = domains[where]
+        row["responsible"] = lead and lead.pane
+        row["lead"] = lead and {"claim": leads.show(lead.claim), "name": lead.name, "problem": lead.problem}
 
     order = {c: i for i, c in enumerate(CLASSES)}
     items.sort(key=lambda r: (order[r["class"]], -(r.get("idle_s") or r.get("age_s") or 0)))
     counts = {c: sum(1 for r in items if r["class"] == c) for c in CLASSES}
-    return {"counts": counts, "items": items, "finished_subagents": finished,
+    return {"counts": counts, "items": items, "finished_subagents": finished, "leads_error": leads_error,
             "config_dirs": roots, "now": now, "stale_record_days": cfg.stale_record_days}
 
 
@@ -941,14 +951,22 @@ def _age(seconds) -> str:
     return f"{s // 86400}d{s % 86400 // 3600:02d}h" if s >= 86400 else (f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m")
 
 
+def _responsible(r: dict) -> str:
+    lead = r.get("lead")
+    if not lead:
+        return r.get("responsible") or "no lead"
+    where = f"unresolved: {lead['problem']}" if lead["problem"] else f"pane {r['responsible']}"
+    return f"{lead['name']} ({where})"
+
+
 def _where(r: dict) -> str:
     bits = []
     if r.get("cwd"):
         bits.append(f"cwd {r['cwd']}")
     if r.get("branch"):
         bits.append(f"branch {r['branch']}" + (f" (landed: {r['landed']})" if r.get("landed") else ""))
-    if r.get("domain") or r.get("responsible"):
-        bits.append(f"domain {r.get('domain') or '?'} -> {r.get('responsible') or 'no owner'}")
+    if r.get("domain") or r.get("lead"):
+        bits.append(f"domain {r.get('domain') or '?'} -> {_responsible(r)}")
     if r.get("pane"):
         bits.append(f"started in pane {r['pane']}")
     return "; ".join(bits)
@@ -999,6 +1017,8 @@ def render(result: dict) -> str:
                 lines.append(f"  pid {r.get('pid')} [{r['account']}] {r.get('name') or ''} idle {_age(r.get('idle_s'))} "
                              f"age {_age(r.get('age_s'))} cpu {r['cpu_pct']}% rss {r['rss_mb']} MB, "
                              f"{r['children']['processes'] - 1} child(ren); {_where(r)}")
+    if result.get("leads_error"):
+        lines.append(f"error: {result['leads_error']}")
     return "\n".join(lines) + "\n"
 
 
@@ -1083,10 +1103,10 @@ def _load_ledger(path: str, now: float) -> tuple[dict, str]:
 
 def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
            run: Callable[[list[str]], str | None] | None = None) -> dict:
-    """Append the digest block for items not yet digested, then send each responsible target one message listing its
+    """Append the digest block for items not yet digested, then send each responsible pane one message listing its
     items not yet sent (when a notify command is configured). An item is sent at most once, whatever the age; one with no
-    responsible target is digest only. A send failure is recorded in <state>/agents/notify-failed.json (doctor D-A2) and
-    never raises; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success.
+    registered lead is digest only. A send failure, an unresolved lead or unreadable registrations are recorded in
+    <state>/agents/notify-failed.json (doctor D-A2) and never raise; the items stay unsent, so the next run tries again. `run(argv)` returns an error text, or None on success.
 
     The first run with a notify command (no ledger yet) only seeds: every current item is marked sent and nothing is
     sent, so a new machine is not flooded with old items. A corrupt ledger is treated the same way and warned about in
@@ -1101,12 +1121,14 @@ def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
     seeded = 0
     if state == "corrupt":
         failed["(ledger)"] = {"at": now, "error": "notified.json was unreadable; reseeded without sending", "items": 0}
+    if cfg.notify and result.get("leads_error"):
+        failed["(leads)"] = {"at": now, "error": result["leads_error"], "items": len(rows)}
     digested = [r for r in rows if "d:" + item_key(r) not in seen]
     if digested and not (state == "corrupt" and cfg.notify):  # a corrupt ledger only suppresses the digest when it also reseeds
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
         with open(os.path.join(folder, "digest.md"), "a", encoding="utf-8") as f:
             f.write(f"## {stamp}\n" + "".join(
-                f"- {one_line(r)} (domain {r.get('domain') or '?'}, responsible {r.get('responsible') or 'no owner'})\n"
+                f"- {one_line(r)} (domain {r.get('domain') or '?'}, responsible {_responsible(r)})\n"
                 for r in digested) + "\n")
     for r in digested:
         seen["d:" + item_key(r)] = now
@@ -1130,7 +1152,11 @@ def notify(result: dict, cfg: AgentsFacts, p: Placement, now: float, *,
         by_target: dict[str, list[dict]] = {}
         for r in rows:
             if not r.get("responsible"):
-                skipped.append(item_key(r))  # no owner: it stays in the digest; the starter's pane is never the address
+                skipped.append(item_key(r))  # nobody to reach: it stays in the digest; the starter's pane is never it
+                lead = r.get("lead")
+                if lead and lead["problem"] and item_key(r) not in seen:  # its notices wait, and the owner is told
+                    entry = failed.setdefault(f"lead of {lead['claim']}", {"at": now, "error": lead["problem"], "items": 0})
+                    entry["items"] += 1
             else:
                 by_target.setdefault(r["responsible"], []).append(r)
         save()
@@ -1222,6 +1248,8 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         return agentscope.cmd_adopt(m, p, args)
     now = time.time()
     result = survey(m, p, config_dirs=_resolve_roots(args), now=now)
+    if args.notify and not result["leads_error"]:
+        leads.Directory(m, p, persist=True)  # a tab that took over by name keeps the registration
     payload: dict = {"agents": result}
     notes: list[str] = []
     if args.reap_orphans:
@@ -1251,7 +1279,7 @@ def _configure(sub: argparse.ArgumentParser) -> None:
                      help="signal pure wait-loop orphans (dead owner, older than the limit); report everything else")
     sub.add_argument("--dry-run", action="store_true", help="with --reap-orphans: judge and print, signal nothing")
     sub.add_argument("--notify", action="store_true",
-                     help="append a digest to <state>/agents/digest.md and, when [agents] notify is set, send each owning pane one message about its new items")
+                     help="append a digest to <state>/agents/digest.md and, when [agents] notify is set, send each lead's pane one message about its new items")
 
 
 cli.register("agents", _configure, cmd_agents, read_only=True)
