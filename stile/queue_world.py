@@ -188,7 +188,7 @@ class World:
         argv = [a.replace("{session}", session_of(handle)).replace("{run}", folder) for a in role_argv(cfg, role)]
         _write_json_atomic(os.path.join(folder, "spec.json"), {
             "handle": handle, "role": role, "repo": entry.repo, "branch": entry.branch, "main": main, "worktree": path,
-            "sha": entry.start_sha, "text": entry.text, "report": report, "findings": findings, "pool": pool,
+            "sha": entry.start_sha, "pr": entry.pr, "text": entry.text, "report": report, "findings": findings, "pool": pool,
             "argv": argv, "env": dict(cfg.env), "scoped": True}, mode=0o600)
         self.system.spawn(handle, [sys.executable, "-m", "stile.queue_agent", folder],
                           os.path.join(folder, "runner.log"))
