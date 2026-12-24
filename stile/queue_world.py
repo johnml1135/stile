@@ -184,7 +184,7 @@ class World:
                 found = f.read()
         brief = queue_brief.build(role, slug=slug, issues=[issues[n] for n in entry.numbers], branch=entry.branch,
                                   main=main, report=report, sha=entry.start_sha,
-                                  reason=entry.reason if role == "fixer" else "", findings=found)
+                                  reason=entry.fix if role == "fixer" else "", findings=found)
         with open(os.path.join(folder, "brief.txt"), "w", encoding="utf-8") as f:
             f.write(brief)
         argv = [a.replace("{session}", session_of(handle)).replace("{run}", folder) for a in role_argv(cfg, role)]

@@ -25,7 +25,8 @@ _TYPES = {"repo": str, "queued_by": str, "queued_at": (int, float), "text": str,
           "branch": str, "stage": str, "spent": (int, float), "seen": (int, float), "unread": (int, float, type(None)),
           "rounds": int, "total": int, "serial": int, "agent": str, "worktree": str, "pool": str,
           "pr": (int, type(None)), "past": int, "head": str, "start_sha": str, "merge_sha": str, "updated_sha": str,
-          "enqueued": str, "pinged": str, "waiting": str, "waited": (int, float), "stray": str, "queue_failures": int, "reason": str}
+          "enqueued": str, "pinged": str, "waiting": str, "waited": (int, float), "stray": str, "queue_failures": int, "reason": str,
+          "fix": str}
 _REQUIRED = ("repo", "numbers", "queued_by", "queued_at", "text", "batch", "stage")
 
 

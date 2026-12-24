@@ -438,7 +438,7 @@ def cmd_retry(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
             entry, stage=QUEUED, text=text, queued_at=now, spent=0.0, seen=now, unread=None, rounds=0, starts={},
             total=0, agent="", pr=None, past=gh.last_pull(here, entry.branch), head="", verdict=None, merge_sha="",
             updated_sha="", queue_failures=0, report=None, pinged="", waiting="", waited=0.0, failures={}, stray="",
-            reason=""))
+            reason="", fix=""))
         queue_state.save_ledger(folder, ledger)
     note = "; its title or body had changed and the new text is now the queued one" if changed else ""
     return {"issue": entry.key, "text_changed": changed, "text": f"{entry.key}: queued again{note}\n"}

@@ -11,7 +11,7 @@ from unittest import mock
 
 from stile import queue_cmd, queue_dispatch, queue_state
 from stile.errors import StileError
-from stile.queue_rules import (DONE, MAX_TOTAL_STARTS, NEEDS_LEAD, Agent, Check, Pool, Pull, Verdict)
+from stile.queue_rules import (DONE, LEAK, MAX_TOTAL_STARTS, NEEDS_LEAD, Agent, Check, Pool, Pull, Verdict)
 from tests.fixtures import machine_from_raw, posix_only
 from tests.queue_fakes import FakeReader
 from tests.test_queue_cmd import SLUG, raw
@@ -412,6 +412,25 @@ class ContractTest(Base):
         self.assertEqual(queue_dispatch.check_dq1(self.m, "wsl", None).status, "fail")  # long ago by the real clock
         text = queue_cmd.cmd_status(self.m, "wsl", type("A", (), {"target": None}))["text"]
         self.assertIn("failed: start", text)
+
+    def test_a_failed_leak_fixer_leaves_the_reason_for_the_next_one_and_for_the_lead(self):
+        sim = self.scenario()
+        sim.gh.pull_of["queue/issue-101"] = Pull(7, "b" * 40, "open", conflicting=False, behind=False, in_queue=False,
+                                                 merge_queue=False, checks=GREEN, base="main", draft=False)
+        sim.leak = lambda entry, pull: LEAK
+        for _ in range(12):
+            self.step(sim)
+            for handle in list(sim.running):
+                del sim.running[handle]
+                sim.results[handle] = Agent("failed", "boom", handle=handle)
+            entry = self.entries(sim)["lib#101"]
+            if entry.stage == "fixing":
+                self.assertEqual(entry.fix, LEAK)
+        self.assertEqual((entry.stage, [r for _, r in sim.spawned]), (NEEDS_LEAD, ["fixer"] * 3))
+        self.assertIn("boom", entry.reason)
+        self.assertIn(LEAK, entry.reason)
+        text = queue_cmd.cmd_show(self.m, "wsl", type("A", (), {"issue": "101", "part": None}))["text"]
+        self.assertIn(LEAK, text)
 
     def test_a_label_that_failed_is_written_on_the_next_pass_and_only_until_it_succeeds(self):
         sim = self.scenario()
