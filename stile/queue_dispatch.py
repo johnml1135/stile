@@ -1,7 +1,7 @@
 """`stile queue step`: one pass of the dispatcher, driven by `queue_rules` through the contract in `queue_effects`.
 
-It keeps `queue-dispatch.json` beside the ledger: when it last passed, what failed, and which batches and entries it
-told someone about. `stile queue status` and the doctor check D-Q1 read it."""
+It keeps `queue-dispatch.json` beside the ledger: when it last passed, what failed, the stage each entry's issues are
+labelled with, and which batches and entries it told someone about. `stile queue status` and the doctor check D-Q1 read it."""
 from __future__ import annotations
 
 import dataclasses
@@ -26,15 +26,15 @@ _TAKEN_BACK = ("update-branch", "dequeue", "disarm")
 
 
 def load_state(folder: str) -> dict:
-    """{last, errors: {entry or "": text}, batches: [told], told: {entry: time}}."""
+    """{last, errors: {entry or "": text}, batches: [told], told: {entry: time}, labelled: {entry: "batch:stage"}}."""
     try:
         with open(os.path.join(folder, "queue-dispatch.json"), encoding="utf-8") as f:
             got = json.load(f)
         if isinstance(got, dict):
-            return {"last": None, "errors": {}, "batches": [], "told": {}, **got}
+            return {"last": None, "errors": {}, "batches": [], "told": {}, "labelled": {}, **got}
     except (OSError, ValueError):
         pass  # it only holds what was shown and told: losing it tells a batch twice
-    return {"last": None, "errors": {}, "batches": [], "told": {}}
+    return {"last": None, "errors": {}, "batches": [], "told": {}, "labelled": {}}
 
 
 def save_state(folder: str, state: dict) -> None:
@@ -75,6 +75,7 @@ class Dispatcher:
                     self._act(entry, action, facts[entry.key])
                 except Exception as e:  # noqa: BLE001 - one entry's failure must not stop the others
                     self._error(entry.key, f"{action.kind}: {e}")
+            self._label()
             self._tell()
         state["last"] = self.clock()
         save_state(self.folder, state)
@@ -103,17 +104,27 @@ class Dispatcher:
         with queue_state.locked(self.folder):
             saved = self._put(old, new)
         if saved:
-            self._label(old, new)
+            self._moved(old, new)
 
-    def _label(self, old: Entry, new: Entry) -> None:
-        if new.stage == old.stage:
-            return
-        self.did.append(f"{new.key}: {old.stage} -> {new.stage}" + (f" ({new.reason})" if new.reason else ""))
-        for n in new.numbers:
+    def _moved(self, old: Entry, new: Entry) -> None:
+        if new.stage != old.stage:
+            self.did.append(f"{new.key}: {old.stage} -> {new.stage}" + (f" ({new.reason})" if new.reason else ""))
+
+    def _label(self) -> None:
+        """Every issue whose label is not known to show its stage; a failed write is left for the next pass."""
+        entries = queue_state.load_ledger(self.folder).entries
+        labelled = self.state["labelled"] = {k: v for k, v in self.state["labelled"].items() if k in entries}
+        known = {r.name for r in self.m.repos}
+        for key, entry in entries.items():
+            want = f"{entry.batch}:{entry.stage}"  # the batch: a removed and re-added issue starts over
+            if labelled.get(key) == want or entry.repo not in known:
+                continue
             try:
-                self.world.label(new.repo, n, new.stage)
+                for n in entry.numbers:
+                    self.world.label(entry.repo, n, entry.stage)
+                labelled[key] = want
             except StileError as e:
-                self._error(new.key, f"label: {e}")
+                self._error(key, f"label: {e}")
 
     # ---- one action
 
@@ -163,7 +174,7 @@ class Dispatcher:
                 self.did.append(f"{entry.key}: started the {action.role} in pool {action.pool}")
                 started, new = new, dataclasses.replace(new, worktree=path)
                 self._put(started, new)
-        self._label(entry, new)
+        self._moved(entry, new)
 
     def _merge(self, entry: Entry, action: Action, planned: Facts) -> None:
         from .queue_cmd import limits, slug

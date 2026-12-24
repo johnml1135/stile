@@ -39,7 +39,8 @@ The contract of the dispatcher that drives these, safe after a crash at any line
 9. An agent's guardrails (`queue_guard`) refuse `gh pr merge` and every GraphQL mutation, pushes outside its branch and
    queue changes. The rules take back a request the queue did not
    make, but with green checks GitHub may merge it before the next step.
-10. `label` after the save; labels and links are idempotent and never decide anything.
+10. `label` after the save, again on each pass until it succeeds; labels and links are idempotent and never decide
+    anything.
 """
 from __future__ import annotations
 
