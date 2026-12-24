@@ -237,6 +237,22 @@ class ShowTest(Base):
 
         self.assertIn("working", "".join(queue_view.follow(str(log), running, sleep=lambda s: None)))
 
+    def test_diff_is_the_branch_against_main_with_what_is_not_committed(self):
+        from tests.fixtures import git, two_clones
+        clone, _, m = two_clones(self.dir, self)
+        repo = m.repos[0]
+        git("checkout", "-b", "queue/issue-101", cwd=clone)
+        (Path(clone) / "new.txt").write_text("committed\n")
+        git("add", "new.txt", cwd=clone)
+        git("commit", "-m", "two", cwd=clone)
+        git("fetch", "origin", cwd=clone)
+        (Path(clone) / "new.txt").write_text("not yet\n")
+        entry = replace(self.entry(), repo=repo.name, worktree=clone)
+        with mock.patch.object(type(repo), "clone", lambda *a: clone):
+            text = queue_view.show_part(m, "wsl", str(self.dir), entry, "diff")["text"]
+        self.assertIn("+committed", text)
+        self.assertIn("+not yet", text)
+
     def test_summary_gives_the_command_the_entry_as_data(self):
         r = raw({"repos": ["lib"]})
         r["agents"] = {"summarise": [sys.executable, "-c", "import sys; print('seen', 'Stage: merging' in sys.stdin.read())"]}
