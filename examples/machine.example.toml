@@ -140,6 +140,14 @@ why = "A hand prune drops registrations whose folders only look missing."
 # review_hours = 1
 # fix_hours = 2
 # merge_hours = 6
+# merge_method = "squash"
+# pools = ["my-pools-adapter"]
+# One table per pool: the command of each role; the brief comes on stdin (docs/queue.md, "Agents").
+# [queue.agents.claude]
+# implementer = ["claude", "-p", "--agent", "implementer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+# reviewer = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+# fixer = ["claude", "-p", "--agent", "implementer", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "--session-id", "{session}", "--add-dir", "{run}"]
+# env = {}
 
 [[guardrails.rules]]
 id = "G-WT-REMOVE"
