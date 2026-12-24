@@ -369,6 +369,9 @@ class WalkTest(unittest.TestCase):
             worlds = {e.key: {} for e in entries}
             reviewers, started = set(), {e.key: 0 for e in entries}
             for step in range(self.STEPS):
+                # `queue stop` while the agent could not be stopped: the entry keeps its handle
+                entries = [replace(e, stage=NEEDS_LEAD, reason="stopped") if e.agent and rng.random() < 0.02 else e
+                           for e in entries]
                 world = {e.key: self.world(rng, e, entries, worlds[e.key]) for e in entries}
                 before = {repo: sum(1 for e in entries if e.repo == repo and e.stage in ACTIVE
                                     and not (world[e.key].pull and world[e.key].pull.in_queue)) for repo in "rs"}
