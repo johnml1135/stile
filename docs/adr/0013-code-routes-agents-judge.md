@@ -1,6 +1,6 @@
 # 0013. Code routes queued issues; agents only do and judge the work
 
-Status: accepted, by the owner 2026-12-24.
+Status: accepted, by the owner 2026-12-23.
 
 ## Context
 Leads were agents that also passed work from implementer to reviewer to merge. About half of their cost was turns started by an agent's

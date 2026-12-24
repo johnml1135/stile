@@ -1,6 +1,6 @@
 # The queue and the viewer
 
-Design, agreed with the owner 2026-12-24. Terms: [GLOSSARY.md](../GLOSSARY.md). Why it is built this way: [ADR 0013](adr/0013-code-routes-agents-judge.md).
+Design, agreed with the owner 2026-12-23. Terms: [GLOSSARY.md](../GLOSSARY.md). Why it is built this way: [ADR 0013](adr/0013-code-routes-agents-judge.md).
 Built in this order, one reviewed PR each: viewer, registered leads and queue, a ten-issue trial, steering from the viewer.
 
 ## What it does
