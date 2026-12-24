@@ -1,10 +1,13 @@
 """The queue's GitHub reader (stile/queue_github.py), with gh faked. It only reads, and a short answer is an error."""
 import json
 import re
+import subprocess
 import unittest
 from dataclasses import replace
+from unittest import mock
 
-from stile.queue_github import GhReader, ReadFailed, Want, check_states, required_names
+from stile.errors import StileError
+from stile.queue_github import GhReader, ReadFailed, Want, check_states, required_names, run_gh
 from stile.queue_rules import Check, Entry, Facts, Limits, Room, Verdict, decide
 
 SHA = "a" * 40
@@ -158,6 +161,31 @@ class Gh:
         if "object(" in query:
             repo["object"] = {"statusCheckRollup": self.rollup}
         return json.dumps({"data": {"repository": repo}})
+
+
+class RefusalTest(unittest.TestCase):
+    """What `gh api` printed, as `run_gh` reads it."""
+
+    def run_(self, out, err):
+        done = subprocess.CompletedProcess([], 1, out.encode(), err.encode())
+        with mock.patch("subprocess.run", return_value=done), self.assertRaises(StileError) as caught:
+            run_gh(["gh", "api", "x"])
+        return caught.exception.kind, str(caught.exception)
+
+    def test_a_refusal_is_said_with_githubs_message(self):
+        rest = json.dumps({"message": "Validation Failed", "errors": [{"message": "No commits between a and b"}],
+                           "status": "422"})
+        self.assertEqual(self.run_(rest, "gh: Validation Failed (HTTP 422)"),
+                         ("refused", "GitHub refused: Validation Failed; No commits between a and b (HTTP 422)"))
+        graphql = json.dumps({"data": {"enqueuePullRequest": None},
+                              "errors": [{"type": "UNPROCESSABLE", "message": "Head branch was modified"}]})
+        self.assertEqual(self.run_(graphql, "gh: Head branch was modified"),
+                         ("refused", "GitHub refused: Head branch was modified"))
+        self.assertEqual(self.run_("", "gh: Resource not accessible (HTTP 403)")[0], "refused")
+
+    def test_no_answer_and_a_server_error_stay_unreachable(self):
+        for out, err in (("", "error connecting to api.github.com"), ('{"message":"Server Error"}', "gh: (HTTP 502)")):
+            self.assertEqual(self.run_(out, err)[0], "unreachable", err)
 
 
 class ReaderTest(unittest.TestCase):
