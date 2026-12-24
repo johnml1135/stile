@@ -335,6 +335,8 @@ class AgentsFacts(_Json):
     window_hours: float = 72.0  # subagent transcripts untouched for longer than this are not read
     reap_after_minutes: float = 10.0  # a wait-loop orphan must be this old before --reap-orphans signals it
     stale_record_days: float = 7.0  # `stile heal` deletes a stale-record session file only when it and its session's transcript are older than this
+    summarise: tuple[str, ...] = ()  # argv for `stile view`'s summaries: prompt on stdin, text on stdout; empty = none
+    tabs: tuple[str, ...] = ()  # argv that prints the lane runner's tabs as JSON, for `stile view`; empty = show panes
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,7 +554,8 @@ class _Validator:
 
     def agents(self, v, repo_names: set[str] = frozenset()) -> AgentsFacts:
         t = self.table(v, "agents", {"config_dirs", "pane_env", "notify", "owners", "default_target", "idle_hours", "working_minutes",
-                                     "idle_subagent_hours", "window_hours", "reap_after_minutes", "stale_record_days"})
+                                     "idle_subagent_hours", "window_hours", "reap_after_minutes", "stale_record_days",
+                                     "summarise", "tabs"})
         d = AgentsFacts()
 
         def home_or_abs(x, key):
@@ -569,6 +572,11 @@ class _Validator:
 
         def positive(x, key):
             return self.num(x, key, 0, lo_open=True)
+
+        def command(x, key):
+            argv = self.strlist(x, key, lambda y, k: y if isinstance(y, str) else self.str_(y, k), True)
+            self.str_(argv[0], f"{key}[0]")  # an argument may be empty (`--tools ""`), the program may not
+            return argv
 
         def owners(x, key):
             if not isinstance(x, list):
@@ -597,7 +605,9 @@ class _Validator:
             idle_subagent_hours=self.get(t, "idle_subagent_hours", "agents", positive, d.idle_subagent_hours),
             window_hours=self.get(t, "window_hours", "agents", positive, d.window_hours),
             reap_after_minutes=self.get(t, "reap_after_minutes", "agents", positive, d.reap_after_minutes),
-            stale_record_days=self.get(t, "stale_record_days", "agents", positive, d.stale_record_days))
+            stale_record_days=self.get(t, "stale_record_days", "agents", positive, d.stale_record_days),
+            summarise=self.get(t, "summarise", "agents", command, d.summarise),
+            tabs=self.get(t, "tabs", "agents", command, d.tabs))
 
     def lanes(self, v, repo_names: set[str] = frozenset()) -> LaneFacts:
         t = self.table(v, "lanes", {"env", "keep_markers", "stale_days", "repo_stale_days"})
