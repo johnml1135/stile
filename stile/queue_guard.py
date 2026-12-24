@@ -16,6 +16,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 
+from . import spawn
 from .guard.decide import Call
 from .guard.rules import norm0, simple_commands
 
@@ -200,7 +201,7 @@ def main(argv: Sequence[str]) -> int:
     real, args = argv[1], list(argv[2:])
 
     def alias(name: str) -> str:
-        got = subprocess.run([real, "config", "--get", f"alias.{name}"], capture_output=True, text=True, check=False)
+        got = subprocess.run([real, "config", "--get", f"alias.{name}"], capture_output=True, text=True, check=False, **spawn.kw())
         return got.stdout.strip()
 
     if why := refusal([real, *args], *_facts(os.environ), alias=alias):

@@ -1,0 +1,11 @@
+# managed by stile
+[Unit]
+Description=stile queue: a dispatcher pass a minute after the last one ended
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

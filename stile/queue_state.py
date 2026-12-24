@@ -11,6 +11,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import time
 from dataclasses import dataclass, field
 
 from .admit import LockBusy, _flock
@@ -182,3 +183,27 @@ def approve(marks: dict, entry: Entry, sha: str) -> None:
     for n in entry.numbers:
         mine = marks["issues"].setdefault(f"{entry.repo}#{n}", {})
         mine["approvals"] = sorted({*mine.get("approvals", []), sha})
+
+
+def spent_pools(folder: str, now: float) -> dict[str, float]:
+    """{pool: until} of the pools an agent found at their usage limit, while that lasts."""
+    data = _read(os.path.join(folder, "queue-spent.json"), "the spent pools file") or {}
+    return {k: v for k, v in data.items() if v > now}
+
+
+def mark_spent(folder: str, pool: str, until: float) -> None:
+    now = time.time()
+    _write(os.path.join(folder, "queue-spent.json"), {**spent_pools(folder, now), pool: until})
+
+
+def paused(folder: str) -> bool:
+    """`stile queue pause`: nothing new starts or merges. A file that cannot be read pauses too."""
+    try:
+        got = _read(os.path.join(folder, "queue-paused.json"), "the pause file")
+    except StileError:
+        return True
+    return got is not None and got != {"by": None}
+
+
+def set_paused(folder: str, who: str | None) -> None:
+    _write(os.path.join(folder, "queue-paused.json"), {"by": who})

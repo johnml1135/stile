@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from stile import cli, leads, queue_cmd, queue_effects, queue_state
+from stile import cli, leads, queue_cmd, queue_state
 from stile.errors import MachineError, Refused, StileError, Usage
 from stile.queue_github import BlockedBy
 from stile.queue_rules import Check, Pull, Verdict
@@ -113,11 +113,10 @@ class AddTest(Base):
         self.assertEqual(queue_state.load_marks(self.state), {"issues": {}})
 
     def test_without_effects_the_issues_are_queued_and_the_answer_says_what_was_not_written(self):
-        self.world = queue_effects.NotSwitchedOn()
+        self.world = FakeEffects(on=False)
         new, missed = self.add("101", "then", "102")
         self.assertEqual(len(new), 2)
-        self.assertEqual(missed, ["writing labels is not switched on yet",
-                                  'writing "blocked by" links is not switched on yet'])
+        self.assertEqual(missed, ["label is not switched on yet", "link is not switched on yet"])
 
     def test_one_pr_is_one_entry_and_takes_no_then(self):
         new, _ = self.add("101", "102", one_pr=True, ask=True)
@@ -296,11 +295,25 @@ class CommandTest(Base):
         got = self.run_cmd(queue_cmd.cmd_step, dry_run=True)
         self.assertEqual([(s["issue"], s["action"], s["role"]) for s in got["steps"]],
                          [("lib#101", "start", "implementer"), ("lib#102", "start", "implementer")])
-        self.assertIn("pool headroom is not read yet", got["text"])
+        self.assertIn("pool headroom could not be read", got["text"])
         self.assertEqual({p.name: p.read_bytes() for p in Path(self.state).iterdir()}, before)
         self.assertEqual(self.world.writes, writes)
-        with self.assertRaisesRegex(Refused, "not switched on"):
+        with mock.patch.dict(os.environ, {leads.QUEUE_ENV: "h"}), self.assertRaisesRegex(Refused, "cannot run"):
             self.run_cmd(queue_cmd.cmd_step, dry_run=False)
+
+    def test_pause_and_resume_are_for_the_owner_and_registered_leads(self):
+        for env in ({leads.QUEUE_ENV: "h"}, {"CLAUDECODE": "1", "HERDR_PANE_ID": "p2"}):
+            with mock.patch.dict(os.environ, env), self.assertRaises(Refused):
+                self.run_cmd(queue_cmd.cmd_pause)
+        self.run_cmd(queue_cmd.cmd_pause)
+        self.assertTrue(queue_state.paused(self.state))
+        got = self.run_cmd(queue_cmd.cmd_status, target=None)
+        self.assertIn("PAUSED", got["text"])
+        agent = {"CLAUDECODE": "1", "HERDR_PANE_ID": "p1"}
+        leads.register(self.m, "wsl", "lib", tab=None, take_over=False, env=agent)
+        with mock.patch.dict(os.environ, agent):
+            self.run_cmd(queue_cmd.cmd_resume)
+        self.assertFalse(queue_state.paused(self.state))
 
     def test_a_failed_read_and_a_missing_holds_file_start_and_merge_nothing(self):
         self.gh.fail = True

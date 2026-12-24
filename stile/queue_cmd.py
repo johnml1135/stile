@@ -1,7 +1,7 @@
-"""`stile queue add|status|show|approve|retry|stop|remove|step` (docs/queue.md).
+"""`stile queue add|status|show|approve|retry|stop|remove|step|pause|resume` (docs/queue.md).
 
-The commands write stile's own two files and read GitHub. Everything else goes through `queue_effects`, which is not
-switched on: no agent is started, nothing is merged, and nothing is written to GitHub."""
+The commands write stile's own files and read GitHub; `step` is the dispatcher (`queue_dispatch`), and everything done to
+the world goes through `queue_effects.Effects`."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 
-from . import cli, leads, queue_effects, queue_state
+from . import cli, leads, queue_dispatch, queue_effects, queue_state
 from .errors import Refused, StileError, Usage
 from .machine import Machine, Placement
 from .queue_github import GhReader, Issue, ReadFailed, Reader, Want
@@ -30,7 +30,8 @@ def reader(m: Machine, p: Placement) -> Reader:
 
 
 def effects(m: Machine, p: Placement) -> queue_effects.Effects:
-    return queue_effects.NotSwitchedOn()
+    from .queue_world import World  # it imports agents, which imports this module
+    return World(m, p)
 
 
 def limits(m: Machine) -> Limits:
@@ -58,7 +59,7 @@ def _issue_ref(repo_slug: str, n: int) -> str:
 # ---------------------------------------------------------------- facts
 
 def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effects.Effects, marks: dict | None,
-           now: float) -> dict[str, Facts]:
+           now: float, *, paused: bool = False) -> dict[str, Facts]:
     """The facts of every entry, with one batch of reads per repo. A done entry is not read."""
     out: dict[str, Facts] = {}
     repos: dict[str, list[Entry]] = {}
@@ -70,7 +71,8 @@ def gather(m: Machine, entries: Sequence[Entry], gh: Reader, world: queue_effect
             agent = saved if saved and saved.handle == e.agent and saved.state in FINAL else world.agent(e.agent)
         known = next((r for r in m.repos if r.name == e.repo), None)
         out[e.key] = Facts(now, e.repo in m.queue.repos, holds=holds, approved=approved,
-                           ask_repo=e.repo in m.queue.ask_before_merge, main=known.main if known else "", agent=agent)
+                           ask_repo=e.repo in m.queue.ask_before_merge, main=known.main if known else "", agent=agent,
+                           paused=paused)
         if e.stage != DONE and out[e.key].enabled:
             repos.setdefault(e.repo, []).append(e)
     done = {_issue_ref(slug(m, e.repo), n) for e in entries if e.stage == DONE and e.repo in m.queue.repos
@@ -133,7 +135,8 @@ def _marks(folder: str) -> dict | None:
 
 def evaluate(m: Machine, p: Placement, entries: Sequence[Entry], folder: str, pools: tuple[Pool, ...] | None):
     """[(entry, action, facts)] as the dispatcher would see them now. Writes nothing."""
-    facts = gather(m, entries, reader(m, p), effects(m, p), _marks(folder), time.time())
+    facts = gather(m, entries, reader(m, p), effects(m, p), _marks(folder), time.time(),
+                   paused=queue_state.paused(folder))
     return [(e, a, facts[e.key]) for e, a in plan(entries, facts, limits(m), pools)]
 
 
@@ -141,7 +144,7 @@ def _dry_pools(m: Machine, p: Placement) -> tuple[tuple[Pool, ...], str]:
     got = effects(m, p).pools()
     if got is not None:
         return got, ""
-    return (Pool("unread"),), "pool headroom is not read yet: starts are shown as if one pool had room"
+    return (Pool("unread"),), "pool headroom could not be read: starts are shown as if one pool had room"
 
 
 # ---------------------------------------------------------------- callers
@@ -304,7 +307,9 @@ def _row(entry: Entry, action: Action | None, facts: Facts | None) -> dict:
 def _line(row: dict) -> str:
     also = f" (+{', '.join(f'#{n}' for n in row['issues'][1:])})" if len(row["issues"]) > 1 else ""
     return (f"{row['issue']}{also}  {row['stage']}  agent {row['agent'] or '-'}  pool {row['pool'] or '-'}  "
-            f"PR {row['pr'] or '-'}  {row['waits']}").rstrip()
+            f"PR {row['pr'] or '-'}  {row['waits']}"
+            + (f"  waiting for the owner" if row.get("owner") else "")
+            + (f"  failed: {row['failed']}" if row.get("failed") else "")).rstrip()
 
 
 def cmd_status(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
@@ -320,7 +325,22 @@ def cmd_status(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         m.repo(wanted)
         seen = [x for x in seen if x[0].repo == wanted]
     rows = [_row(*x) for x in seen]
-    return {"queue": rows, "text": "\n".join([_line(r) for r in rows] or ["nothing is queued"]) + "\n"}
+    state = queue_dispatch.load_state(folder)
+    now = time.time()
+    for row, (entry, _, _) in zip(rows, seen):
+        row["failed"] = state["errors"].get(entry.key)
+        told = state["told"].get(entry.key)
+        row["owner"] = bool(entry.stage == NEEDS_LEAD and told and now - told > queue_dispatch.UNANSWERED_S)
+    lines = [_line(r) for r in rows] or ["nothing is queued"]
+    head = []
+    if queue_state.paused(folder):
+        head.append("PAUSED: nothing new starts or merges (`stile queue resume`)")
+    if m.queue.repos:
+        last = state["last"]
+        head.append("dispatcher: " + (f"last pass {now - last:.0f} s ago" if last else "has never passed"))
+    head += [f"dispatcher failed: {v}" for k, v in state["errors"].items() if not k]
+    return {"queue": rows, "paused": queue_state.paused(folder), "last_pass": state["last"],
+            "errors": state["errors"], "text": "\n".join(head + lines) + "\n"}
 
 
 def cmd_show(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
@@ -328,6 +348,9 @@ def cmd_show(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     folder = queue_state.state_dir(p)
     ledger = queue_state.load_ledger(folder)
     entry = _find(m, ledger, args.issue)
+    if part := getattr(args, "part", None):
+        from .queue_view import show_part
+        return show_part(m, p, folder, entry, part)
     seen = evaluate(m, p, list(ledger.entries.values()), folder, _dry_pools(m, p)[0])
     _, action, facts = next(x for x in seen if x[0].key == entry.key)
     marks = _marks(folder)
@@ -479,7 +502,10 @@ def cmd_add(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
 def cmd_step(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     _wsl(p)
     if not args.dry_run:
-        raise Refused("the queue's effects are not switched on yet; use --dry-run")
+        if leads.queue_agent(os.environ):
+            raise Refused("an agent of the queue cannot run the dispatcher")
+        did = queue_dispatch.Dispatcher(m, p, reader(m, p), effects(m, p), queue_state.state_dir(p)).step()
+        return {"dry_run": False, "did": did, "text": "\n".join(did or ["nothing to do"]) + "\n"}
     folder = queue_state.state_dir(p)
     entries = list(queue_state.load_ledger(folder).entries.values())
     pools, note = _dry_pools(m, p)
@@ -498,6 +524,40 @@ def cmd_step(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     return {"dry_run": True, "note": note or None, "steps": steps, "text": "\n".join(lines) + "\n"}
 
 
+def any_lead(m: Machine, p: Placement, env: Mapping[str, str]) -> str:
+    """Who is calling, when it is the owner or any registered lead in its registered pane."""
+    if leads.queue_agent(env):
+        raise Refused("an agent of the queue cannot change the queue")
+    if not any(env.get(k) for k in _agent_env(m)):
+        return "owner"
+    tabs, why = leads.listing(m)
+    if why:
+        raise Refused(f"cannot tell which tab this is: {why}")
+    tab, pane = leads._calling(m, tabs, env)
+    for claim, got in leads.load(leads.state_file(p)).items():
+        if tab is not None and got["tab"] == tab and got.get("pane") == pane:
+            return f"{got['name']} (tab {tab})"
+    raise Refused("only the owner and a registered lead may pause or resume the queue")
+
+
+def cmd_pause(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    return _set_pause(m, p, True)
+
+
+def cmd_resume(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    return _set_pause(m, p, False)
+
+
+def _set_pause(m: Machine, p: Placement, on: bool) -> dict:
+    _wsl(p)
+    who = any_lead(m, p, os.environ)
+    folder = queue_state.state_dir(p)
+    with queue_state.locked(folder):
+        queue_state.set_paused(folder, who if on else None)
+    said = "paused: nothing new starts or merges; running agents finish" if on else "resumed"
+    return {"paused": on, "by": who, "text": f"the queue is {said}\n"}
+
+
 def _add_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("repo")
     sub.add_argument("issues", nargs="+", metavar="<issue>|then")
@@ -511,7 +571,12 @@ def _issue_arg(sub: argparse.ArgumentParser) -> None:
 
 cli.register("queue add", _add_args, cmd_add)
 cli.register("queue status", lambda sub: sub.add_argument("target", nargs="?", metavar="<repo>|<issue>"), cmd_status)
-cli.register("queue show", _issue_arg, cmd_show)
+def _show_args(sub: argparse.ArgumentParser) -> None:
+    _issue_arg(sub)
+    sub.add_argument("part", nargs="?", choices=("diff", "summary", "watch"))
+
+
+cli.register("queue show", _show_args, cmd_show)
 def _approve_args(sub: argparse.ArgumentParser) -> None:
     _issue_arg(sub)
     sub.add_argument("--sha", required=True, help="the commit you looked at, as `queue show` prints it (7 or more)")
@@ -523,3 +588,5 @@ cli.register("queue stop", _issue_arg, cmd_stop)
 cli.register("queue remove", _issue_arg, cmd_remove)
 cli.register("queue step", lambda sub: sub.add_argument("--dry-run", action="store_true",
                                                        help="print what the dispatcher would do, and do nothing"), cmd_step)
+cli.register("queue pause", lambda sub: None, cmd_pause)
+cli.register("queue resume", lambda sub: None, cmd_resume)

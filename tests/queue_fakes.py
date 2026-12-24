@@ -1,6 +1,7 @@
 """Fakes for the queue's two outside parts: GitHub (reads) and the effects (writes are only recorded)."""
 from __future__ import annotations
 
+from stile.errors import Refused
 from stile.queue_github import Issue, ReadFailed
 from stile.queue_rules import Agent
 
@@ -49,8 +50,7 @@ class FakeEffects:
 
     def _write(self, *what):
         if not self.on:
-            from stile.queue_effects import NotOn
-            raise NotOn(f"{what[0]} is not switched on yet")
+            raise Refused(f"{what[0]} is not switched on yet")
         self.writes.append(what)
 
     def label(self, repo, number, stage):

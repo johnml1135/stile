@@ -1,0 +1,12 @@
+# managed by stile: one pass of `stile queue` (docs/queue.md). Installed only while the machine file enables a repo.
+[Unit]
+Description=stile queue: one dispatcher pass
+
+[Service]
+Type=oneshot
+Slice=app.slice
+# the user manager's PATH is short; the programs in [queue.agents] and [queue] pools are found here or given in full
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=600
+ExecStart=@@STILE@@ queue step
+Nice=5
