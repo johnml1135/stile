@@ -97,11 +97,15 @@ class FlagTest(unittest.TestCase):
     def test_remote_and_config_writes(self):
         for cmd in ("git remote set-url origin x", "git remote add up x", "git config remote.origin.push x",
                     "git config --add remote.origin.pushurl x", "git config set url.a.insteadOf b",
-                    "git config --global alias.p push", "git config --remove-section remote.origin", "git config -e"):
+                    "git config --global alias.p push", "git config --remove-section remote.origin", "git config -e",
+                    "git config -f .git/config remote.origin.url u", "git config --file x.cfg alias.p push",
+                    "git config --type path remote.origin.url u", "git config set --comment c remote.origin.url u",
+                    "git --attr-source HEAD push origin main"):
             with self.subTest(cmd=cmd):
                 self.assertIn("may not", g.check_command(cmd, ENV))
         for cmd in ("git remote -v", "git remote get-url origin", "git config remote.origin.url",
-                    "git config --get remote.origin.pushurl", "git config user.name x", "git config --list"):
+                    "git config --get remote.origin.pushurl", "git config user.name x", "git config --list",
+                    "git config -f .gitmodules submodule.a.path b", "git config -f .git/config remote.origin.url"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(g.check_command(cmd, ENV), "")
 
@@ -152,6 +156,13 @@ class ScopeTest(unittest.TestCase):
         self.refused("temp", "push", str(self.dir / "origin.git"), "main")  # its URL spelled out
         self.refused("temp", "-C", str(self.dir / "clone"), "push", "origin", "main")
         self.refused("temp", "-c", f"remote.origin.pushurl={self.dir / 'origin.git'}", "push", "origin", "main")
+        self.refused("wt", "--attr-source", "HEAD", "push", "origin", "main")
+        self.refused("temp", "-c", f"url.{self.dir / 'origin.git'}.pushInsteadOf=mine:", "push", "mine:", "main")
+        for folder, file in (("wt", str(self.dir / "clone" / ".git" / "config")), ("clone", ".git/config"),
+                             ("temp", str(self.dir / "clone" / ".git" / "config"))):
+            self.refused(folder, "config", "-f", file, "remote.origin.url", "u")
+            self.refused(folder, "config", f"--file={file}", "remote.origin.url", "u")
+        self.free("temp", "config", "-f", ".git/config", "remote.origin.pushurl", str(self.dir / "elsewhere.git"))
         self.free("temp", "push", "origin", "main")
         self.free("temp", "config", "remote.origin.pushurl", str(self.dir / "elsewhere.git"))
         self.free("temp", "remote", "add", "up", str(self.dir / "elsewhere.git"))
