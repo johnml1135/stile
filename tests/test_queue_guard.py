@@ -168,6 +168,7 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual({g._url(u, "/") for u in forms}, {"github:o/r"})
 
 
+@posix_only  # the wrappers are sh scripts and an agent's shell is POSIX: the queue runs on WSL only
 class WrapperTest(unittest.TestCase):
     """The wrappers and the hook as an agent's shell runs them."""
 
