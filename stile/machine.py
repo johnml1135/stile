@@ -18,6 +18,7 @@ from .placement import detect, other
 
 Placement = Literal["windows", "wsl"]
 Merge = Literal["pr", "windows", "wsl", "direct"]
+PrStyle = Literal["batch", "single"]
 PLACEMENTS: tuple[Placement, ...] = ("windows", "wsl")
 PANE_MEMORY_MAX = 12 * 1024 ** 3
 ENFORCERS = ("shim", "claude", "codex")
@@ -237,6 +238,7 @@ class RepoFacts(_Json):
     manifest_unconfirmed: bool = False  # the cached manifest was not read from a real origin/main: its rules are unknown, not absent
     trim: tuple[str, ...] = ()  # worktree-relative globs of regenerable caches `stile worktree trim` may delete in an idle worktree (docs/worktree-trim.md)
     auto_remove: bool = True  # false: `stile worktree sweep` never removes this repo's worktrees (docs/worktrees.md)
+    pr_style: PrStyle | None = None  # merge = "pr" only: "batch" (sole-maintainer train PRs) or "single" (upstream single-topic)
 
     def clone(self, m: Machine, p: Placement) -> str:
         return _join(p, m.placements[p].repos_root, self.name)
@@ -929,7 +931,7 @@ class _Validator:
         out, seen = [], set()
         for i, t in enumerate(v):
             k = f"repos[{i}]"
-            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim", "auto_remove"},
+            t = self.table(t, k, {"name", "merge", "placements", "origin", "main", "worktrees", "note", "trim", "auto_remove", "pr_style"},
                            ("name", "merge", "placements", "origin"))
             name = self.str_(t["name"], f"{k}.name", _NAME, "letters, digits, '.', '_' or '-'")
             if name in seen:
@@ -955,6 +957,15 @@ class _Validator:
             main = self.get(t, "main", k, lambda v, key: self.str_(v, key, _BRANCH, "a branch name"), "main")
             trim = self.get(t, "trim", k, lambda v, key: self.strlist(v, key, self.trim_glob), ())
             auto_remove = self.get(t, "auto_remove", k, self.bool_, True)
+
+            def pr_style_check(x, key):
+                if x not in ("batch", "single"):
+                    self.fail(key, 'must be "batch" or "single"')
+                return x
+
+            pr_style = self.get(t, "pr_style", k, pr_style_check, None)
+            if pr_style is not None and merge != "pr":
+                self.fail(f"{k}.pr_style", 'only applies when merge = "pr"')
             wt = self.table(t.get("worktrees", {}), f"{k}.worktrees", set(PLACEMENTS))
             worktrees = {}
             for pl in listed:
@@ -966,7 +977,8 @@ class _Validator:
                 if pl not in listed:
                     self.fail(f"{k}.worktrees.{pl}", f"the repo does not list the {pl} placement")
             out.append(RepoFacts(name=name, merge=merge, placements=tuple(listed), origin=origin, main=main,
-                                 worktrees=MappingProxyType(worktrees), note=note, trim=trim, auto_remove=auto_remove))
+                                 worktrees=MappingProxyType(worktrees), note=note, trim=trim, auto_remove=auto_remove,
+                                 pr_style=pr_style))
         return tuple(out)
 
     def trim_glob(self, v, key: str) -> str:

@@ -44,10 +44,30 @@ class DirectRouteTest(unittest.TestCase):
         bad(self, lambda r: r["repos"][0].update(note="x" * 301), needle="note")
         bad(self, lambda r: r["repos"][0].update(merge="sideways"), needle='"direct"')
 
+    def test_pr_style_parses_and_validates(self):
+        self.assertIsNone(machine_from_raw(min_raw()).repos[0].pr_style)
+        for style in ("batch", "single"):
+            raw = min_raw()
+            raw["repos"][0].update(merge="pr", pr_style=style)
+            self.assertEqual(validate(raw, source="t").repos[0].pr_style, style)
+        # omitted on a pr repo stays None
+        raw = min_raw()
+        raw["repos"][0].update(merge="pr")
+        self.assertIsNone(validate(raw, source="t").repos[0].pr_style)
+        # invalid values/types rejected
+        bad(self, lambda r: r["repos"][0].update(merge="pr", pr_style="train"), needle='"batch" or "single"')
+        bad(self, lambda r: r["repos"][0].update(merge="pr", pr_style=""), needle='"batch" or "single"')
+        bad(self, lambda r: r["repos"][0].update(merge="pr", pr_style=3), needle='"batch" or "single"')
+        # non-pr merge routes reject pr_style
+        for merge in ("windows", "wsl", "direct"):
+            bad(self, lambda r, mg=merge: r["repos"][0].update(merge=mg, pr_style="batch"),
+                needle='only applies when merge = "pr"')
+
     def test_shipped_example_machine_file_loads(self):
         m = load(str(ROOT / "examples" / "machine.example.toml"))
         self.assertEqual(m.machine, "EXAMPLE-PC")
         self.assertEqual(m.repo("example-app").merge, "windows")
+        self.assertEqual(m.repo("example-lib").pr_style, "batch")
 
     def test_example_manifest_parses(self):
         from stile import manifest

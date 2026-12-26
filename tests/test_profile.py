@@ -116,6 +116,38 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("- example-direct: tool fixes: commit to main, push origin, then run "
                           "the installer", text)
 
+    def test_pr_style_in_repo_table_and_landing_lines(self):
+        m = example_machine()
+        styles = {"example-lib": "batch", "example-vendor": "single"}
+        styled = dataclasses.replace(
+            m, repos=tuple(dataclasses.replace(r, pr_style=styles[r.name]) if r.name in styles else r for r in m.repos)
+        )
+        for p in ("windows", "wsl"):
+            text = render(p, m=styled)
+            self.assertIn("| example-lib | pr (batch) | origin |", text)
+            self.assertIn("| example-vendor | pr (single) | origin |", text)
+            self.assertIn("| example-ui | pr | origin |", text)
+            lines = [x for x in landing(text) if x.startswith("- `pr")]
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[0].startswith("- `pr (batch)` repos (example-lib):"))
+            self.assertIn("combined train PRs", lines[0])
+            self.assertIn("Closes #a, Closes #b", lines[0])
+            self.assertIn("git push --force-with-lease", lines[0])
+            self.assertTrue(lines[1].startswith("- `pr (single)` repos (example-vendor):"))
+            self.assertIn("single-topic", lines[1])
+            self.assertIn("one issue per PR", lines[1])
+            self.assertTrue(lines[2].startswith("- `pr` repos (example-ui"))
+            # still fits within line bounds
+            self.assertLessEqual(len(text.splitlines()), 64)
+        # only batch repos emits no single or plain pr line
+        only_batch = dataclasses.replace(
+            m, repos=(dataclasses.replace(m.repo("example-lib"), pr_style="batch"),)
+        )
+        self.assertEqual(
+            [x.split(" repos")[0] for x in landing(render("wsl", m=only_batch))],
+            ["- `pr (batch)`"],
+        )
+
     def test_capacity_names_only_stile_run_and_no_jobs(self):
         for p in ("windows", "wsl"):
             text = render(p)

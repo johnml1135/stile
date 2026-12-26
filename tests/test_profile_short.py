@@ -107,6 +107,42 @@ class ShortProfileTest(unittest.TestCase):
         self.assertIn("**Notice (until 14:30):**", text)
         self.assertIn("**stile heal:** 2 problem(s)", text)
 
+    def test_pr_style_splits_landing_and_highlights_current_repo(self):
+        import dataclasses
+        m = example_machine()
+        styles = {"example-lib": "batch", "example-vendor": "single"}
+        styled = dataclasses.replace(
+            m, repos=tuple(dataclasses.replace(r, pr_style=styles[r.name]) if r.name in styles else r for r in m.repos)
+        )
+        with mock.patch.object(profile, "__version__", "3f2a9c1"):
+            text = profile.render_short(styled, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free)
+            in_batch = profile.render_short(styled, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free,
+                                            cwd="/home/you/work/example-lib.worktrees/feat")
+            in_single = profile.render_short(styled, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free,
+                                             cwd="/home/you/work/example-vendor/sub")
+            in_plain = profile.render_short(styled, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free,
+                                            cwd="/home/you/work/example-ui")
+            with_notice = profile.render_short(styled, "wsl", notice=NOTICE, guard=GuardState("warn"), now=NOW,
+                                               free_gb=free, cwd="/home/you/work/example-lib.worktrees/feat")
+        for out in (text, in_batch, in_single, in_plain, with_notice):
+            self.assertIn("`pr (sole-maintainer — batch train PRs)` (example-lib):", out)
+            self.assertIn("`pr (upstream — single-topic)` (example-vendor*):", out)
+            self.assertIn("`pr` (example-ui):", out)
+            self.assertLessEqual(len(out.split()), 450, len(out.split()))
+        self.assertNotIn("Current repo (", text)
+        self.assertNotIn("Current repo (", in_plain)
+        self.assertIn('**Current repo (`example-lib`): sole-maintainer (`pr_style = "batch"`)**', in_batch)
+        self.assertIn('**Current repo (`example-vendor`): upstream (`pr_style = "single"`)**', in_single)
+        # when all pr repos have a style, no plain `pr` line is emitted
+        only_styled = dataclasses.replace(
+            m, repos=tuple(r for r in styled.repos if r.name in styles)
+        )
+        with mock.patch.object(profile, "__version__", "3f2a9c1"):
+            out = profile.render_short(only_styled, "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free)
+        self.assertNotIn("- `pr` (", out)
+        self.assertIn("`pr (sole-maintainer — batch train PRs)` (example-lib):", out)
+        self.assertIn("`pr (upstream — single-topic)` (example-vendor*):", out)
+
     def test_the_full_profile_is_still_there(self):
         full = profile.render_profile(example_machine(), "wsl", notice=None, guard=GuardState("warn"), now=NOW, free_gb=free)
         self.assertGreater(len(full.split()), 1000)

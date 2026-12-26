@@ -101,6 +101,9 @@ origin = "https://github.com/example-org/example-app"
 [[repos]]
 name = "example-lib"
 merge = "pr"
+# Optional for merge = "pr": "batch" (sole-maintainer: default to combined train PRs of 2-5 small/medium fixes)
+# or "single" (upstream: stay single-topic, one issue per PR).
+pr_style = "batch" # or "single"
 placements = ["windows", "wsl"]
 origin = "https://github.com/example-org/example-lib.git"
 # `stile worktree trim` may delete these regenerable cache folders from idle worktrees (docs/worktree-trim.md). Globs are

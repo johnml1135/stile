@@ -46,8 +46,15 @@ GUARD_LINES: dict[Placement, tuple[str, ...]] = {
 
 # Owner, 2026-11-14 (WSL) and 2026-11-16 (both placements): a rebased branch may be rewritten with
 # --force-with-lease, never a plain --force.
-_PR = ("- `pr` repos ({names}): push your branch (after a rebase, `git push --force-with-lease`; never a plain "
-       "`--force`) and open a draft PR unless `gh pr list --head <branch>` shows one; never merge it.")
+_PR_PUSH = ("push your branch (after a rebase, `git push --force-with-lease`; never a plain "
+            "`--force`) and open a draft PR unless `gh pr list --head <branch>` shows one; never merge it.")
+_PR = f"- `pr` repos ({{names}}): {_PR_PUSH}"
+_PR_STYLE_LINES = {
+    "batch": ("- `pr (batch)` repos ({names}): sole-maintainer; default to combined train PRs of 2-5 small/medium "
+              "fixes (`Closes #a, Closes #b`) to cut CI/queue waits; isolate only large, risky, breaking, or "
+              f"release changes; {_PR_PUSH}"),
+    "single": f"- `pr (single)` repos ({{names}}): upstream; stay single-topic (one issue per PR); {_PR_PUSH}",
+}
 _LANDING: dict[Placement, dict[str, str]] = {
     "windows": {
         "windows": "- `windows` repos ({names}): the director lands them here with `stile land <repo> <branch>`; "
@@ -122,8 +129,12 @@ def _repos(m: Machine, p: Placement) -> list[RepoFacts]:
     return [r for r in m.repos if p in r.placements]
 
 
+def _lands_by(r: RepoFacts) -> str:
+    return f"{r.merge} ({r.pr_style})" if r.pr_style else r.merge
+
+
 def f_repo_rows(m, p, ctx):
-    return "\n".join(f"| {r.name} | {r.merge} | {r.main_source(p)} |" for r in _repos(m, p))
+    return "\n".join(f"| {r.name} | {_lands_by(r)} | {r.main_source(p)} |" for r in _repos(m, p))
 
 
 def _route(r: RepoFacts) -> str:
@@ -134,9 +145,18 @@ def f_landing_lines(m, p, ctx):
     repos = _repos(m, p)
     lines = []
     for route, text in _LANDING[p].items():
-        names = [r.name for r in repos if _route(r) == route]
-        if names:
-            lines.append(text.format(names=", ".join(names)))
+        if route == "pr":
+            for style, style_text in _PR_STYLE_LINES.items():
+                names = [r.name for r in repos if _route(r) == "pr" and r.pr_style == style]
+                if names:
+                    lines.append(style_text.format(names=", ".join(names)))
+            names = [r.name for r in repos if _route(r) == "pr" and r.pr_style is None]
+            if names:
+                lines.append(text.format(names=", ".join(names)))
+        else:
+            names = [r.name for r in repos if _route(r) == route]
+            if names:
+                lines.append(text.format(names=", ".join(names)))
     lines += [f"- {r.name}: {r.note}" for r in repos if r.note]
     return "\n".join(lines)
 
@@ -250,6 +270,19 @@ def render_profile(m: Machine, p: Placement, *, notice: Notice | None, guard: Gu
 
 # ---------------------------------------------------------------- the short profile (SessionStart hook)
 
+_SHORT_PR_STYLES: dict[str, tuple[str, str]] = {
+    "batch": (
+        "pr (sole-maintainer — batch train PRs)",
+        "combine 2-5 small/medium fixes (`Closes #a, Closes #b`) to cut CI/queue waits; "
+        "isolate only large/risky/breaking/release changes; push (`--force-with-lease` after rebase, never `--force`), "
+        "open a draft PR, never merge",
+    ),
+    "single": (
+        "pr (upstream — single-topic)",
+        "one issue per PR; push (`--force-with-lease` after rebase, never `--force`), open a draft PR, never merge",
+    ),
+}
+
 _SHORT_ROUTES: dict[Placement, dict[str, str]] = {
     "windows": {
         "windows": "the director lands them here (`stile land`); to ask, file a GitHub issue",
@@ -323,11 +356,28 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
                      "Trouble: `stile heal`, then `stile doctor`.")
         return "\n".join(lines) + "\n"
     repos = _repos(m, p)
+    here = repo_for_cwd(m, p, cwd)
     lines.append("## Landing")
     for route, text in _SHORT_ROUTES[p].items():
-        names = [r.name + ("*" if r.note else "") for r in repos if _route(r) == route]
-        if names:
-            lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
+        if route == "pr":
+            for style, (label, style_text) in _SHORT_PR_STYLES.items():
+                names = [r.name + ("*" if r.note else "") for r in repos if _route(r) == "pr" and r.pr_style == style]
+                if names:
+                    lines.append(f"- `{label}` ({', '.join(names)}): {style_text}.")
+            names = [r.name + ("*" if r.note else "") for r in repos if _route(r) == "pr" and r.pr_style is None]
+            if names:
+                lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
+        else:
+            names = [r.name + ("*" if r.note else "") for r in repos if _route(r) == route]
+            if names:
+                lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
+    if here is not None and here.pr_style == "batch":
+        lines.append(f'- **Current repo (`{here.name}`): sole-maintainer (`pr_style = "batch"`)** — default to '
+                     "combined train PRs of 2-5 small/medium fixes (`Closes #a, Closes #b`); "
+                     "isolate only large/risky/breaking/release changes.")
+    elif here is not None and here.pr_style == "single":
+        lines.append(f'- **Current repo (`{here.name}`): upstream (`pr_style = "single"`)** — stay single-topic '
+                     "(one issue per PR).")
     noted = [r.name for r in repos if r.note]
     if noted:
         lines.append("- * has its own landing rule: see its note or `stile profile`.")
@@ -339,7 +389,6 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
         "- Other placement's branches appear as `" + other(p) + "/<branch>`: read them, never commit to them.",
     ]
     lines += _low_disks(m, p, ctx)
-    here = repo_for_cwd(m, p, cwd)
     if here is not None:
         if here.note:
             lines.append(f"- {here.name}: {here.note}")
