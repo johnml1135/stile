@@ -372,12 +372,9 @@ def render_short(m: Machine, p: Placement, *, notice: Notice | None, guard: Guar
             if names:
                 lines.append(f"- `{route}` ({', '.join(names)}): {text}.")
     if here is not None and here.pr_style == "batch":
-        lines.append(f'- **Current repo (`{here.name}`): sole-maintainer (`pr_style = "batch"`)** — default to '
-                     "combined train PRs of 2-5 small/medium fixes (`Closes #a, Closes #b`); "
-                     "isolate only large/risky/breaking/release changes.")
+        lines.append(f"- **Current repo `{here.name}`:** sole-maintainer (batch) — default to combined train PRs.")
     elif here is not None and here.pr_style == "single":
-        lines.append(f'- **Current repo (`{here.name}`): upstream (`pr_style = "single"`)** — stay single-topic '
-                     "(one issue per PR).")
+        lines.append(f"- **Current repo `{here.name}`:** upstream (single) — stay single-topic.")
     noted = [r.name for r in repos if r.note]
     if noted:
         lines.append("- * has its own landing rule: see its note or `stile profile`.")

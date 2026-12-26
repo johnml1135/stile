@@ -129,10 +129,26 @@ class ShortProfileTest(unittest.TestCase):
             self.assertIn("`pr (upstream — single-topic)` (example-vendor*):", out)
             self.assertIn("`pr` (example-ui):", out)
             self.assertLessEqual(len(out.split()), 450, len(out.split()))
-        self.assertNotIn("Current repo (", text)
-        self.assertNotIn("Current repo (", in_plain)
-        self.assertIn('**Current repo (`example-lib`): sole-maintainer (`pr_style = "batch"`)**', in_batch)
-        self.assertIn('**Current repo (`example-vendor`): upstream (`pr_style = "single"`)**', in_single)
+        self.assertNotIn("Current repo `", text)
+        self.assertNotIn("Current repo `", in_plain)
+        self.assertIn("- **Current repo `example-lib`:** sole-maintainer (batch) — default to combined train PRs.",
+                      in_batch)
+        self.assertIn("- **Current repo `example-vendor`:** upstream (single) — stay single-topic.", in_single)
+        # worst-case realistic 300-char note + notice + heal + low disk stays <= 450 words
+        max_note = ("Always run focused unit tests first, keep commits scoped to one concern, follow repo "
+                    "AGENTS.md conventions, coordinate with the lead before changing shared interfaces, "
+                    "update docs when behavior changes, check open PRs for overlap, never force-push "
+                    "shared branches, and verify CI passes before asking.")[:300]
+        self.assertEqual(len(max_note), 300)
+        low = lambda path: Usage(1000 * GIB, 0, 3 * GIB)
+        heavy = dataclasses.replace(
+            styled,
+            repos=tuple(dataclasses.replace(r, note=max_note) if r.name == "example-lib" else r for r in styled.repos),
+        )
+        with mock.patch.object(profile, "__version__", "3f2a9c1"):
+            worst = profile.render_short(heavy, "wsl", notice=NOTICE, guard=GuardState("warn"), now=NOW, free_gb=low,
+                                         heal_problems=2, cwd="/home/you/work/example-lib.worktrees/feat")
+        self.assertLessEqual(len(worst.split()), 450, len(worst.split()))
         # when all pr repos have a style, no plain `pr` line is emitted
         only_styled = dataclasses.replace(
             m, repos=tuple(r for r in styled.repos if r.name in styles)
