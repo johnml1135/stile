@@ -271,6 +271,13 @@ class SchemaTest(unittest.TestCase):
         self.bad(rule(extra='allow_env = "a b"\n'), "allow_env")
         self.bad("schema = 1\n[guard]\nx = 1\n", "guard.x")
 
+    def test_bad_value_options_name_the_key(self):
+        def rule(extra, match='{ argv = ["x", "y"] }'):
+            return f'schema = 1\n[[guard.rules]]\nid = "G-X"\nmatch = {match}\nuse = "u"\nwhy = "w"\n{extra}\n'
+        self.bad(rule('value_options = ["color"]'), "value_options")
+        self.bad(rule("value_options = []"), "value_options")
+        self.bad(rule('value_options = ["-Z"]', "{ regex = 'abc' }"), "value_options")
+
     def test_a_rule_the_filter_can_narrow_is_accepted(self):
         for match in ("{ argv = ['x'], regex = 'a.b' }", "{ regex = 'abc' }", "{ argv = ['x'], flags_any = ['-f'] }"):
             text = f'schema = 1\n[[guard.rules]]\nid = "G-X"\nmatch = {match}\nuse = "u"\nwhy = "w"\n'
@@ -357,6 +364,19 @@ class WindowsTest(unittest.TestCase):
             with self.subTest(command):
                 self.assertEqual(decide(command, cwd, "claude", p="windows", tool="PowerShell")[0], expected)
                 self.assertEqual(decide(command, cwd, "agy", p="windows")[0], expected)
+
+
+class ValueOptionsTest(unittest.TestCase):
+    def test_the_value_of_a_listed_option_is_stepped_over_and_no_other(self):
+        text = ('schema = 1\n[[guard.rules]]\nid = "G-C"\nmatch = { argv = ["cargo", "test"] }\n'
+                'value_options = ["--color", "-Z"]\nuse = "u"\nwhy = "w"\n')
+        m = manifest.attach(M, {"example-app": text})
+        for command, expected in (("cargo --color always test", DENY), ("cargo -Z unstable-options test", DENY),
+                                  ("cargo +nightly --color never --locked test", DENY), ("cargo --color=never test", DENY),
+                                  ("cargo --colour always test", ALLOW), ("cargo --color test", ALLOW),
+                                  ("cargo -Z test fmt", ALLOW)):
+            with self.subTest(command):
+                self.assertEqual(decide(command, CLONE, "claude", m=m)[0], expected)
 
 
 class ExampleTest(unittest.TestCase):

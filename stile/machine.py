@@ -321,6 +321,7 @@ class Rule(_Json):
     enforcers: tuple[Literal["shim", "claude", "codex"], ...]
     blocks: bool = True  # False: the rule only ever warns, even in block mode (it never stops work)
     allow_env: str | None = None  # a manifest rule only: off when the hook's own environment has this set to 1
+    value_options: tuple[str, ...] = ()  # a manifest rule only: options whose next word is stepped over with them
 
 
 @dataclass(frozen=True, slots=True)
