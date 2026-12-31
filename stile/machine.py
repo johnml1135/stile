@@ -256,6 +256,7 @@ class Manifest(_Json):
     worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
     worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
     rules: tuple[Rule, ...] = ()  # [[guard.rules]]: what the guard hook refuses when a command acts on this repo
+    dropped_rules: tuple[str, ...] = ()  # ids of [[guard.rules]] left out: machine.toml has a rule of that id
 
 
 @dataclass(frozen=True, slots=True)
