@@ -136,3 +136,43 @@ when the run really got a scope). The marker alone is not trusted, because a dae
 The inner class may be the same, lower or higher. A higher one (urgent inside background) also runs in place and prints one stderr
 note that the outer class is kept. `--memory-max` on the inner run is ignored with a stderr note: the outer run's cap governs when it
 has one, otherwise there is none.
+
+## Keys, results and detached runs
+
+```
+stile run --class C --key K [--reuse-pass TTL] [--detach] -- <command>
+stile result <run id or key> [--json]
+```
+
+**Reuse is for checks only:** a reused pass makes no build output in the worktree. **Leave `--key` out when any input is
+unknown.** stile never computes or guesses a key.
+
+- `K` is 1 to 200 of `A-Z a-z 0-9 . _ : / = -`. The identity is the key, the exact argv and the repo of the working
+  directory, so one key with another command never matches.
+- Without `--reuse-pass` the command always runs; with `--key` its result is recorded.
+- `--reuse-pass TTL` (`30m`, `24h`, at most `7d`): when the newest recorded run of this identity passed less than TTL ago,
+  stile exits 0 without admission and prints `stile run: reused pass key=<K> at=<time> log=<path>`. When the same identity is
+  running, stile waits for it, returns its exit code and prints the same line with `joined`; if that run ends without a
+  result, the command runs. Only a clean exit 0 is reused: never a failure, a signal, a timeout, a stopped run, a voided run
+  or a run whose end was not recorded. A newer failure beats an older pass.
+- `CI` or `STILE_NO_REUSE` set to a non-empty value turns reuse and joining off.
+- A keyed run's command gets `STILE_RUN_VOID`, the path of a file that does not exist yet: callers should recompute the key
+  when the check ends and create that file if the key changed or cannot be computed, whenever others can edit the tree during
+  the run. The result is then recorded as not reusable (also when stile cannot tell whether the file exists), a joined caller
+  runs the command itself, and the run's own exit code is unchanged.
+- A keyed run inside another `stile run` still runs in place, and reuses, joins and records like any other. It never joins a
+  run it is inside of.
+- A keyed or detached run's stdout and stderr are pipes: they are copied to the caller and to a log (the first 256 KiB and
+  the last 512 KiB are kept). The command therefore sees no terminal on them, and it goes on if the reader goes away. A
+  process it leaves behind that still writes to them after the command ends gets a broken pipe.
+- `--detach` (Linux only) records the run, starts it as the user service `stile-detached-<id>.service`, prints the id and
+  returns 0. The unit is admitted like any run and runs in the same class scope with the same `--memory-max`; stopping the
+  unit stops the run. With `--reuse-pass`, the unit does the reusing or joining.
+- `stile result` shows the state (`waiting`, `running`, `finished`, `lost`), the command's exit code, whether it is
+  reusable, the times and the log. Its own exit code: 0 a finished result was found, 10 still waiting or running, 11 lost,
+  1 no record.
+- Records and logs are in `<state>/run-class/results/`: the newest 500, at most 7 days. A record that cannot be read is no
+  record, so the command runs.
+- `stile hook session-start` lists, in at most 5 lines, the detached runs started in this worktree that are running, or
+  finished and not yet read with `stile result`.
+- A reused or joined call counts in `stile_run_reused_total` or `stile_run_joined_total`, not as a run.

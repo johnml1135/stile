@@ -10,13 +10,15 @@ from __future__ import annotations
 import argparse
 import os
 import subprocess
+import sys
+import time
 from collections.abc import Callable
 
-from . import cli, metrics, runclass, spawn
+from . import admit, cli, detached, metrics, results, runclass, spawn
 from .errors import Refused, Unreachable, Usage
-from .machine import PLACEMENTS, Machine, Placement
+from .machine import PLACEMENTS, Machine, Placement, load
 from .paths import paths_for
-from .placement import WSL_INTEROP, _wsl_view
+from .placement import WSL_INTEROP, _wsl_view, detect
 
 TIMEOUT_EXIT = 124
 NOT_FOUND_EXIT = 127
@@ -118,6 +120,15 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--memory-max", dest="memory_max", metavar="SIZE",
                    help="with --class: cap the command's memory (K, M or G suffix, e.g. 8G): a hard cap (no swap) on Linux: systemd MemoryMax and MemorySwapMax=0, a job "
                         "memory limit on Windows (default: none)")
+    p.add_argument("--key", help="with --class: a name for these exact inputs, computed by the caller (stile never guesses it); "
+                                 "the result is recorded for `stile result` (1 to 200 of A-Z a-z 0-9 . _ : / = -)")
+    p.add_argument("--reuse-pass", dest="reuse_pass", metavar="TTL",
+                   help="with --key: exit 0 without running when the same key and command in this repo passed less than TTL ago "
+                        "(e.g. 30m, 24h; at most 7d), or wait for one that is running. For checks only: a reused pass makes no "
+                        "build output. Leave --key out when any input is unknown. Off when CI or STILE_NO_REUSE is set")
+    p.add_argument("--detach", action="store_true",
+                   help="with --class, Linux only: run as its own systemd user unit that outlives this session, print the run id "
+                        "and return; read it with `stile result`")
     p.add_argument("--cwd", help="working directory (with --class: where the command runs and what names its repo, on this placement, e.g. a drive path such as 'C:\\src\\example-app' on windows)")
     p.add_argument("--timeout", type=float, help="kill the command after this many seconds (exit 124)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- <command and arguments>")
@@ -131,6 +142,8 @@ def cmd_run(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         raise Usage("--memory-max needs --class (it caps the classed run)")
     if args.klass:
         return _cmd_classed(m, p, args, cmd)
+    if args.key is not None or args.reuse_pass is not None or args.detach:
+        raise Usage("--key, --reuse-pass and --detach need --class")
     if not args.placement:
         raise Usage("give --placement (run on the other placement) or --class (run here in a priority class)")
     r = run_on(m, p, args.placement, cmd, cwd=args.cwd, timeout=args.timeout, capture=args.json)
@@ -150,12 +163,108 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
         except OSError as e:
             raise Usage(f"--cwd {args.cwd}: {e}") from e
     memory_max = runclass.parse_size(args.memory_max) if getattr(args, "memory_max", None) else None
-    paths = paths_for(p, os.environ)
-    lay = metrics.layout(paths)
-    code, info = runclass.run_classed(m, p, args.klass, cmd, label=args.name, memory_max=memory_max,
-                                      state_dir=os.path.join(paths.state, "run-class"), textfile_dir=lay.textfile)
+    given = vars(args)
+    raw_key, raw_ttl, detach = given.get("key"), given.get("reuse_pass"), given.get("detach")
+    key = None if raw_key is None else results.check_key(raw_key)
+    ttl = None
+    if raw_ttl is not None:
+        if key is None:
+            raise Usage("--reuse-pass needs --key")
+        ttl = results.parse_ttl(raw_ttl)
+    if not cmd:
+        raise Usage("give the command after --, e.g. stile run --class background -- cargo build")
+    state_dir, textfile_dir = _dirs(p)
+    if not (key or detach):
+        code, info = runclass.run_classed(m, p, args.klass, cmd, label=args.name, memory_max=memory_max,
+                                          state_dir=state_dir, textfile_dir=textfile_dir)
+        return {"exit_code": code, **info, "_exit": code} if args.json else {"_exit": code}
+    cwd = admit.safe_cwd()
+    job = {"argv": cmd, "klass": args.klass, "label": args.name, "memory_max": memory_max, "key": key, "ttl": ttl,
+           "repo": admit.repo_of(cwd), "cwd": cwd, "textfile_dir": textfile_dir}
+    if detach:
+        rid = detached.launch(state_dir, job, environ=os.environ)
+        return {"id": rid} if args.json else {"text": rid}
+    code, info = execute(m, p, job, state_dir)
     return {"exit_code": code, **info, "_exit": code} if args.json else {"_exit": code}
+
+
+def _dirs(p: Placement) -> tuple[str, str]:
+    paths = paths_for(p, os.environ)
+    return os.path.join(paths.state, "run-class"), metrics.layout(paths).textfile
+
+
+def execute(m: Machine, p: Placement, job: dict, state_dir: str, *, rid: str | None = None,
+            admit_wait_fn: Callable | None = None) -> tuple[int, dict]:
+    """A keyed or detached classed run: reuse, join or run it (results.keyed)."""
+    key, klass = job["key"], job["klass"]
+    info: dict = {"class": klass}
+
+    def run(run_id: str | None) -> int:
+        env = dict(os.environ)
+        if run_id:
+            env[results.JOINS_ENV] = ",".join(filter(None, (env.get(results.JOINS_ENV), run_id)))
+            env[results.VOID_ENV] = results.void_path(state_dir, run_id)
+        code, more = runclass.run_classed(m, p, klass, job["argv"], label=job["label"], memory_max=job["memory_max"],
+                                          state_dir=state_dir, textfile_dir=job["textfile_dir"], environ=env, run_id=run_id,
+                                          admit_wait_fn=admit_wait_fn)
+        info.update(more)
+        return code
+
+    def note(how: str, rec: dict) -> None:
+        what, at = ("reused pass", rec["ended"]) if how == "reused" else ("joined", rec["created"])
+        print(f"stile run: {what} key={key} at={results.stamp(at)} log={rec['log']}", file=sys.stderr)
+
+    code, how, run_id = results.keyed(state_dir, key=key, argv=job["argv"], repo=job["repo"],
+                                      top=results.worktree_top(job["cwd"]), ttl=job["ttl"], run=run, environ=os.environ,
+                                      rid=rid, note=note)
+    if how != "run":
+        try:
+            runclass.record_reuse(state_dir, job["textfile_dir"], klass, job["repo"],
+                                  runclass.kind_of(job["label"], job["argv"]), how)
+        except Exception as e:  # noqa: BLE001 - a count is never a reason to change the exit code
+            print(f"stile run: {how} call not counted: {e}", file=sys.stderr)
+        info[how] = True
+    if run_id:
+        info["id"] = run_id
+    return code, info
+
+
+def execute_detached(job: dict) -> int:
+    """The body of a detached unit (stile.detached.main)."""
+    p = detect()
+    return execute(load(), p, job, job["state_dir"], rid=job["id"])[0]
+
+
+# `stile result` exit codes
+RESULT_NONE, RESULT_PENDING, RESULT_LOST = 1, 10, 11
+
+
+def _configure_result(p: argparse.ArgumentParser) -> None:
+    p.description = ("Show the state, exit code, times and log of a keyed or detached run. Exit code: 0 a finished result "
+                     f"was found (whatever the command returned), {RESULT_PENDING} still waiting or running, "
+                     f"{RESULT_LOST} lost (ended without a result), {RESULT_NONE} no record.")
+    p.add_argument("what", metavar="ID_OR_KEY", help="a run id, or a key (its newest run)")
+
+
+def cmd_result(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
+    state_dir = _dirs(p)[0]
+    rec = results.find(state_dir, args.what)
+    if not rec:
+        raise Refused(f"no result recorded for {args.what}")
+    state = results.state_of(rec, now=time.time())
+    if state in ("finished", "lost") and not rec.get("read"):
+        results.update(state_dir, rec["id"], read=True)
+    out = {"id": rec["id"], "key": rec.get("key"), "state": state,
+           "command_exit_code": rec["exit_code"] if state == "finished" else None,
+           "reusable": rec.get("reusable") if state == "finished" else None, "started": rec.get("started"), "ended": rec.get("ended"), "log": rec["log"]}
+    code = {"finished": 0, "lost": RESULT_LOST}.get(state, RESULT_PENDING)
+    if args.json:
+        return {**out, "_exit": code}
+    shown = {**out, "started": results.stamp(out["started"]), "ended": results.stamp(out["ended"])}
+    return {"text": "\n".join(f"{k}: {'-' if v is None else v}" for k, v in shown.items()), "_exit": code}
 
 
 cli.register("run", _configure, cmd_run,
              help="Run a command in a priority class or on the other placement.")
+cli.register("result", _configure_result, cmd_result,
+             help="Show the result of a keyed or detached run.")

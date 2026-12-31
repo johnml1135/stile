@@ -1,0 +1,424 @@
+"""Run results of `stile run --key` and `--detach` (issue 140, docs/run-class.md "Keys, results and detached runs").
+
+One JSON record and one log per run under `<state>/run-class/results/`. A record that cannot be read or parsed is no record,
+so the command runs. Every change is made under one lock and written atomically. stile never computes a key: the identity is
+the caller's key, the exact argv and the repo name.
+"""
+from __future__ import annotations
+
+import collections
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping
+from datetime import datetime
+
+from . import admit, runclass
+from .errors import Usage
+
+KEEP_COUNT = 500
+KEEP_S = 7 * 86400.0
+TTL_MAX_S = 7 * 86400.0
+LAUNCH_GRACE_S = 60.0  # a detached record with no process yet counts as alive this long
+JOIN_POLL_S = 1.0
+LOG_HEAD = 256 * 1024
+LOG_TAIL = 512 * 1024
+LOG_FLUSH_S = 10.0  # past the head, the tail is rewritten at most this often (bytes written to disk stay bounded)
+DRAIN_S = 5.0  # after the command exits: how long to wait for a process it left behind to close its output
+JOINS_ENV = "STILE_RUN_JOINS"  # ids of the keyed runs this command runs inside: never joined (it would wait for itself)
+LIST_LINES = 5
+# A keyed run's command gets this path; a file there when it ends voids the pass (the caller's inputs changed meanwhile).
+VOID_ENV = "STILE_RUN_VOID"
+
+_KEY = re.compile(r"[A-Za-z0-9._:/=-]{1,200}")
+_ID = re.compile(r"[0-9a-f]{6}")
+_TTL = re.compile(r"(\d+)([smhd])")
+
+
+def check_key(key: str) -> str:
+    if not _KEY.fullmatch(key):
+        raise Usage("--key takes 1 to 200 of A-Z a-z 0-9 . _ : / = -")
+    return key
+
+
+def parse_ttl(text: str) -> float:
+    m = _TTL.fullmatch(text)
+    secs = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)] if m else 0
+    if not 0 < secs <= TTL_MAX_S:
+        raise Usage(f"--reuse-pass {text!r}: give a time such as 30m, 24h or 7d, at most 7d")
+    return float(secs)
+
+
+def reuse_off(environ: Mapping[str, str]) -> bool:
+    return bool(environ.get("CI") or environ.get("STILE_NO_REUSE"))
+
+
+def identity_of(key: str, argv: list[str], repo: str) -> str:
+    return hashlib.sha256(json.dumps([key, list(argv), repo]).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def worktree_top(cwd: str) -> str:
+    """The nearest folder at or above `cwd` that holds `.git`, else `cwd`. No git process: the session-start hook uses it."""
+    start = here = os.path.realpath(cwd)
+    while True:
+        if os.path.exists(os.path.join(here, ".git")):
+            return here
+        parent = os.path.dirname(here)
+        if parent == here:
+            return start
+        here = parent
+
+
+def stamp(t: float | None) -> str:
+    return "-" if t is None else datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+# ---------------------------------------------------------------- records
+
+def results_dir(state_dir: str) -> str:
+    return os.path.join(state_dir, "results")
+
+
+def record_path(state_dir: str, rid: str) -> str:
+    return os.path.join(results_dir(state_dir), f"{rid}.json")
+
+
+def log_path(state_dir: str, rid: str) -> str:
+    return os.path.join(results_dir(state_dir), f"{rid}.log")
+
+
+def void_path(state_dir: str, rid: str) -> str:
+    return os.path.join(results_dir(state_dir), f"{rid}.void")
+
+
+def voided(state_dir: str, rid: str) -> bool:
+    """True when the run's void file exists, or when that cannot be told."""
+    try:
+        os.stat(void_path(state_dir, rid))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@contextlib.contextmanager
+def locked(state_dir: str):
+    with admit._flock(results_dir(state_dir), "results.lock", 10):
+        yield
+
+
+def load(state_dir: str, rid: str) -> dict | None:
+    try:
+        with open(record_path(state_dir, rid), encoding="utf-8") as f:
+            r = json.load(f)
+        ok = (r["id"] == rid and r["state"] in ("waiting", "running", "finished") and isinstance(r["created"], (int, float))
+              and isinstance(r["claimed"], bool) and isinstance(r["log"], str)
+              and (r["state"] != "finished" or (type(r["exit_code"]) is int and isinstance(r["ended"], (int, float)))))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return r if ok else None
+
+
+def records(state_dir: str) -> list[dict]:
+    """Every readable record, oldest first."""
+    try:
+        names = os.listdir(results_dir(state_dir))
+    except OSError:
+        return []
+    found = [load(state_dir, n[:-5]) for n in names if n.endswith(".json") and _ID.fullmatch(n[:-5])]
+    return sorted((r for r in found if r), key=lambda r: r["created"])
+
+
+def write(state_dir: str, rec: dict) -> None:
+    path = record_path(state_dir, rec["id"])
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rec, f)
+    os.replace(tmp, path)
+
+
+def alive(rec: dict, *, now: float, start_fn: Callable[[int], int | None] | None = None) -> bool:
+    if rec.get("pid") is None:
+        return 0 <= now - rec["created"] < LAUNCH_GRACE_S
+    return rec.get("start") is not None and (start_fn or runclass.process_start)(rec["pid"]) == rec["start"]
+
+
+def state_of(rec: dict, *, now: float | None = None, start_fn: Callable[[int], int | None] | None = None) -> str:
+    """waiting, running, finished or lost (not finished and its process is gone)."""
+    if rec["state"] == "finished" or alive(rec, now=time.time() if now is None else now, start_fn=start_fn):
+        return rec["state"]
+    return "lost"
+
+
+def remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def evict(state_dir: str, now: float) -> None:
+    """Keep the newest KEEP_COUNT records, none older than KEEP_S. A run that is still going is never evicted."""
+    folder = results_dir(state_dir)
+    ages: dict[str, float] = {}
+    loaded: dict[str, dict | None] = {}
+    for n in os.listdir(folder):
+        rid = n.split(".", 1)[0]
+        if not _ID.fullmatch(rid):
+            continue
+        if rid not in loaded:
+            loaded[rid] = load(state_dir, rid)
+        rec = loaded[rid]
+        if rec and rec["state"] != "finished" and alive(rec, now=now):
+            continue
+        try:
+            t = (rec.get("ended") or rec["created"]) if rec else os.path.getmtime(os.path.join(folder, n))
+        except OSError:
+            continue
+        ages[rid] = max(t, ages.get(rid, 0.0))
+    newest = sorted(ages, key=ages.__getitem__, reverse=True)
+    gone = {rid for i, rid in enumerate(newest) if i >= KEEP_COUNT - 1 or now - ages[rid] > KEEP_S}
+    for n in os.listdir(folder):
+        if n.split(".", 1)[0] in gone:
+            remove(os.path.join(folder, n))
+
+
+def create(state_dir: str, *, key: str | None, identity: str | None, claimed: bool, top: str, detached: bool,
+           now: float, pid: int | None) -> dict:
+    """A new waiting record (call under `locked`)."""
+    evict(state_dir, now)
+    rid = secrets.token_hex(3)
+    while os.path.exists(record_path(state_dir, rid)):
+        rid = secrets.token_hex(3)
+    rec = {"id": rid, "key": key, "identity": identity, "claimed": claimed, "top": top, "detached": detached,
+           "read": False, "state": "waiting", "created": now, "started": None, "ended": None, "exit_code": None,
+           "stopped": False, "reusable": False, "pid": pid, "start": None if pid is None else runclass.process_start(pid),
+           "log": log_path(state_dir, rid)}
+    remove(void_path(state_dir, rid))
+    write(state_dir, rec)
+    return rec
+
+
+def update(state_dir: str, rid: str, *, only_waiting: bool = False, **fields) -> None:
+    """Change a record. Never a reason to fail the run: an error is reported and the record is left (it then reads as lost)."""
+    try:
+        with locked(state_dir):
+            rec = load(state_dir, rid)
+            if not rec or (only_waiting and rec["state"] != "waiting"):
+                return
+            if "pid" in fields:
+                fields["start"] = runclass.process_start(fields["pid"])
+            write(state_dir, {**rec, **fields})
+    except (OSError, admit.LockBusy) as e:
+        print(f"stile run: result not recorded: {e}", file=sys.stderr)
+
+
+def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> None:
+    update(state_dir, rid, state="finished", exit_code=code, stopped=stopped, reusable=not voided(state_dir, rid),
+           ended=time.time())
+
+
+# ---------------------------------------------------------------- reuse, join or run
+
+def passed(rec: dict | None, ttl: float, now: float) -> bool:
+    return bool(rec and rec.get("reusable") is True and rec["exit_code"] == 0 and not rec["stopped"]
+                and 0 <= now - rec["ended"] < ttl)
+
+
+def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: str, ttl: float | None,
+          run: Callable[[str | None], int], environ: Mapping[str, str], rid: str | None = None,
+          note: Callable[[str, dict], None] = lambda how, rec: None, warn: Callable[[str], None] | None = None,
+          now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+          start_fn: Callable[[int], int | None] | None = None) -> tuple[int, str, str | None]:
+    """Reuse a pass, join a running identical run, or claim the identity and call `run(record id)`. Returns (exit code,
+    "run"|"reused"|"joined", record id). The choice and the claim are one step under the lock, so starters at the same
+    moment start one run. `rid` is the record a detached run already has. Reuse and joining need `ttl`."""
+    warn = warn or (lambda s: print(s, file=sys.stderr))
+    identity = identity_of(key, argv, repo) if key else None
+    reuse = bool(identity and ttl) and not reuse_off(environ)
+    skip = {rid, *environ.get(JOINS_ENV, "").split(",")}
+    while True:
+        other = None
+        how = "run"
+        try:
+            with locked(state_dir):
+                if reuse:
+                    mine = [r for r in records(state_dir) if r["identity"] == identity and r["claimed"]]
+                    done = [r for r in mine if r["state"] == "finished"]
+                    last = max(done, key=lambda r: r["ended"], default=None)  # a newer failure beats an older pass
+                    if passed(last, ttl, now()):
+                        other, how = last, "reused"
+                    else:
+                        live = [r for r in mine if r["state"] != "finished" and r["id"] not in skip
+                                and alive(r, now=now(), start_fn=start_fn)]
+                        if live:
+                            other, how = live[-1], "joined"
+                if how == "run":
+                    if rid is None:
+                        rid = create(state_dir, key=key, identity=identity, claimed=True, top=top, detached=False,
+                                     now=now(), pid=os.getpid())["id"]
+                    else:
+                        rec = load(state_dir, rid)
+                        if rec:
+                            write(state_dir, {**rec, "claimed": True, "pid": os.getpid(),
+                                              "start": runclass.process_start(os.getpid())})
+        except (OSError, admit.LockBusy) as e:
+            warn(f"stile run: results unavailable, running without one: {e}")
+            return run(None), "run", None
+        if other is None:
+            return run(rid), "run", rid
+        note(how, other)
+        while other and other["state"] != "finished" and alive(other, now=now(), start_fn=start_fn):
+            sleep(JOIN_POLL_S)
+            other = load(state_dir, other["id"])
+        if other and other["state"] != "finished":  # it may have finished between the read and the liveness check
+            other = load(state_dir, other["id"])
+        if other and other["state"] == "finished" and other.get("reusable") is not True:
+            warn("stile run: the run that was joined voided its result; running the command")
+            continue
+        if other and other["state"] == "finished":
+            if rid:  # the detached caller's own record gets the answer
+                update(state_dir, rid, state="finished", exit_code=other["exit_code"], reusable=True, ended=now(),
+                       log=other["log"])
+            return other["exit_code"], how, rid or other["id"]
+        warn("stile run: the run that was joined ended without a result")
+
+
+# ---------------------------------------------------------------- the log
+
+class Log:
+    """A run's output, at most about LOG_HEAD + LOG_TAIL bytes: the head is written as it comes, after that only the last
+    LOG_TAIL bytes are kept and rewritten behind the head."""
+
+    def __init__(self, path: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.f = open(path, "wb")
+        self.clock = clock
+        self.head = 0
+        self.tail: collections.deque[bytes] = collections.deque()
+        self.size = 0  # bytes in tail
+        self.dropped = 0
+        self.flushed = clock()
+        self.lock = threading.Lock()
+
+    def write(self, data: bytes) -> None:
+        with self.lock:
+            if self.f.closed:
+                return
+            room = max(0, LOG_HEAD - self.head)
+            if room:
+                self.f.write(data[:room])
+                self.f.flush()
+                self.head += len(data[:room])
+                data = data[room:]
+            if data:
+                self.tail.append(data)
+                self.size += len(data)
+                while self.size > LOG_TAIL:
+                    cut = min(self.size - LOG_TAIL, len(self.tail[0]))
+                    if cut == len(self.tail[0]):
+                        self.tail.popleft()
+                    else:
+                        self.tail[0] = self.tail[0][cut:]
+                    self.size -= cut
+                    self.dropped += cut
+                if self.clock() - self.flushed >= LOG_FLUSH_S:
+                    self._flush_tail()
+
+    def _flush_tail(self) -> None:
+        self.f.seek(self.head)
+        if self.dropped:
+            self.f.write(f"\n... {self.dropped} bytes left out ...\n".encode())
+        self.f.write(b"".join(self.tail))
+        self.f.truncate()
+        self.f.flush()
+        self.flushed = self.clock()
+
+    def close(self) -> None:
+        with self.lock:
+            if not self.f.closed:
+                if self.tail:
+                    self._flush_tail()
+                self.f.close()
+
+
+class Tee:
+    """Copy a child's piped stdout and stderr to this process's own and to the log. A reader that goes away (the caller
+    died) does not stop the copy into the log."""
+
+    def __init__(self, child, path: str) -> None:
+        try:
+            self.log: Log | None = Log(path)
+        except OSError as e:
+            print(f"stile run: no log: {e}", file=sys.stderr)
+            self.log = None
+        self.threads = []
+        for pipe, out in ((getattr(child, "stdout", None), 1), (getattr(child, "stderr", None), 2)):
+            if pipe is not None:
+                t = threading.Thread(target=self._pump, args=(pipe, out), daemon=True)
+                t.start()
+                self.threads.append(t)
+
+    def _pump(self, pipe, out: int) -> None:
+        passing = True
+        while True:
+            try:
+                data = os.read(pipe.fileno(), 65536)
+            except (OSError, ValueError):
+                return
+            if not data:
+                return
+            if self.log:
+                try:
+                    self.log.write(data)
+                except OSError:
+                    self.log = None
+            view = memoryview(data)
+            while passing and view:
+                try:
+                    view = view[os.write(out, view):]
+                except OSError:
+                    passing = False
+
+    def close(self) -> None:
+        end = time.monotonic() + DRAIN_S
+        for t in self.threads:
+            t.join(max(0.0, end - time.monotonic()))
+        if self.log:
+            with contextlib.suppress(OSError):
+                self.log.close()
+
+
+# ---------------------------------------------------------------- reading
+
+def find(state_dir: str, what: str) -> dict | None:
+    """The record with this run id, else the newest one with this key."""
+    if _ID.fullmatch(what):
+        rec = load(state_dir, what)
+        if rec:
+            return rec
+    return next((r for r in reversed(records(state_dir)) if r["key"] == what), None)
+
+
+def unread_lines(state_dir: str, cwd: str) -> list[str]:
+    """At most LIST_LINES lines: detached runs started in the worktree of `cwd` that are running, or finished and unread."""
+    top = worktree_top(cwd)
+    lines = []
+    for r in reversed(records(state_dir)):
+        if not r.get("detached") or r.get("top") != top:
+            continue
+        state = state_of(r)
+        if state == "lost" or (state == "finished" and r.get("read")):
+            continue
+        code = f" exit={r['exit_code']}" if state == "finished" else ""
+        key = f" key={r['key']}" if r.get("key") else ""
+        lines.append(f"- detached run {r['id']} {state}{code}{key}: `stile result {r['id']}`")
+    if len(lines) > LIST_LINES:
+        lines[LIST_LINES - 1:] = [f"- and {len(lines) - LIST_LINES + 1} more detached runs"]
+    return lines

@@ -164,6 +164,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `notice set\|clear` | Set or clear the profile notice. |
 | `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |
 | `run [--class <c>] [--placement <p>] -- <cmd>` | Run a command in a priority class or on the other placement ([docs/run.md](docs/run.md), [docs/run-class.md](docs/run-class.md)). |
+| `result <run id or key>` | Show the state, exit code and log of a keyed or detached run ([docs/run-class.md](docs/run-class.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |
 | `usage [--json]` | Latest known Claude rate-limit state per account, read from transcripts (read-only; no API call). |
 | `agents` | Survey Claude Code sessions, subagents and orphaned processes (WSL only; read-only unless `--reap-orphans`). |
