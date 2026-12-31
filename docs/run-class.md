@@ -153,7 +153,7 @@ unknown.** stile never computes or guesses a key.
 - `--reuse-pass TTL` (`30m`, `24h`, at most `7d`): when the newest recorded run of this identity passed less than TTL ago,
   stile exits 0 without admission and prints `stile run: reused pass key=<K> at=<time> log=<path>`. When the same identity is
   running, stile waits for it, returns its exit code and prints the same line with `joined`; if that run ends without a
-  result, the command runs. Only a clean exit 0 is reused: never a failure, a signal, a timeout, a stopped run, a voided run
+  result, the command runs. A run stopped by a signal is never reused or handed to a joined caller, whatever its exit code. Only a clean exit 0 is reused: never a failure, a signal, a timeout, a stopped run, a voided run
   or a run whose end was not recorded. A newer failure beats an older pass.
 - `CI` or `STILE_NO_REUSE` set to a non-empty value turns reuse and joining off.
 - A keyed run's command gets `STILE_RUN_VOID`, the path of a file that does not exist yet: callers should recompute the key

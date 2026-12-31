@@ -211,6 +211,32 @@ class VoidTests(Base):
         self.assertNotEqual(rid, first)
 
 
+class StoppedTests(Base):
+    def test_a_stopped_run_that_exits_0_is_not_handed_to_a_joiner(self):
+        with results.locked(self.state):
+            first = results.create(self.state, key="app:check:1",
+                                   identity=results.identity_of("app:check:1", ARGV, "example-app"), claimed=True,
+                                   top=self.dir, detached=False, now=self.clock[0], pid=os.getpid())["id"]
+        code, how, rid = self.call(6, sleep=lambda s: results.finish(self.state, first, 0, stopped=True))
+        self.assertEqual((code, how, self.ran), (6, "run", [rid]))
+        self.assertFalse(results.load(self.state, first)["reusable"])
+
+    def test_a_command_that_died_by_a_signal_counts_as_stopped(self):
+        with results.locked(self.state):
+            rid = results.create(self.state, key="k", identity="i", claimed=True, top=self.dir, detached=False,
+                                 now=self.clock[0], pid=os.getpid())["id"]
+
+        class P:
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self):
+                return -9
+        runclass.run_in_place(("normal", False), "normal", ["x"], None, cwd=None, environ={}, popen=P,
+                              state_dir=self.state, run_id=rid)
+        self.assertTrue(results.load(self.state, rid)["stopped"])
+
+
 class EvictionTests(Base):
     def test_old_and_surplus_records_go_and_running_ones_stay(self):
         _, _, old = self.call(key="old")
