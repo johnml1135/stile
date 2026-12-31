@@ -8,6 +8,7 @@ through the DoctorCtx, so tests inject fakes and no check touches a real repo or
 from __future__ import annotations
 
 import argparse
+import json
 import ntpath
 import os
 import posixpath
@@ -18,7 +19,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
@@ -799,6 +800,118 @@ def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
     return _res("D-X12", p, "ok", f"{len(shipped)} stile skill(s) installed and current{note}", foreign=foreign)
 
 
+# ---- the two agent programs have the same hooks (D-X13, ADR 0014); it reads hook files only ----------------------
+
+# The tools a PreToolUse matcher is asked about, per program: what the hook is on.
+_HOOKED_TOOLS = {
+    "claude": {"shell commands": ("Bash", "PowerShell"), "file writes": ("Write", "Edit", "MultiEdit", "NotebookEdit")},
+    "agy": {"shell commands": ("run_command",),
+            "file writes": ("write_to_file", "replace_file_content", "multi_replace_file_content")},
+}
+_PROGRAM = {"claude": "Claude", "agy": "agy"}
+
+
+def _hook_file(ctx: DoctorCtx, path: str) -> dict | None:
+    """The JSON object in a hook file; {} when there is no file, None when it cannot be read as an object."""
+    raw = ctx.read_file(path)
+    if raw is None:
+        return {}
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _hooks(program: str, doc: dict) -> Iterator[tuple[str, str, str]]:
+    """(event, matcher, command) of every hook a Claude settings.json or an agy hooks.json wires."""
+    if program == "claude":
+        bundles = [doc.get("hooks")]
+    else:
+        bundles = [b for b in doc.values() if isinstance(b, dict) and b.get("enabled") is not False]
+    for bundle in bundles:
+        for event, entries in (bundle.items() if isinstance(bundle, dict) else ()):
+            for entry in entries if isinstance(entries, list) else ():
+                if not isinstance(entry, dict):
+                    continue
+                group = entry.get("hooks")
+                for hook in group if isinstance(group, list) else (entry,):  # agy lists some events' hooks flat
+                    if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                        yield event, str(entry.get("matcher") or ""), hook["command"]
+
+
+def _matched(program: str, matcher: str) -> set[str]:
+    """What a PreToolUse matcher is on; "other tools" when it names none of the shell or file-write tools."""
+    kinds = _HOOKED_TOOLS[program]
+    if matcher in ("", "*"):
+        return set(kinds)
+    try:
+        return {kind for kind, tools in kinds.items() if any(re.fullmatch(matcher, t) for t in tools)} or {"other tools"}
+    except re.error:
+        return {"other tools"}
+
+
+def _one_sided_hook(repo: str, kind: str, wired: str, lacking: str) -> str:
+    text = f"{repo}: {wired} wires a PreToolUse hook on {kind} and {lacking} has none. "
+    if kind == "shell commands":
+        return text + "If it refuses commands, can it be [[guard.rules]] in .stile/manifest.toml, which both programs enforce?"
+    if kind == "file writes":
+        return text + ("If it refuses writes, does the other program need it too? File-write hooks have no manifest table "
+                       "yet (stile#221, second part).")
+    return text + "Does the other program need it too?"
+
+
+def check_dx13(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
+    """Claude and agy have the same stile hook events but for the declared ones, and no repo wires a PreToolUse hook
+    for one of them only. What a hook's script refuses is not known from the files, so the repo finding is a question."""
+    from .guard import gen_agy, gen_claude
+    pp = paths_mod.paths_for(p, ctx.env)
+    j = _mod(p).join
+    warned, unread = [], []
+
+    def read(path: str) -> dict:
+        doc = _hook_file(ctx, path)
+        if doc is None:
+            unread.append(_res("D-X13", p, "unknown", f"{path} is not a JSON object, so its hooks are not compared",
+                               f"fix {path}", path=path))
+        return doc or {}
+
+    if pp.agy_hooks:
+        declared = {d.name for d in gen_agy.DIFFERENCES if d.kind == "event"}
+
+        def stile_events(program: str, path: str) -> set[str]:
+            return {event for event, _, command in _hooks(program, read(path)) if gen_claude.is_stile_command(command)}
+
+        agy = stile_events("agy", pp.agy_hooks)
+        for path in pp.claude_settings:
+            claude = stile_events("claude", path)
+            if not claude and ctx.read_file(path) is None:
+                continue  # this Claude config folder is not in use; D-W10 and D-L10 say what install writes
+            for lacking, events in ((pp.agy_hooks, claude - agy - declared), (path, agy - claude - declared)):
+                if events:
+                    warned.append(_res("D-X13", p, "warn", f"{lacking} has no stile {', '.join(sorted(events))} hook, which "
+                                       "the other program has", "stile install --user", path=lacking))
+    for repo in _repos_here(m, p):
+        clone = repo.clone(m, p)
+        files = {"claude": j(clone, ".claude", "settings.json"), "agy": j(clone, ".agents", "hooks.json")}
+        docs = {program: _hook_file(ctx, path) for program, path in files.items()}
+        for program, doc in docs.items():
+            if doc is None:
+                read(files[program])
+        if None in docs.values():
+            continue
+        kinds = {program: {kind for event, matcher, command in _hooks(program, doc)
+                           if event == "PreToolUse" and not gen_claude.is_stile_command(command)
+                           for kind in _matched(program, matcher)}
+                 for program, doc in docs.items()}
+        for wired, other_program in (("claude", "agy"), ("agy", "claude")):
+            for kind in sorted(kinds[wired] - kinds[other_program]):
+                warned.append(_res("D-X13", p, "warn", _one_sided_hook(repo.name, kind, files[wired], files[other_program]),
+                                   "one source for the rule in both programs (docs/repo-rules.md, ADR 0014)",
+                                   repo=repo.name, program=_PROGRAM[wired], on=kind))
+    return warned + unread or [_res("D-X13", p, "ok", "Claude and agy have the same hooks, but for the declared differences")]
+
+
 # ---- repo manifests (D-M1, D-M2): generic; every rule comes from the repo's .stile/manifest.toml ---------------
 
 def check_da1(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult | None:
@@ -873,7 +986,7 @@ CHECKS: list[tuple[str, str, Callable]] = [
     ("D-X1", "machine", check_dx1), ("D-X2", "machine", check_dx2), ("D-X3", "machine", check_dx3),
     ("D-X4", "machine", check_dx4), ("D-X5", "machine", check_dx5), ("D-X6", "each", check_dx6),
     ("D-X7", "each", check_dx7), ("D-X8", "each", check_dx8), ("D-X9", "wsl", check_dx9),
-    ("D-X10", "wsl", check_dx10), ("D-X11", "wsl", check_dx11), ("D-X12", "each", check_dx12),
+    ("D-X10", "wsl", check_dx10), ("D-X11", "wsl", check_dx11), ("D-X12", "each", check_dx12), ("D-X13", "each", check_dx13),
     ("D-R2", "repo", check_dr2), ("D-R3", "repo", check_dr3),
     ("D-R4", "repo", check_dr4), ("D-R5", "repo", check_dr5), ("D-R6", "repo", check_dr6),
     ("D-R7", "repo", check_dr7), ("D-R8", "repo", check_dr8), ("D-R9", "repo", check_dr9),

@@ -9,7 +9,10 @@ from unittest import mock
 from stile import cli, doctor
 from stile.doctor import DoctorCtx, Proc
 from stile.errors import Unreachable
+from stile.guard import gen_agy, gen_claude
+from stile.paths import paths_for
 from tests.fixtures import machine_from_raw, min_raw
+from tests.test_guard_rules import M
 
 CLONE_W = "D:\\repos\\r"
 CLONE_L = "/home/you/work/r"
@@ -606,6 +609,80 @@ class BwrapCheck(unittest.TestCase):
         self.assertEqual(failing.status, "warn")
         self.assertIn("No permissions to create new namespace", failing.summary)
         self.assertIn("unprivileged_userns_clone", failing.fix)
+
+
+HOME = "/home/you"
+APP = f"{M.repo('example-app').clone(M, 'wsl')}"
+CLAUDE_USER, AGY_USER = f"{HOME}/.claude/settings.json", f"{HOME}/.gemini/config/hooks.json"
+CLAUDE_REPO, AGY_REPO = f"{APP}/.claude/settings.json", f"{APP}/.agents/hooks.json"
+
+
+def claude_doc(matcher, command, event="PreToolUse"):
+    return json.dumps({"hooks": {event: [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}}).encode()
+
+
+def agy_doc(matcher, command, **bundle):
+    return json.dumps({"mine": {"PreToolUse": [{"matcher": matcher, "hooks": [{"command": command}]}], **bundle}}).encode()
+
+
+class AgentHooksCheck(unittest.TestCase):
+    """D-X13: Claude and agy have the same hooks (ADR 0014)."""
+
+    def check(self, **files):
+        named = {"claude_user": CLAUDE_USER, "agy_user": AGY_USER, "claude_repo": CLAUDE_REPO, "agy_repo": AGY_REPO}
+        fake = Fake(files={named[k]: v for k, v in files.items()})
+        return doctor.run_checks(M, "wsl", fake.ctx(env={"HOME": HOME}), {"D-X13"})
+
+    def warnings(self, **files):
+        return [r.summary for r in self.check(**files) if r.status == "warn"]
+
+    def installed(self, claude_events=None, agy_events=None):
+        paths = paths_for("wsl", {"HOME": HOME})
+        spec = gen_agy.hook_spec("wsl", paths)
+        claude = {"hooks": {e.event: [{"matcher": e.matcher, "hooks": [{"command": e.command}]}]
+                            for e in gen_claude.entries_for("wsl", paths) if e.event in (claude_events or [e.event])}}
+        agy = {"stile": {k: v for k, v in spec.items() if k in (agy_events or spec)}}
+        return {"claude_user": json.dumps(claude).encode(), "agy_user": json.dumps(agy).encode()}
+
+    def test_what_stile_installs_differs_only_as_declared(self):
+        [result] = self.check(**self.installed())
+        self.assertEqual(result.status, "ok", result.summary)
+
+    def test_a_stile_event_one_program_lacks_is_named(self):
+        [text] = self.warnings(**self.installed(agy_events=["PreToolUse", "PreInvocation"]))
+        self.assertIn("SessionStart", text)
+        self.assertIn(AGY_USER, text)
+        self.assertNotIn("PreInvocation", text)
+        [text] = self.warnings(**self.installed(claude_events=["SessionStart"]))
+        self.assertIn("PreToolUse", text)
+        self.assertIn(CLAUDE_USER, text)
+
+    def test_a_repo_hook_on_commands_in_one_program_asks_for_guard_rules(self):
+        for files, missing in (({"claude_repo": claude_doc("Bash", "./deny.sh")}, AGY_REPO),
+                               ({"agy_repo": agy_doc("run_command", "./deny.sh")}, CLAUDE_REPO)):
+            [text] = self.warnings(**files)
+            self.assertIn("example-app", text)
+            self.assertIn("[[guard.rules]]", text)
+            self.assertIn(missing, text)
+            self.assertIn("?", text)
+
+    def test_a_repo_hook_on_file_writes_says_there_is_no_manifest_table(self):
+        [text] = self.warnings(claude_repo=claude_doc("Edit|Write", "./size.sh"))
+        self.assertIn("no manifest table yet", text)
+        self.assertNotIn("[[guard.rules]]", text)
+
+    def test_both_programs_wired_or_nothing_that_refuses_is_no_finding(self):
+        for files in ({"claude_repo": claude_doc("Bash", "./deny.sh"), "agy_repo": agy_doc("run_command", "./deny.sh")},
+                      {"claude_repo": claude_doc("*", "./a.sh"), "agy_repo": agy_doc("", "./a.sh")},
+                      {"claude_repo": claude_doc("Bash", "./log.sh", event="PostToolUse")},
+                      {"claude_repo": claude_doc("Bash", "stile hook pre-tool-use")},
+                      {"agy_repo": agy_doc("run_command", "./deny.sh", enabled=False)}):
+            self.assertEqual(self.warnings(**files), [], files)
+
+    def test_a_hook_file_that_does_not_parse_is_unknown_not_a_crash(self):
+        statuses = [r.status for r in self.check(claude_repo=b"{nope", agy_repo=b"[1]")]
+        self.assertIn("unknown", statuses)
+        self.assertNotIn("warn", statuses)
 
 
 class SharedGitReads(unittest.TestCase):
