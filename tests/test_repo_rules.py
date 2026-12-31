@@ -282,6 +282,29 @@ class SchemaTest(unittest.TestCase):
         self.assertIn("G-PRUNE", result.summary)
 
 
+class RegexThatNeverMatchesTest(unittest.TestCase):
+    def dm1(self, regex):
+        text = f"schema = 1\n[[guard.rules]]\nid = \"G-R\"\nmatch = {{ argv = [\"x\"], regex = '{regex}' }}\nuse = \"u\"\nwhy = \"w\"\n"
+        m = manifest.attach(M, {"example-app": text})
+        self.assertEqual(m.repo("example-app").manifest_error, "", regex)
+        [result] = [r for r in doctor.check_dm1(m, "wsl", None) if r.detail["repo"] == "example-app"]
+        return result
+
+    def test_a_regex_no_command_can_meet_is_warned(self):
+        for regex in (r"./build\.sh", r"\./build\.sh", r"^\./build", "MSBuild /t", "^dotNet test", "--release build",
+                      r"-Mode test", r"\bMake all"):
+            with self.subTest(regex):
+                result = self.dm1(regex)
+                self.assertEqual(result.status, "warn")
+                self.assertIn("G-R", result.summary)
+
+    def test_a_regex_that_can_meet_one_is_not(self):
+        for regex in ("cargo (build|test)", r"make\s+All", "git commit -S", "(?i)MSBuild", "Make all|make all", "X?make all",
+                      r"\S+ build", "[Mm]ake all", r".cargo test"):
+            with self.subTest(regex):
+                self.assertEqual(self.dm1(regex).status, "ok")
+
+
 # TOML and regex text that raises something other than a schema error
 BLOWS_UP = (
     RULES.replace("cargo (build|test|clippy)", "a{99999999999}"),
