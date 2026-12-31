@@ -7,6 +7,12 @@ Linux)
     d=$(cd "$(dirname "$0")" && pwd)
     # as root through wsl.exe -u root, HOME is /root: take the owner's home from where this launcher lives
     case $d in */.local/share/stile/bin) HOME=${d%/.local/share/stile/bin}; export HOME ;; esac
+    # agy runs this before every model call: start no Python while no warning waits for any conversation
+    if [ "$*" = "hook pre-invocation --format agy" ]; then
+        set -- "$HOME"/.local/state/stile/guard/agy-warnings/*
+        [ -e "$1" ] || { echo '{}'; exit 0; }
+        set -- hook pre-invocation --format agy
+    fi
     # The Claude hook runs before every shell command of every agent: start no Python for one that no guard rule can
     # match. Only a filter built from the machine file as it is now may skip; any doubt runs the guard.
     f=$d/guard-filter.awk

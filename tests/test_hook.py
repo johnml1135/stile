@@ -362,6 +362,63 @@ class AgyHookTest(Base):
         self.assertEqual([e["action"] for e in events], ["warn", "block"])
         self.assertEqual(events[0]["session"], "conv-123")
 
+    def shown(self, conversation="conv-123", now=1001.0):
+        out = json.loads(hook.pre_invocation(json.dumps({"conversationId": conversation, "invocationNum": 1}),
+                                             paths=self.paths, now=now))
+        return [s["systemMessage"]["systemMessage"] for s in out.get("injectSteps", [])]
+
+    def test_a_warning_is_shown_once_to_its_own_conversation(self):
+        self.set_warn()
+        for _ in range(2):  # the same warning twice before a model call is shown once
+            self.assertEqual(self.run_hook(agy_hook_json("git worktree prune")), ("{}", 0))
+        self.assertEqual(self.shown("conv-other"), [])
+        [text] = self.shown()
+        self.assertIn("warning [G-PRUNE]", text)
+        self.assertEqual(self.shown(), [])
+        self.assertEqual(hook.pre_invocation(json.dumps({"conversationId": "conv-123"}), paths=self.paths), "{}")
+
+    def test_two_conversations_keep_their_own_warnings(self):
+        self.set_warn()
+        other = agy_hook_json("pkill -f x").replace("conv-123", "conv-456")
+        self.run_hook(agy_hook_json("git worktree prune"))
+        self.run_hook(other)
+        [mine] = self.shown()
+        [theirs] = self.shown("conv-456")
+        self.assertIn("G-PRUNE", mine)
+        self.assertIn("G-PKILL", theirs)
+
+    def test_old_warnings_are_not_shown_and_their_files_go(self):
+        self.set_warn()
+        self.run_hook(agy_hook_json("git worktree prune"))
+        folder = os.path.join(self.paths.state, "guard", state.WARNINGS_DIR)
+        [name] = os.listdir(folder)
+        later = os.path.getmtime(os.path.join(folder, name)) + state.WARNING_TTL_S + 1
+        self.assertEqual(self.shown("conv-other", now=later), [])
+        self.assertEqual(os.listdir(folder), [])
+        self.run_hook(agy_hook_json("git worktree prune"))  # stored at 1000.0
+        self.assertEqual(self.shown(now=1001.0 + state.WARNING_TTL_S), [])
+
+    def test_a_warning_that_cannot_be_stored_or_read_changes_no_decision(self):
+        self.set_warn()
+        os.makedirs(os.path.join(self.paths.state, "guard"), exist_ok=True)
+        with open(os.path.join(self.paths.state, "guard", state.WARNINGS_DIR), "w") as f:
+            f.write("a file where the folder should be")
+        self.assertEqual(self.run_hook(agy_hook_json("git worktree prune")), ("{}", 0))
+        self.assertEqual(self.shown(), [])
+        self.set_block()
+        self.assertEqual(json.loads(self.run_hook(agy_hook_json("git worktree prune"))[0])["decision"], "deny")
+        with open(os.path.join(self.paths.state, "guard", "errors.log")) as f:
+            self.assertIn("warning", f.read())
+        for stdin in ("junk", "[]", "{}"):
+            self.assertEqual(hook.pre_invocation(stdin, paths=self.paths), "{}", stdin)
+
+    def test_cli_pre_invocation_prints_one_json_object(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch("sys.stdin", io.StringIO('{"conversationId": "c"}')), \
+                mock.patch("sys.stdout", out), mock.patch("stile.guard.hook.detect", return_value=P):
+            code = cli.main(["hook", "pre-invocation", "--format", "agy"])
+        self.assertEqual((code, out.getvalue().strip()), (0, "{}"))
+
     def test_polling_respects_is_daemon_and_uses_agy_hint(self):
         self.set_block()
         out, code = self.run_hook(agy_hook_json("sleep 120"))
