@@ -1510,6 +1510,32 @@ def repo_hits(rule: Rule, call: Call, simples: list[Simple], facts: GitFacts) ->
                for s in simples)
 
 
+def _alternates(pattern: str) -> bool:
+    """Whether the pattern has a `|` outside every group and class."""
+    bare = re.sub(r"\\.|\[(?:\\.|[^\]\\])*\]", "", pattern, flags=re.DOTALL)
+    while (less := re.sub(r"\([^()]*\)", "", bare)) != bare:
+        bare = less
+    return "|" in bare
+
+
+def never_matches(pattern: str) -> str:
+    """Why a manifest `regex` cannot meet any command in repo_hits, or "". The text it meets starts with the program's
+    bare name in lower case; only the pattern's plain leading text is judged."""
+    if _alternates(pattern):
+        return ""
+    body = re.sub(r"^(\^|\\A|\\b)+", "", pattern)
+    if re.match(r"\\?\.\\?/", body):
+        return "it starts with ./, and the program is its bare name"
+    if body.startswith("-") or body.startswith("\\-"):
+        return "it starts with an option, and the text starts with the program's name"
+    name = re.match(r"(?:[A-Za-z0-9_]|\\?-)*", body).group()
+    if body[len(name):len(name) + 1] in ("?", "*", "{"):
+        name = name[:-1]  # the last character is optional or repeated
+    if name != name.lower():
+        return "the program's name has a capital, and it is matched in lower case"
+    return ""
+
+
 def _under(path: str, base: str, p: Placement) -> bool:
     mod = ntpath if p == "windows" else posixpath
     a, b = mod.normcase(mod.normpath(path)), mod.normcase(mod.normpath(base))

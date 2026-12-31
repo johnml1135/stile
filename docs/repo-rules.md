@@ -40,6 +40,9 @@ Every field must hold on one command of the line that acts on the repo.
 - `regex`: matched from the start of the command's words joined by one space, the program as its bare name in lower case,
   wrappers removed. `cargo (build|test)` refuses `/usr/bin/cargo test`, not `grep "cargo test" notes.md` or a commit
   message. A line that cannot be parsed meets no repo rule. In `machine.toml` a `regex` searches the whole line.
+  A `regex` does not step over options as `argv` does: `cargo test` does not meet `cargo +nightly test`. Doctor D-M1
+  warns for a `regex` that can never match: one that starts with `./`, with an option, or with a capital in the
+  program's name.
 
 ## Which repo a command acts on
 

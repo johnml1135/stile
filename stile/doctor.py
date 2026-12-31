@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 from . import __version__, cli, clones, confine, gitx, placement, spawn
 from .errors import StileError, Usage
 from . import paths as paths_mod
+from .guard import rules as guard_rules
 from .guard import state as guard_state
 from .machine import PLACEMENTS, Machine, Placement, RepoFacts, digest_of
 
@@ -950,12 +951,15 @@ def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
                             f"fix .stile/manifest.toml in {repo.name} on main, then: stile manifest refresh {repo.name}", **base))
         elif repo.manifest is None:
             continue  # a manifest is optional; only a repo that wants tool checks or worktree rules has one
-        elif repo.manifest.dropped_rules:
-            ids = ", ".join(repo.manifest.dropped_rules)
-            out.append(_res("D-M1", p, "warn", f"{repo.name}: manifest rule {ids} is not used: machine.toml has that id",
-                            f"rename it in .stile/manifest.toml of {repo.name}", **base))
         else:
-            out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({len(repo.manifest.tools)} tools)", **base))
+            problems = [f"manifest rule {i} is not used: machine.toml has that id" for i in repo.manifest.dropped_rules]
+            problems += [f"manifest rule {r.id} never matches: {why}" for r in repo.manifest.rules
+                         if r.match.regex and (why := guard_rules.never_matches(r.match.regex))]
+            if problems:
+                out.append(_res("D-M1", p, "warn", f"{repo.name}: " + "; ".join(problems),
+                                f"change it in .stile/manifest.toml of {repo.name}", **base))
+            else:
+                out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({len(repo.manifest.tools)} tools)", **base))
     return out
 
 
