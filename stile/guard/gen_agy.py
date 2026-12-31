@@ -5,7 +5,8 @@ import json
 import ntpath
 import os
 import shutil
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from ..errors import Refused
 
@@ -14,6 +15,32 @@ if TYPE_CHECKING:
     from ..paths import Paths
 
 HOOK_NAME = "stile"
+
+
+@dataclass(frozen=True, slots=True)
+class Difference:
+    """One way the programs are allowed to differ (ADR 0014)."""
+    kind: Literal["event", "message", "input", "answer"]
+    name: str  # the hook event, the rule whose message differs, or what differs
+    reason: str
+    instead: str  # the nearest equivalent used
+
+
+# The whole list. tests/test_repo_rules.py holds both programs to it, and doctor D-X13 reads the events.
+DIFFERENCES = (
+    Difference("event", "PreInvocation", "agy's answer to a tool call cannot carry a warning without also deciding it",
+               "Claude is shown the warning in the PreToolUse answer"),
+    Difference("event", "SessionEnd", "agy has no such event", "nothing: stile wires it for neither program"),
+    Difference("event", "UserPromptSubmit", "agy has no such event", "nothing: stile wires it for neither program"),
+    Difference("message", "G-POLL", "the programs start a background command with different tool arguments",
+               "each message names its own program's way"),
+    Difference("input", "tool names", "Claude runs a command with Bash or PowerShell, agy with run_command",
+               "the shell of agy's command is taken from the placement"),
+    Difference("input", "background commands", "Claude says run_in_background, agy says IsDaemon",
+               "either one is exempt from the polling rule"),
+    Difference("answer", "a call that passes or only warns", "an \"allow\" from agy's hook can approve a risky command",
+               "Claude is answered with nothing or a message, agy with {}"),
+)
 
 
 def _cmd(p: Placement, paths: Paths, kind: str) -> str:
