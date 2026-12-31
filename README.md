@@ -162,7 +162,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `guard status\|events\|block\|fix\|check` | Manage guardrail rules. |
 | `hook session-start\|pre-tool-use` | Agent hook entry points. |
 | `notice set\|clear` | Set or clear the profile notice. |
-| `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)). |
+| `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)); its `[[guard.rules]]` are refused by the guard hook ([repo rules](docs/repo-rules.md)). |
 | `run [--class <c>] [--placement <p>] -- <cmd>` | Run a command in a priority class or on the other placement ([docs/run.md](docs/run.md), [docs/run-class.md](docs/run-class.md)). |
 | `result <run id or key>` | Show the state, exit code and log of a keyed or detached run ([docs/run-class.md](docs/run-class.md)). |
 | `reap <pid>...` | Kill a process you can prove you own (WSL only). |

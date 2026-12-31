@@ -10,7 +10,8 @@ Linux)
     # The Claude hook runs before every shell command of every agent: start no Python for one that no guard rule can
     # match. Only a filter built from the machine file as it is now may skip; any doubt runs the guard.
     f=$d/guard-filter.awk
-    if [ "$*" = "hook pre-tool-use" ] && [ -f "$f" ] && cmp -s "$d/guard-filter.toml" "$HOME/.config/stile/machine.toml"; then
+    if [ "$*" = "hook pre-tool-use" ] && [ -f "$f" ] && cmp -s "$d/guard-filter.toml" "$HOME/.config/stile/machine.toml" \
+        && ! [ "$HOME/.local/state/stile/manifests" -nt "$f" ]; then
         input=$(cat)
         printf '%s\n' "$input" | LC_ALL=C awk -f "$f"
         [ $? -eq 10 ] && exit 0

@@ -8,6 +8,7 @@ Runs on a timer (installed by `stile install`); each run appends to <state>/heal
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -818,6 +819,9 @@ def heal(m: Machine, p: Placement, *, dry: bool, only: set[str] | None = None) -
         return acts  # fail closed: the work volume is the base of every other repair
     if not dry:  # read each repo's manifest from origin/main (both placements) before anything uses its rules
         m, _ = manifest.refresh_machine(m, p, paths_for(p, os.environ).state)  # an unread repo keeps its cached copy; doctor D-M1 reports a bad one
+        with contextlib.suppress(Exception):  # a filter left stale only costs time: the launcher then runs the guard
+            from .install import refresh_filter
+            refresh_filter(m, p, paths_for(p, os.environ))
     if not only:
         acts += heal_audit(p, dry, audit_script=m.placements["wsl"].audit_script if p == "wsl" else None)
         acts += heal_dotnet_tool_cache(dry)

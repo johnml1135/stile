@@ -255,6 +255,7 @@ class Manifest(_Json):
     build_data: tuple[str, ...] = ()  # [build] data: file name patterns that are never build output, wherever they sit
     worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
     worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
+    rules: tuple[Rule, ...] = ()  # [[guard.rules]]: what the guard hook refuses when a command acts on this repo
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +319,7 @@ class Rule(_Json):
     why: str
     enforcers: tuple[Literal["shim", "claude", "codex"], ...]
     blocks: bool = True  # False: the rule only ever warns, even in block mode (it never stops work)
+    allow_env: str | None = None  # a manifest rule only: off when the hook's own environment has this set to 1
 
 
 @dataclass(frozen=True, slots=True)

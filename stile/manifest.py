@@ -20,17 +20,18 @@ from types import MappingProxyType
 
 from . import cli, gitx, pathglob
 from .errors import MachineError
-from .machine import Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Tool, _Validator
+from .machine import Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Rule, Tool, _ENV_KEY, _NOTE, _RULE_ID, _Validator
 
 MANIFEST_PATH = ".stile/manifest.toml"
 _MODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_RULE_MATCH = frozenset({"argv", "argv_any", "flags_any", "flags_none", "regex"})  # what the command's text alone can tell
 
 
 class _ManifestValidator(_Validator):
-    def manifest(self, raw: dict, repo: RepoFacts) -> Manifest:
+    def manifest(self, raw: dict, repo: RepoFacts, taken: frozenset[str]) -> Manifest:
         # `seed` and `build.incremental` are accepted and never read: stile builds nothing, and repositories still carry them
-        t = self.table(raw, "", {"schema", "build", "seed", "tools", "worktree"}, ("schema",))
+        t = self.table(raw, "", {"schema", "build", "seed", "tools", "worktree", "guard"}, ("schema",))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
         modes = self.modes(t.get("build", {}))
@@ -38,7 +39,30 @@ class _ManifestValidator(_Validator):
         tools = self.tools(t.get("tools", []))
         keep, clean = self.worktree_rules(t.get("worktree", {}))
         return Manifest(modes=MappingProxyType(modes), tools=tools, build_outputs=outputs, build_data=data,
-                        worktree_keep=keep, worktree_clean=clean)
+                        worktree_keep=keep, worktree_clean=clean, rules=self.guard_rules(t.get("guard", {}), taken))
+
+    def guard_rules(self, v, taken: frozenset[str]) -> tuple[Rule, ...]:
+        """[[guard.rules]]: refusals for the guard hook only. Data: nothing here is ever run."""
+        raw = self.table(v, "guard", {"rules"}).get("rules", [])
+        if not isinstance(raw, list):
+            self.fail("guard.rules", "must be an array of tables")
+        out, seen = [], set()
+        line = lambda x, kk: self.str_(x, kk, _NOTE, "one line, at most 300 characters")
+        for i, r in enumerate(raw):
+            k = f"guard.rules[{i}]"
+            t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements"}, ("id", "match", "use", "why"))
+            rid = self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'")
+            if rid in seen or rid in taken:
+                self.fail(f"{k}.id", f"duplicate rule id {rid} (machine.toml's ids are taken too)")
+            seen.add(rid)
+            self.table(t["match"], f"{k}.match", _RULE_MATCH)
+            match = self.match(t["match"], f"{k}.match")
+            out.append(Rule(
+                id=rid, match=match, use=line(t["use"], f"{k}.use"), why=line(t["why"], f"{k}.why"), enforcers=("claude",),
+                placements=self.get(t, "placements", k, lambda x, kk: self.subset(x, kk, PLACEMENTS), PLACEMENTS),
+                blocks=self.get(t, "blocks", k, self.bool_, True),
+                allow_env=self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None)))
+        return tuple(out)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes", "outputs", "data", "incremental"})
@@ -97,24 +121,25 @@ class _ManifestValidator(_Validator):
         return tuple(out)
 
 
-def parse(text: str, repo: RepoFacts) -> Manifest:
+def parse(text: str, repo: RepoFacts, *, taken: frozenset[str] | set[str] = frozenset()) -> Manifest:
     """The manifest for `repo` from its file text; MachineError names the repo's manifest and the bad key."""
     source = f"{repo.name} {MANIFEST_PATH}"
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise MachineError(source, "file", f"is not valid TOML: {e}") from e
-    return _ManifestValidator(source).manifest(raw, repo)
+    return _ManifestValidator(source).manifest(raw, repo, frozenset(taken))
 
 
-def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
-    """`repo` carrying the facts its manifest text declares; blank or None text clears them."""
+def with_manifest(repo: RepoFacts, text: str | None, taken: frozenset[str] = frozenset()) -> RepoFacts:
+    """`repo` carrying the facts its manifest text declares; blank or None text clears them. `taken`: machine.toml's
+    rule ids, which a manifest rule may not use."""
     base = dataclasses.replace(repo, manifest=None, manifest_error="", manifest_unconfirmed=False,
                                worktree_rules_unknown=False)
     if not text or not text.strip():
         return base
     try:
-        mf = parse(text, repo)
+        mf = parse(text, repo, taken=taken)
     except MachineError as e:
         try:
             declared = "worktree" in tomllib.loads(text)
@@ -124,8 +149,13 @@ def with_manifest(repo: RepoFacts, text: str | None) -> RepoFacts:
     return dataclasses.replace(base, manifest=mf)
 
 
+def rule_ids(m: Machine) -> frozenset[str]:
+    return frozenset(r.id for r in m.guardrails.rules)
+
+
 def attach(m: Machine, texts: Mapping[str, str | None]) -> Machine:
-    return dataclasses.replace(m, repos=tuple(with_manifest(r, texts.get(r.name)) if r.name in texts else r for r in m.repos))
+    taken = rule_ids(m)
+    return dataclasses.replace(m, repos=tuple(with_manifest(r, texts.get(r.name), taken) if r.name in texts else r for r in m.repos))
 
 
 # ---- the cache and origin/main ----
@@ -201,7 +231,8 @@ def refresh_status(m: Machine, p: Placement, repo: RepoFacts, state: str) -> tup
     Returns the repo with its facts and "ok" (read or unchanged since the cached sha) or "unconfirmed" (no clone, no
     origin/main, or git failed: the cached copy stands and nothing is overwritten with an absence)."""
     cached = read_cache(state, repo.name)
-    keep = repo if cached is None else with_manifest(repo, cached)  # nothing cached and nothing readable: the repo as it was given
+    taken = rule_ids(m)
+    keep = repo if cached is None else with_manifest(repo, cached, taken)  # nothing cached and nothing readable: the repo as it was given
     clone = repo.clone(m, p)
     ref = f"refs/remotes/origin/{repo.main}"
     if not os.path.isdir(clone):
@@ -214,7 +245,7 @@ def refresh_status(m: Machine, p: Placement, repo: RepoFacts, state: str) -> tup
         return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
     sha = head.out.strip()
     if cached is not None and read_key(state, repo.name) == sha:
-        return with_manifest(repo, cached), "ok"
+        return with_manifest(repo, cached, taken), "ok"
     tree = gitx.run_git(m, p, clone, "ls-tree", "--name-only", sha, "--", MANIFEST_PATH, check=False)
     if tree.code != 0:
         return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
@@ -225,7 +256,7 @@ def refresh_status(m: Machine, p: Placement, repo: RepoFacts, state: str) -> tup
             return dataclasses.replace(keep, manifest_unconfirmed=True), "unconfirmed"
         text = shown.out
     write_cache(state, repo.name, text, sha)
-    return with_manifest(repo, text), "ok"
+    return with_manifest(repo, text, taken), "ok"
 
 
 def refresh(m: Machine, p: Placement, repo: RepoFacts, state: str) -> RepoFacts:
@@ -261,7 +292,7 @@ def attach_cached(m: Machine, p: Placement, state: str) -> Machine:
             except OSError:  # an unwritable state dir: the repo has no manifest facts, doctor says why
                 out.append(dataclasses.replace(with_manifest(r, None), manifest_unconfirmed=True))
             continue
-        out.append(dataclasses.replace(with_manifest(r, text), manifest_unconfirmed=unconfirmed))
+        out.append(dataclasses.replace(with_manifest(r, text, rule_ids(m)), manifest_unconfirmed=unconfirmed))
     return dataclasses.replace(m, repos=tuple(out))
 
 
@@ -279,9 +310,11 @@ def cmd_manifest(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     state = paths_for(p, os.environ).state
     repos = [m.repo(args.repo)] if args.repo else [r for r in m.repos if p in r.placements]
     rows, lines = {}, []
+    if args.action == "refresh":
+        repos = [refresh(m, p, r, state) for r in repos]
+        from .install import refresh_filter  # install imports this module
+        refresh_filter(m, p, paths_for(p, os.environ))
     for r in repos:
-        if args.action == "refresh":
-            r = refresh(m, p, r, state)
         rows[r.name] = r.manifest.to_json() if r.manifest else None
         what = r.manifest_error or (f"{len(r.manifest.tools)} tools" if r.manifest else "no manifest")
         lines.append(f"{r.name}: {what}")

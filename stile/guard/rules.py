@@ -649,9 +649,50 @@ def norm0(word: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
-def strip_wrappers(words: Sequence[str]) -> list[str]:
+_STILE_RUN_ARGS = {"--placement", "--class", "--name", "--memory-max", "--key", "--reuse-pass", "--cwd", "--timeout"}
+
+
+def _stile_run(words: Sequence[str], p: Placement | None) -> tuple[int, str | None]:
+    """(how many of `words` are `stile run` and its options, its --cwd). (0, None) when `words` is not a `stile run`
+    of a command on this placement: one sent to the other placement is that placement's to judge."""
+    if len(words) < 3 or norm0(words[0]) != "stile" or words[1] != "run":
+        return 0, None
+    i, cwd = 2, None
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] == "--":
+            i += 1
+            break
+        opt, eq, value = words[i].partition("=")
+        if opt in _STILE_RUN_ARGS and not eq:
+            i += 1
+            value = words[i] if i < len(words) else ""
+        if opt == "--placement" and value != p:
+            return 0, None
+        if opt == "--cwd":
+            cwd = value
+        i += 1
+    return (i, cwd) if i < len(words) else (0, None)
+
+
+def _wrapper_cwd(words: Sequence[str], p: Placement) -> str | None:
+    """The folder a wrapper before the command moves into: `env -C DIR` or `stile run --cwd DIR`."""
+    for i, w in enumerate(words):
+        name = norm0(w)
+        if name == "stile":
+            return _stile_run([*words[i:], "cmd"], p)[1]
+        if name == "env":
+            for j in range(i + 1, len(words)):
+                opt, eq, value = words[j].partition("=")
+                if opt in ("-C", "--chdir"):
+                    return value if eq else (words[j + 1] if j + 1 < len(words) else None)
+                if not (words[j].startswith("-") or _ASSIGN.match(words[j])):
+                    break
+    return None
+
+
+def strip_wrappers(words: Sequence[str], p: Placement | None = None) -> list[str]:
     """The words of the command that actually runs: keywords, assignments (sh `X=1`, PowerShell `$x =`, `[void]`)
-    and wrappers (env, sudo, xargs, ...) removed."""
+    and wrappers (env, sudo, xargs, `stile run` on placement `p`, ...) removed."""
     w, i = list(words), 0
     while i < len(w):
         t = w[i]
@@ -666,6 +707,9 @@ def strip_wrappers(words: Sequence[str]) -> list[str]:
             w[i] = _w(glued.group(1), getattr(t, "quoted", False))
             continue
         name = norm0(t)
+        if skip := _stile_run(w[i:], p)[0]:
+            i += skip
+            continue
         if name not in _WRAPPERS:
             break
         i += 1
@@ -1112,16 +1156,19 @@ def _walk(items: list, where: _Where, out: Simples, call: Call, depth: int) -> N
         if isinstance(it, Scope):
             _walk(it.items, _Where(where.cwd, list(where.stack)) if it.isolated else where, out, call, depth)
             continue
-        argv = strip_wrappers(it.words)
+        argv = strip_wrappers(it.words, p)
+        cwd = where.cwd
+        if argv and (moved := _wrapper_cwd(it.words[:len(it.words) - len(argv)], p)):
+            cwd = resolve(where.cwd, moved, p, env)
         if not argv:
             if it.redirects:
-                out.append(Simple(tuple(it.words), (), where.cwd, tuple(it.redirects)))
+                out.append(Simple(tuple(it.words), (), cwd, tuple(it.redirects)))
             continue
         piped: tuple[str, ...] = ()
         prev = out[-1] if out else None
         if norm0(it.words[0]) == "xargs" and prev is not None and prev.argv and norm0(prev.argv[0]) in ("echo", "printf"):
             piped = tuple(w for w in prev.argv[1:] if not w.startswith("-"))[1 if norm0(prev.argv[0]) == "printf" else 0:]
-        out.append(Simple(tuple(it.words), tuple(argv), where.cwd, tuple(it.redirects), piped))
+        out.append(Simple(tuple(it.words), tuple(argv), cwd, tuple(it.redirects), piped))
         name = norm0(argv[0])
         if name in _CD or name in _PUSHD:
             args = [a for a in argv[1:] if not a.startswith("-")]
@@ -1142,7 +1189,7 @@ def _walk(items: list, where: _Where, out: Simples, call: Call, depth: int) -> N
             if inner is None:
                 out.raw.append(script[0])  # past the limit or unparseable: raw text for regex and reads (M-7)
             else:
-                _walk(inner, _Where(where.cwd, list(where.stack)), out, call, depth + 1)
+                _walk(inner, _Where(cwd, list(where.stack)), out, call, depth + 1)
 
 
 # ---------------------------------------------------------------- matching
