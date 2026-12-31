@@ -4,8 +4,9 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
-from stile import manifest
+from stile import manifest, runclass
 from stile.errors import MachineError
 from stile.guard import hook
 from stile.paths import paths_for
@@ -143,6 +144,30 @@ class ExampleTest(unittest.TestCase):
     def test_the_example_manifest_parses(self):
         with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "manifest.example.toml"), encoding="utf-8") as f:
             self.assertEqual([r.id for r in manifest.parse(f.read(), M.repo("example-app")).rules], ["G-CARGO"])
+
+
+class LabelTest(unittest.TestCase):
+    """stile#220: a run started outside every declared repo is labelled with the repo its command names."""
+
+    def label(self, cmd, cwd=ROOT):
+        with mock.patch.object(runclass.admit, "repo_of", return_value="work"), \
+                mock.patch.object(runclass, "worktree_of", return_value="-"):
+            return runclass.labels(M, "wsl", cmd, cwd)
+
+    def test_a_manifest_path_into_a_worktree_gives_that_repo_and_worktree(self):
+        for cmd in (["cargo", "test", "--manifest-path", MP], ["cargo", "test", f"--manifest-path={MP}"],
+                    ["bash", "-c", f"cd {WT} && cargo test"]):
+            self.assertEqual(self.label(cmd), ("example-app", "topic"), cmd)
+
+    def test_two_repos_or_none_keep_the_old_label(self):
+        for cmd in (["diff", f"{CLONE}/a", f"{OTHER}/a"], ["ls"], ["cargo", "test", "--manifest-path", "/srv/x/Cargo.toml"]):
+            self.assertEqual(self.label(cmd), ("work", "-"), cmd)
+
+    def test_a_start_folder_in_a_declared_repo_keeps_its_label(self):
+        self.assertEqual(self.label(["cargo", "test", "--manifest-path", MP], cwd=OTHER), ("work", "-"))
+
+    def test_two_worktrees_of_one_repo_give_the_repo_only(self):
+        self.assertEqual(self.label(["diff", f"{WT}/a", f"{CLONE}/a"]), ("example-app", "-"))
 
 
 if __name__ == "__main__":
