@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,6 +26,9 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = os.path.realpath(tmp.name)
+        home = mock.patch.dict(os.environ, {n: self.dir for n in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")})
+        home.start()
+        self.addCleanup(home.stop)
         self.state = os.path.join(self.dir, "run-class")
         self.clock = [1000.0]
         self.ran = []
@@ -500,7 +504,14 @@ class DetachTests(Base):
     JOB = {"argv": ARGV, "klass": "normal", "label": None, "memory_max": 1024, "key": "k", "ttl": None, "repo": "r",
            "textfile_dir": "/t"}
 
-    def launch(self, rc=0, available=True):
+    def environ(self):
+        return {"SECRET": "a$b", runclass.SCOPE_ENV: "normal:abc123:0", "HOME": self.dir,
+                "XDG_RUNTIME_DIR": os.path.join(self.dir, "runtime")}
+
+    def jobs(self):
+        return [n for _, _, names in os.walk(self.dir) for n in names if n.endswith(".job")]
+
+    def launch(self, rc=0, available=True, environ=None):
         seen = []
 
         def fake(argv, **kw):
@@ -509,7 +520,7 @@ class DetachTests(Base):
         with mock.patch.object(runclass, "systemd_available", lambda **kw: available), \
                 mock.patch.object(runclass, "is_windows", return_value=False):
             rid = detached.launch(self.state, {**self.JOB, "cwd": self.dir}, run=fake,
-                                  environ={"SECRET": "a$b", runclass.SCOPE_ENV: "normal:abc123:0"})
+                                  environ=self.environ() if environ is None else environ)
         return rid, seen
 
     def test_the_unit_gets_a_private_job_file_and_no_environment_on_its_command_line(self):
@@ -519,12 +530,16 @@ class DetachTests(Base):
         self.assertIn(f"--unit=stile-detached-{rid}.service", argv)
         self.assertNotIn("--scope", argv)
         self.assertNotIn("a$b", " ".join(argv))
-        path = detached.job_path(self.state, rid)
+        path = argv[-1]
+        self.assertTrue(path.startswith(self.environ()["XDG_RUNTIME_DIR"] + os.sep), path)
+        self.assertFalse(path.startswith(self.state), path)
         if os.name == "posix":
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with open(path) as f:
             job = json.load(f)
-        self.assertEqual((job["environ"], job["argv"], job["memory_max"]), ({"SECRET": "a$b"}, ARGV, 1024))
+        self.assertEqual(job["environ"]["SECRET"], "a$b")
+        self.assertNotIn(runclass.SCOPE_ENV, job["environ"])
+        self.assertEqual((job["argv"], job["memory_max"]), (ARGV, 1024))
         self.assertEqual(results.state_of(results.load(self.state, rid)), "waiting")
 
     def test_refused_without_systemd_or_when_the_unit_does_not_start(self):
@@ -532,17 +547,59 @@ class DetachTests(Base):
             with self.assertRaises(Refused):
                 self.launch(**kw)
         self.assertEqual(results.records(self.state), [])
+        self.assertEqual(self.jobs(), [])
+
+    def test_without_a_runtime_dir_it_is_refused_and_nothing_is_written(self):
+        with self.assertRaisesRegex(Refused, "XDG_RUNTIME_DIR"):
+            self.launch(environ={"HOME": self.dir})
+        self.assertEqual((self.jobs(), results.records(self.state)), ([], []))
+
+    def test_a_job_file_that_cannot_be_written_in_full_is_removed(self):
+        real = json.dump
+
+        def full(obj, f, **kw):
+            if "environ" in obj:
+                f.write("{")
+                raise OSError(28, "No space left on device")
+            real(obj, f, **kw)
+        with mock.patch.object(detached.json, "dump", full), self.assertRaises(Refused):
+            self.launch()
+        self.assertEqual((self.jobs(), results.records(self.state)), ([], []))
+
+    def test_an_interrupted_launch_leaves_no_job_file(self):
+        def interrupted(argv, **kw):
+            raise KeyboardInterrupt
+        with mock.patch.object(runclass, "systemd_available", lambda **kw: True), \
+                mock.patch.object(runclass, "is_windows", return_value=False), self.assertRaises(KeyboardInterrupt):
+            detached.launch(self.state, {**self.JOB, "cwd": self.dir}, run=interrupted, environ=self.environ())
+        self.assertEqual(self.jobs(), [])
+
+    def test_a_unit_that_cannot_read_its_job_file_removes_it(self):
+        rid, ((*_, path),) = self.launch()
+        with open(path, "w") as f:
+            f.write("{")
+        with self.assertRaises(ValueError):
+            detached.main([path])
+        self.assertEqual(self.jobs(), [])
+
+    def test_job_files_of_dead_records_are_swept(self):
+        rid, ((*_, path),) = self.launch()
+        detached.sweep(self.state, self.environ())
+        self.assertTrue(os.path.exists(path))  # still within its launch grace
+        results.update(self.state, rid, pid=2 ** 22 + 1)
+        detached.sweep(self.state, self.environ())
+        self.assertEqual(self.jobs(), [])
 
     def test_the_unit_removes_the_job_file_and_logs_why_it_could_not_run(self):
-        rid, _ = self.launch()
+        rid, ((*_, path),) = self.launch()
 
         def boom(job):
             raise Refused("no pressure signal")
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         with mock.patch.dict(os.environ):
-            self.assertEqual(detached.main([detached.job_path(self.state, rid)], execute=boom), 1)
-        self.assertFalse(os.path.exists(detached.job_path(self.state, rid)))
+            self.assertEqual(detached.main([path], execute=boom), 1)
+        self.assertFalse(os.path.exists(path))
         with open(results.log_path(self.state, rid)) as f:
             self.assertIn("no pressure signal", f.read())
 
@@ -569,6 +626,7 @@ sys.exit(detached.main(sys.argv[1:], execute=execute))
                    f" flush=True)\ntime.sleep(60)\n")
         p = subprocess.Popen([sys.executable, "-c", starter], stdout=subprocess.PIPE, text=True, start_new_session=True,
                              env={**os.environ, "PYTHONPATH": root})
+        self.addCleanup(shutil.rmtree, detached.jobs_dir(self.state, os.environ), ignore_errors=True)
         rid = p.stdout.readline().strip()
         self.addCleanup(p.stdout.close)
         os.killpg(p.pid, signal.SIGKILL)

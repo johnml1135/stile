@@ -178,6 +178,7 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
         code, info = runclass.run_classed(m, p, args.klass, cmd, label=args.name, memory_max=memory_max,
                                           state_dir=state_dir, textfile_dir=textfile_dir)
         return {"exit_code": code, **info, "_exit": code} if args.json else {"_exit": code}
+    detached.sweep(state_dir, os.environ)
     cwd = admit.safe_cwd()
     job = {"argv": cmd, "klass": args.klass, "label": args.name, "memory_max": memory_max, "key": key, "ttl": ttl,
            "repo": admit.repo_of(cwd), "cwd": cwd, "textfile_dir": textfile_dir}
@@ -248,6 +249,7 @@ def _configure_result(p: argparse.ArgumentParser) -> None:
 
 def cmd_result(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     state_dir = _dirs(p)[0]
+    detached.sweep(state_dir, os.environ)
     rec = results.find(state_dir, args.what)
     if not rec:
         raise Refused(f"no result recorded for {args.what}")
