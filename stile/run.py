@@ -8,9 +8,11 @@ See docs/run.md.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 
@@ -205,9 +207,15 @@ def execute(m: Machine, p: Placement, job: dict, state_dir: str, *, rid: str | N
         if run_id:
             env[results.JOINS_ENV] = ",".join(filter(None, (env.get(results.JOINS_ENV), run_id)))
             env[results.VOID_ENV] = results.void_path(state_dir, run_id)
-        code, more = runclass.run_classed(m, p, klass, job["argv"], label=job["label"], memory_max=job["memory_max"],
-                                          state_dir=state_dir, textfile_dir=job["textfile_dir"], environ=env, run_id=run_id,
-                                          admit_wait_fn=admit_wait_fn)
+        # without a record the command still gets a void path, so `touch "$STILE_RUN_VOID"` works; an outer run's is
+        # kept, so touching it voids that run
+        needs_void = not run_id and results.VOID_ENV not in env
+        with tempfile.TemporaryDirectory(prefix="stile-void-") if needs_void else contextlib.nullcontext() as spare:
+            if spare:
+                env[results.VOID_ENV] = os.path.join(spare, "void")
+            code, more = runclass.run_classed(m, p, klass, job["argv"], label=job["label"], memory_max=job["memory_max"],
+                                              state_dir=state_dir, textfile_dir=job["textfile_dir"], environ=env,
+                                              run_id=run_id, admit_wait_fn=admit_wait_fn)
         info.update(more)
         return code
 

@@ -146,6 +146,8 @@ stile result <run id or key> [--json]
 
 **Reuse is for checks only:** a reused pass makes no build output in the worktree. **Leave `--key` out when any input is
 unknown.** stile never computes or guesses a key.
+The key must cover the directory and the repository the check runs in, not just the command: stile adds only the repo's
+folder name, so two subfolders, or two repos of one name, otherwise share results.
 
 - `K` is 1 to 200 of `A-Z a-z 0-9 . _ : / = -`. The identity is the key, the exact argv and the repo of the working
   directory, so one key with another command never matches.
@@ -175,8 +177,9 @@ unknown.** stile never computes or guesses a key.
 - `stile result` shows the state (`waiting`, `running`, `finished`, `lost`), the command's exit code, whether it is
   reusable, the times and the log. Its own exit code: 0 a finished result was found, 10 still waiting or running, 11 lost,
   1 no record.
-- Records and logs are in `<state>/run-class/results/`: the newest 500, at most 7 days. A record that cannot be read is no
-  record, so the command runs.
+- Records and logs are in `<state>/run-class/results/`: the newest 500, at most 7 days, readable by the user only. A record that
+  cannot be read or lacks a field is no record, so the command runs; `stile result <key>` then refuses rather than show an
+  older run.
 - `stile hook session-start` lists, in at most 5 lines, the detached runs started in this worktree that are running, or
-  finished and not yet read with `stile result`.
+  finished or lost and not yet read with `stile result`.
 - A reused or joined call counts in `stile_run_reused_total` or `stile_run_joined_total`, not as a run.
