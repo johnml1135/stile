@@ -11,13 +11,69 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import heal, scratch
+from stile import gitx, heal, scratch
 from stile.errors import MachineError
-from stile.machine import ScratchFacts
+from stile.machine import ScratchFacts, load
 from tests.fixtures import git, machine_from_raw, min_raw
 
 HOUR = 3600
 SID = "11111111-2222-3333-4444-555555555555"
+
+
+class RepositoryTest(unittest.TestCase):
+    """Exercise the git decisions on both hosts, even where the /proc survey is unavailable."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        m = load(str(Path(__file__).parent / "data" / "machine.toml"))
+        self.run_checks = scratch._Run(m, "wsl", time.time(), str(root), "", "")._repo_reason
+        self.repo = root / "repo"
+        git("init", "-b", "main", str(self.repo), cwd=root)
+        (self.repo / "a").write_text("a\n")
+        git("add", "a", cwd=self.repo)
+        git("commit", "-m", "one", cwd=self.repo)
+        git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.repo)
+
+    def reason(self):
+        return self.run_checks(str(self.repo))
+
+    def test_clean_staged_deletion_and_untracked_replacement(self):
+        self.assertIsNone(self.reason())
+        git("rm", "a", cwd=self.repo)
+        self.assertIsNone(self.reason())
+        (self.repo / "a").write_text("mine")
+        self.assertIn("untracked", self.reason())
+
+    def test_unchecked_entries_and_index_lock(self):
+        git("update-index", "--assume-unchanged", "a", cwd=self.repo)
+        (self.repo / "a").write_text("hidden")
+        self.assertIn("unchecked", self.reason())
+        (self.repo / ".git" / "index.lock").touch()
+        self.assertIn("locks", self.reason())
+
+    def test_changes_stash_and_detached_commit(self):
+        (self.repo / "a").write_text("edited\n")
+        self.assertIn("modified", self.reason())
+        git("stash", "push", cwd=self.repo)
+        self.assertIn("stash", self.reason())
+        git("stash", "pop", cwd=self.repo)
+        git("checkout", "--detach", cwd=self.repo)
+        git("commit", "-am", "detached", cwd=self.repo)
+        self.assertIn("local-only", self.reason())
+
+    def test_an_unstaged_deletion_does_not_refresh_the_index(self):
+        index = self.repo / ".git" / "index"
+        (self.repo / "a").unlink()
+        before = index.stat().st_mtime_ns
+        self.assertIsNone(self.reason())
+        self.assertEqual(index.stat().st_mtime_ns, before)
+
+    def test_failure_warning_timeout_and_unmerged_deletions_are_not_clean(self):
+        for result in (gitx.GitResult((), 1, "", "", False), gitx.GitResult((), 0, "", "warning", False),
+                       gitx.GitResult((), 0, "", "", True), gitx.GitResult((), 0, "DD a\0", "", False)):
+            with self.subTest(result=result), mock.patch.object(gitx, "run_git", return_value=result):
+                self.assertIsNotNone(self.reason())
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "scratch cleanup is WSL only: it reads /proc")
@@ -302,9 +358,45 @@ class KeptTest(ScratchCase):
             self.skipTest("running as root")
         self.kept("cannot read")
 
-    def test_a_clean_pushed_repo_is_still_a_persons_call(self):
+    def test_an_empty_unreadable_overlay_work_folder_is_ignored(self):
+        work = self.folder / "scratchpad" / "ov" / "work" / "work"
+        work.mkdir(parents=True)
+        work.chmod(0)
+        self.assertEqual(self.sweep(dry=True)[0][0], "would")
+        self.assertEqual(work.stat().st_mode & 0o777, 0)
+        self.deleted()
+
+    def test_a_clean_pushed_repo_does_not_keep_the_folder(self):
         self.repo(pushed=True)
-        self.kept("holds 1 git repository, a person decides")
+        self.deleted()
+
+    def test_a_repo_with_a_local_only_commit_keeps_the_folder(self):
+        self.repo()
+        self.kept("has local-only commits")
+        [folder] = scratch.survey(self.m, "wsl", **self.kw())
+        self.assertTrue(folder.manual)
+
+    def test_a_repo_with_untracked_files_keeps_the_folder(self):
+        self.repo("clean", pushed=True)
+        d = self.repo(pushed=True)
+        (d / " ").write_text("keep\n")
+        self.kept("has untracked files")
+
+    def test_a_repo_with_a_stash_keeps_the_folder(self):
+        d = self.repo(pushed=True)
+        (d / "a").write_text("changed\n")
+        git("stash", "push", "-m", "keep", cwd=d)
+        self.kept("has a stash")
+
+    def test_a_repo_with_modified_files_keeps_the_folder(self):
+        d = self.repo(pushed=True)
+        (d / "a").write_text("changed\n")
+        self.kept("has modified files")
+
+    def test_a_repo_with_only_deleted_files_does_not_keep_the_folder(self):
+        d = self.repo(pushed=True)
+        (d / "a").unlink()
+        self.deleted()
 
     def test_a_git_file_and_a_bare_repo_anywhere_below_count(self):
         deep = self.folder / "scratchpad" / "a" / "b"

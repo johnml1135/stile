@@ -4,9 +4,10 @@
 `[placements.wsl.scratch]`, and `stile scratch` lists them without touching anything. WSL only: it reads `/proc`.
 
 Every check that cannot answer keeps the folder; only "not found" means absent. A folder holding a git repository is
-never deleted: no git is run on it, a person decides. A session is live when `<config dir>/sessions/<pid>.json` names a
-pid that runs with that `procStart`; its folder is the one its own transcript's `scratchpadDirectory` field names. While
-any live session's folder is not known, only a folder that an ended session's transcript names may go.
+checked with git and is kept when its local commits, stash, untracked files or non-deletion changes cannot be proven
+absent. A session is live when `<config dir>/sessions/<pid>.json` names a pid that runs with that `procStart`; its
+folder is the one its own transcript's `scratchpadDirectory` field names. While any live session's folder is not known,
+only a folder that an ended session's transcript names may go.
 """
 from __future__ import annotations
 
@@ -20,9 +21,9 @@ import shutil
 import stat
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from . import cli, confine, worktree_state
+from . import cli, confine, gitx, worktree_state
 from .machine import Machine, Placement
 
 TMP = "/tmp"
@@ -43,6 +44,8 @@ class Folder:
     quiet_since: float | None  # the newest mtime or ctime of anything in it, itself included; None: it could not be judged
     size: int  # bytes on disk
     kept: str | None  # why it must not be deleted, or None
+    manual: bool = False  # a repository needs a person's decision
+    overlay_work: tuple[str, ...] = ()  # must pass rmdir before any recursive removal
 
 
 # ---------------------------------------------------------------- which folders are a running session's
@@ -199,22 +202,31 @@ class _Walk:
     size: int = 0
     error: str | None = None
     mounted: bool = False
-    repos: int = 0  # folders holding a `.git`, and git dirs not named `.git`
+    repos: list[str] = field(default_factory=list)  # folders holding a `.git`, and git dirs not named `.git`
+    overlay_work: list[str] = field(default_factory=list)
 
 
 def _walk(top: str, st: os.stat_result, stop_after: float) -> _Walk:
     """Stats everything under `top` without following a symlink or entering another filesystem. Stops at the first entry
     changed after `stop_after`: such a folder is neither listed nor deleted."""
     w = _Walk(max(st.st_mtime, st.st_ctime), st.st_blocks * 512)
-    stack = [top]
+    stack = [(top, st)]
     while stack and w.newest <= stop_after:
-        d = stack.pop()
+        d, dst = stack.pop()
         try:
-            with os.scandir(d) as it:
-                entries = list(it)
+            try:
+                with os.scandir(d) as it:
+                    entries = list(it)
+            except PermissionError:
+                # Overlayfs leaves a mode-000 work directory. Link count alone cannot rule out regular files.
+                if (d[len(top):].endswith("/ov/work/work") and dst.st_uid == os.getuid()
+                        and stat.S_IMODE(dst.st_mode) == 0 and dst.st_nlink == 2):
+                    w.overlay_work.append(d)
+                    continue
+                raise
             names = {e.name for e in entries}
             if ".git" not in d[len(top):].split(os.sep) and (".git" in names or {"HEAD", "objects", "refs"} <= names):
-                w.repos += 1
+                w.repos.append(d)
             for e in entries:
                 s = e.stat(follow_symlinks=False)
                 w.newest = max(w.newest, s.st_mtime, s.st_ctime)
@@ -223,7 +235,7 @@ def _walk(top: str, st: os.stat_result, stop_after: float) -> _Walk:
                     if s.st_dev != st.st_dev:
                         w.mounted = True
                     else:
-                        stack.append(e.path)
+                        stack.append((e.path, s))
         except OSError as e:
             w.error = f"cannot read {d}: {e.strerror}"
     return w
@@ -301,6 +313,49 @@ class _Run:
     def fresh(self) -> "_Run":
         return _Run(self.m, self.p, self.now, self.home, self.proc, self.mounts)
 
+    def _repo_reason(self, path: str) -> str | None:
+        """Only an ordinary checkout can be disposable. A git dir may also hold another tree's index and refs."""
+        gd = os.path.join(path, ".git")
+        st = _stat(gd, follow=False)
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            return "not a standalone checkout"
+        if any(_stat(os.path.join(gd, name), follow=False)
+               for name in ("worktrees", "modules", *worktree_state.GIT_LOCK_NAMES)):
+            return "has linked worktrees, submodules or git locks"
+        if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                                        "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")):
+            return "git environment could redirect the check"
+
+        # Pin both paths so git cannot fall back to a parent repository. Keep status from refreshing the index:
+        # even a survey would reset the quiet clock. Stop at the first reason, including warnings about unreadable files.
+        checks = (
+            ("status", "--porcelain=v1", "-z", "-uno", "--ignore-submodules=none"),
+            ("ls-files", "-z", "-v", "--cached", "--others", "--exclude-standard"),
+            ("stash", "list", "-1"),
+            ("rev-list", "-1", "--all", "--not", "--remotes"),
+        )
+        for command in checks:
+            result = gitx.run_git(self.m, self.p, path, "--git-dir=.git", "--work-tree=.", *gitx.SAFETY,
+                                  *command, env={"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"},
+                                  timeout_s=30, check=False)
+            if result.code or result.timed_out or result.err:
+                return f"git {command[0]} could not be checked"
+            if not result.out:
+                continue
+            if command[0] == "stash":
+                return "has a stash"
+            if command[0] == "rev-list":
+                return "has local-only commits"
+            if not result.out.endswith("\0"):
+                return f"incomplete git {command[0]} output"
+            for row in result.out[:-1].split("\0"):
+                if command[0] == "status":
+                    if not row.startswith((" D ", "D  ")) or len(row) <= 3:
+                        return "has modified files"
+                elif not row.startswith("H ") or len(row) <= 2:  # ? untracked, S skip-worktree, lowercase assume-unchanged
+                    return "has untracked files or unchecked index entries"
+        return None
+
     def assess(self, path: str, quiet_hours: float) -> Folder | None:
         """The folder's state, or None when it is not a scratch folder of ours or changed within `quiet_hours`."""
         try:
@@ -313,16 +368,28 @@ class _Run:
         w = _walk(path, st, stop)
         if w.newest > stop:
             return None
+        # A large folder can take many git reads. Do those before the final session, KEEP, mount and process checks.
+        if w.repos and not w.error and not w.mounted:
+            try:
+                if _mounted_under(path, self.mounts):
+                    w.mounted = True
+                else:
+                    for repo in w.repos:
+                        if why := self._repo_reason(repo):
+                            count = len(w.repos)
+                            noun = "repository" if count == 1 else "repositories"
+                            reason = f"holds {count} git {noun}, a person decides: {os.path.relpath(repo, path)} {why}"
+                            return Folder(path, w.newest, w.size, _text(reason), manual=True)
+            except Unknown as e:
+                return Folder(path, w.newest, w.size, _text(str(e)))
         reason = self._refusal(path, w)
-        return Folder(path, w.newest, w.size, None if reason is None else _text(reason))
+        return Folder(path, w.newest, w.size, None if reason is None else _text(reason), overlay_work=tuple(w.overlay_work))
 
     def _refusal(self, path: str, w: _Walk) -> str | None:
         """Why the folder must stay. The order is the walk's answers, then sessions, KEEP, mounts and, last, processes."""
         try:
             if w.error:
                 return w.error
-            if w.repos:
-                return f"holds {w.repos} git repositor{'y' if w.repos == 1 else 'ies'}, a person decides"
             for scratchpad, pid in self.live().folders.items():
                 if _inside(scratchpad, path):
                     return f"its session is running (pid {pid})"
@@ -381,6 +448,17 @@ def _delete(path: str) -> None:
     shutil.rmtree(path, onexc=retry)
 
 
+def _remove_overlay_work(top: str, work: str) -> None:
+    """Prove emptiness with rmdir, without following any parent replaced by a symlink since the survey."""
+    parts = os.path.relpath(work, top).split(os.sep)
+    with contextlib.ExitStack() as stack:
+        parent = None
+        for d in (top, *parts[:-1]):
+            parent = os.open(d, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        os.rmdir(parts[-1], dir_fd=parent)
+
+
 def sweep(m: Machine, p: Placement, *, dry: bool, now: float | None = None, tmp: str | None = None, home: str | None = None,
           proc: str | None = None, mounts: str | None = None, delete: Callable[[str], None] = _delete,
           report: Callable[[str, str], None] = lambda status, text: None) -> list[tuple[str, str]]:
@@ -412,6 +490,9 @@ def sweep(m: Machine, p: Placement, *, dry: bool, now: float | None = None, tmp:
             if only_name:
                 say("would", f"would delete {what}" + (" (report-only)" if facts.report_only else ""))
                 continue
+            # Check every unreadable overlay directory before touching any files.
+            for work in f.overlay_work:
+                _remove_overlay_work(path, work)
             delete(path)
             say("fixed", f"deleted {what}")
         except Exception as e:  # noqa: BLE001 - it reads foreign files

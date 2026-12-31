@@ -71,6 +71,7 @@ class DoctorCtx:
     guard_status: Callable[[], dict | None] = lambda: None
     agents_notify_failures: Callable[[], dict] = lambda: {}  # targets the last agents notice could not reach
     agents_survey: Callable[[], dict | None] = lambda: None  # `stile agents` result; None = not asked (tests) or unreadable
+    scratch_manual: Callable[[], tuple[int, int] | None] = lambda: None  # bytes, count needing a person's decision
     repo_machine_path: str | None = None  # the tracked copy named by placements.windows.machine_source (read on W)
     # Host-check fakes (doctor_hosts.py). See that module's docstring for each contract.
     registry: Callable[[str], dict | None] = lambda key: None
@@ -1046,8 +1047,17 @@ def default_ctx(m: Machine, p: Placement, *, only: str | None = None, local: boo
                      other_doctor=None if local else other_doctor, env=os.environ, listdir=_listdir,
                      find_clones=_find_clones, mtime=_mtime, exists=os.path.exists, guard_status=guard_status,
                      repo_machine_path=repo_path, registry=_registry, systemctl=_systemctl, probe=_probe,
-                     powershell=powershell, which=shutil.which, late=late,
+                     powershell=powershell, which=shutil.which, late=late, scratch_manual=lambda: _scratch_manual(m, p),
                      agents_survey=lambda: _agents_survey(m, p), proc_reader=_proc_reader(p), agents_notify_failures=lambda: _agents_failures(p))
+
+
+def _scratch_manual(m: Machine, p: Placement) -> tuple[int, int] | None:
+    from . import scratch
+    try:
+        sizes = [f.size for f in scratch.survey(m, p) if f.manual]
+    except (OSError, scratch.Unknown):
+        return None
+    return sum(sizes), len(sizes)
 
 
 def _agents_failures(p: Placement) -> dict:

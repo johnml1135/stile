@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from stile import cli, gitx, heal, worktree_state as ws, worktrees
+from stile import cli, gitx, heal, scratch, worktree_state as ws, worktrees
 from tests import fixtures
 from tests.fixtures import git, two_clones
 from tests.test_scratch import ScratchCase
@@ -1400,7 +1400,7 @@ class TrimNoLossTest(NoLossCase):
 
 
 class ScratchSweepTest(ScratchCase):
-    """The scratch cleanup (ADR 0010): a folder holding a repository survives a heal, whoever outside uses it."""
+    """Scratch cleanup (ADR 0010) must leave local work intact when it removes a disposable clone."""
 
     def survives(self):
         self.assertEqual(heal.heal_scratch(self.m, "wsl", False, **self.kw()), [])
@@ -1429,8 +1429,64 @@ class ScratchSweepTest(ScratchCase):
         self.survives()
         self.assertEqual(git("show", ":staged", cwd=outside), "s")
 
-    def test_a_repo_an_outside_clone_borrows_from(self):
+    def test_keep_protects_a_repo_an_outside_clone_borrows_from(self):
         repo, borrower = self.repo(pushed=True), self.root / "borrower"
         git("clone", "--shared", str(repo), str(borrower), cwd=self.root)
+        (self.folder / "KEEP").touch()  # git records the dependency only in the borrower
         self.survives()
         self.assertEqual(git("log", "--format=%s", cwd=borrower), "one")
+
+    def test_deleted_files_are_still_in_the_remote(self):
+        repo = self.repo(pushed=True)
+        (repo / "a").unlink()
+        [act] = heal.heal_scratch(self.m, "wsl", False, **self.kw())
+        self.assertEqual(act["status"], "fixed")
+        self.assertFalse(repo.exists())
+        self.assertEqual(git("show", "main:a", cwd=self.root / "repo-origin.git"), "a")
+
+    def test_clean_repo_with_an_outside_worktree(self):
+        repo, outside = self.repo(pushed=True), self.root / "outside"
+        git("worktree", "add", "-b", "side", str(outside), cwd=repo)
+        (outside / "a").write_text("staged\n")
+        git("add", "a", cwd=outside)
+        self.survives()
+        self.assertEqual(git("show", ":a", cwd=outside), "staged")
+
+    def test_a_new_untracked_file_between_surveys(self):
+        repo = self.repo(pushed=True)
+        with self.during_second_look(lambda _: (repo / "new").write_text("mine")):
+            self.survives()
+        self.assertEqual((repo / "new").read_text(), "mine")
+
+    def test_an_unreadable_overlay_work_dir_with_a_file_blocks_the_whole_deletion(self):
+        work = self.folder / "scratchpad" / "ov" / "work" / "work"
+        work.mkdir(parents=True)
+        (work / "hidden").write_text("mine")
+        self.unreadable(work)
+        [act] = heal.heal_scratch(self.m, "wsl", False, **self.kw())
+        self.assertEqual(act["status"], "failed")
+        work.chmod(0o700)
+        self.assertEqual((work / "hidden").read_text(), "mine")
+        self.assertTrue((self.folder / "scratchpad" / "note.txt").exists())
+
+    def test_replacing_an_overlay_parent_with_a_symlink_does_not_remove_an_outside_directory(self):
+        ov = self.folder / "scratchpad" / "ov"
+        work = ov / "work" / "work"
+        work.mkdir(parents=True)
+        work.chmod(0)
+        if os.access(work, os.R_OK):
+            self.skipTest("running as root")
+        outside = self.root / "outside"
+        (outside / "work" / "work").mkdir(parents=True)
+        remove = scratch._remove_overlay_work
+
+        def swap(top, path):
+            ov.rename(self.root / "original")
+            ov.symlink_to(outside, target_is_directory=True)
+            remove(top, path)
+
+        with mock.patch.object(scratch, "_remove_overlay_work", swap):
+            [act] = heal.heal_scratch(self.m, "wsl", False, **self.kw())
+        self.assertEqual(act["status"], "failed")
+        self.assertTrue((outside / "work" / "work").is_dir())
+        self.assertTrue(self.folder.is_dir())

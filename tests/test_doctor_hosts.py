@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from stile import doctor, doctor_hosts
+from stile import doctor, doctor_hosts, scratch
 from stile import paths as paths_mod
 from stile.doctor import Proc
 from tests.fixtures import validate
@@ -394,6 +394,28 @@ class WslChecks(unittest.TestCase):
         self.assertEqual(result(Host(L_ENV, run=self.df(690, 10)), "wsl", "D-L9").status, "fail")
         self.assertEqual(result(Host(L_ENV, run=self.df(300, 200)), "wsl", "D-L9").status, "fail")
         self.assertEqual(result(Host(L_ENV), "wsl", "D-L9").status, "unknown")
+
+    def test_dl9_reports_kept_scratch_size_and_listing_command(self):
+        raw = _raw()
+        raw["placements"]["wsl"]["scratch"] = {}
+        m = validate(raw)
+        folders = [scratch.Folder("a", NOW, 3 * GIB, "has a stash", manual=True),
+                   scratch.Folder("b", NOW, 5 * GIB, None),
+                   scratch.Folder("c", NOW, GIB, "its session is running"),
+                   scratch.Folder("d", NOW, 2 * GIB, "has local-only commits", manual=True)]
+        ctx = dataclasses.replace(Host(L_ENV, run=self.df(690, 60)).ctx(),
+                                  scratch_manual=lambda: doctor._scratch_manual(m, "wsl"))
+        with mock.patch.object(scratch, "survey", return_value=folders):
+            r = doctor_hosts.check_dl9(m, "wsl", ctx)
+        self.assertEqual(r.status, "warn")
+        self.assertEqual(r.detail["scratch_manual_bytes"], 5 * GIB)
+        self.assertEqual(r.detail["scratch_manual_folders"], 2)
+        self.assertIn("5.0 GiB of scratch awaits manual review", r.summary)
+        self.assertIn("stile scratch", r.summary)
+        with mock.patch.object(scratch, "survey", side_effect=scratch.Unknown("unreadable")):
+            unknown = doctor_hosts.check_dl9(m, "wsl", ctx)
+        self.assertEqual(unknown.status, "warn")
+        self.assertIn("scratch size unknown", unknown.summary)
 
     WORK = "/home/you/work"
 

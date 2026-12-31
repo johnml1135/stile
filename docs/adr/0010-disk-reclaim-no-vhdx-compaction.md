@@ -54,7 +54,8 @@ reach.
 - Scratch folders of ended Claude sessions are deleted by age, whatever the disk holds (owner, 2026-12-23): they filled
   40 GB of a system disk, and the operating system's temp expiry did not keep up. Opt-in per machine
   (`[placements.wsl.scratch]`), 48 hours quiet by default, and every check that cannot answer keeps the folder. A folder
-  holding a git repository is left to a person ([docs/scratch.md](../scratch.md)).
+  holding a git repository is left to a person unless each checkout has no local work beyond deletions
+  ([#213](https://github.com/johnml1135/stile/issues/213), [docs/scratch.md](../scratch.md)).
 
 ## Consequences
 - A full disk of live data only warns: it needs a person, a bigger disk or less data.

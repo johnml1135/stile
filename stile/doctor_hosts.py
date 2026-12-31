@@ -852,7 +852,18 @@ def check_dl9(m, p, ctx):
     status, rows = _disks_here(m, p, free)
     if problems:
         status = "fail"
-    return _res("D-L9", p, status, "; ".join(problems + rows), None if status == "ok" else "resize the disk or free space")
+    detail = {}
+    if wsl.scratch is not None:
+        manual = ctx.scratch_manual()
+        if manual is None:
+            rows.append("scratch size unknown, check `stile scratch`")
+        else:
+            size, count = manual
+            detail.update(scratch_manual_bytes=size, scratch_manual_folders=count)
+            if count:
+                rows.append(f"{size / GIB:.1f} GiB of scratch awaits manual review, list with `stile scratch`")
+    return _res("D-L9", p, status, "; ".join(problems + rows),
+                None if status == "ok" else "resize the disk or free space", **detail)
 
 
 _BTRFS_META = re.compile(r"^Metadata,\w+: Size:(\d+), Used:(\d+)", re.MULTILINE)

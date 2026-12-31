@@ -12,7 +12,8 @@ report_only = false       # true: heal only says what it would delete
 
 Without the table nothing happens. WSL only: it reads `/proc`. `<tmp>` is `/tmp`.
 
-`stile scratch` (read only) lists every folder quiet for `list_after_hours`: when it will be deleted, or why it is kept.
+`stile scratch` (read only) lists every folder quiet for `list_after_hours`, when it will be deleted, or why it is kept.
+Doctor D-L9 totals the size of folders marked "a person decides", counting each once even if it holds several repositories.
 Each deletion is a line with its size in the heal log (`<state>/heal/heal.jsonl`, `stile heal --digest`).
 
 ## What keeps a folder
@@ -20,9 +21,7 @@ Each deletion is a line with its size in the heal log (`<state>/heal/heal.jsonl`
 A folder goes only when all of these hold; a check that cannot answer keeps it, and only "not found" counts as absent.
 
 1. Its name is 12 digits, it is a real directory (not a symlink) and this user owns it.
-2. It holds no git repository: no `.git` file or folder, and no directory with `HEAD`, `objects` and `refs`, anywhere
-   below. It is listed with "holds N git repositories, a person decides" and its size. A git bundle, or files that are the
-   work tree of a repository elsewhere with no `.git` inside, do not count: they are ordinary scratch files here.
+2. Every repository it holds is an ordinary checkout with no local work other than deleted files (see below).
 3. No running session names it. A session is running when `<config dir>/sessions/<pid>.json` names a pid that runs with
    that `procStart`; its folder is the `scratchpadDirectory` of the environment record in its transcript
    `<config dir>/projects/*/<session id>.jsonl`. A mention of a folder elsewhere is not that. The config dirs are those of
@@ -36,17 +35,32 @@ A folder goes only when all of these hold; a check that cannot answer keeps it, 
 7. No filesystem is mounted on or under it.
 8. No process has its cwd, an executable, a mapped file or an open file under it, or names it on its command line.
 
+An unreadable, mode-000 `ov/work/work` directory owned by this user with two links is treated as an empty overlayfs
+work directory for the listing. Before deleting any files, heal tries to remove each such directory with `rmdir`.
+If it contains even one file or the removal fails, heal stops there and reports the failure. Other unreadable
+directories keep the folder.
+
 ## Why a git repository keeps a folder
 
-A repository can be used from outside the folder (a separate git dir, a linked worktree, a clone that borrows its
-objects), and git often keeps no pointer back, so no check of the folder can tell. On the machine this was built on,
-7 of 87 folders held a repository, though they held over half the space: a person can clear those by hand.
+For each checkout, `git status --porcelain -uno` must show only staged or unstaged deletions, if anything.
+`git ls-files` checks for untracked files outside the standard ignores and index entries marked assume-unchanged
+or skip-worktree. Any of these keeps the folder, as does a stash (`git stash list`) or a commit reachable only
+locally (`git rev-list --all --not --remotes`). These reads use local remote-tracking refs and do not fetch.
+Ignored files are ordinary scratch data.
+
+A failed check, a bare or separate git directory, a gitfile, linked worktrees, submodule metadata or a git lock
+also leaves the decision to a person. The listing names the first repository that needs attention.
+
+**Use `KEEP` if another clone borrows objects from here.** A `git clone --shared` records that dependency only in
+the borrower. Deleting an otherwise clean source can break the borrower. Git bundles and files with their git
+directory elsewhere and no `.git` inside count as ordinary scratch files.
 
 ## Deleting
 
-A due folder is judged, then judged again from a fresh look right before it is deleted in place: its changes first, then
-sessions, `KEEP`, mounts and, last, processes. No symlink is followed. Two passes at once are harmless: what one finds
-already gone is not a failure. An error on one folder keeps that one (or what is left of it) and is reported.
+A due folder is judged, then judged again from a fresh look right before it is deleted in place. Each pass checks
+changes and repositories first, then sessions, `KEEP`, mounts and, last, processes. No symlink is followed. Two passes
+at once are harmless. A folder already gone is no failure. An error on one folder keeps that one (or what is left
+of it) and is reported.
 
 ## What can still go wrong
 
