@@ -202,3 +202,87 @@ re-admit loops per caller) are listed as pending. A store that holds less than t
 `--write` also writes `cpu-digest-<date>.txt` and `.json` under `<state>/cpu-digest/` and drops that report's own files older
 than 30 days. `stile-digest.timer` (user, daily 06:30, persistent) runs `stile-digest.service` for it: a oneshot in
 `stile-background.slice` at `Nice=19` with idle IO. A store that does not answer fails the run, so the unit shows failed.
+
+## The scorecard
+
+```
+stile scorecard collect [--day D] [--backfill N]   # idempotent; a plain run redoes the last 3 complete days
+stile scorecard [--day D] [--repo R] [--json]      # at most 25 lines, flags first
+python3 -m sqlite3 <state>/scorecard.sqlite 'select ...'
+```
+
+One SQLite file, `<state>/scorecard.sqlite` (`--db` picks another), with `run` (one row per build or test run, kept 90
+days), `day_repo`, `day_machine`, `day_writer` and `flag`. Days are complete local days. `stile-digest.service` runs `collect` each
+morning. No model and no estimate: a number that cannot be had is NULL, prints `no data` and is never green. Flags only
+warn; the exit code is nonzero only when collecting failed.
+
+**The log.** The machine file declares, per repo, the log its build and test tool writes, one JSON object a line. A stile
+without this command rejects the key, so update stile first.
+
+```toml
+[scorecard.repos.example-app]
+log = "{git_common}/receipts/runs.jsonl"   # or {cache}/..., {home}/...
+everything = "all"                         # the target value that means the whole suite
+release_modes = ["release"]                # never counted as whole-suite runs
+build_dirs = ["target"]                    # build folders inside a worktree
+[scorecard.repos.example-app.fields]       # ours = theirs; only ts (UTC, ISO 8601) is required; dots reach into objects
+ts = "ts"
+mode = "mode"
+target = "packages"
+worktree = "worktree"
+head = "head"
+tree = "tree"                              # a hash of the content that was built
+filter = "filter"                          # the test filter: "" is none, absent is not recorded
+wait_s = "slot_s"
+build_s = "build_s"
+test_s = "test_s"
+total_s = "total_s"
+exit = "exit"
+compiled = "units"                         # over 0: something was compiled
+written_bytes = "disk.bytes"               # bytes the run sent to disk, not build folder growth
+```
+
+`run` is unique on the repo and a hash of the line. A line without its newline waits for the next collect. When the log's
+writer has trimmed away lines that were never read, days before what is left show `no data` for the run counts: a log must
+hold more than the time between two collects. A day has no run counts either when the log is missing or empty at this
+collect, or has no line in the day or after it (a quiet day and a log that stopped being written look the same until the
+next line). Collecting a day again after its sources are gone keeps what was stored. A tool that logs a test and its inner build as two lines counts two runs.
+
+**Other sources.** CPU and writes per repo are `stile_cwd_*` (every process in the repo, agents too; net of cancelled
+writes); runs for CPU per run are `stile_run_total`. A series that did not exist before the day is read with
+`increase_pure`: plain `increase` ignores a new counter's first value. Disks are the placement's `disks`. Linux gives
+out device names at boot, so each disk reading is matched to the device its mount point was on in the same scrape and the
+steps are added up, across restarts too; a reading with no match, or none in the 3 days before, makes that disk and day
+`no data`. Writes between the last scrape and a shutdown are not measured. Merged commits
+are first-parent commits on the base branch by commit time. Worktrees and build folders are looked at as they are, so only
+the day just ended has them. Idle is 3 days with no change to the folder, HEAD, index or last reflog entry. Build size is
+allocated bytes, so extents shared by reflink count in each worktree.
+
+**Writers.** Two lists that overlap and are never added: folder labels (`stile_cwd_write_bytes_total`, net) and run kinds
+(`stile_run_write_bytes_total` by repo label and kind, with the number of runs). A job's bytes are counted on the day it ends.
+
+**Rules.** A rule fires when the value is over its limit, or over 1.5 times the median of the 14 days before (at least 7
+with data) and also over the rule's floor, on two days running; `run_written_gb` and `other_written_gb` fire at once. A value over
+on one day only is printed under its own heading. Replace a limit in the machine file:
+
+```toml
+[scorecard.limits]
+disk_written_gb = 700
+```
+
+| rule | value per day | default limit | median floor |
+|---|---|---|---|
+| `cpu_per_run_s` | repo CPU seconds / `stile run` runs | median only | 300 |
+| `disk_written_gb`, `repo_written_gb` | GB written, per disk and per repo | 500, 100 | 200, 20 |
+| `free_lost_gb` | free GB lost, per disk | 30 | 10 |
+| `worktrees`, `worktrees_idle` | counts | 60, 30 | 20, 10 |
+| `build_gb` | build folders, GB | 60 | 20 |
+| `repeats` | runs whose worktree, mode, target, filter and tree had passed; without tree (head is used) or filter, "at most" | 200 | 50 |
+| `whole_suite` | target is `everything` and filter is `""`; not known when not recorded | median only | 3 |
+| `recompiles` | compiled although worktree, mode, target, head and tree had passed before | 100 | 30 |
+| `repeat_failures` | the same worktree, mode, target, filter and tree failing again (needs tree); shows the exit code | 30 | 10 |
+| `wait_h` | slot wait hours | 12 | 2 |
+| `run_written_gb` | the largest single write of one logged run; and every run kind's total for the day | 50 | at once |
+| `other_written_gb` | GB written by each folder label that is not a declared repo | 200 | at once |
+
+CPU hours and merged commits are shown side by side and no rule divides one by the other; the failed share has no rule.

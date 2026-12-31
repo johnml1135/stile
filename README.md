@@ -173,6 +173,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `view` | Full-screen terminal page of every agent by lead, with transcripts, diffs and summaries (WSL only, read-only). |
 | `metrics status\|query` | Check target health or run an instant PromQL/MetricsQL query against the local metrics store ([docs/metrics.md](docs/metrics.md)). |
 | `cpu report` | Summarize CPU usage and waste from the local metrics store (`--since 24h`, `--write`). |
+| `scorecard [collect\|sql]` | Daily per-repo CPU, disk, worktree, build and test numbers in SQLite, with limits that only warn ([docs/metrics.md](docs/metrics.md#the-scorecard)). |
 | `claude update` | Run the one daily Claude Code update and prune unused versions (WSL only; [docs/claude-updates.md](docs/claude-updates.md)). |
 | `scratch` | List ended Claude session scratch folders due for deletion or kept ([docs/scratch.md](docs/scratch.md), WSL only). |
 | `agy prune` | List or prune old ended Antigravity CLI brain/conversation data (dry run unless `--apply`, WSL only). |

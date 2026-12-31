@@ -173,6 +173,14 @@ enforcers = ["claude"]
 use = "stile worktree remove <path> (a build dir inside the worktree may be deleted by hand)"
 why = "Deleting or moving away a worktree, a clone, a worktrees folder or the repos root by hand (rm, find -delete, xargs rm, mv) skips every stile safety check and leaves no record of who removed it."
 
+# `stile scorecard` (docs/metrics.md): each repo's build and test log, and limits.
+# [scorecard.repos.example-app]
+# log = "{git_common}/receipts/runs.jsonl"
+# build_dirs = ["bin", "obj"]
+# fields = { ts = "timeUtc", mode = "mode", target = "target", worktree = "worktree", head = "head", tree = "tree", filter = "filter", total_s = "totalSeconds", exit = "exitCode", written_bytes = "disk.bytes" }
+# [scorecard.limits]
+# disk_written_gb = 700
+
 # The local metrics stack on WSL is required and on by default (docs/metrics.md); this table only tunes it.
 # Opting out: enabled = false plus reason = "..." (doctor warns; an opt-out with no reason fails).
 # [placements.wsl.metrics]

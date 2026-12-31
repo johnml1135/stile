@@ -222,6 +222,30 @@ class Tool(_Json):
     placements: tuple[Placement, ...] = ("windows", "wsl")
 
 
+# What `stile scorecard` reads from a repo's build and test log: one JSON object a line, declared in the machine file
+# ([scorecard.repos.<name>]).
+SCORECARD_FIELDS = ("ts", "mode", "target", "worktree", "head", "tree", "filter", "wait_s", "build_s", "test_s", "total_s",
+                    "exit", "compiled", "written_bytes")
+SCORECARD_RULES = ("cpu_per_run_s", "disk_written_gb", "repo_written_gb", "free_lost_gb", "worktrees", "worktrees_idle",
+                   "build_gb", "repeats", "whole_suite", "recompiles", "repeat_failures", "wait_h", "run_written_gb",
+                   "other_written_gb")
+
+
+@dataclass(frozen=True, slots=True)
+class LogDecl(_Json):
+    log: str  # may hold {git_common}, {cache} and {home}
+    fields: Mapping[str, str]  # one of SCORECARD_FIELDS -> the key in the line (dots reach into nested objects)
+    everything: str | None = None  # the target value that means the whole suite
+    release_modes: tuple[str, ...] = ()  # modes that are never counted as a whole-suite run
+    build_dirs: tuple[str, ...] = ()  # names of build folders inside a worktree
+
+
+@dataclass(frozen=True, slots=True)
+class ScorecardFacts(_Json):
+    repos: Mapping[str, LogDecl] = MappingProxyType({})
+    limits: Mapping[str, float] = MappingProxyType({})  # rule -> absolute limit, over the default in scorecard.py
+
+
 @dataclass(frozen=True, slots=True)
 class Manifest(_Json):
     """The repo's own rules, read from `.stile/manifest.toml` at origin/main (docs/adr/0007)."""
@@ -384,6 +408,7 @@ class Machine(_Json):
     lanes: LaneFacts = LaneFacts()
     agents: AgentsFacts = AgentsFacts()
     queue: QueueFacts = QueueFacts()
+    scorecard: ScorecardFacts = ScorecardFacts()
 
     def repo(self, name: str) -> RepoFacts:
         for r in self.repos:
@@ -560,7 +585,7 @@ class _Validator:
 
     # -- top level
     def machine(self, raw: dict, digest: str) -> Machine:
-        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes", "agents", "queue"},
+        t = self.table(raw, "", {"schema", "machine", "placements", "repos", "guardrails", "adopt_keep", "lanes", "agents", "queue", "scorecard"},
                        ("schema", "machine", "placements"))
         if self.int_(t["schema"], "schema") != 1:
             self.fail("schema", "must be 1")
@@ -580,13 +605,31 @@ class _Validator:
         lanes = self.lanes(t.get("lanes", {}), {r.name for r in repos})
         agents = self.agents(t.get("agents", {}))
         queue = self.queue(t.get("queue", {}), {r.name: r for r in repos})
+        card = self.scorecard(t.get("scorecard", {}), {r.name for r in repos})
         for pl, facts in placements.items():
             prot = protected_paths(facts, repos, pl)
             for c in facts.build.caches:
                 if (why := cache_path_refusal(pl, c.kind, c.path, prot, facts.build.sccache_dir)):
                     self.fail(f"placements.{pl}.build.caches.{c.name}.path", why)
         return Machine(schema=1, machine=name, placements=MappingProxyType(placements), repos=repos,
-                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents, queue=queue)
+                       guardrails=guard, source=self.source, digest=digest, adopt_keep=keep, lanes=lanes, agents=agents, queue=queue, scorecard=card)
+
+    def scorecard(self, v, repo_names: set[str]) -> ScorecardFacts:
+        t = self.table(v, "scorecard", {"repos", "limits"})
+        repos = self.table(t.get("repos", {}), "scorecard.repos", repo_names)
+        limits = self.table(t.get("limits", {}), "scorecard.limits", set(SCORECARD_RULES))
+        return ScorecardFacts(
+            MappingProxyType({n: self.log_decl(x, f"scorecard.repos.{n}") for n, x in repos.items()}),
+            MappingProxyType({k: self.num(x, f"scorecard.limits.{k}", 0) for k, x in limits.items()}))
+
+    def log_decl(self, v, k: str) -> LogDecl:
+        t = self.table(v, k, {"log", "fields", "everything", "release_modes", "build_dirs"}, ("log", "fields"))
+        raw = self.table(t["fields"], f"{k}.fields", set(SCORECARD_FIELDS), ("ts",))
+        fields = {n: self.str_(x, f"{k}.fields.{n}") for n, x in raw.items()}
+        return LogDecl(self.str_(t["log"], f"{k}.log"), MappingProxyType(fields),
+                       self.get(t, "everything", k, self.str_, None),
+                       self.get(t, "release_modes", k, self.strlist, ()),
+                       self.get(t, "build_dirs", k, self.strlist, ()))
 
     def queue(self, v, repos: Mapping[str, RepoFacts]) -> QueueFacts:
         d = QueueFacts()
