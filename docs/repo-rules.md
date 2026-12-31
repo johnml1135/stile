@@ -92,6 +92,9 @@ name one repo.
 At the next `stile manifest refresh`, `stile heal` or `stile install` after the clone fetches the merged manifest. These
 also rebuild the WSL pre-filter ([ADR 0004](adr/0004-guard-is-shim-and-hooks.md)).
 
+Update stile on every placement before a manifest uses a new key such as `write_rules` or `value_options`: an older stile
+ignores the whole manifest, with its command rules, tools, build modes and `[worktree]` settings, until it is updated.
+
 ## What gets past
 
 This catches honest mistakes, not a determined caller.
