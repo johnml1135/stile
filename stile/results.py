@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 
 from . import admit, runclass
-from .errors import Usage
+from .errors import Refused, Usage
 
 KEEP_COUNT = 500
 KEEP_S = 7 * 86400.0
@@ -108,21 +108,35 @@ def voided(state_dir: str, rid: str) -> bool:
     return True
 
 
+def private(path: str, flags: int) -> int:
+    """An `open` opener: records and logs are the user's alone (logs can hold secrets)."""
+    return os.open(path, flags, 0o600)
+
+
 @contextlib.contextmanager
 def locked(state_dir: str):
+    folder = results_dir(state_dir)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
     with admit._flock(results_dir(state_dir), "results.lock", 10):
         yield
+
+
+_NUMBER, _OPTIONAL_INT = (int, float), (int, type(None))
+# every field of a record and the types it may have; one missing or of another type makes the record corrupt
+_FIELDS = {"id": str, "key": (str, type(None)), "identity": (str, type(None)), "claimed": bool, "top": str, "detached": bool,
+           "read": bool, "state": str, "created": _NUMBER, "started": (*_NUMBER, type(None)),
+           "ended": (*_NUMBER, type(None)), "exit_code": _OPTIONAL_INT, "stopped": bool, "reusable": bool,
+           "pid": _OPTIONAL_INT, "start": _OPTIONAL_INT, "log": str, "seq": int, "done_seq": _OPTIONAL_INT}
 
 
 def load(state_dir: str, rid: str) -> dict | None:
     try:
         with open(record_path(state_dir, rid), encoding="utf-8") as f:
             r = json.load(f)
-        ok = (r["id"] == rid and r["state"] in ("waiting", "running", "finished") and isinstance(r["created"], (int, float))
-              and isinstance(r["claimed"], bool) and isinstance(r["log"], str)
-              and type(r["seq"]) is int
-              and (r["state"] != "finished" or (type(r["exit_code"]) is int and isinstance(r["ended"], (int, float))
-                                                and type(r["done_seq"]) is int)))
+        ok = (all(isinstance(r[name], types) for name, types in _FIELDS.items()) and r["id"] == rid
+              and r["state"] in ("waiting", "running", "finished")
+              and (r["state"] != "finished" or None not in (r["exit_code"], r["ended"], r["done_seq"])))
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return r if ok else None
@@ -141,7 +155,7 @@ def records(state_dir: str) -> list[dict]:
 def write(state_dir: str, rec: dict) -> None:
     path = record_path(state_dir, rec["id"])
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=private) as f:
         json.dump(rec, f)
     os.replace(tmp, path)
 
@@ -155,7 +169,7 @@ def next_seq(state_dir: str) -> int:
             last = int(f.read())
     except (OSError, ValueError):
         last = max((max(r["seq"], r.get("done_seq") or 0) for r in records(state_dir)), default=0)
-    with open(f"{path}.tmp", "w", encoding="utf-8") as f:
+    with open(f"{path}.tmp", "w", encoding="utf-8", opener=private) as f:
         f.write(str(last + 1))
     os.replace(f"{path}.tmp", path)
     return last + 1
@@ -345,7 +359,7 @@ class Log:
     LOG_TAIL bytes are kept and rewritten behind the head."""
 
     def __init__(self, path: str, clock: Callable[[], float] = time.monotonic) -> None:
-        self.f = open(path, "wb")
+        self.f = open(path, "wb", opener=private)
         self.clock = clock
         self.head = 0
         self.tail: collections.deque[bytes] = collections.deque()
@@ -450,18 +464,35 @@ def find(state_dir: str, what: str) -> dict | None:
         rec = load(state_dir, what)
         if rec:
             return rec
-    return next((r for r in reversed(records(state_dir)) if r["key"] == what), None)
+    rec = next((r for r in reversed(records(state_dir)) if r["key"] == what), None)
+    newer = rec and unreadable_since(state_dir, rec["created"])
+    if newer:  # it may be this key's newest run: an older result must not stand in for it
+        raise Refused(f"{newer} cannot be read and may be newer than run {rec['id']} of this key; "
+                      f"`stile result {rec['id']}` shows that one")
+    return rec
+
+
+def unreadable_since(state_dir: str, since: float) -> str | None:
+    """A record file written at or after `since` that does not load, else None."""
+    folder = results_dir(state_dir)
+    for n in os.listdir(folder):
+        if n.endswith(".json") and _ID.fullmatch(n[:-5]) and load(state_dir, n[:-5]) is None:
+            path = os.path.join(folder, n)
+            with contextlib.suppress(OSError):
+                if os.path.getmtime(path) >= since - 1:
+                    return path
+    return None
 
 
 def unread_lines(state_dir: str, cwd: str) -> list[str]:
-    """At most LIST_LINES lines: detached runs started in the worktree of `cwd` that are running, or finished and unread."""
+    """At most LIST_LINES lines: detached runs started in the worktree of `cwd` that are running, or finished or lost and unread."""
     top = worktree_top(cwd)
     lines = []
     for r in reversed(records(state_dir)):
         if not r.get("detached") or r.get("top") != top:
             continue
         state = state_of(r)
-        if state == "lost" or (state == "finished" and r.get("read")):
+        if state in ("finished", "lost") and r["read"]:
             continue
         code = f" exit={r['exit_code']}" if state == "finished" else ""
         key = f" key={r['key']}" if r.get("key") else ""

@@ -100,7 +100,7 @@ def main(argv: list[str], *, execute: Callable | None = None) -> int:
             from .run import execute_detached as execute
         return execute(job)
     except Exception as e:  # noqa: BLE001 - the unit's own output goes nowhere; the log says why there is no result
-        with open(results.log_path(state_dir, rid), "a", encoding="utf-8") as f:
+        with open(results.log_path(state_dir, rid), "a", encoding="utf-8", opener=results.private) as f:
             f.write(f"stile run: {e}\n")
         return 1
 

@@ -337,6 +337,30 @@ class InheritedVoidTests(Base):
         self.assertTrue(os.path.exists(self.outer))
 
 
+class RecordTests(Base):
+    def test_a_record_that_lacks_a_field_is_corrupt_and_the_command_runs(self):
+        _, _, rid = self.call()
+        with open(results.record_path(self.state, rid)) as f:
+            whole = json.load(f)
+        for field in whole:
+            with open(results.record_path(self.state, rid), "w") as f:
+                json.dump({k: v for k, v in whole.items() if k != field}, f)
+            self.assertIsNone(results.load(self.state, rid), field)
+        self.assertEqual(self.call()[1], "run")
+
+    @unittest.skipUnless(os.name == "posix", "file modes")
+    def test_results_are_private(self):
+        os.makedirs(results.results_dir(self.state), mode=0o755)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        _, _, rid = self.call()
+        results.Log(results.log_path(self.state, rid)).close()
+        mode = lambda p: os.stat(p).st_mode & 0o777
+        self.assertEqual(mode(results.results_dir(self.state)), 0o700)
+        for path in (results.record_path(self.state, rid), results.log_path(self.state, rid)):
+            self.assertEqual(mode(path), 0o600, path)
+
+
 class EvictionTests(Base):
     def test_old_and_surplus_records_go_and_running_ones_stay(self):
         _, _, old = self.call(key="old")
@@ -398,8 +422,16 @@ class Cli(Base):
         self.nested = []  # calls the next command makes from inside itself
         self.voids = []
 
+        self.fallback = []
+
         def classed(m, p, klass, cmd, *, run_id=None, environ=None, **kw):
             test.started.append(cmd)
+            if run_id is None and environ is not None:
+                path = environ.get(results.VOID_ENV)
+                if path and not os.path.exists(path):
+                    open(path, "w").close()  # what `touch "$STILE_RUN_VOID"` does
+                    test.fallback.append(path)
+                return 0, {"class": klass}
             if environ is not None:
                 test.voids.append((run_id, environ.get(results.VOID_ENV)))
                 if test.nested:
@@ -468,6 +500,36 @@ class Cli(Base):
         runclass.run_in_place(("normal", False), "normal", ["x"], None, cwd=None, environ={results.VOID_ENV: "/v"},
                               popen=P)
         self.assertEqual(seen, [{results.VOID_ENV: "/v"}])
+
+    def test_without_a_record_the_command_still_gets_a_void_path(self):
+        with open(self.state, "w"):
+            pass
+        os.environ.pop(results.VOID_ENV, None)
+        self.assertEqual(self.stile("run", "--class", "normal", "--key", "k", "--", "true")[0], 0)
+        self.assertEqual(len(self.fallback), 1)
+        self.assertFalse(os.path.exists(os.path.dirname(self.fallback[0])))
+
+    def test_result_by_key_does_not_fall_back_from_a_corrupt_newest_record(self):
+        argv = ["run", "--class", "normal", "--key", "app:check:1", "--", "true"]
+        self.stile(*argv)
+        self.stile(*argv)
+        older, newer = results.records(self.state)
+        with open(results.record_path(self.state, newer["id"]), "w") as f:
+            f.write("{")
+        with self.assertRaisesRegex(Refused, "cannot be read"):
+            self.stile("result", "app:check:1")
+        self.assertEqual(self.stile("result", older["id"])[0], 0)
+
+    def test_session_start_lists_lost_detached_runs_until_read(self):
+        os.makedirs(os.path.join(self.dir, "wt", ".git"))
+        top = os.path.join(self.dir, "wt")
+        with results.locked(self.state):
+            rid = results.create(self.state, key="k", identity=None, claimed=True, top=top, detached=True,
+                                 now=time.time(), pid=os.getpid())["id"]
+        results.update(self.state, rid, pid=2 ** 22 + 1)
+        self.assertEqual(hook._detached_runs(N(state=self.dir), top), [f"- detached run {rid} lost key=k: `stile result {rid}`"])
+        self.stile("result", rid)
+        self.assertEqual(hook._detached_runs(N(state=self.dir), top), [])
 
     def test_key_options_need_their_partners(self):
         for argv in (["--placement", "wsl", "--key", "k"], ["--class", "normal", "--reuse-pass", "1h"],
