@@ -319,7 +319,8 @@ def _agent_config(m, p, ctx) -> tuple[list[str], list[str]]:
     pp = paths_mod.paths_for(p, ctx.env)
     j = ntpath.join if p == "windows" else posixpath.join
     d8, problems, unknown = m.digest[:8], [], []
-    want = {"PreToolUse": ("Bash|PowerShell" if p == "windows" else "Bash", _hook_cmd(p, pp, "hook pre-tool-use")),
+    from .guard import gen_claude
+    want = {"PreToolUse": (gen_claude.entries_for(p, pp)[0].matcher, _hook_cmd(p, pp, "hook pre-tool-use")),
             "SessionStart": (_SESSION_MATCHER, _hook_cmd(p, pp, "hook session-start"))}
     for path in pp.claude_settings:
         text = _text(ctx, path)

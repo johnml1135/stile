@@ -241,12 +241,12 @@ class WindowsChecks(unittest.TestCase):
     def agent_files(self, p, **over):
         if p == "windows":
             base, codex = "C:\\Users\\you\\", "C:\\Users\\you\\.codex\\"
-            pre, match = f'"{BIN}\\stile.cmd" hook pre-tool-use', "Bash|PowerShell"
+            pre, match = f'"{BIN}\\stile.cmd" hook pre-tool-use', "Bash|PowerShell|Write"
             sess = f'"{BIN}\\stile.cmd" hook session-start'
             sep = "\\"
         else:
             base, codex = "/home/you/", "/home/you/.codex/"
-            pre, match, sess, sep = "/usr/local/bin/stile hook pre-tool-use", "Bash", "/usr/local/bin/stile hook session-start", "/"
+            pre, match, sess, sep = "/usr/local/bin/stile hook pre-tool-use", "Bash|Write", "/usr/local/bin/stile hook session-start", "/"
         settings = json.dumps({"hooks": {
             "PreToolUse": [{"matcher": match, "hooks": [{"type": "command", "command": pre}]},
                            {"matcher": "x", "hooks": [{"type": "command", "command": "herdr thing"}]}],
@@ -255,7 +255,7 @@ class WindowsChecks(unittest.TestCase):
             "herdr": {"PreInvocation": [{"type": "command", "command": "herdr-state", "timeout": 10}]},
             "stile": {
                 "SessionStart": [{"type": "command", "command": sess + " --format agy", "timeout": 10}],
-                "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": pre + " --format agy", "timeout": 10}]}],
+                "PreToolUse": [{"matcher": "run_command|write_file", "hooks": [{"type": "command", "command": pre + " --format agy", "timeout": 10}]}],
                 "PreInvocation": [{"type": "command", "command": sess.replace("session-start", "pre-invocation") + " --format agy",
                                    "timeout": 10}],
             },

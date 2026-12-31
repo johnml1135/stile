@@ -178,6 +178,59 @@ class FilterTest(unittest.TestCase):
             self.assertFalse(self.skips(hook_input(c), path), c)
         self.assertTrue(refused("/opt/bin/tool -xf a", (rule,)))
 
+    def write_inputs(self):
+        """A whole-file write as each program sends it, with content that looks like anything."""
+        content = 'pkill -f x\n"tool_name":"Bash" "command":"sleep 100" <a> \\u0041 $(git worktree prune)\n' * 3
+        claude = {"session_id": "s", "cwd": CWD, "tool_name": "Write",
+                  "tool_input": {"file_path": f"{CWD}/a", "content": content}}
+        agy = {"conversationId": "s", "cwd": CWD,
+               "toolCall": {"name": "write_file", "args": {"Path": f"{CWD}/a", "Content": content, "Overwrite": True}}}
+        return [json.dumps(e, separators=(",", ":")) for e in (claude, agy)]
+
+    def test_a_write_is_skipped_only_while_no_repo_declares_a_write_rule(self):
+        path = os.path.join(self.tmp.name, "writes.awk")
+        self.write(path, gen_filter.render(M.guardrails.rules, writes=True))
+        for event in self.write_inputs():
+            self.assertTrue(self.skips(event), event)
+            self.assertFalse(self.skips(event, path), event)
+        agy_command = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}, separators=(",", ":"))
+        self.assertFalse(self.skips(agy_command))
+        both = self.write_inputs()[1][:-1] + ',"name":"write_file"}'
+        self.assertFalse(self.skips(both))
+
+    def test_a_rule_the_text_cannot_tell_still_skips_a_write(self):
+        from stile.machine import Match, Rule
+        path = os.path.join(self.tmp.name, "all-writes.awk")
+        self.write(path, gen_filter.render((Rule("G-X", ("wsl",), Match(regex="(a|b)"), "u", "w", ("claude",)),)))
+        for event in self.write_inputs():
+            self.assertTrue(self.skips(event, path), event)
+
+    def test_the_launcher_starts_no_python_for_a_write_in_either_program(self):
+        home = tempfile.mkdtemp(dir=self.tmp.name)
+        bin_dir = os.path.join(home, ".local/share/stile/bin")
+        config = os.path.join(home, ".config/stile")
+        os.makedirs(bin_dir)
+        os.makedirs(config)
+        shutil.copy(os.path.join(REPO, "bin", "stile"), bin_dir)
+        for path in (os.path.join(bin_dir, "guard-filter.toml"), os.path.join(config, "machine.toml")):
+            self.write(path, "same\n")
+        python = os.path.join(home, "python")
+        self.write(python, "#!/bin/sh\ncat >/dev/null\necho ran\n")
+        os.chmod(python, 0o755)
+
+        def run(event, *args):
+            r = subprocess.run(["/bin/sh", os.path.join(bin_dir, "stile"), "hook", "pre-tool-use", *args],
+                               input=event, text=True, capture_output=True,
+                               env={"HOME": home, "PATH": os.environ["PATH"], "STILE_PYTHON": python})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout
+
+        claude, agy = self.write_inputs()
+        for writes, ran in ((False, False), (True, True)):
+            self.write(os.path.join(bin_dir, "guard-filter.awk"), gen_filter.render(M.guardrails.rules, writes=writes))
+            self.assertEqual(run(claude), "ran\n" if ran else "")
+            self.assertEqual(run(agy, "--format", "agy"), "ran\n" if ran else "{}\n")
+
     def test_the_launcher_starts_no_python_before_a_model_call_while_no_warning_waits(self):
         home = tempfile.mkdtemp(dir=self.tmp.name)
         folder = os.path.join(paths_for("wsl", {"HOME": home}).state, "guard", "agy-warnings")

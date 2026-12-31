@@ -26,6 +26,7 @@ control and will never carry a `.stile/` file; their route must still be declare
 | `[build.incremental]` | the no-op check's build: `command` (argv, required), `counter` (`files` default, `msbuild-corecompile`, `cargo-fresh`), `log` (msbuild only: a detailed log or `.binlog` the build writes) and `timeout_seconds` (1800) and `honours_hold` (false; [ADR 0011](0011-no-op-check-hold-is-a-request.md)). Without the table the check runs the `build` mode, if any, with the `files` counter |
 | `[seed]` | present = the repo opts in to `stile follow-main` (was `follow_main`; WSL only). `producer` (required) names a build mode; `worktree` (`seed-main`), `jobs` (4), `priority` (was `seed_priority`), `producer_admits`, `ignore_paths`, `quiet_seconds`, `max_stale_seconds` keep their meaning from [0003](0003-build-seeds-at-main-tip.md) |
 | `[[guard.rules]]` | amended by ADR 0014: commands the guard hook refuses when they act on the repo; data only ([repo-rules.md](../repo-rules.md)) |
+| `[[guard.write_rules]]` | amended by ADR 0014: large files no agent's whole-file write replaces when they are in the repo; data only ([repo-rules.md](../repo-rules.md#write-rules)) |
 | `[[tools]]` | executables the repo needs on PATH: `name` (required), `why`, `fix` (how to install), `placements` (default both) |
 
 Unknown keys are errors (a `[land]` table too). A tool entry is a name only: doctor never runs a command a repo supplies.

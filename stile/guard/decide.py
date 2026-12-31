@@ -8,8 +8,8 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from .. import actson
-from . import rules as rules_mod
+from .. import actson, pathglob
+from . import rules as rules_mod, writes
 from .rules import GitFacts
 
 if TYPE_CHECKING:
@@ -114,6 +114,26 @@ def evaluate(call: Call, rules: tuple[Rule, ...], state: GuardState, *, facts: G
                 fired.append(rule)
         except Exception:  # noqa: BLE001 - fail open
             continue
+    return _verdict(call, fired, rules, state, agent_env)
+
+
+def evaluate_write(call: Call, path: str, rules: tuple[Rule, ...], state: GuardState, *, machine: Machine,
+                   agent_env: tuple[str, ...] = DEFAULT_AGENT_ENV) -> Verdict:
+    """The verdict for a whole-file write of `path`: the write rules of the repo holding that file (never a machine rule;
+    `rules` only says whether G-ALLOW exists)."""
+    fired = []
+    for repo, rel, target in writes.holding(machine, call.placement, path, call.cwd):
+        for rule in repo.manifest.write_rules:
+            if call.placement not in rule.placements or rule.allow_env and call.env.get(rule.allow_env) == "1":
+                continue
+            if rule.paths and not pathglob.Matcher(rule.paths, call.placement == "windows").match(rel):
+                continue
+            if writes.longer_than(target, rule.max_lines):
+                fired.append(dataclasses.replace(rule, id=f"{repo.name}:{rule.id}"))
+    return _verdict(call, fired, rules, state, agent_env)
+
+
+def _verdict(call: Call, fired: list, rules: tuple[Rule, ...], state: GuardState, agent_env: tuple[str, ...]) -> Verdict:
     if not fired:
         return Verdict(None, "pass", "")
     first, ids = fired[0], [r.id for r in fired]

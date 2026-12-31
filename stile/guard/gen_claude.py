@@ -49,7 +49,8 @@ def entries_for(p: Placement, paths: Paths) -> list[HookEntry]:
         if p == "windows":
             return f'"{ntpath.join(paths.bin, "stile.cmd")}" {kind}'
         return f"/usr/local/bin/stile {kind}"
-    return [HookEntry("PreToolUse", "Bash|PowerShell" if p == "windows" else "Bash", cmd("hook pre-tool-use")),
+    shells = "Bash|PowerShell" if p == "windows" else "Bash"
+    return [HookEntry("PreToolUse", f"{shells}|Write", cmd("hook pre-tool-use")),
             HookEntry("SessionStart", SESSION_MATCHER, cmd("hook session-start"))]
 
 

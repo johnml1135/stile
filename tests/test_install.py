@@ -385,7 +385,7 @@ class IdempotenceTest(TmpCase):
             doc = json.load(f)
         self.assertIn("herdr", doc)
         self.assertIn("herdr-inbox", doc)
-        self.assertEqual(doc["stile"]["PreToolUse"][0]["matcher"], "run_command")
+        self.assertEqual(doc["stile"]["PreToolUse"][0]["matcher"], "run_command|write_file")
         self.assertEqual(doc["stile"]["PreToolUse"][0]["hooks"][0]["command"],
                          "/usr/local/bin/stile hook pre-tool-use --format agy")
         self.assertTrue(os.path.exists(paths.agy_hooks + ".stile-bak"))

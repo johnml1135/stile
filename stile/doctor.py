@@ -807,7 +807,7 @@ def check_dx12(m: Machine, p: Placement, ctx: DoctorCtx) -> CheckResult:
 _HOOKED_TOOLS = {
     "claude": {"shell commands": ("Bash", "PowerShell"), "file writes": ("Write", "Edit", "MultiEdit", "NotebookEdit")},
     "agy": {"shell commands": ("run_command",),
-            "file writes": ("write_to_file", "replace_file_content", "multi_replace_file_content")},
+            "file writes": ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content")},
 }
 _PROGRAM = {"claude": "Claude", "agy": "agy"}
 
@@ -857,8 +857,8 @@ def _one_sided_hook(repo: str, kind: str, wired: str, lacking: str) -> str:
     if kind == "shell commands":
         return text + "If it refuses commands, can it be [[guard.rules]] in .stile/manifest.toml, which both programs enforce?"
     if kind == "file writes":
-        return text + ("If it refuses writes, does the other program need it too? File-write hooks have no manifest table "
-                       "yet (stile#221, second part).")
+        return text + ("If it refuses replacing a large file, can it be [[guard.write_rules]] in .stile/manifest.toml, "
+                       "which both programs enforce? If not, does the other program need it too?")
     return text + "Does the other program need it too?"
 
 

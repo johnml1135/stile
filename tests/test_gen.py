@@ -303,7 +303,7 @@ class ClaudeTest(unittest.TestCase):
     def test_entries_match_what_doctor_expects(self):
         e = {x.event: x for x in self.entries()}
         self.assertEqual(e["SessionStart"].matcher, "startup|resume|clear|compact")
-        self.assertEqual(e["PreToolUse"].matcher, "Bash|PowerShell" if P == "windows" else "Bash")
+        self.assertEqual(e["PreToolUse"].matcher, "Bash|PowerShell|Write" if P == "windows" else "Bash|Write")
         want = '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook pre-tool-use' if P == "windows" \
             else "/usr/local/bin/stile hook pre-tool-use"
         self.assertEqual(e["PreToolUse"].command, want)
@@ -398,7 +398,7 @@ class AgyMergeTest(unittest.TestCase):
     def test_hook_spec_commands_for_windows_and_wsl(self):
         w = self.spec("windows")
         self.assertEqual(w["SessionStart"][0]["command"], '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook session-start --format agy')
-        self.assertEqual(w["PreToolUse"][0]["matcher"], "run_command")
+        self.assertEqual(w["PreToolUse"][0]["matcher"], "run_command|write_file")
         self.assertEqual(w["PreToolUse"][0]["hooks"][0]["command"], '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook pre-tool-use --format agy')
         l = self.spec("wsl")
         self.assertEqual(l["SessionStart"][0]["command"], "/usr/local/bin/stile hook session-start --format agy")

@@ -1,7 +1,7 @@
 # Repo refusal rules
 
-A repo declares commands it refuses in `.stile/manifest.toml` ([ADR 0007](adr/0007-repo-manifest.md)). stile's guard
-hook refuses them in Claude Code and in the Antigravity CLI alike, wherever the session started. The rules are data:
+A repo declares commands and whole-file writes it refuses in `.stile/manifest.toml`
+([ADR 0007](adr/0007-repo-manifest.md)). stile's guard hook refuses them in Claude Code and in the Antigravity CLI alike, wherever the session started. The rules are data:
 stile runs nothing a repo supplies.
 
 ```toml
@@ -30,6 +30,36 @@ change the manifest and refresh. A manifest that cannot be read gives no rules, 
 
 A rule needs `argv`, `argv_any` or a `regex` with three literal characters in a row. The hook's pre-filter cannot narrow
 anything else, and such a manifest is refused.
+
+## Write rules
+
+A write rule refuses replacing a large existing file in one call, which can silently drop what the file held. It covers
+Claude's `Write` and agy's `write_file`; Claude's `Edit`, agy's `edit_file` and an agy `write_file` with `Append` change
+a part and pass.
+
+```toml
+[[guard.write_rules]]
+id = "G-LARGE-WRITE"
+max_lines = 500
+use = "edit the part that changes, or split the file"
+why = "Rewriting a large file in one call silently drops code."
+paths = ["src/**"]
+```
+
+| Key | Meaning |
+|---|---|
+| `id` | as above; command rules and write rules share one set of ids |
+| `max_lines` | required, at least 1; an existing regular file with more lines is not replaced |
+| `use`, `why` | required, as above |
+| `paths` | globs from the root of the clone or worktree, as [`[worktree] keep`](worktree-state.md) reads them; default every file |
+| `allow_env`, `blocks`, `placements` | as above |
+
+The repo is the one whose clone or worktrees folder holds the file the write would change: a relative path starts at the
+session's folder, `..` is resolved and a symbolic link is followed. A new file, a file at or under the limit and a file
+that cannot be read pass. Lines are counted only until the limit is passed, in at most 4 MiB.
+
+While no repo declares a write rule, the WSL pre-filter starts no Python for a write. On Windows every call runs the
+guard.
 
 ## How a rule meets a command
 
@@ -68,6 +98,8 @@ This catches honest mistakes, not a determined caller.
 
 - An option value without `/`, `\`, `.` or `=` ends the stepping over unless `value_options` lists the option:
   `cargo --color never test` is not `["cargo", "test"]` without it.
+- A write rule sees only the programs' whole-file write tools: a shell redirection, a script or a part edit of every
+  line is not one.
 - A path held in a variable, or printed by a substitution, names no repo (`$PWD` is followed).
 - A script, alias, `make` target or program that runs the command is not opened.
 - `stile run --placement <other>` is judged by neither side's repo rules.
