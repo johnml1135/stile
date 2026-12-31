@@ -156,14 +156,18 @@ folder name, so two subfolders, or two repos of one name, otherwise share result
   stile exits 0 without admission and prints `stile run: reused pass key=<K> at=<time> log=<path>`. When the same identity is
   running, stile waits for it, returns its exit code and prints the same line with `joined`; if that run ends without a
   result, the command runs. A run stopped by a signal is never reused or handed to a joined caller, whatever its exit code. Only a clean exit 0 is reused: never a failure, a signal, a timeout, a stopped run, a voided run
-  or a run whose end was not recorded. A newer failure beats an older pass; newer is by a counter taken under the lock,
+  or a run whose end was not recorded. Whenever stile cannot show that a pass is whole, it runs the command: a record
+  that cannot be read stops the reuse of older passes of its identity (its file name holds the counter and a digest of the
+  identity), and the void file is checked again when a pass is about to be given. A joined caller is given a pass only under the
+  same conditions. A newer failure beats an older pass; newer is by a counter taken under the lock,
   not the clock, and where the order cannot be shown (overlapping runs, a later run that was lost) nothing is reused.
 - `CI` or `STILE_NO_REUSE` set to a non-empty value turns reuse and joining off.
 - A keyed run's command gets `STILE_RUN_VOID`, the path of a file that does not exist yet: callers should recompute the key
   when the check ends and create that file if the key changed or cannot be computed, whenever others can edit the tree during
   the run. The result is then recorded as not reusable (also when stile cannot tell whether the file exists), a joined caller
   runs the command itself, and the run's own exit code is unchanged. A keyed run inside another that ends voided voids
-  the outer one too.
+  the outer one too, as does one that is stopped, or whose own record is missing or unreadable. `--detach` is refused
+  inside a keyed run.
 - A keyed run inside another `stile run` still runs in place, and reuses, joins and records like any other. It never joins a
   run it is inside of.
 - A keyed or detached run's stdout and stderr are pipes: they are copied to the caller and to a log (the first 256 KiB and
@@ -178,8 +182,8 @@ folder name, so two subfolders, or two repos of one name, otherwise share result
   reusable, the times and the log. Its own exit code: 0 a finished result was found, 10 still waiting or running, 11 lost,
   1 no record.
 - Records and logs are in `<state>/run-class/results/`: the newest 500, at most 7 days, readable by the user only. A record that
-  cannot be read or lacks a field is no record, so the command runs; `stile result <key>` then refuses rather than show an
-  older run.
+  cannot be read or lacks a field is no record, so the command runs; `stile result <key>` refuses rather than show a run
+  older than an unreadable record.
 - `stile hook session-start` lists, in at most 5 lines, the detached runs started in this worktree that are running, or
   finished or lost and not yet read with `stile result`.
 - A reused or joined call counts in `stile_run_reused_total` or `stile_run_joined_total`, not as a run.

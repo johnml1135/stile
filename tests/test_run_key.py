@@ -1,4 +1,5 @@
 """`stile run --key / --reuse-pass / --detach` and `stile result` (issue 140). Every state dir is a temp dir."""
+import contextlib
 import io
 import json
 import os
@@ -227,7 +228,7 @@ class StoppedTests(Base):
 
     def test_a_command_that_died_by_a_signal_counts_as_stopped(self):
         with results.locked(self.state):
-            rid = results.create(self.state, key="k", identity="i", claimed=True, top=self.dir, detached=False,
+            rid = results.create(self.state, key="k", identity=None, claimed=True, top=self.dir, detached=False,
                                  now=self.clock[0], pid=os.getpid())["id"]
 
         class P:
@@ -361,6 +362,131 @@ class RecordTests(Base):
             self.assertEqual(mode(path), 0o600, path)
 
 
+class WholeTests(Base):
+    """Whenever a pass cannot be shown to be whole, the command runs."""
+
+    def damage(self, rid, text=""):
+        with open(results.record_path(self.state, rid), "w") as f:
+            f.write(text)
+
+    def claim(self, key="app:check:1"):
+        with results.locked(self.state):
+            return results.create(self.state, key=key, identity=results.identity_of(key, ARGV, "example-app"),
+                                  claimed=True, top=self.dir, detached=False, now=self.clock[0], pid=os.getpid())["id"]
+
+    def test_an_unreadable_newer_record_stops_reuse_for_its_identity_only(self):
+        for text in ("", "{"):
+            self.call()
+            self.call(key="app:other")
+            _, _, bad = self.call(1, ttl=None)
+            self.damage(bad, text)
+            self.assertEqual(self.call(key="app:other")[1], "reused", text)
+            self.assertEqual(self.call()[1], "run", text)
+            self.assertEqual(self.call()[1], "reused", text)  # the pass after it is newer
+
+    def test_a_record_damaged_before_its_run_ended_still_stops_reuse(self):
+        slow = self.claim()
+        self.call(ttl=None)
+        self.damage(slow)
+        results.finish(self.state, slow, 1)
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_record_whose_name_cannot_be_read_is_ignored_and_goes_by_age(self):
+        self.call()
+        junk = os.path.join(results.results_dir(self.state), "junk.json")
+        with open(junk, "w"):
+            pass
+        self.assertEqual(self.call()[1], "reused")
+        os.utime(junk, (1, 1))
+        self.clock[0] = time.time()
+        self.call(key="x")
+        self.assertFalse(os.path.exists(junk))
+
+    def test_a_pass_voided_after_it_ended_is_not_reused(self):
+        _, _, rid = self.call()
+        open(results.void_path(self.state, rid), "w").close()
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_joined_pass_voided_before_it_is_taken_is_not_given(self):
+        first = self.claim()
+
+        def end(s):
+            results.finish(self.state, first, 0)
+            open(results.void_path(self.state, first), "w").close()
+        self.assertEqual(self.call(6, sleep=end)[:2], (6, "run"))
+
+    def test_a_joiner_is_not_given_a_pass_that_reuse_would_refuse(self):
+        for spoil in ("failed", "unreadable"):
+            first = self.claim()
+
+            def end(s):
+                later = self.claim()
+                results.finish(self.state, later, 1)
+                if spoil == "unreadable":
+                    self.damage(later)
+                results.finish(self.state, first, 0)
+            self.assertEqual(self.call(6, sleep=end)[:2], (6, "run"), spoil)
+
+    def test_detach_inside_a_keyed_run_is_refused(self):
+        with mock.patch.object(runclass, "systemd_available", lambda **kw: True), \
+                mock.patch.object(runclass, "is_windows", return_value=False), \
+                self.assertRaisesRegex(Refused, "inside a keyed run"):
+            detached.launch(self.state, {**DetachTests.JOB, "cwd": self.dir}, run=lambda *a, **k: self.fail("started"),
+                            environ={results.VOID_ENV: "/v", "XDG_RUNTIME_DIR": self.dir})
+        self.assertEqual(results.records(self.state), [])
+
+
+class StoppedInnerTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.outer = os.path.join(self.dir, "outer.void")
+
+    def inner(self, run, **kw):
+        return self.call(environ={results.VOID_ENV: self.outer}, run=run, **kw)
+
+    def voided_outer(self, run, **kw):
+        with contextlib.suppress(Refused):
+            self.inner(run, **kw)
+        return os.path.exists(self.outer)
+
+    def test_a_stopped_inner_run_voids_the_outer_run_whatever_its_code(self):
+        def stopped(rid):
+            results.finish(self.state, rid, 0, stopped=True)
+            return 0
+        self.assertTrue(self.voided_outer(stopped))
+
+    def test_an_inner_run_whose_end_was_not_recorded_voids_the_outer_run(self):
+        self.assertTrue(self.voided_outer(lambda rid: 0))
+
+    def test_an_inner_run_whose_record_is_unreadable_voids_the_outer_run(self):
+        def damaged(rid):
+            with open(results.record_path(self.state, rid), "w"):
+                pass
+            return 0
+        self.assertTrue(self.voided_outer(damaged))
+
+    def test_an_inner_run_that_did_not_get_to_run_voids_the_outer_run(self):
+        def refused(rid):
+            raise Refused("no pressure signal")
+        self.assertTrue(self.voided_outer(refused))
+
+    def test_an_inner_run_without_any_record_voids_the_outer_run(self):
+        with open(self.state, "w"):
+            pass
+        self.assertTrue(self.voided_outer(lambda rid: 0))
+
+    def test_a_stopped_inner_run_without_a_key_voids_the_outer_run(self):
+        class P:
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self):
+                return -15
+        runclass.run_in_place(("normal", False), "normal", ["x"], None, cwd=None,
+                              environ={results.VOID_ENV: self.outer}, popen=P)
+        self.assertTrue(os.path.exists(self.outer))
+
+
 class EvictionTests(Base):
     def test_old_and_surplus_records_go_and_running_ones_stay(self):
         _, _, old = self.call(key="old")
@@ -398,7 +524,7 @@ class LogTests(Base):
     @unittest.skipUnless(LINUX, "runs the wrapper with sh")
     def test_the_wrapper_streams_logs_and_records_a_keyed_run(self):
         with results.locked(self.state):
-            rec = results.create(self.state, key="k", identity="i", claimed=True, top=self.dir, detached=False,
+            rec = results.create(self.state, key="k", identity=None, claimed=True, top=self.dir, detached=False,
                                  now=time.time(), pid=os.getpid())
         r = subprocess.run([sys.executable, "-m", "stile.runclass", "--class", "background", "--repo", "r", "--kind", "k",
                             "--state", self.state, "--textfile", self.dir + "/t", "--run-id", rec["id"], "--unscoped", "--",
@@ -519,6 +645,18 @@ class Cli(Base):
         with self.assertRaisesRegex(Refused, "cannot be read"):
             self.stile("result", "app:check:1")
         self.assertEqual(self.stile("result", older["id"])[0], 0)
+
+    def test_result_by_key_refuses_past_a_newer_corrupt_record_after_the_clock_steps_back(self):
+        argv = ["run", "--class", "normal", "--key", "app:check:1", "--", "true"]
+        self.stile(*argv)
+        self.stile(*argv)
+        newer = results.records(self.state)[-1]["id"]
+        path = results.record_path(self.state, newer)
+        with open(path, "w") as f:
+            f.write("{")
+        os.utime(path, (1, 1))
+        with self.assertRaisesRegex(Refused, "cannot be read"):
+            self.stile("result", "app:check:1")
 
     def test_session_start_lists_lost_detached_runs_until_read(self):
         os.makedirs(os.path.join(self.dir, "wt", ".git"))
@@ -651,6 +789,13 @@ class DetachTests(Base):
         results.update(self.state, rid, pid=2 ** 22 + 1)
         detached.sweep(self.state, self.environ())
         self.assertEqual(self.jobs(), [])
+
+    def test_a_unit_that_is_slow_to_start_keeps_its_job_file(self):
+        rid, ((*_, path),) = self.launch()
+        real = time.time
+        with mock.patch.object(time, "time", lambda: real() + results.LAUNCH_GRACE_S + 5):
+            detached.sweep(self.state, self.environ())
+        self.assertTrue(os.path.exists(path))
 
     def test_the_unit_removes_the_job_file_and_logs_why_it_could_not_run(self):
         rid, ((*_, path),) = self.launch()

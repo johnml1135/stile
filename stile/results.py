@@ -39,6 +39,9 @@ VOID_ENV = "STILE_RUN_VOID"
 _KEY = re.compile(r"[A-Za-z0-9._:/=-]{1,200}")
 _ID = re.compile(r"[0-9a-f]{6}")
 _TTL = re.compile(r"(\d+)([smhd])")
+# <run id>.<counter>.<identity digest>.json: a record that cannot be read still says whose it is and how new. The counter
+# is the claim's number, and the end's once the run has finished.
+_NAME = re.compile(r"([0-9a-f]{6})\.(\d+)\.([0-9a-f]{16}|none)\.json")
 
 
 def check_key(key: str) -> str:
@@ -85,8 +88,28 @@ def results_dir(state_dir: str) -> str:
     return os.path.join(state_dir, "results")
 
 
-def record_path(state_dir: str, rid: str) -> str:
-    return os.path.join(results_dir(state_dir), f"{rid}.json")
+def digest_of(identity: str | None) -> str:
+    return identity[:16] if identity else "none"
+
+
+def entries(state_dir: str) -> dict[str, tuple[int, str, str]]:
+    """{run id: (counter, identity digest, path)} of every record file, readable or not."""
+    folder = results_dir(state_dir)
+    found: dict[str, tuple[int, str, str]] = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return found
+    for n in names:
+        m = _NAME.fullmatch(n)
+        if m and (m[1] not in found or int(m[2]) > found[m[1]][0]):
+            found[m[1]] = (int(m[2]), m[3], os.path.join(folder, n))
+    return found
+
+
+def record_path(state_dir: str, rid: str) -> str | None:
+    entry = entries(state_dir).get(rid)
+    return entry[2] if entry else None
 
 
 def log_path(state_dir: str, rid: str) -> str:
@@ -130,31 +153,53 @@ _FIELDS = {"id": str, "key": (str, type(None)), "identity": (str, type(None)), "
            "pid": _OPTIONAL_INT, "start": _OPTIONAL_INT, "log": str, "seq": int, "done_seq": _OPTIONAL_INT}
 
 
-def load(state_dir: str, rid: str) -> dict | None:
+def _read(rid: str, entry: tuple[int, str, str]) -> dict | None:
+    """The record in `entry`, or None when it cannot be read, lacks a field or does not agree with its file name."""
+    number, digest, path = entry
     try:
-        with open(record_path(state_dir, rid), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             r = json.load(f)
         ok = (all(isinstance(r[name], types) for name, types in _FIELDS.items()) and r["id"] == rid
               and r["state"] in ("waiting", "running", "finished")
-              and (r["state"] != "finished" or None not in (r["exit_code"], r["ended"], r["done_seq"])))
+              and (r["state"] != "finished" or None not in (r["exit_code"], r["ended"], r["done_seq"]))
+              and number == _number(r) and digest == digest_of(r["identity"]))
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return r if ok else None
 
 
+def _number(rec: dict) -> int:
+    return rec["done_seq"] if rec["state"] == "finished" else rec["seq"]
+
+
+def load(state_dir: str, rid: str) -> dict | None:
+    entry = entries(state_dir).get(rid)
+    return _read(rid, entry) if entry else None
+
+
+def scan(state_dir: str) -> tuple[list[dict], list[tuple[int, str, str]]]:
+    """(readable records, oldest claim first: by the counter, not the clock; (counter, digest, path) of the others)."""
+    good, bad = [], []
+    for rid, entry in entries(state_dir).items():
+        rec = _read(rid, entry)
+        if rec:
+            good.append(rec)
+        else:
+            bad.append(entry)
+    return sorted(good, key=lambda r: r["seq"]), bad
+
+
 def records(state_dir: str) -> list[dict]:
-    """Every readable record, oldest first (by the order they were claimed in, not by the clock)."""
-    try:
-        names = os.listdir(results_dir(state_dir))
-    except OSError:
-        return []
-    found = [load(state_dir, n[:-5]) for n in names if n.endswith(".json") and _ID.fullmatch(n[:-5])]
-    return sorted((r for r in found if r), key=lambda r: r["seq"])
+    return scan(state_dir)[0]
 
 
 def write(state_dir: str, rec: dict) -> None:
-    path = record_path(state_dir, rec["id"])
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    rid = rec["id"]
+    path = os.path.join(results_dir(state_dir), f"{rid}.{_number(rec)}.{digest_of(rec['identity'])}.json")
+    old = record_path(state_dir, rid)
+    if old and old != path:  # renamed first: cut off here, the old content under the new name reads as unreadable
+        os.replace(old, path)
+    tmp = os.path.join(results_dir(state_dir), f"{rid}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding="utf-8", opener=private) as f:
         json.dump(rec, f)
     os.replace(tmp, path)
@@ -168,7 +213,8 @@ def next_seq(state_dir: str) -> int:
         with open(path, encoding="utf-8") as f:
             last = int(f.read())
     except (OSError, ValueError):
-        last = max((max(r["seq"], r.get("done_seq") or 0) for r in records(state_dir)), default=0)
+        good, bad = scan(state_dir)
+        last = max([*(max(r["seq"], r["done_seq"] or 0) for r in good), *(n for n, _, _ in bad)], default=0)
     with open(f"{path}.tmp", "w", encoding="utf-8", opener=private) as f:
         f.write(str(last + 1))
     os.replace(f"{path}.tmp", path)
@@ -198,24 +244,30 @@ def remove(path: str) -> None:
 def evict(state_dir: str, now: float) -> None:
     """Keep the newest KEEP_COUNT records, none older than KEEP_S. A run that is still going is never evicted."""
     folder = results_dir(state_dir)
+    found = entries(state_dir)
     ages: dict[str, float] = {}
     order: dict[str, int] = {}
     loaded: dict[str, dict | None] = {}
     for n in os.listdir(folder):
         rid = n.split(".", 1)[0]
-        if not _ID.fullmatch(rid):
+        path = os.path.join(folder, n)
+        if not _ID.fullmatch(rid) or (n.endswith(".json") and not _NAME.fullmatch(n)):
+            if n.endswith((".json", ".tmp")):  # a name that cannot be read goes by age alone
+                with contextlib.suppress(OSError):
+                    if now - os.path.getmtime(path) > KEEP_S:
+                        remove(path)
             continue
         if rid not in loaded:
-            loaded[rid] = load(state_dir, rid)
+            loaded[rid] = _read(rid, found[rid]) if rid in found else None
         rec = loaded[rid]
         if rec and rec["state"] != "finished" and alive(rec, now=now):
             continue
         try:
-            t = (rec.get("ended") or rec["created"]) if rec else os.path.getmtime(os.path.join(folder, n))
+            t = (rec.get("ended") or rec["created"]) if rec else os.path.getmtime(path)
         except OSError:
             continue
         ages[rid] = max(t, ages.get(rid, 0.0))
-        order[rid] = rec["seq"] if rec else 0
+        order[rid] = found[rid][0] if rid in found else 0
     newest = sorted(ages, key=lambda rid: (order[rid], ages[rid]), reverse=True)
     gone = {rid for i, rid in enumerate(newest) if i >= KEEP_COUNT - 1 or now - ages[rid] > KEEP_S}
     for n in os.listdir(folder):
@@ -228,7 +280,7 @@ def create(state_dir: str, *, key: str | None, identity: str | None, claimed: bo
     """A new waiting record (call under `locked`)."""
     evict(state_dir, now)
     rid = secrets.token_hex(3)
-    while os.path.exists(record_path(state_dir, rid)):
+    while rid in entries(state_dir):
         rid = secrets.token_hex(3)
     rec = {"id": rid, "key": key, "identity": identity, "claimed": claimed, "top": top, "detached": detached,
            "read": False, "state": "waiting", "created": now, "started": None, "ended": None, "exit_code": None,
@@ -244,7 +296,13 @@ def update(state_dir: str, rid: str, *, only_waiting: bool = False, **fields) ->
     try:
         with locked(state_dir):
             rec = load(state_dir, rid)
-            if not rec or (only_waiting and rec["state"] != "waiting"):
+            if not rec:
+                entry = entries(state_dir).get(rid)
+                if entry and fields.get("state") == "finished":  # damaged: its name still has to say when it ended
+                    name = f"{rid}.{next_seq(state_dir)}.{entry[1]}.json"
+                    os.replace(entry[2], os.path.join(results_dir(state_dir), name))
+                return
+            if only_waiting and rec["state"] != "waiting":
                 return
             if "pid" in fields:
                 fields["start"] = runclass.process_start(fields["pid"])
@@ -261,9 +319,53 @@ def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> Non
 
 
 def void_outer(state_dir: str, rid: str, environ: Mapping[str, str]) -> None:
-    """A voided run also voids the keyed run it is inside: that one's pass covers what this one checked."""
+    """An inner run voids the keyed run it is inside unless its own record shows a whole run: ended, not stopped, not voided.
+    That one's pass covers what this one checked."""
+    rec = load(state_dir, rid)
+    if not rec or rec["state"] != "finished" or rec["stopped"] or voided(state_dir, rid):
+        touch_outer(environ)
+
+
+# ---------------------------------------------------------------- reuse, join or run
+
+def clean_pass(state_dir: str, rec: dict) -> bool:
+    """Exit 0, not stopped and not voided, judged now: a void file that appeared after the end still counts."""
+    return (rec["state"] == "finished" and rec["reusable"] and rec["exit_code"] == 0 and not rec["stopped"]
+            and not voided(state_dir, rec["id"]))
+
+
+def outdone(state_dir: str, rec: dict, *, now: float, start_fn: Callable[[int], int | None] | None = None) -> bool:
+    """True when another record of this run's identity cannot be shown to be older than it: one unreadable or ended without
+    a pass after this one was claimed, or one claimed later that was lost."""
+    good, bad = scan(state_dir)
+    digest = digest_of(rec["identity"])
+    if any(d == digest and number > rec["seq"] for number, d, _ in bad):
+        return True
+    for r in good:
+        if r["identity"] != rec["identity"] or not r["claimed"] or r["id"] == rec["id"]:
+            continue
+        if r["state"] == "finished":
+            if not clean_pass(state_dir, r) and r["done_seq"] > rec["seq"]:
+                return True
+        elif r["seq"] > rec["seq"] and not alive(r, now=now, start_fn=start_fn):
+            return True
+    return False
+
+
+def reusable_pass(state_dir: str, identity: str, ttl: float, *, now: float,
+                  start_fn: Callable[[int], int | None] | None = None) -> dict | None:
+    """The newest pass of this identity, or None when it is too old or outdone."""
+    last = next((r for r in reversed(records(state_dir))
+                 if r["identity"] == identity and r["claimed"] and clean_pass(state_dir, r)), None)
+    if not last or not 0 <= now - last["ended"] < ttl or outdone(state_dir, last, now=now, start_fn=start_fn):
+        return None
+    return last
+
+
+def touch_outer(environ: Mapping[str, str]) -> None:
+    """Void the keyed run this process is inside, if there is one."""
     outer = environ.get(VOID_ENV)
-    if outer and voided(state_dir, rid):
+    if outer:
         try:
             with open(outer, "a", encoding="utf-8"):
                 pass
@@ -271,25 +373,13 @@ def void_outer(state_dir: str, rid: str, environ: Mapping[str, str]) -> None:
             print(f"stile run: the outer run could not be voided: {e}", file=sys.stderr)
 
 
-# ---------------------------------------------------------------- reuse, join or run
-
-def clean_pass(rec: dict) -> bool:
-    return rec["state"] == "finished" and rec.get("reusable") is True and rec["exit_code"] == 0 and not rec["stopped"]
-
-
-def reusable_pass(mine: list[dict], ttl: float, *, now: float, start_fn: Callable[[int], int | None] | None = None) -> dict | None:
-    """The newest pass among one identity's records, or None when it is too old or another of them cannot be shown to be
-    older: one that ended without a pass after this one was claimed, or one claimed later that was lost."""
-    last = next((r for r in reversed(mine) if clean_pass(r)), None)
-    if not last or not 0 <= now - last["ended"] < ttl:
-        return None
-    for r in mine:
-        if r["state"] == "finished":
-            if not clean_pass(r) and r["done_seq"] > last["seq"]:
-                return None
-        elif r["seq"] > last["seq"] and not alive(r, now=now, start_fn=start_fn):
-            return None
-    return last
+def _reread(state_dir: str, rec: dict) -> dict | None:
+    """The record now, read under the lock so a rename by its writer is not seen half done."""
+    try:
+        with locked(state_dir):
+            return load(state_dir, rec["id"])
+    except (OSError, admit.LockBusy):
+        return rec
 
 
 def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: str, ttl: float | None,
@@ -310,13 +400,12 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
         try:
             with locked(state_dir):
                 if reuse:
-                    mine = [r for r in records(state_dir) if r["identity"] == identity and r["claimed"]]
-                    last = reusable_pass(mine, ttl, now=now(), start_fn=start_fn)
+                    last = reusable_pass(state_dir, identity, ttl, now=now(), start_fn=start_fn)
                     if last:
                         other, how = last, "reused"
                     else:
-                        live = [r for r in mine if r["state"] != "finished" and r["id"] not in skip
-                                and alive(r, now=now(), start_fn=start_fn)]
+                        live = [r for r in records(state_dir) if r["identity"] == identity and r["claimed"]
+                                and r["state"] != "finished" and r["id"] not in skip and alive(r, now=now(), start_fn=start_fn)]
                         if live:
                             other, how = live[-1], "joined"
                 if how == "run":
@@ -330,19 +419,26 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
                                               "start": runclass.process_start(os.getpid())})
         except (OSError, admit.LockBusy) as e:
             warn(f"stile run: results unavailable, running without one: {e}")
-            return run(None), "run", None
+            try:
+                return run(None), "run", None
+            finally:
+                touch_outer(environ)  # with no record, nothing shows this run was whole
         if other is None:
-            code = run(rid)
-            void_outer(state_dir, rid, environ)
-            return code, "run", rid
+            try:
+                return run(rid), "run", rid
+            finally:
+                void_outer(state_dir, rid, environ)
         note(how, other)
         while other and other["state"] != "finished" and alive(other, now=now(), start_fn=start_fn):
             sleep(JOIN_POLL_S)
-            other = load(state_dir, other["id"])
+            other = _reread(state_dir, other)
         if other and other["state"] != "finished":  # it may have finished between the read and the liveness check
-            other = load(state_dir, other["id"])
-        if other and other["state"] == "finished" and other.get("reusable") is not True:
-            warn("stile run: the run that was joined was stopped or voided its result; running the command")
+            other = _reread(state_dir, other)
+        # the one gate for a result that another run made: whole, and a pass only if a later call could reuse it
+        if other and other["state"] == "finished" and (
+                not other["reusable"] or voided(state_dir, other["id"])
+                or (other["exit_code"] == 0 and outdone(state_dir, other, now=now(), start_fn=start_fn))):
+            warn("stile run: the result of the other run cannot be shown to be whole and current; running the command")
             continue
         if other and other["state"] == "finished":
             if rid:  # the detached caller's own record gets the answer
@@ -459,29 +555,18 @@ class Tee:
 # ---------------------------------------------------------------- reading
 
 def find(state_dir: str, what: str) -> dict | None:
-    """The record with this run id, else the newest one with this key."""
+    """The record with this run id, else the newest one with this key (call under `locked`)."""
     if _ID.fullmatch(what):
         rec = load(state_dir, what)
         if rec:
             return rec
-    rec = next((r for r in reversed(records(state_dir)) if r["key"] == what), None)
-    newer = rec and unreadable_since(state_dir, rec["created"])
+    good, bad = scan(state_dir)
+    rec = next((r for r in reversed(good) if r["key"] == what), None)
+    newer = rec and next((path for number, _, path in bad if number > rec["seq"]), None)
     if newer:  # it may be this key's newest run: an older result must not stand in for it
         raise Refused(f"{newer} cannot be read and may be newer than run {rec['id']} of this key; "
                       f"`stile result {rec['id']}` shows that one")
     return rec
-
-
-def unreadable_since(state_dir: str, since: float) -> str | None:
-    """A record file written at or after `since` that does not load, else None."""
-    folder = results_dir(state_dir)
-    for n in os.listdir(folder):
-        if n.endswith(".json") and _ID.fullmatch(n[:-5]) and load(state_dir, n[:-5]) is None:
-            path = os.path.join(folder, n)
-            with contextlib.suppress(OSError):
-                if os.path.getmtime(path) >= since - 1:
-                    return path
-    return None
 
 
 def unread_lines(state_dir: str, cwd: str) -> list[str]:
