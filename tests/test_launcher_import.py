@@ -31,6 +31,23 @@ class LauncherImport(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn(os.path.join(home, ".local/share/stile/app/current/stile/__init__.py"), r.stdout)
 
+    @unittest.skipUnless(os.name == "nt", "bin/stile.cmd")
+    def test_stile_cmd_starts_no_python_before_a_model_call_while_no_warning_waits(self):
+        with tempfile.TemporaryDirectory() as t:
+            fake = os.path.join(t, "python.cmd")
+            write(fake, "@echo ran\n")
+            env = {**os.environ, "LOCALAPPDATA": t, "STILE_PYTHON": fake}
+
+            def run():
+                r = subprocess.run([os.path.join(REPO, "bin", "stile.cmd"), "hook", "pre-invocation", "--format", "agy"],
+                                   env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return r.stdout.strip()
+
+            self.assertEqual(run(), "{}")
+            write(os.path.join(t, "stile", "state", "guard", "agy-warnings", "x.jsonl"), "")
+            self.assertEqual(run(), "ran")
+
     def test_every_launcher_text_passes_dash_P(self):
         for rel in ("bin/stile", "bin/stile.cmd", "stile/templates/git-shim.sh"):
             with open(os.path.join(REPO, rel)) as f:
