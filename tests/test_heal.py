@@ -11,6 +11,7 @@ from unittest import mock
 
 from stile import clones, heal
 from stile.doctor import Proc
+from stile.paths import paths_for
 from tests.fixtures import git, two_clones
 from tests.test_doctor_hosts import _raw, machine_digested
 from tests.fixtures import validate
@@ -79,6 +80,26 @@ class HealTest(unittest.TestCase):
 
     def kinds(self, acts, status="fixed"):
         return sorted(a["kind"] for a in acts if a["status"] == status)
+
+    def filter_file(self):
+        program = Path(paths_for("wsl", os.environ).bin, "guard-filter.awk")
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_text("stale")
+        return program
+
+    def test_heal_rebuilds_an_installed_hook_filter(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        program = self.filter_file()
+        self.assertEqual([], self.run_heal())
+        self.assertNotEqual(program.read_text(), "stale")
+
+    def test_a_hook_filter_heal_cannot_rebuild_is_reported(self):
+        git("config", "pull.ff", "only", cwd=self.wsl)
+        self.filter_file()
+        with mock.patch("stile.install.refresh_filter", side_effect=OSError("disk full")):
+            [act] = self.run_heal()
+        self.assertEqual((act["kind"], act["status"]), ("guard-filter", "failed"))
+        self.assertIn("disk full", act["detail"])
 
     def test_a_healthy_clone_needs_nothing(self):
         git("config", "pull.ff", "only", cwd=self.wsl)
