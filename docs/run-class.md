@@ -160,7 +160,8 @@ unknown.** stile never computes or guesses a key.
 - A keyed run's command gets `STILE_RUN_VOID`, the path of a file that does not exist yet: callers should recompute the key
   when the check ends and create that file if the key changed or cannot be computed, whenever others can edit the tree during
   the run. The result is then recorded as not reusable (also when stile cannot tell whether the file exists), a joined caller
-  runs the command itself, and the run's own exit code is unchanged.
+  runs the command itself, and the run's own exit code is unchanged. A keyed run inside another that ends voided voids
+  the outer one too.
 - A keyed run inside another `stile run` still runs in place, and reuses, joins and records like any other. It never joins a
   run it is inside of.
 - A keyed or detached run's stdout and stderr are pipes: they are copied to the caller and to a log (the first 256 KiB and
