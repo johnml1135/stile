@@ -72,12 +72,23 @@ def session_start(stdin: str, *, m: Machine | None = None, p: Placement | None =
             pass
         text = profile.render_short(m, p, notice=read_notice(paths, now), guard=state.load(paths), now=now,
                                     cwd=cwd, source=source)
+        text = text + "".join(f"{line}\n" for line in _detached_runs(paths, cwd))
         if fmt == "agy":
             return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
         return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
     except Exception as e:  # noqa: BLE001 - fail open
         state.log_error(paths, f"hook session-start: {type(e).__name__}: {e}")
         return "{}"
+
+
+def _detached_runs(paths: Paths, cwd: str | None) -> list[str]:
+    """This worktree's unread detached runs; nothing on any error, so the profile is still printed."""
+    try:
+        from .. import results
+        return results.unread_lines(os.path.join(paths.state, "run-class"), cwd) if cwd else []
+    except Exception as e:  # noqa: BLE001 - fail open
+        state.log_error(paths, f"hook session-start: detached runs: {type(e).__name__}: {e}")
+        return []
 
 
 def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = None, paths: Paths | None = None,

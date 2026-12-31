@@ -33,6 +33,7 @@ BACKGROUND_SPACING_S = 10.0  # one background start per this many seconds, so th
 TEXTFILE_NAME = "stile_run"
 PART_MAX = 24
 CGROUP_ROOT = "/sys/fs/cgroup"
+PIPED = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}  # a keyed or detached run's output is copied to its log
 STOP_GRACE_S = 10.0  # after a stop signal: how long the command gets before the whole scope is ended
 STOP_KILL_S = 10.0  # after TERM to what is left in the scope: how long until KILL
 SCOPE_ENV = "STILE_RUN_SCOPE"  # <class>:<run id>:<1 if the outer run has a memory cap, else 0>, set for the outer run's command
@@ -270,6 +271,8 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
             ("stile_run_write_bytes_total", "counter", "write_bytes", 1),
             ("stile_run_read_bytes_total", "counter", "read_bytes", 1),
             ("stile_run_io_estimated_total", "counter", "io_estimated", 1),
+            ("stile_run_reused_total", "counter", "reused", 1),
+            ("stile_run_joined_total", "counter", "joined", 1),
             ("stile_run_memory_peak_max_bytes", "gauge", "mem_peak_max", 1),
             ("stile_run_last_exit_code", "gauge", "last_exit", 1),
             ("stile_run_last_cpu_seconds", "gauge", "last_cpu_usec", 1e-6),
@@ -287,18 +290,21 @@ def render(agg: Mapping[str, Mapping]) -> list[str]:
     return lines
 
 
-def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
-                     mem_peak: int | None, scoped: bool, end: float,
-                     io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
-    """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage
-    blocks x 512, or a process left in the scope that could not be read."""
-    key = f"{klass}|{repo}|{kind}"
+def _entry(agg: dict, key: str) -> dict:
     while key not in agg and len(agg) >= MAX_KEYS:
         # Full (or over, from an older file): drop the least recently used key (last_end is its last-seen time). Its series disappears from the
         # textfile; the keys that stay only ever grow. A dropped key that comes back starts again at 0, which rate()
         # reads as a counter reset.
         del agg[min(agg, key=lambda k: agg[k].get("last_end", 0))]
-    a = agg.setdefault(key, {"runs": 0, "failed": 0, "unscoped": 0, "cpu_usec": 0, "mem_peak_max": 0})
+    return agg.setdefault(key, {"runs": 0, "failed": 0, "unscoped": 0, "cpu_usec": 0, "mem_peak_max": 0})
+
+
+def update_aggregate(agg: dict, klass: str, repo: str, kind: str, *, exit_code: int, cpu_usec: int | None,
+                     mem_peak: int | None, scoped: bool, end: float,
+                     io: tuple[int, int, bool] | None = None, exit_reason: str | None = None) -> None:
+    """`io` is (read bytes, write bytes, estimated): the run's own block io; estimated means getrusage
+    blocks x 512, or a process left in the scope that could not be read."""
+    a = _entry(agg, f"{klass}|{repo}|{kind}")
     a["runs"] += 1
     a["failed"] += 1 if exit_code != 0 else 0
     a["unscoped"] += 0 if scoped else 1
@@ -352,6 +358,18 @@ def _write_textfile(textfile_dir: str, lines: list[str]) -> None:
 def record_exit(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: str, **fields) -> None:
     """Add one finished run to the aggregate (state_dir/run-class.json) and rewrite the textfile. Under a lock, so two
     scopes ending together lose nothing."""
+    _change_aggregate(state_dir, textfile_dir, lambda agg: update_aggregate(agg, klass, repo, kind, **fields))
+
+
+def record_reuse(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: str, how: str) -> None:
+    """Count a call answered by another run (`how`: reused or joined). It is not a run."""
+    def count(agg: dict) -> None:
+        a = _entry(agg, f"{klass}|{repo}|{kind}")
+        a[how] = a.get(how, 0) + 1
+    _change_aggregate(state_dir, textfile_dir, count)
+
+
+def _change_aggregate(state_dir: str, textfile_dir: str, change: Callable[[dict], None]) -> None:
     with admit._flock(state_dir, "run-class.lock", 10):
         path = os.path.join(state_dir, "run-class.json")
         try:
@@ -359,7 +377,7 @@ def record_exit(state_dir: str, textfile_dir: str, klass: str, repo: str, kind: 
                 agg = json.load(f)
         except (OSError, ValueError):
             agg = {}
-        update_aggregate(agg, klass, repo, kind, **fields)
+        change(agg)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(agg, f)
@@ -566,8 +584,10 @@ class Forwarder:
 
 
 def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], str | None] = cgroup_dir) -> int:
-    """argv: --class C --repo R --kind K --state DIR --textfile DIR [--unscoped] -- cmd...
-    Start the command, pass signals on, return its exit code, write the exit record."""
+    """argv: --class C --repo R --kind K --state DIR --textfile DIR [--run-id ID] [--unscoped] -- cmd...
+    Start the command, pass signals on, return its exit code, write the exit record. With --run-id (a keyed or detached
+    run) the output is also logged and the result recorded."""
+    from . import results
     opts: dict[str, str] = {}
     i = 0
     unscoped = False
@@ -588,11 +608,17 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         signal.signal(signal.SIGALRM, overdue)
     fwd = Forwarder(on_stop=(lambda: signal.setitimer(signal.ITIMER_REAL, STOP_GRACE_S)) if own else lambda: None)
     io0 = proc_io()
+    rid = opts.get("run-id")
+    if rid:
+        results.update(opts["state"], rid, state="running", started=time.time(), pid=os.getpid())
     try:
-        child = popen(cmd)
+        child = popen(cmd, **(PIPED if rid else {}))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
+        if rid:
+            results.finish(opts["state"], rid, 127)
         return 127
+    tee = results.Tee(child, results.log_path(opts["state"], rid)) if rid else None
     fwd.attach(child)
     rc = child.wait()
     code = exit_code_of(rc)
@@ -620,6 +646,9 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
                     cpu_usec=cpu, mem_peak=peak, scoped=not unscoped, end=time.time(), io=io)
     except Exception as e:  # a record is never a reason to change the command's exit code
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
+    if tee:  # after the stop handling, which ends the processes that would hold the pipes open
+        tee.close()
+        results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int)
     return code
 
 
@@ -635,12 +664,13 @@ WIN_PRIORITY_NAME = {"urgent": "above-normal", "normal": "below-normal", "gpu": 
 
 def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: str, textfile_dir: str, cwd: str | None,
                 environ: Mapping[str, str], popen=subprocess.Popen, job_factory: Callable | None = None, info: dict,
-                memory_max: int | None = None) -> int:
+                memory_max: int | None = None, run_id: str | None = None) -> int:
     """Run `cmd` in the caller's console at the class's priority, in a job object that counts its CPU, peak memory and io, and
     write the same exit record a scope gives on Linux (metrics kind and class are the same). The environment, the working
     directory and the exit code pass through. Without a job (it cannot be made or assigned) the run goes ahead, recorded as
     unscoped with no figures. Ctrl-C: the command gets INTERRUPT_GRACE_S to stop, the record is written and stile exits 130.
     If stile itself is killed the command keeps running (as a systemd scope outlives its wrapper on Linux) with no record."""
+    from . import results
     from . import winjob
     rid = environ.get(SCOPE_ENV, "::").split(":")[1]
     job = (job_factory or (lambda: winjob.Job.open(WIN_PRIORITY[klass], memory_max, name=job_name(rid) if rid else None)))()
@@ -651,12 +681,18 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
         cmd = [exe, *cmd[1:]]
     flags = WIN_PRIORITY[klass] | (CREATE_SUSPENDED if job else 0)  # suspended until it is in the job
     try:
-        child = popen(cmd, creationflags=flags, cwd=cwd, env=dict(environ))
+        child = popen(cmd, creationflags=flags, cwd=cwd, env=dict(environ), **(PIPED if run_id else {}))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         if job:
             job.close()
+        if run_id:
+            results.finish(state_dir, run_id, 127)
         return 127
+    tee = None
+    if run_id:
+        results.update(state_dir, run_id, state="running", started=time.time(), pid=os.getpid())
+        tee = results.Tee(child, results.log_path(state_dir, run_id))
     accounted = bool(job and job.assign(child))
     if job and not getattr(job, "limits_ok", True):
         info["limits_unapplied"] = True
@@ -702,6 +738,9 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
                     scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None, exit_reason=reason)
     except Exception as e:  # a record is never a reason to change the command's exit code
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
+    if tee:
+        tee.close()
+        results.finish(state_dir, run_id, 130 if interrupted else code, stopped=interrupted)
     return 130 if interrupted else code
 
 
@@ -732,8 +771,10 @@ def nested_outer(environ: Mapping[str, str], state_dir: str, *, proc_cgroup: str
 
 
 def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max: int | None, *, cwd: str | None,
-                 environ: Mapping[str, str], popen=subprocess.Popen) -> int:
-    """Inside an admitted run: no admission, scope, job or record. The command runs here; its exit code passes through."""
+                 environ: Mapping[str, str], popen=subprocess.Popen, state_dir: str = "", run_id: str | None = None) -> int:
+    """Inside an admitted run: no admission, scope, job or exit record. The command runs here; its exit code passes through.
+    A keyed run (`run_id`) still logs its output and records its result."""
+    from . import results
     oklass, ocap = outer
     if CLASSES.index(klass) < CLASSES.index(oklass):
         print(f"stile run: note: already inside an admitted {oklass} run; keeping {oklass} (not {klass})", file=sys.stderr)
@@ -742,37 +783,51 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
               + ("the outer run's cap governs" if ocap else "the outer run has no cap"), file=sys.stderr)
     fwd = Forwarder()
     try:
-        child = popen(cmd, env=dict(environ), cwd=cwd)
+        child = popen(cmd, env=dict(environ), cwd=cwd, **(PIPED if run_id else {}))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         fwd.restore()
+        if run_id:
+            results.finish(state_dir, run_id, 127)
         return 127
+    tee = None
+    if run_id:
+        results.update(state_dir, run_id, state="running", started=time.time(), pid=os.getpid())
+        tee = results.Tee(child, results.log_path(state_dir, run_id))
     try:
         fwd.attach(child)
-        return exit_code_of(child.wait())
+        code = exit_code_of(child.wait())
     finally:
         fwd.restore()
+    if tee:
+        tee.close()
+        results.finish(state_dir, run_id, code, stopped=fwd.stopped or fwd.tty_int)
+    return code
 
 
 def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, state_dir: str,
                 textfile_dir: str, cwd: str | None = None, environ: Mapping[str, str] = os.environ,
                 popen=subprocess.Popen, available: bool | None = None, admit_wait_fn: Callable | None = None,
                 suffix: str | None = None, job_factory: Callable | None = None,
-                memory_max: int | None = None, proc_cgroup: str = "/proc/self/cgroup") -> tuple[int, dict]:
+                memory_max: int | None = None, proc_cgroup: str = "/proc/self/cgroup",
+                run_id: str | None = None) -> tuple[int, dict]:
     """Admit, then run `cmd` in class `klass`. Returns (exit code, info). info: unit, scoped, fallback reason.
     If the caller dies mid-run the command keeps running: it still has its scope and its exit record. Stopping a user service
     the caller runs in stops the scope too."""
+    from . import results
     if klass not in CLASSES:
         raise Usage(f"--class must be one of {', '.join(CLASSES)}")
     if not cmd:
         raise Usage("give the command after --, e.g. stile run --class background -- cargo build")
     outer = nested_outer(environ, state_dir)
     if outer:
-        return run_in_place(outer, klass, cmd, memory_max, cwd=cwd, environ=environ, popen=popen), {"nested": True, "class": outer[0]}
+        code = run_in_place(outer, klass, cmd, memory_max, cwd=cwd, environ=environ, popen=popen, state_dir=state_dir,
+                            run_id=run_id)
+        return code, {"nested": True, "class": outer[0]}
     cwd = cwd or admit.safe_cwd()
     repo = admit.repo_of(cwd)
     kind = kind_of(label, cmd)
-    suffix = suffix or secrets.token_hex(3)
+    suffix = run_id or suffix or secrets.token_hex(3)
     unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix)
     marked = {**environ, SCOPE_ENV: f"{klass}:{suffix}:{1 if memory_max else 0}"}
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
@@ -788,7 +843,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
             except OSError:
                 pass
             code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=marked,
-                               popen=popen, job_factory=job_factory, info=info, memory_max=memory_max)
+                               popen=popen, job_factory=job_factory, info=info, memory_max=memory_max, run_id=run_id)
         finally:
             drop_live(live)
         return code, info
@@ -798,7 +853,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     inner = [sys.executable, "-m", "stile.runclass", "--class", klass, "--repo", repo, "--kind", kind, "--state", state_dir,
-             "--textfile", textfile_dir] + ([] if scoped else ["--unscoped"]) + ["--", *cmd]
+             "--textfile", textfile_dir] + (["--run-id", run_id] if run_id else []) + ([] if scoped else ["--unscoped"]) + ["--", *cmd]
     argv = scope_argv(unit, klass, inner, memory_max, caller_service(proc_cgroup)) if scoped else inner
     info["scoped"] = scoped
     if memory_max and not scoped:
@@ -813,7 +868,11 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
             child = popen(argv, env=env)
         except OSError as e:
             print(f"stile run: {e}", file=sys.stderr)
+            if run_id:
+                results.finish(state_dir, run_id, 127)
             return 127, info
+        if run_id:  # the wrapper outlives a killed caller: it owns the record from the moment it exists
+            results.update(state_dir, run_id, only_waiting=True, pid=child.pid)
         fwd.attach(child)
         rc = child.wait()
     finally:

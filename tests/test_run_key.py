@@ -1,0 +1,466 @@
+"""`stile run --key / --reuse-pass / --detach` and `stile result` (issue 140). Every state dir is a temp dir."""
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace as N
+from unittest import mock
+
+from stile import cli, detached, results, run, runclass
+from stile.errors import Refused, Usage
+from stile.guard import hook
+
+LINUX = sys.platform.startswith("linux")
+ARGV = ["check", "--fast"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+        self.state = os.path.join(self.dir, "run-class")
+        self.clock = [1000.0]
+        self.ran = []
+        self.notes = []
+        self.dead = set()
+
+    def start_fn(self, pid):
+        return None if pid in self.dead else runclass.process_start(pid)
+
+    def runner(self, code=0, stopped=False):
+        def go(rid):
+            self.ran.append(rid)
+            if rid:
+                results.update(self.state, rid, state="finished", exit_code=code, stopped=stopped,
+                               reusable=not results.voided(self.state, rid), ended=self.clock[0])
+            return code
+        return go
+
+    def call(self, code=0, *, key="app:check:1", argv=ARGV, repo="example-app", ttl=3600.0, environ=None, stopped=False,
+             **kw):
+        kw.setdefault("run", self.runner(code, stopped))
+        kw.setdefault("sleep", lambda s: self.fail("waited"))
+        return results.keyed(self.state, key=key, argv=argv, repo=repo, top=self.dir, ttl=ttl, environ=environ or {},
+                             now=lambda: self.clock[0], start_fn=self.start_fn, note=lambda h, r: self.notes.append(h),
+                             warn=lambda s: None, **kw)
+
+
+class ParseTests(unittest.TestCase):
+    def test_keys(self):
+        self.assertEqual(results.check_key("app:check:ab12/._=-"), "app:check:ab12/._=-")
+        for bad in ("", "a b", "a\n", "x" * 201, "a$b"):
+            with self.assertRaises(Usage, msg=bad):
+                results.check_key(bad)
+
+    def test_ttl(self):
+        self.assertEqual([results.parse_ttl(t) for t in ("90s", "30m", "24h", "7d")], [90, 1800, 86400, 604800])
+        for bad in ("8d", "169h", "0s", "24", "h", "-1h"):
+            with self.assertRaises(Usage, msg=bad):
+                results.parse_ttl(bad)
+
+
+class ReuseTests(Base):
+    def test_a_pass_is_reused_until_the_ttl_ends(self):
+        self.assertEqual(self.call()[:2], (0, "run"))
+        self.clock[0] += 3599
+        self.assertEqual(self.call(5)[:2], (0, "reused"))
+        self.clock[0] += 1
+        self.assertEqual(self.call(5)[:2], (5, "run"))
+        self.assertEqual(len(self.ran), 2)
+
+    def test_changed_argv_repo_or_key_never_matches(self):
+        self.call()
+        for kw in ({"argv": ["check"]}, {"argv": ["check", "--fast "]}, {"repo": "example-lib"}, {"key": "app:check:2"}):
+            self.assertEqual(self.call(**kw)[1], "run", kw)
+
+    def test_a_failure_a_signal_death_or_a_stopped_run_is_never_reused(self):
+        for code, stopped, key in ((1, False, "a"), (124, False, "b"), (143, False, "c"), (0, True, "d")):
+            self.call(code, key=key, stopped=stopped)
+            self.assertEqual(self.call(key=key)[1], "run", (code, stopped))
+
+    def test_a_newer_failure_beats_an_older_pass(self):
+        self.call()
+        self.clock[0] += 1
+        self.call(1, ttl=None)
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_run_whose_end_was_not_recorded_is_not_reused(self):
+        self.call(run=lambda rid: 0)
+        self.dead.add(os.getpid())
+        self.assertEqual(self.call()[1], "run")
+
+    def test_without_reuse_pass_it_always_runs_and_is_recorded(self):
+        self.call()
+        code, how, rid = self.call(3, ttl=None)
+        self.assertEqual((code, how), (3, "run"))
+        self.assertEqual(results.load(self.state, rid)["exit_code"], 3)
+
+    def test_ci_and_stile_no_reuse_turn_reuse_off(self):
+        self.call()
+        for env in ({"CI": "true"}, {"STILE_NO_REUSE": "1"}):
+            self.assertEqual(self.call(environ=env)[1], "run", env)
+        self.assertEqual(self.call(environ={"CI": ""})[1], "reused")
+
+    def test_a_corrupt_record_means_no_result(self):
+        _, _, rid = self.call()
+        for text in ("{", "[]", "null", json.dumps({"id": rid, "state": "finished"})):
+            with open(results.record_path(self.state, rid), "w") as f:
+                f.write(text)
+            self.assertIsNone(results.load(self.state, rid), text)
+        self.assertEqual(self.call()[1], "run")
+
+    def test_unwritable_state_runs_without_a_record(self):
+        with open(self.state, "w"):
+            pass
+        self.assertEqual(self.call(4), (4, "run", None))
+
+
+class JoinTests(Base):
+    def test_two_starters_at_the_same_moment_start_one_run(self):
+        go, release, out = threading.Barrier(2), threading.Event(), []
+
+        def slow(rid):
+            self.ran.append(rid)
+            release.wait(10)
+            results.finish(self.state, rid, 7)
+            return 7
+
+        def start():
+            go.wait(10)
+            out.append(results.keyed(self.state, key="k", argv=ARGV, repo="r", top=self.dir, ttl=60.0, run=slow,
+                                     environ={}, note=lambda h, r: release.set(), sleep=lambda s: time.sleep(0.01)))
+
+        threads = [threading.Thread(target=start) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(len(self.ran), 1)
+        self.assertEqual(sorted((code, how) for code, how, _ in out), [(7, "joined"), (7, "run")])
+
+    def running(self, pid):
+        with results.locked(self.state):
+            return results.create(self.state, key="app:check:1", identity=results.identity_of("app:check:1", ARGV, "example-app"),
+                                  claimed=True, top=self.dir, detached=False, now=self.clock[0], pid=pid)
+
+    def test_a_joiner_waits_and_returns_the_runs_code(self):
+        rid = self.running(os.getpid())["id"]
+        code, how, got = self.call(sleep=lambda s: results.finish(self.state, rid, 2))
+        self.assertEqual((code, how, got, self.ran, self.notes), (2, "joined", rid, [], ["joined"]))
+
+    def test_when_the_first_runner_dies_the_waiter_runs_the_command(self):
+        first = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(first.wait)
+        self.addCleanup(first.kill)
+        self.running(first.pid)
+        code, how, _ = self.call(9, sleep=lambda s: self.dead.add(first.pid))
+        self.assertEqual((code, how, len(self.ran)), (9, "run", 1))
+
+    def test_without_reuse_pass_nothing_is_joined(self):
+        self.running(os.getpid())
+        self.assertEqual(self.call(ttl=None)[1], "run")
+
+    def test_a_run_never_joins_the_run_it_is_inside(self):
+        rid = self.running(os.getpid())["id"]
+        self.assertEqual(self.call(environ={results.JOINS_ENV: rid})[1], "run")
+
+
+class VoidTests(Base):
+    def void(self, rid):
+        open(results.void_path(self.state, rid), "w").close()
+
+    def voiding(self, code=0):
+        def go(rid):
+            self.ran.append(rid)
+            self.assertFalse(os.path.exists(results.void_path(self.state, rid)))
+            self.void(rid)
+            results.finish(self.state, rid, code)
+            return code
+        return go
+
+    def test_a_voided_pass_is_recorded_and_never_reused(self):
+        self.clock[0] = time.time()
+        code, _, rid = self.call(run=self.voiding())
+        self.assertEqual((code, results.load(self.state, rid)["reusable"]), (0, False))
+        self.clock[0] = time.time() + 1
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_void_file_that_cannot_be_checked_voids(self):
+        with mock.patch.object(results.os, "stat", side_effect=PermissionError):
+            self.assertTrue(results.voided(self.state, "abc123"))
+        self.assertFalse(results.voided(self.state, "abc123"))
+
+    def test_a_joiner_runs_the_command_itself_when_the_joined_run_is_voided(self):
+        with results.locked(self.state):
+            first = results.create(self.state, key="app:check:1",
+                                   identity=results.identity_of("app:check:1", ARGV, "example-app"), claimed=True,
+                                   top=self.dir, detached=False, now=self.clock[0], pid=os.getpid())["id"]
+
+        def end(s):
+            self.void(first)
+            results.finish(self.state, first, 0)
+        code, how, rid = self.call(6, sleep=end)
+        self.assertEqual((code, how, self.ran), (6, "run", [rid]))
+        self.assertNotEqual(rid, first)
+
+
+class EvictionTests(Base):
+    def test_old_and_surplus_records_go_and_running_ones_stay(self):
+        _, _, old = self.call(key="old")
+        with results.locked(self.state):
+            live = results.create(self.state, key="live", identity=None, claimed=True, top=self.dir, detached=True,
+                                  now=self.clock[0], pid=os.getpid())["id"]
+        open(results.log_path(self.state, old), "w").close()
+        self.clock[0] += results.KEEP_S + 1
+        _, _, new = self.call(key="new")
+        self.assertEqual({r["id"] for r in results.records(self.state)}, {live, new})
+        self.assertFalse(os.path.exists(results.log_path(self.state, old)))
+        with mock.patch.object(results, "KEEP_COUNT", 2):
+            for i in range(3):
+                self.clock[0] += 1
+                self.call(key=f"k{i}")
+        self.assertEqual(sorted(r["key"] for r in results.records(self.state)), ["k1", "k2", "live"])
+
+
+class LogTests(Base):
+    def test_the_log_keeps_head_and_tail_under_the_cap(self):
+        path = os.path.join(self.dir, "log")
+        with mock.patch.object(results, "LOG_HEAD", 10), mock.patch.object(results, "LOG_TAIL", 8):
+            log = results.Log(path, clock=lambda: self.clock[0])
+            log.write(b"HEADHEAD")
+            for i in range(100):
+                log.write(b"%03d," % i)
+                self.clock[0] += results.LOG_FLUSH_S
+                self.assertLess(os.path.getsize(path), 10 + 8 + 40)
+            log.close()
+        with open(path, "rb") as f:
+            text = f.read()
+        self.assertTrue(text.startswith(b"HEADHEAD00\n... "), text)
+        self.assertTrue(text.endswith(b"left out ...\n098,099,"), text)
+
+    @unittest.skipUnless(LINUX, "runs the wrapper with sh")
+    def test_the_wrapper_streams_logs_and_records_a_keyed_run(self):
+        with results.locked(self.state):
+            rec = results.create(self.state, key="k", identity="i", claimed=True, top=self.dir, detached=False,
+                                 now=time.time(), pid=os.getpid())
+        r = subprocess.run([sys.executable, "-m", "stile.runclass", "--class", "background", "--repo", "r", "--kind", "k",
+                            "--state", self.state, "--textfile", self.dir + "/t", "--run-id", rec["id"], "--unscoped", "--",
+                            "sh", "-c", "echo out; echo err >&2; exit 9"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, "err\n" in r.stderr), (9, "out\n", True))
+        with open(rec["log"]) as f:
+            self.assertEqual(sorted(f.read().split()), ["err", "out"])
+        got = results.load(self.state, rec["id"])
+        self.assertEqual((got["state"], got["exit_code"], got["stopped"]), ("finished", 9, False))
+
+
+class Cli(Base):
+    """`stile run` and `stile result` end to end in this process, with admission and the class scope faked."""
+
+    def setUp(self):
+        super().setUp()
+        self.started = []
+        self.textfile = os.path.join(self.dir, "textfile")
+        test = self
+
+        self.nested = []  # calls the next command makes from inside itself
+        self.voids = []
+
+        def classed(m, p, klass, cmd, *, run_id=None, environ=None, **kw):
+            test.started.append(cmd)
+            if environ is not None:
+                test.voids.append((run_id, environ.get(results.VOID_ENV)))
+                if test.nested:
+                    with mock.patch.dict(os.environ, environ):
+                        test.stile(*test.nested.pop())
+            results.finish(kw["state_dir"], run_id, 0)
+            return 0, {"class": klass}
+        for target, value in ((mock.patch.object(run, "_dirs", lambda p: (self.state, self.textfile)), None),
+                              (mock.patch.object(runclass, "run_classed", classed), None)):
+            target.start()
+            self.addCleanup(target.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("CI", "STILE_NO_REUSE", results.JOINS_ENV):
+            os.environ.pop(name, None)
+
+    def stile(self, *argv):
+        cli.load_commands()
+        args = cli.build_parser().parse_args(list(argv))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = cli.COMMANDS[args._cmd](None, "wsl", args)
+        return out.pop("_exit", 0), out, err.getvalue()
+
+    def test_a_reused_call_says_so_in_one_line_and_is_not_counted_as_a_run(self):
+        argv = ["run", "--class", "normal", "--key", "app:check:1", "--reuse-pass", "1h", "--", "true"]
+        self.assertEqual(self.stile(*argv)[0::2], (0, ""))
+        code, _, err = self.stile(*argv)
+        self.assertEqual((code, len(self.started), err.count("\n")), (0, 1, 1))
+        self.assertRegex(err, r"^stile run: reused pass key=app:check:1 at=\S+ log=\S+\.log\n$")
+        with open(os.path.join(self.state, "run-class.json")) as f:
+            (entry,) = json.load(f).values()
+        self.assertEqual((entry["reused"], entry["runs"]), (1, 0))
+
+    def test_result_by_key_and_id_with_its_exit_codes(self):
+        self.stile("run", "--class", "normal", "--key", "app:check:1", "--", "true")
+        code, out, _ = self.stile("result", "app:check:1", "--json")
+        self.assertEqual((code, out["state"], out["command_exit_code"]), (0, "finished", 0))
+        self.assertEqual(self.stile("result", out["id"])[0], 0)
+        with self.assertRaises(Refused):
+            self.stile("result", "nothing")
+        with results.locked(self.state):
+            rec = results.create(self.state, key="p", identity=None, claimed=True, top=self.dir, detached=True,
+                                 now=time.time(), pid=os.getpid())
+        self.assertEqual(self.stile("result", "p")[0], run.RESULT_PENDING)
+        self.assertFalse(results.load(self.state, rec["id"])["read"])  # still to be listed when it finishes
+        results.update(self.state, rec["id"], pid=2 ** 22 + 1)
+        self.assertEqual(self.stile("result", "p")[0], run.RESULT_LOST)
+
+    def test_a_nested_run_with_its_own_key_gets_its_own_void_path(self):
+        self.nested = [["run", "--class", "normal", "--key", "inner", "--", "true"]]
+        self.stile("run", "--class", "normal", "--key", "outer", "--", "true")
+        self.assertEqual([v for _, v in self.voids], [results.void_path(self.state, rid) for rid, _ in self.voids])
+        self.assertEqual(len({v for _, v in self.voids}), 2)
+
+    def test_a_nested_run_without_a_key_inherits_the_void_path(self):
+        seen = []
+
+        class P:
+            def __init__(self, argv, **k):
+                seen.append(k["env"])
+
+            def wait(self):
+                return 0
+        runclass.run_in_place(("normal", False), "normal", ["x"], None, cwd=None, environ={results.VOID_ENV: "/v"},
+                              popen=P)
+        self.assertEqual(seen, [{results.VOID_ENV: "/v"}])
+
+    def test_key_options_need_their_partners(self):
+        for argv in (["--placement", "wsl", "--key", "k"], ["--class", "normal", "--reuse-pass", "1h"],
+                     ["--class", "normal", "--key", "a b"], ["--placement", "wsl", "--detach"],
+                     ["--class", "normal", "--key", "k", "--reuse-pass", "8d"]):
+            with self.assertRaises(Usage, msg=argv):
+                self.stile("run", *argv, "--", "true")
+
+    def test_session_start_lists_unread_detached_runs_of_this_worktree(self):
+        os.makedirs(os.path.join(self.dir, "wt", ".git"))
+        os.makedirs(os.path.join(self.dir, "wt", "sub"))
+        paths = N(state=self.dir)
+        cwd = os.path.join(self.dir, "wt", "sub")
+
+        def add(top, detached_=True):
+            with results.locked(self.state):
+                return results.create(self.state, key="k", identity=None, claimed=True, top=top, detached=detached_,
+                                      now=time.time(), pid=os.getpid())["id"]
+        self.assertEqual(hook._detached_runs(paths, cwd), [])
+        top = os.path.join(self.dir, "wt")
+        add(self.dir), add(top, False)
+        done = add(top)
+        results.finish(self.state, done, 3)
+        self.assertEqual(hook._detached_runs(paths, cwd), [f"- detached run {done} finished exit=3 key=k: `stile result {done}`"])
+        self.stile("result", done)
+        self.assertEqual(hook._detached_runs(paths, cwd), [])
+        for _ in range(8):
+            add(top)
+        lines = hook._detached_runs(paths, cwd)
+        self.assertEqual((len(lines), lines[-1]), (5, "- and 4 more detached runs"))
+
+
+class DetachTests(Base):
+    JOB = {"argv": ARGV, "klass": "normal", "label": None, "memory_max": 1024, "key": "k", "ttl": None, "repo": "r",
+           "textfile_dir": "/t"}
+
+    def launch(self, rc=0, available=True):
+        seen = []
+
+        def fake(argv, **kw):
+            seen.append(argv)
+            return N(returncode=rc, stderr="nope")
+        with mock.patch.object(runclass, "systemd_available", lambda **kw: available), \
+                mock.patch.object(runclass, "is_windows", return_value=False):
+            rid = detached.launch(self.state, {**self.JOB, "cwd": self.dir}, run=fake,
+                                  environ={"SECRET": "a$b", runclass.SCOPE_ENV: "normal:abc123:0"})
+        return rid, seen
+
+    def test_the_unit_gets_a_private_job_file_and_no_environment_on_its_command_line(self):
+        rid, seen = self.launch()
+        (argv,) = seen
+        self.assertEqual(argv[:4], ["systemd-run", "--user", "--collect", "--quiet"])
+        self.assertIn(f"--unit=stile-detached-{rid}.service", argv)
+        self.assertNotIn("--scope", argv)
+        self.assertNotIn("a$b", " ".join(argv))
+        path = detached.job_path(self.state, rid)
+        if os.name == "posix":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as f:
+            job = json.load(f)
+        self.assertEqual((job["environ"], job["argv"], job["memory_max"]), ({"SECRET": "a$b"}, ARGV, 1024))
+        self.assertEqual(results.state_of(results.load(self.state, rid)), "waiting")
+
+    def test_refused_without_systemd_or_when_the_unit_does_not_start(self):
+        for kw in ({"available": False}, {"rc": 1}):
+            with self.assertRaises(Refused):
+                self.launch(**kw)
+        self.assertEqual(results.records(self.state), [])
+
+    def test_the_unit_removes_the_job_file_and_logs_why_it_could_not_run(self):
+        rid, _ = self.launch()
+
+        def boom(job):
+            raise Refused("no pressure signal")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.dict(os.environ):
+            self.assertEqual(detached.main([detached.job_path(self.state, rid)], execute=boom), 1)
+        self.assertFalse(os.path.exists(detached.job_path(self.state, rid)))
+        with open(results.log_path(self.state, rid)) as f:
+            self.assertIn("no pressure signal", f.read())
+
+
+@unittest.skipUnless(LINUX and runclass.systemd_available(), "needs a systemd user manager")
+class RealDetachTests(Base):
+    """Real units, made and stopped here: the starter's whole process group is killed; the detached run still finishes."""
+
+    def test_a_detached_run_survives_the_end_of_the_starters_process_group(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(results.__file__)))
+        driver = os.path.join(self.dir, "driver.py")
+        with open(driver, "w") as f:
+            f.write(f"""import sys
+sys.path.insert(0, {root!r})
+from stile import detached, run
+def execute(job):
+    return run.execute(None, None, job, job["state_dir"], rid=job["id"], admit_wait_fn=lambda *a: None)[0]
+sys.exit(detached.main(sys.argv[1:], execute=execute))
+""")
+        job = {**DetachTests.JOB, "klass": "background", "memory_max": None, "cwd": self.dir,
+               "argv": ["sh", "-c", "sleep 2; echo survived; exit 4"], "textfile_dir": self.dir + "/t"}
+        starter = (f"import os, time; from stile import detached\n"
+                   f"print(detached.launch({self.state!r}, {job!r}, environ=os.environ, entry=[{sys.executable!r}, {driver!r}]),"
+                   f" flush=True)\ntime.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", starter], stdout=subprocess.PIPE, text=True, start_new_session=True,
+                             env={**os.environ, "PYTHONPATH": root})
+        rid = p.stdout.readline().strip()
+        self.addCleanup(p.stdout.close)
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        self.assertRegex(rid, "^[0-9a-f]{6}$")
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", f"stile-detached-{rid}.service"], capture_output=True)
+        end = time.monotonic() + 30
+        while results.state_of(results.load(self.state, rid)) in ("waiting", "running") and time.monotonic() < end:
+            time.sleep(0.1)
+        rec = results.load(self.state, rid)
+        self.assertEqual((rec["state"], rec["exit_code"]), ("finished", 4), rec)
+        with open(rec["log"]) as f:
+            self.assertEqual(f.read(), "survived\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
