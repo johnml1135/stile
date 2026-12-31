@@ -120,20 +120,22 @@ def load(state_dir: str, rid: str) -> dict | None:
             r = json.load(f)
         ok = (r["id"] == rid and r["state"] in ("waiting", "running", "finished") and isinstance(r["created"], (int, float))
               and isinstance(r["claimed"], bool) and isinstance(r["log"], str)
-              and (r["state"] != "finished" or (type(r["exit_code"]) is int and isinstance(r["ended"], (int, float)))))
+              and type(r["seq"]) is int
+              and (r["state"] != "finished" or (type(r["exit_code"]) is int and isinstance(r["ended"], (int, float))
+                                                and type(r["done_seq"]) is int)))
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return r if ok else None
 
 
 def records(state_dir: str) -> list[dict]:
-    """Every readable record, oldest first."""
+    """Every readable record, oldest first (by the order they were claimed in, not by the clock)."""
     try:
         names = os.listdir(results_dir(state_dir))
     except OSError:
         return []
     found = [load(state_dir, n[:-5]) for n in names if n.endswith(".json") and _ID.fullmatch(n[:-5])]
-    return sorted((r for r in found if r), key=lambda r: r["created"])
+    return sorted((r for r in found if r), key=lambda r: r["seq"])
 
 
 def write(state_dir: str, rec: dict) -> None:
@@ -142,6 +144,21 @@ def write(state_dir: str, rec: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(rec, f)
     os.replace(tmp, path)
+
+
+def next_seq(state_dir: str) -> int:
+    """The next number of the counter that orders claims and ends (call under `locked`). The clock can step back; this
+    cannot: without its file it goes on from the highest number any record holds."""
+    path = os.path.join(results_dir(state_dir), "seq")
+    try:
+        with open(path, encoding="utf-8") as f:
+            last = int(f.read())
+    except (OSError, ValueError):
+        last = max((max(r["seq"], r.get("done_seq") or 0) for r in records(state_dir)), default=0)
+    with open(f"{path}.tmp", "w", encoding="utf-8") as f:
+        f.write(str(last + 1))
+    os.replace(f"{path}.tmp", path)
+    return last + 1
 
 
 def alive(rec: dict, *, now: float, start_fn: Callable[[int], int | None] | None = None) -> bool:
@@ -168,6 +185,7 @@ def evict(state_dir: str, now: float) -> None:
     """Keep the newest KEEP_COUNT records, none older than KEEP_S. A run that is still going is never evicted."""
     folder = results_dir(state_dir)
     ages: dict[str, float] = {}
+    order: dict[str, int] = {}
     loaded: dict[str, dict | None] = {}
     for n in os.listdir(folder):
         rid = n.split(".", 1)[0]
@@ -183,7 +201,8 @@ def evict(state_dir: str, now: float) -> None:
         except OSError:
             continue
         ages[rid] = max(t, ages.get(rid, 0.0))
-    newest = sorted(ages, key=ages.__getitem__, reverse=True)
+        order[rid] = rec["seq"] if rec else 0
+    newest = sorted(ages, key=lambda rid: (order[rid], ages[rid]), reverse=True)
     gone = {rid for i, rid in enumerate(newest) if i >= KEEP_COUNT - 1 or now - ages[rid] > KEEP_S}
     for n in os.listdir(folder):
         if n.split(".", 1)[0] in gone:
@@ -200,7 +219,7 @@ def create(state_dir: str, *, key: str | None, identity: str | None, claimed: bo
     rec = {"id": rid, "key": key, "identity": identity, "claimed": claimed, "top": top, "detached": detached,
            "read": False, "state": "waiting", "created": now, "started": None, "ended": None, "exit_code": None,
            "stopped": False, "reusable": False, "pid": pid, "start": None if pid is None else runclass.process_start(pid),
-           "log": log_path(state_dir, rid)}
+           "log": log_path(state_dir, rid), "seq": next_seq(state_dir), "done_seq": None}
     remove(void_path(state_dir, rid))
     write(state_dir, rec)
     return rec
@@ -215,6 +234,8 @@ def update(state_dir: str, rid: str, *, only_waiting: bool = False, **fields) ->
                 return
             if "pid" in fields:
                 fields["start"] = runclass.process_start(fields["pid"])
+            if fields.get("state") == "finished":
+                fields["done_seq"] = next_seq(state_dir)
             write(state_dir, {**rec, **fields})
     except (OSError, admit.LockBusy) as e:
         print(f"stile run: result not recorded: {e}", file=sys.stderr)
@@ -227,9 +248,23 @@ def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> Non
 
 # ---------------------------------------------------------------- reuse, join or run
 
-def passed(rec: dict | None, ttl: float, now: float) -> bool:
-    return bool(rec and rec.get("reusable") is True and rec["exit_code"] == 0 and not rec["stopped"]
-                and 0 <= now - rec["ended"] < ttl)
+def clean_pass(rec: dict) -> bool:
+    return rec["state"] == "finished" and rec.get("reusable") is True and rec["exit_code"] == 0 and not rec["stopped"]
+
+
+def reusable_pass(mine: list[dict], ttl: float, *, now: float, start_fn: Callable[[int], int | None] | None = None) -> dict | None:
+    """The newest pass among one identity's records, or None when it is too old or another of them cannot be shown to be
+    older: one that ended without a pass after this one was claimed, or one claimed later that was lost."""
+    last = next((r for r in reversed(mine) if clean_pass(r)), None)
+    if not last or not 0 <= now - last["ended"] < ttl:
+        return None
+    for r in mine:
+        if r["state"] == "finished":
+            if not clean_pass(r) and r["done_seq"] > last["seq"]:
+                return None
+        elif r["seq"] > last["seq"] and not alive(r, now=now, start_fn=start_fn):
+            return None
+    return last
 
 
 def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: str, ttl: float | None,
@@ -251,9 +286,8 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
             with locked(state_dir):
                 if reuse:
                     mine = [r for r in records(state_dir) if r["identity"] == identity and r["claimed"]]
-                    done = [r for r in mine if r["state"] == "finished"]
-                    last = max(done, key=lambda r: r["ended"], default=None)  # a newer failure beats an older pass
-                    if passed(last, ttl, now()):
+                    last = reusable_pass(mine, ttl, now=now(), start_fn=start_fn)
+                    if last:
                         other, how = last, "reused"
                     else:
                         live = [r for r in mine if r["state"] != "finished" and r["id"] not in skip
@@ -267,7 +301,7 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
                     else:
                         rec = load(state_dir, rid)
                         if rec:
-                            write(state_dir, {**rec, "claimed": True, "pid": os.getpid(),
+                            write(state_dir, {**rec, "claimed": True, "pid": os.getpid(), "seq": next_seq(state_dir),
                                               "start": runclass.process_start(os.getpid())})
         except (OSError, admit.LockBusy) as e:
             warn(f"stile run: results unavailable, running without one: {e}")

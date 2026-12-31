@@ -237,6 +237,49 @@ class StoppedTests(Base):
         self.assertTrue(results.load(self.state, rid)["stopped"])
 
 
+class OrderTests(Base):
+    def claim(self):
+        with results.locked(self.state):
+            return results.create(self.state, key="app:check:1",
+                                  identity=results.identity_of("app:check:1", ARGV, "example-app"), claimed=True,
+                                  top=self.dir, detached=False, now=self.clock[0], pid=os.getpid())["id"]
+
+    def end(self, rid, code):
+        results.update(self.state, rid, state="finished", exit_code=code, reusable=True, ended=self.clock[0])
+
+    def test_a_newer_failure_beats_an_older_pass_after_the_clock_steps_back(self):
+        self.call()
+        self.clock[0] -= 30
+        self.call(1, ttl=None)
+        self.clock[0] += 35
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_failure_not_shown_to_be_older_than_the_pass_stops_reuse(self):
+        ok, bad = self.claim(), self.claim()  # they overlap
+        self.end(bad, 1)
+        self.end(ok, 0)
+        self.assertEqual(self.call()[1], "run")
+
+    def test_a_pass_claimed_after_the_failure_ended_is_reused(self):
+        self.call(1)
+        self.clock[0] -= 30
+        self.call()
+        self.clock[0] += 1
+        self.assertEqual(self.call()[1], "reused")
+
+    def test_a_later_run_that_was_lost_stops_reuse(self):
+        self.call()
+        lost = self.claim()
+        results.update(self.state, lost, pid=2 ** 22 + 1)
+        self.assertEqual(self.call()[1], "run")
+
+    def test_the_order_survives_the_loss_of_the_counter(self):
+        self.call()
+        os.remove(os.path.join(results.results_dir(self.state), "seq"))
+        self.call(1, ttl=None)
+        self.assertEqual(self.call()[1], "run")
+
+
 class EvictionTests(Base):
     def test_old_and_surplus_records_go_and_running_ones_stay(self):
         _, _, old = self.call(key="old")
