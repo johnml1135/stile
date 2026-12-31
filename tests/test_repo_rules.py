@@ -1,17 +1,20 @@
 """Refusal rules a repo declares in .stile/manifest.toml (docs/adr/0007, 0014) and the repo a command acts on: one table
-of commands, run through the Claude and the agy hook formats with the same decision."""
+of commands, run through the Claude and the agy hook formats with the same decision, and a row for every shipped rule."""
 import argparse
+import contextlib
 import json
 import os
+import re
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
 from stile import doctor, manifest, run, runclass
 from stile.errors import MachineError
-from stile.guard import hook
+from stile.guard import gen_agy, gen_claude, hook, polling
 from stile.paths import paths_for
-from tests.test_guard_rules import M
+from tests.test_guard_rules import M, FakeFacts
 
 ROOT = "/home/you/work"
 CLONE = f"{ROOT}/example-app"
@@ -41,7 +44,7 @@ allow_env = "EXAMPLE_ALLOW_CARGO"
 """
 APP = manifest.attach(M, {"example-app": RULES})
 
-DENY, ALLOW = "deny", "allow"
+DENY, WARN, ALLOW = "deny", "warn", "allow"
 MP = f"{WT}/Cargo.toml"
 TABLE = (
     ("cargo test", CLONE, DENY),
@@ -104,7 +107,7 @@ TABLE = (
 )
 
 
-def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash"):
+def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash", facts=None):
     """The decision and message of one PreToolUse event, as `fmt` sends and reads it."""
     with tempfile.TemporaryDirectory() as home:
         paths = paths_for("wsl", {"HOME": home})
@@ -112,15 +115,96 @@ def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash"):
             event = {"conversationId": "s", "cwd": cwd, "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
         else:
             event = {"session_id": "s", "cwd": cwd, "tool_name": tool, "tool_input": {"command": command}}
-        out, code = hook.pre_tool_use(json.dumps(event), m=m, p=p, paths=paths, env={"HOME": "/home/you", **(env or {})}, fmt=fmt)
+        with mock.patch.object(hook, "GitFacts", lambda *_: facts) if facts else contextlib.nullcontext():
+            out, code = hook.pre_tool_use(json.dumps(event), m=m, p=p, paths=paths,
+                                          env={"HOME": "/home/you", **(env or {})}, fmt=fmt)
         assert code == 0
+        # agy's answer has no place for a warning: it is shown before the conversation's next model call
+        later = json.loads(hook.pre_invocation(json.dumps({"conversationId": "s"}), paths=paths)) if fmt == "agy" else {}
         errors = os.path.join(paths.state, "guard", "errors.log")
         assert not os.path.exists(errors), open(errors).read()
     d = json.loads(out or "{}")
     if fmt == "agy":
-        return (DENY, d["reason"]) if d.get("decision") == "deny" else (ALLOW, "")
+        assert d.get("decision", "deny") == "deny", d  # never an "allow"
+        if d:
+            return DENY, d["reason"]
+        steps = later.get("injectSteps", [])
+        return (WARN, "\n".join(s["systemMessage"]["systemMessage"] for s in steps)) if steps else (ALLOW, "")
     inner = d.get("hookSpecificOutput", {})
-    return (DENY, inner["permissionDecisionReason"]) if inner.get("permissionDecision") == "deny" else (ALLOW, "")
+    if inner.get("permissionDecision") == "deny":
+        return DENY, inner["permissionDecisionReason"]
+    return (WARN, d["systemMessage"]) if "systemMessage" in d else (ALLOW, "")
+
+
+# Every shipped rule, refused or warned at least once, with polling and the queue agents' limits.
+OTHER_FS = "/mnt/d/repos/proj"
+ON_MAIN, ON_OTHER = FakeFacts("wsl", main=[CLONE]), FakeFacts("wsl", other=[CLONE])
+REVIEWER = {"STILE_QUEUE_AGENT": "q", "STILE_QUEUE_ROLE": "reviewer"}
+IMPLEMENTER = {"STILE_QUEUE_AGENT": "q", "STILE_QUEUE_ROLE": "implementer", "STILE_QUEUE_BRANCH": "topic"}
+EVERY_RULE = (
+    ("git worktree prune", CLONE, DENY, {}),
+    (f"git worktree add -b feat {OTHER_FS}-wt", CLONE, DENY, {}),
+    (f"git worktree remove {OTHER_FS}-wt", CLONE, DENY, {}),
+    ("git worktree remove ../wt", CLONE, DENY, {}),
+    (f"rm -rf {CLONE}", ROOT, DENY, {}),
+    ("git commit -m x", CLONE, DENY, {"facts": ON_MAIN}),
+    ("git commit -m x", CLONE, WARN, {"facts": ON_OTHER}),
+    ("ls", OTHER_FS, WARN, {}),
+    ("npm run build", OTHER_FS, WARN, {}),
+    (f"dotnet build {OTHER_FS}/x.sln", ROOT, WARN, {}),
+    (r"Get-ChildItem \\wsl.localhost\Ubuntu\home", "D:\\repos", WARN, {"p": "windows", "tool": "PowerShell"}),
+    ("pkill -f server", CLONE, DENY, {}),
+    ("wsl --shutdown", CLONE, DENY, {}),
+    ("echo 3 > /proc/sys/vm/drop_caches", CLONE, WARN, {}),
+    ("cat owner.key", CLONE, DENY, {}),
+    ("STILE_ALLOW=1 ls", CLONE, DENY, {}),
+    ("sleep 120", CLONE, DENY, {}),
+    ("cargo test", CLONE, DENY, {}),
+    ("find / -name x", CLONE, DENY, {}),
+    ("cargo clippy", CLONE, DENY, {}),
+    ("git push origin topic", CLONE, DENY, {"env": REVIEWER}),
+    ("gh pr merge 1", CLONE, DENY, {"env": IMPLEMENTER}),
+    ("git push origin other", CLONE, DENY, {"env": IMPLEMENTER}),
+    ("git push -u origin topic", CLONE, ALLOW, {"env": IMPLEMENTER}),
+)
+
+
+def shipped_rule_ids() -> set[str]:
+    """The rules of the test machine file, the example files, this file's manifest and the built-in polling rule."""
+    ids = {r.id for r in M.guardrails.rules} | {polling.RULE_ID}
+    examples = os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples")
+    for name in ("machine.example.toml", "manifest.example.toml"):
+        with open(os.path.join(examples, name), "rb") as f:
+            data = tomllib.load(f)
+        ids |= {r["id"] for r in data.get("guardrails", data.get("guard"))["rules"]}
+    return ids | {r.id for r in APP.repo("example-app").manifest.rules}
+
+
+class EveryRuleTest(unittest.TestCase):
+    def test_every_rule_gives_the_same_decision_and_message_in_both_formats(self):
+        differ = {d.name for d in gen_agy.DIFFERENCES if d.kind == "message"}  # the declared messages may differ
+        named = set()
+        for command, cwd, expected, kw in EVERY_RULE:
+            with self.subTest(command=command, cwd=cwd, env=kw.get("env")):
+                claude = decide(command, cwd, "claude", **kw)
+                agy = decide(command, cwd, "agy", **{k: v for k, v in kw.items() if k != "tool"})
+                found = re.search(r"\[(?:[\w-]+:)?(G-[A-Z0-9-]+)\]", claude[1])
+                rule = found.group(1) if found else None
+                named.add(rule)
+                self.assertEqual((claude[0], agy[0]), (expected, expected))
+                if rule not in differ:
+                    self.assertEqual(claude[1], agy[1])
+        self.assertEqual(shipped_rule_ids() - named, set(), "rules with no refused or warned row in EVERY_RULE")
+
+    def test_the_programs_differ_only_in_the_hook_events_the_list_declares(self):
+        paths = paths_for("wsl", {"HOME": "/h"})
+        claude = {e.event for e in gen_claude.entries_for("wsl", paths)}
+        agy = set(gen_agy.hook_spec("wsl", paths))
+        declared = {d.name for d in gen_agy.DIFFERENCES if d.kind == "event"}
+        self.assertEqual((claude ^ agy) - declared, set())
+        self.assertIn("PreInvocation", agy)
+        for d in gen_agy.DIFFERENCES:
+            self.assertTrue(d.reason and d.instead, d.name)
 
 
 class HookTableTest(unittest.TestCase):
