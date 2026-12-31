@@ -133,7 +133,13 @@ def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash", facts=None)
     inner = d.get("hookSpecificOutput", {})
     if inner.get("permissionDecision") == "deny":
         return DENY, inner["permissionDecisionReason"]
-    return (WARN, d["systemMessage"]) if "systemMessage" in d else (ALLOW, "")
+    # Claude's model reads additionalContext only; the top-level systemMessage is for the user
+    if "additionalContext" not in inner:
+        assert "systemMessage" not in d, d
+        return ALLOW, ""
+    assert inner["hookEventName"] == "PreToolUse" and "permissionDecision" not in inner, d
+    assert d.get("systemMessage") == inner["additionalContext"], d
+    return WARN, inner["additionalContext"]
 
 
 # Every shipped rule, refused or warned at least once, with polling and the queue agents' limits.

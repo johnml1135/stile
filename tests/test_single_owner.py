@@ -45,7 +45,7 @@ ALLOWED = {
     ("stile/doctor_hosts.py", "check_dw3", "git command text"): (1, "asks the guard whether `git worktree prune` is blocked; it runs nothing"),
     ("stile/doctor_hosts.py", "check_dw3", "worktree remove/prune"): (1, "asks the guard whether `git worktree prune` is blocked; it runs nothing"),
     ("stile/guard/state.py", "save", "os.remove"): (1, _TMP),
-    ("stile/guard/state.py", "_sweep_warnings", "os.remove"): (1, "removes guard warnings kept for agy that no model call took within an hour, files in <state>/guard/agy-warnings: stile state files, no worktree or branch"),
+    ("stile/guard/state.py", "_sweep_warnings", "os.remove"): (1, "removes guard warnings kept for agy that no model call took within a day, files in <state>/guard/agy-warnings: stile state files, no worktree or branch"),
     ("stile/guard/state.py", "take_warnings", "os.remove"): (1, "removes the one warnings file of a conversation just renamed and read under <state>/guard/agy-warnings: a stile state file"),
     ("stile/heal.py", "heal_dotnet_tool_cache", "os.remove"): (1, "removes a stale dotnet tool cache file"),
     ("stile/heal.py", "heal_lock_files", "os.remove"): (1, "removes an index.lock or HEAD.lock a dead git left, found through worktree_state.git_locks"),

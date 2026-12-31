@@ -29,9 +29,10 @@ class Difference:
 # The whole list. tests/test_repo_rules.py holds both programs to it, and doctor D-X13 reads the events.
 DIFFERENCES = (
     Difference("event", "PreInvocation", "agy's answer to a tool call cannot carry a warning without also deciding it",
-               "Claude is shown the warning in the PreToolUse answer"),
+               "Claude's model reads the warning as additionalContext in the PreToolUse answer"),
     Difference("event", "SessionEnd", "agy has no such event", "nothing: stile wires it for neither program"),
-    Difference("event", "UserPromptSubmit", "agy has no such event", "nothing: stile wires it for neither program"),
+    Difference("event", "UserPromptSubmit", "agy has no such event",
+               "PreInvocation with invocationNum 0, which carries lastUserInput; stile wires no prompt hook in Claude"),
     Difference("message", "G-POLL", "the programs start a background command with different tool arguments",
                "each message names its own program's way"),
     Difference("input", "tool names", "Claude runs a command with Bash or PowerShell, agy with run_command",
@@ -39,7 +40,7 @@ DIFFERENCES = (
     Difference("input", "background commands", "Claude says run_in_background, agy says IsDaemon",
                "either one is exempt from the polling rule"),
     Difference("answer", "a call that passes or only warns", "an \"allow\" from agy's hook can approve a risky command",
-               "Claude is answered with nothing or a message, agy with {}"),
+               "Claude is answered with nothing or a warning without a decision, agy with {}"),
 )
 
 

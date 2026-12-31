@@ -73,7 +73,8 @@ class PreToolUseTest(Base):
         out, code = self.run_hook(hook_json("git worktree prune"))
         self.assertEqual(code, 0)
         obj = json.loads(out)
-        self.assertEqual(set(obj), {"systemMessage"})
+        self.assertEqual(set(obj), {"systemMessage", "hookSpecificOutput"})  # for the user, and for the model
+        self.assertEqual(obj["hookSpecificOutput"], {"hookEventName": "PreToolUse", "additionalContext": obj["systemMessage"]})
         self.assertTrue(obj["systemMessage"].startswith("stile: warning [G-PRUNE] "), obj)
         self.assertEqual(obj["systemMessage"].count("G-PRUNE"), 1)
         self.set_block()
@@ -388,6 +389,7 @@ class AgyHookTest(Base):
         self.assertIn("G-PKILL", theirs)
 
     def test_old_warnings_are_not_shown_and_their_files_go(self):
+        self.assertEqual(state.WARNING_TTL_S, 24 * 3600)  # a permission prompt may wait overnight
         self.set_warn()
         self.run_hook(agy_hook_json("git worktree prune"))
         folder = os.path.join(self.paths.state, "guard", state.WARNINGS_DIR)

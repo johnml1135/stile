@@ -163,7 +163,10 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
                     state.log_error(paths, f"hook pre-tool-use: keeping a warning: {type(e).__name__}: {e}")
             return empty, 0
         if verdict.action == "warn":
-            return json.dumps({"systemMessage": verdict.message}), 0
+            # systemMessage is shown to the user only; the model reads additionalContext. No permissionDecision: a
+            # warning approves nothing.
+            return json.dumps({"systemMessage": verdict.message, "hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "additionalContext": verdict.message}}), 0
         if verdict.action == "block":
             return json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny",
