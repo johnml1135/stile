@@ -38,31 +38,38 @@ class _ManifestValidator(_Validator):
         outputs, data = self.build_rules(t.get("build", {}))
         tools = self.tools(t.get("tools", []))
         keep, clean = self.worktree_rules(t.get("worktree", {}))
+        rules, dropped = self.guard_rules(t.get("guard", {}), taken)
         return Manifest(modes=MappingProxyType(modes), tools=tools, build_outputs=outputs, build_data=data,
-                        worktree_keep=keep, worktree_clean=clean, rules=self.guard_rules(t.get("guard", {}), taken))
+                        worktree_keep=keep, worktree_clean=clean, rules=rules, dropped_rules=dropped)
 
-    def guard_rules(self, v, taken: frozenset[str]) -> tuple[Rule, ...]:
-        """[[guard.rules]]: refusals for the guard hook only. Data: nothing here is ever run."""
+    def guard_rules(self, v, taken: frozenset[str]) -> tuple[tuple[Rule, ...], tuple[str, ...]]:
+        """[[guard.rules]]: refusals for the guard hook only. Data: nothing here is ever run. Also the ids of the rules
+        left out because machine.toml has them."""
+        from .guard.gen_filter import condition
         raw = self.table(v, "guard", {"rules"}).get("rules", [])
         if not isinstance(raw, list):
             self.fail("guard.rules", "must be an array of tables")
-        out, seen = [], set()
+        out, dropped, seen = [], [], set()
         line = lambda x, kk: self.str_(x, kk, _NOTE, "one line, at most 300 characters")
         for i, r in enumerate(raw):
             k = f"guard.rules[{i}]"
             t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements"}, ("id", "match", "use", "why"))
             rid = self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'")
-            if rid in seen or rid in taken:
-                self.fail(f"{k}.id", f"duplicate rule id {rid} (machine.toml's ids are taken too)")
+            if rid in seen:
+                self.fail(f"{k}.id", f"duplicate rule id {rid}")
             seen.add(rid)
             self.table(t["match"], f"{k}.match", _RULE_MATCH)
             match = self.match(t["match"], f"{k}.match")
-            out.append(Rule(
+            if condition(match) is None:  # it would make every command on the machine start the guard
+                self.fail(f"{k}.match", "the hook's pre-filter cannot narrow this: give argv or argv_any, "
+                                        "or a regex with 3 literal characters in a row")
+            rule = Rule(
                 id=rid, match=match, use=line(t["use"], f"{k}.use"), why=line(t["why"], f"{k}.why"), enforcers=("claude",),
                 placements=self.get(t, "placements", k, lambda x, kk: self.subset(x, kk, PLACEMENTS), PLACEMENTS),
                 blocks=self.get(t, "blocks", k, self.bool_, True),
-                allow_env=self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None)))
-        return tuple(out)
+                allow_env=self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None))
+            (dropped if rid in taken else out).append(rid if rid in taken else rule)
+        return tuple(out), tuple(dropped)
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes", "outputs", "data", "incremental"})
@@ -133,19 +140,21 @@ def parse(text: str, repo: RepoFacts, *, taken: frozenset[str] | set[str] = froz
 
 def with_manifest(repo: RepoFacts, text: str | None, taken: frozenset[str] = frozenset()) -> RepoFacts:
     """`repo` carrying the facts its manifest text declares; blank or None text clears them. `taken`: machine.toml's
-    rule ids, which a manifest rule may not use."""
+    rule ids; a manifest rule with one of them is left out. Whatever goes wrong with the text is this repo's
+    manifest_error: a repo's file never stops the machine's own rules."""
     base = dataclasses.replace(repo, manifest=None, manifest_error="", manifest_unconfirmed=False,
                                worktree_rules_unknown=False)
     if not text or not text.strip():
         return base
     try:
         mf = parse(text, repo, taken=taken)
-    except MachineError as e:
+    except Exception as e:  # noqa: BLE001 - also OverflowError and RecursionError, from tomllib or re
         try:
             declared = "worktree" in tomllib.loads(text)
-        except tomllib.TOMLDecodeError:
+        except Exception:  # noqa: BLE001
             declared = True  # unreadable: it may hold keep rules
-        return dataclasses.replace(base, manifest_error=str(e), worktree_rules_unknown=declared)
+        why = str(e) if isinstance(e, MachineError) else f"{repo.name} {MANIFEST_PATH}: cannot be read: {type(e).__name__}: {e}"
+        return dataclasses.replace(base, manifest_error=why, worktree_rules_unknown=declared)
     return dataclasses.replace(base, manifest=mf)
 
 
@@ -208,7 +217,7 @@ def confirmed(state: str, repo: str) -> bool:
         return False
     try:
         tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
+    except Exception:  # noqa: BLE001 - see with_manifest
         return False
     return True
 

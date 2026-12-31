@@ -837,6 +837,10 @@ def check_dm1(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
                             f"fix .stile/manifest.toml in {repo.name} on main, then: stile manifest refresh {repo.name}", **base))
         elif repo.manifest is None:
             continue  # a manifest is optional; only a repo that wants tool checks or worktree rules has one
+        elif repo.manifest.dropped_rules:
+            ids = ", ".join(repo.manifest.dropped_rules)
+            out.append(_res("D-M1", p, "warn", f"{repo.name}: manifest rule {ids} is not used: machine.toml has that id",
+                            f"rename it in .stile/manifest.toml of {repo.name}", **base))
         else:
             out.append(_res("D-M1", p, "ok", f"{repo.name}: manifest ok ({len(repo.manifest.tools)} tools)", **base))
     return out
