@@ -13,3 +13,11 @@ name = "sccache"
 why = "compiler cache for the build"
 fix = "cargo install sccache"
 placements = ["wsl"]
+
+# Commands stile's guard refuses when they act on this repo (docs/repo-rules.md). Data only: stile runs none of this.
+[[guard.rules]]
+id = "G-CARGO"
+match = { argv_any = [["cargo", "build"], ["cargo", "test"]] }
+use = "pwsh -NoProfile -File ./build.ps1"
+why = "Plain cargo builds use every core."
+allow_env = "EXAMPLE_APP_ALLOW_CARGO"

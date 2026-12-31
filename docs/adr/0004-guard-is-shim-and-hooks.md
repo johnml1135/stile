@@ -15,7 +15,7 @@ shared machine and point agents to the safe stile command.
   then runs the real git or refuses with the replacement command.
 - On WSL the launcher runs a filter before the Claude hook's Python (`gen_filter.py`, written by `stile install` from
   the same rules). It skips only a call that no rule can match by its text or working directory; a rule it cannot judge,
-  input it cannot read or a changed `machine.toml` runs the guard. Claude Code's own `if` filter cannot express the
+  input it cannot read, a changed `machine.toml` or a repo manifest cache newer than the filter runs the guard. Claude Code's own `if` filter cannot express the
   substring and working-directory rules. On Windows every call runs the guard.
 - The guard fails open: an internal error is logged to `guard/errors.log` and the call goes through. The Claude hook
   always exits 0; the shim exits non-zero when it blocks a call.

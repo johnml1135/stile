@@ -141,7 +141,7 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
                     env=os.environ if env is None else env, session=session if isinstance(session, str) else None,
                     powershell=powershell)
         gstate = state.load(paths)
-        verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env)
+        verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env, machine=m)
         if poll:  # same mode and the same records as the machine.toml rules, so it can be counted and turned down
             action = "block" if gstate.mode == "block" else "warn"
             note = "" if action == "block" else " (this will be blocked after the warn period)"
@@ -319,7 +319,8 @@ def cmd_guard_check(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     call = Call(enforcer=args.enforcer or ("claude" if args.command else "shim"), placement=p,
                 argv=tuple(args.argv) if args.argv else None, command=args.command or None, cwd=os.getcwd(),
                 env=os.environ, session=None, powershell=args.powershell)
-    verdict = evaluate(call, guard.rules, state.load(_paths(p)), facts=GitFacts(m, p), agent_env=guard.agent_env)
+    verdict = evaluate(call, guard.rules, state.load(_paths(p)), facts=GitFacts(m, p), agent_env=guard.agent_env,
+                       machine=m)
     text = f"verdict: {verdict.action}\n" + (verdict.message + "\n" if verdict.message else "")
     return {**verdict.to_json(), "text": text, "_exit": 10 if verdict.action == "block" else 0}
 

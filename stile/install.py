@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import dataclasses
 import difflib
 import glob
 import hashlib
@@ -330,15 +331,41 @@ def step_launcher(m: Machine, p: Placement, dry: bool, paths: Paths, run: Run = 
         return _step("launcher", changed or c2, lines + l2)
     outs = [Out(posixpath.join(paths.bin, "stile"), render_sh_launcher(m, p, paths), mode=0o755),
             Out(posixpath.join(paths.bin, "pane-guard.sh"), _template("pane-guard.sh"), mode=0o644)]  # sourced from .bashrc
-    # The launcher skips only while machine.toml holds the bytes beside the filter: those of the rules in `m`. A file
-    # edited since it was loaded gets a filter that skips nothing.
+    changed, lines = put(outs, dry)
+    c2, l2 = put_filter(m, paths, dry)
+    return _step("launcher", changed or c2, lines + l2)
+
+
+def put_filter(m: Machine, paths: Paths, dry: bool) -> tuple[bool, list[str]]:
+    """Write the WSL hook's pre-filter from the rules of `m` and of the cached repo manifests.
+
+    The launcher skips only while machine.toml holds the bytes beside the filter (those of the rules in `m`; a file
+    edited since it was loaded gets a filter that skips nothing) and while the manifest cache is not newer than the
+    filter. So the filter takes the cache's time as it was before the cache was read: a later write makes it newer."""
     machine, program = _read(m.source), os.path.join(paths.bin, "guard-filter.awk")
     if machine is None or digest_of(machine) != m.digest:
-        outs.append(Out(program, gen_filter.NEVER))
-    else:
-        outs += [Out(program, gen_filter.render(m.guardrails.rules)),
-                 Out(posixpath.join(paths.bin, "guard-filter.toml"), "the machine file of the filter", blob=machine)]
-    return _step("launcher", *put(outs, dry))
+        return put([Out(program, gen_filter.NEVER)], dry)
+    try:
+        seen = os.stat(manifest.cache_dir(paths.state)).st_mtime_ns
+    except FileNotFoundError:
+        seen = None
+    taken = manifest.rule_ids(m)
+    repo_rules = []
+    for r in m.repos:
+        text = manifest.read_cache(paths.state, r.name)
+        mf = manifest.with_manifest(r, text, taken).manifest if "wsl" in r.placements else None
+        repo_rules += [dataclasses.replace(rule, id=f"{r.name}:{rule.id}") for rule in (mf.rules if mf else ())]
+    result = put([Out(program, gen_filter.render((*m.guardrails.rules, *repo_rules))),
+                  Out(posixpath.join(paths.bin, "guard-filter.toml"), "the machine file of the filter", blob=machine)], dry)
+    if seen is not None and not dry:
+        os.utime(program, ns=(seen, seen))
+    return result
+
+
+def refresh_filter(m: Machine, p: Placement, paths: Paths) -> None:
+    """After a manifest refresh: rebuild the pre-filter where one is installed."""
+    if p == "wsl" and os.path.exists(os.path.join(paths.bin, "guard-filter.awk")):
+        put_filter(m, paths, False)
 
 
 def native_outs(m: Machine, paths: Paths, mode: str, exe: str) -> list[Out]:

@@ -2,16 +2,18 @@
 git state is read only through the injected GitFacts, and only after a rule's argv prefix matched."""
 from __future__ import annotations
 
+import dataclasses
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from .. import actson
 from . import rules as rules_mod
 from .rules import GitFacts
 
 if TYPE_CHECKING:
-    from ..machine import Placement, Rule
+    from ..machine import Machine, Placement, Rule
     from .state import GuardState
 
 DEFAULT_AGENT_ENV = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
@@ -68,12 +70,36 @@ def message(rule: Rule, action: str, *, owner_only: bool = False) -> str:
     return f"stile: warning [{rule.id}] {why} Use: {rule.use} {WARN_SUFFIX}"
 
 
+def _repo_rules(m: Machine | None, call: Call, simples) -> Iterator[tuple[Rule, object]]:
+    """Each manifest rule to try, named `repo:id`, with the simple commands that act on its repo. A command that does
+    not parse acts on its working directory's repo."""
+    if m is None or call.enforcer != "claude" or not any(r.manifest and r.manifest.rules for r in m.repos):
+        return
+    acted: dict[str, rules_mod.Simples | None] = {}
+    if simples is None:
+        if repo := m.repo_at(call.cwd, call.placement):
+            acted[repo.name] = None
+    else:
+        for s in simples:
+            for repo in actson.repos_of(m, s, call.placement, call.env):
+                if repo.name not in acted:
+                    sub = acted[repo.name] = rules_mod.Simples()
+                    sub.scripts, sub.raw = simples.scripts, simples.raw
+                acted[repo.name].append(s)
+    for r in m.repos:
+        if r.name in acted and r.manifest:
+            for rule in r.manifest.rules:
+                if not (rule.allow_env and call.env.get(rule.allow_env) == "1"):
+                    yield dataclasses.replace(rule, id=f"{r.name}:{rule.id}"), acted[r.name]
+
+
 def evaluate(call: Call, rules: tuple[Rule, ...], state: GuardState, *, facts: GitFacts | None = None,
-             agent_env: tuple[str, ...] = DEFAULT_AGENT_ENV) -> Verdict:
+             agent_env: tuple[str, ...] = DEFAULT_AGENT_ENV, machine: Machine | None = None) -> Verdict:
     """The verdict for `call`: pass, warn or block by the mode, or allow for the owner's STILE_ALLOW=1.
 
     The first rule that fires (in machine.toml order) names the verdict; in block mode the first blocking rule does,
-    and a rule with blocks = false only ever warns. A rule that cannot be evaluated is skipped.
+    and a rule with blocks = false only ever warns. A rule that cannot be evaluated is skipped. With `machine`, the
+    manifest rules of each repo the call acts on follow `rules` (the hook only).
     """
     facts = facts if facts is not None else GitFacts(None, call.placement)
     try:
@@ -81,11 +107,16 @@ def evaluate(call: Call, rules: tuple[Rule, ...], state: GuardState, *, facts: G
     except Exception:  # noqa: BLE001 - fail open to the raw-text rules
         simples = None
     fired: list[Rule] = []
-    for rule in rules:
+    candidates = [(rule, simples) for rule in rules]
+    try:
+        candidates += _repo_rules(machine, call, simples)
+    except Exception:  # noqa: BLE001 - fail open
+        pass
+    for rule, meets in candidates:
         if call.enforcer not in rule.enforcers or call.placement not in rule.placements:
             continue
         try:
-            if rules_mod.hits(rule, call, simples, facts):
+            if rules_mod.hits(rule, call, meets, facts):
                 fired.append(rule)
         except Exception:  # noqa: BLE001 - fail open
             continue

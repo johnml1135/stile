@@ -1,5 +1,6 @@
 """The hook's pre-filter (guard/gen_filter.py, bin/stile): every command the guard refuses still reaches it, and an
 ordinary one starts no Python."""
+import argparse
 import dataclasses
 import io
 import json
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from stile import install
+from stile import install, manifest
 from stile.guard import gen_filter, polling, rules
 from stile.guard.decide import Call, evaluate
 from stile.guard.rules import GitFacts
@@ -20,6 +21,7 @@ from stile.guard.state import GuardState
 from stile.machine import digest_of
 from stile.paths import paths_for
 from tests.test_guard_rules import M
+from tests.test_repo_rules import DENY, RULES, TABLE
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CWD = "/home/you/work/proj"
@@ -176,8 +178,9 @@ class FilterTest(unittest.TestCase):
             self.assertFalse(self.skips(hook_input(c), path), c)
         self.assertTrue(refused("/opt/bin/tool -xf a", (rule,)))
 
-    def launch(self, command, *, changed=False, filtered=True, between=False):
-        """Install the launcher and run it, with a stand-in python that records its input. None: no Python started."""
+    def launch(self, command, *, changed=False, filtered=True, between=False, cached=None, then=None):
+        """Install the launcher and run it, with a stand-in python that records its input. None: no Python started.
+        `cached`: a manifest text for example-app cached before the install; `then(m, paths)` runs after it."""
         home = tempfile.mkdtemp(dir=self.tmp.name)
         paths = paths_for("wsl", {"HOME": home})
         os.makedirs(os.path.dirname(paths.machine_file))
@@ -185,7 +188,11 @@ class FilterTest(unittest.TestCase):
         with open(paths.machine_file, "rb") as f:
             loaded = f.read() + (b"# as loaded, before an edit\n" if between else b"")
         m = dataclasses.replace(M, source=paths.machine_file, digest=digest_of(loaded))
+        if cached is not None:
+            manifest.write_cache(paths.state, "example-app", cached, "0" * 40)
         install.step_launcher(m, "wsl", False, paths)
+        if then:
+            then(m, paths)
         if changed:
             with open(paths.machine_file, "a", encoding="utf-8") as f:
                 f.write("# edited since the install\n")
@@ -212,6 +219,43 @@ class FilterTest(unittest.TestCase):
         self.assertIsNotNone(self.launch("ls -la", changed=True))
         self.assertIsNotNone(self.launch("ls -la", filtered=False))
         self.assertIsNotNone(self.launch("ls -la", between=True))  # machine.toml edited after install loaded it
+
+
+    def test_a_repo_rules_refused_rows_reach_the_guard(self):
+        rows = [(c, cwd) for c, cwd, expected in TABLE if expected == DENY]
+        rules_ = manifest.attach(M, {"example-app": RULES}).repo("example-app").manifest.rules
+        path = os.path.join(self.tmp.name, "repo.awk")
+        self.write(path, gen_filter.render((*M.guardrails.rules, *rules_)))
+        for c, cwd in rows:
+            self.assertFalse(self.skips(hook_input(c, cwd), path), c)
+        self.assertTrue(self.skips(hook_input("ls -la"), path))
+
+    def test_the_installed_filter_holds_the_repo_rules(self):
+        self.assertIsNone(self.launch("cargo build"))  # no repo declares it
+        self.assertIsNotNone(self.launch("cargo build", cached=RULES))
+        self.assertIsNone(self.launch("ls -la", cached=RULES))
+
+    def test_a_manifest_cache_newer_than_the_filter_runs_the_guard_until_it_is_refreshed(self):
+        def change(m, paths):
+            manifest.write_cache(paths.state, "example-app", RULES, "1" * 40)
+
+        def refresh(m, paths):
+            change(m, paths)
+            install.refresh_filter(m, "wsl", paths)
+
+        self.assertIsNotNone(self.launch("ls -la", cached="", then=change))
+        self.assertIsNotNone(self.launch("cargo build", cached="", then=refresh))
+        self.assertIsNone(self.launch("ls -la", cached="", then=refresh))
+
+    def test_a_cached_manifest_that_does_not_parse_adds_nothing(self):
+        self.assertIsNone(self.launch("cargo build", cached="not toml ["))
+
+    def test_manifest_refresh_regenerates_the_filter(self):
+        args = argparse.Namespace(action="refresh", repo=None)
+        with mock.patch.object(install, "refresh_filter") as refreshed, mock.patch.object(manifest, "refresh", lambda m, p, r, s: r), \
+                mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+            manifest.cmd_manifest(M, "wsl", args)
+        refreshed.assert_called_once()
 
 
 if __name__ == "__main__":
