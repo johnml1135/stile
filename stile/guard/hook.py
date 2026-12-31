@@ -20,11 +20,12 @@ from ..machine import Machine, Placement, load
 from ..paths import Paths, paths_for
 from ..placement import detect, other, other_placement_argv
 from . import polling, state
-from .decide import Call, Verdict, evaluate
+from .decide import Call, Verdict, evaluate, evaluate_write
 from .rules import GitFacts
 from .state import GuardMode
 
 HOOK_TOOLS = ("Bash", "PowerShell")
+WRITE_TOOL = {"claude": "Write", "agy": "write_file"}  # replaces a whole file; Edit and edit_file replace a part
 
 
 def _on_mode_change(m: Machine, p: Placement, mode: GuardMode) -> None:
@@ -104,44 +105,66 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
         data = json.loads(stdin)
         if not isinstance(data, dict):
             raise ValueError("the hook input is not a JSON object")
+        written, command, poll, powershell = None, None, False, False
         if fmt == "agy":
             tool_call = data.get("toolCall")
             if not isinstance(tool_call, dict):
                 raise ValueError("the hook input has no toolCall")
-            if tool_call.get("name") != "run_command":
+            tool = tool_call.get("name")
+            if tool not in ("run_command", WRITE_TOOL[fmt]):
                 return empty, 0
             tool_args = tool_call.get("args")
-            command = tool_args.get("CommandLine") if isinstance(tool_args, dict) else None
-            if not isinstance(command, str):
-                raise ValueError("the hook input has no toolCall.args.CommandLine")
-            poll = tool_args.get("IsDaemon") is not True and polling.polls(command)
+            if not isinstance(tool_args, dict):
+                tool_args = {}
             session = data.get("conversationId")
-            powershell = p == "windows"
+            if tool == WRITE_TOOL[fmt]:
+                if str(tool_args.get("Append")).lower() == "true":  # adds to the end: not an overwrite
+                    return empty, 0
+                written = tool_args.get("Path")
+                if not isinstance(written, str):
+                    raise ValueError("the hook input has no toolCall.args.Path")
+            else:
+                command = tool_args.get("CommandLine")
+                if not isinstance(command, str):
+                    raise ValueError("the hook input has no toolCall.args.CommandLine")
+                poll = tool_args.get("IsDaemon") is not True and polling.polls(command)
+                powershell = p == "windows"
         else:
             tool = data.get("tool_name")
-            if tool not in HOOK_TOOLS:
+            if tool not in (*HOOK_TOOLS, WRITE_TOOL[fmt]):
                 return empty, 0
             tool_input = data.get("tool_input")
-            command = tool_input.get("command") if isinstance(tool_input, dict) else None
-            if not isinstance(command, str):
-                raise ValueError("the hook input has no tool_input.command")
-            poll = tool_input.get("run_in_background") is not True and polling.polls(command)
+            if not isinstance(tool_input, dict):
+                tool_input = {}
             session = data.get("session_id")
-            powershell = tool == "PowerShell"
+            if tool == WRITE_TOOL[fmt]:
+                written = tool_input.get("file_path")
+                if not isinstance(written, str):
+                    raise ValueError("the hook input has no tool_input.file_path")
+            else:
+                command = tool_input.get("command")
+                if not isinstance(command, str):
+                    raise ValueError("the hook input has no tool_input.command")
+                poll = tool_input.get("run_in_background") is not True and polling.polls(command)
+                powershell = tool == "PowerShell"
         caller = os.environ if env is None else env
         from ..leads import QUEUE_ENV  # leads imports cli, which imports this module
-        if caller.get(QUEUE_ENV):  # a queue agent's limits hold in every guard mode (docs/queue.md, "Guardrails")
+        if command is not None and caller.get(QUEUE_ENV):  # a queue agent's limits hold in every guard mode (docs/queue.md, "Guardrails")
             from ..queue_guard import check_command, deny
             if why := check_command(command, caller, data.get("cwd") if isinstance(data.get("cwd"), str) else None):
                 return (json.dumps({"decision": "deny", "reason": why}) if fmt == "agy" else deny(why)), 0
         m = m or load()
         guard = m.guardrails
-        call = Call(enforcer="claude", placement=p, argv=None, command=command,
+        call = Call(enforcer="claude", placement=p, argv=None,
+                    command=command if written is None else f"write {written}",  # what the event records
                     cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd(),
                     env=os.environ if env is None else env, session=session if isinstance(session, str) else None,
                     powershell=powershell)
         gstate = state.load(paths)
-        verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env, machine=m)
+        if written is None:
+            verdict = evaluate(call, guard.rules, gstate, facts=GitFacts(m, p), agent_env=guard.agent_env, machine=m)
+        else:
+            verdict = evaluate_write(call, written, guard.rules, gstate, machine=m, agent_env=guard.agent_env)
         if poll:  # same mode and the same records as the machine.toml rules, so it can be counted and turned down
             action = "block" if gstate.mode == "block" else "warn"
             note = "" if action == "block" else " (this will be blocked after the warn period)"

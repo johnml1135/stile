@@ -667,10 +667,12 @@ class AgentHooksCheck(unittest.TestCase):
             self.assertIn(missing, text)
             self.assertIn("?", text)
 
-    def test_a_repo_hook_on_file_writes_says_there_is_no_manifest_table(self):
-        [text] = self.warnings(claude_repo=claude_doc("Edit|Write", "./size.sh"))
-        self.assertIn("no manifest table yet", text)
-        self.assertNotIn("[[guard.rules]]", text)
+    def test_a_repo_hook_on_file_writes_asks_for_write_rules(self):
+        for files in ({"claude_repo": claude_doc("Edit|Write", "./size.sh")},
+                      {"agy_repo": agy_doc("write_file", "./size.sh")}):
+            [text] = self.warnings(**files)
+            self.assertIn("[[guard.write_rules]]", text)
+            self.assertNotIn("[[guard.rules]]", text)
 
     def test_both_programs_wired_or_nothing_that_refuses_is_no_finding(self):
         for files in ({"claude_repo": claude_doc("Bash", "./deny.sh"), "agy_repo": agy_doc("run_command", "./deny.sh")},

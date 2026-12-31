@@ -58,7 +58,7 @@ def hook_spec(p: Placement, paths: Paths) -> dict:
         ],
         "PreToolUse": [
             {
-                "matcher": "run_command",
+                "matcher": "run_command|write_file",
                 "hooks": [
                     {"type": "command", "command": _cmd(p, paths, "hook pre-tool-use --format agy"), "timeout": 10},
                 ],

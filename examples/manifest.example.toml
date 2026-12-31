@@ -21,3 +21,11 @@ match = { argv_any = [["cargo", "build"], ["cargo", "test"]] }
 use = "pwsh -NoProfile -File ./build.ps1"
 why = "Plain cargo builds use every core."
 allow_env = "EXAMPLE_APP_ALLOW_CARGO"
+
+# Refuses replacing a large existing file in one call; an edit of a part, a new file and an append pass.
+[[guard.write_rules]]
+id = "G-LARGE-WRITE"
+max_lines = 500
+use = "edit the part that changes, or split the file"
+why = "Rewriting a large file in one call silently drops code."
+allow_env = "EXAMPLE_APP_ALLOW_LARGE_WRITE"

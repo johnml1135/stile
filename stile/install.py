@@ -350,12 +350,13 @@ def put_filter(m: Machine, paths: Paths, dry: bool) -> tuple[bool, list[str]]:
     except FileNotFoundError:
         seen = None
     taken = manifest.rule_ids(m)
-    repo_rules = []
+    repo_rules, writes = [], False
     for r in m.repos:
         text = manifest.read_cache(paths.state, r.name)
         mf = manifest.with_manifest(r, text, taken).manifest if "wsl" in r.placements else None
         repo_rules += [dataclasses.replace(rule, id=f"{r.name}:{rule.id}") for rule in (mf.rules if mf else ())]
-    result = put([Out(program, gen_filter.render((*m.guardrails.rules, *repo_rules))),
+        writes = writes or any("wsl" in rule.placements for rule in (mf.write_rules if mf else ()))
+    result = put([Out(program, gen_filter.render((*m.guardrails.rules, *repo_rules), writes=writes)),
                   Out(posixpath.join(paths.bin, "guard-filter.toml"), "the machine file of the filter", blob=machine)], dry)
     if seen is not None and not dry:
         os.utime(program, ns=(seen, seen))

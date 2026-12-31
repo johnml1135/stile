@@ -256,7 +256,8 @@ class Manifest(_Json):
     worktree_keep: tuple[str, ...] = ()  # [worktree] keep: globs of ignored or untracked paths whose removal is refused (docs/adr/0009)
     worktree_clean: tuple[str, ...] = ()  # [worktree] clean: globs of ignored or untracked paths a removal may delete (data names still block)
     rules: tuple[Rule, ...] = ()  # [[guard.rules]]: what the guard hook refuses when a command acts on this repo
-    dropped_rules: tuple[str, ...] = ()  # ids of [[guard.rules]] left out: machine.toml has a rule of that id
+    dropped_rules: tuple[str, ...] = ()  # ids of manifest rules left out: machine.toml has a rule of that id
+    write_rules: tuple[WriteRule, ...] = ()  # [[guard.write_rules]]: which large files in this repo no write replaces
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +323,19 @@ class Rule(_Json):
     blocks: bool = True  # False: the rule only ever warns, even in block mode (it never stops work)
     allow_env: str | None = None  # a manifest rule only: off when the hook's own environment has this set to 1
     value_options: tuple[str, ...] = ()  # a manifest rule only: options whose next word is stepped over with them
+
+
+@dataclass(frozen=True, slots=True)
+class WriteRule(_Json):
+    """A manifest's [[guard.write_rules]] entry: no whole-file write replaces a file with more than `max_lines` lines."""
+    id: str
+    placements: tuple[Placement, ...]
+    max_lines: int
+    use: str
+    why: str
+    paths: tuple[str, ...] = ()  # globs from the repo's root; none: every file
+    blocks: bool = True
+    allow_env: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

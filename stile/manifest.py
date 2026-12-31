@@ -20,7 +20,8 @@ from types import MappingProxyType
 
 from . import cli, gitx, pathglob
 from .errors import MachineError
-from .machine import Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Rule, Tool, _ENV_KEY, _NOTE, _RULE_ID, _Validator
+from .machine import (Machine, Manifest, PLACEMENTS, Placement, RepoFacts, Rule, Tool, WriteRule, _ENV_KEY, _NOTE, _RULE_ID,
+                      _Validator)
 
 MANIFEST_PATH = ".stile/manifest.toml"
 _MODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -38,46 +39,68 @@ class _ManifestValidator(_Validator):
         outputs, data = self.build_rules(t.get("build", {}))
         tools = self.tools(t.get("tools", []))
         keep, clean = self.worktree_rules(t.get("worktree", {}))
-        rules, dropped = self.guard_rules(t.get("guard", {}), taken)
+        rules, write_rules, dropped = self.guard(t.get("guard", {}), taken)
         return Manifest(modes=MappingProxyType(modes), tools=tools, build_outputs=outputs, build_data=data,
-                        worktree_keep=keep, worktree_clean=clean, rules=rules, dropped_rules=dropped)
+                        worktree_keep=keep, worktree_clean=clean, rules=rules, write_rules=write_rules,
+                        dropped_rules=dropped)
 
-    def guard_rules(self, v, taken: frozenset[str]) -> tuple[tuple[Rule, ...], tuple[str, ...]]:
-        """[[guard.rules]]: refusals for the guard hook only. Data: nothing here is ever run. Also the ids of the rules
-        left out because machine.toml has them."""
-        from .guard.gen_filter import condition
-        raw = self.table(v, "guard", {"rules"}).get("rules", [])
-        if not isinstance(raw, list):
-            self.fail("guard.rules", "must be an array of tables")
-        out, dropped, seen = [], [], set()
+    def guard(self, v, taken: frozenset[str]) -> tuple[tuple[Rule, ...], tuple[WriteRule, ...], tuple[str, ...]]:
+        """[[guard.rules]] and [[guard.write_rules]]: refusals for the guard hook only. Data: nothing here is ever run.
+        Also the ids of the rules left out because machine.toml has them."""
+        t = self.table(v, "guard", {"rules", "write_rules"})
+        seen, dropped = set(), []
+        out = []
+        for name, read in (("rules", self.command_rule), ("write_rules", self.write_rule)):
+            raw, kept = t.get(name, []), []
+            if not isinstance(raw, list):
+                self.fail(f"guard.{name}", "must be an array of tables")
+            for i, r in enumerate(raw):
+                rule = read(r, f"guard.{name}[{i}]")
+                if rule.id in seen:  # one namespace: events and messages name a rule by its id alone
+                    self.fail(f"guard.{name}[{i}].id", f"duplicate rule id {rule.id}")
+                seen.add(rule.id)
+                dropped.append(rule.id) if rule.id in taken else kept.append(rule)
+            out.append(tuple(kept))
+        return out[0], out[1], tuple(dropped)
+
+    def shared(self, t: dict, k: str) -> dict:
+        """The keys both kinds of rule have."""
         line = lambda x, kk: self.str_(x, kk, _NOTE, "one line, at most 300 characters")
-        for i, r in enumerate(raw):
-            k = f"guard.rules[{i}]"
-            t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements", "value_options"},
-                           ("id", "match", "use", "why"))
-            rid = self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'")
-            if rid in seen:
-                self.fail(f"{k}.id", f"duplicate rule id {rid}")
-            seen.add(rid)
-            self.table(t["match"], f"{k}.match", _RULE_MATCH)
-            match = self.match(t["match"], f"{k}.match")
-            if condition(match) is None:  # it would make every command on the machine start the guard
-                self.fail(f"{k}.match", "the hook's pre-filter cannot narrow this: give argv or argv_any, "
-                                        "or a regex with 3 literal characters in a row")
-            options = ()
-            if "value_options" in t:
-                options = self.strlist(t["value_options"], f"{k}.value_options", nonempty=True)
-                if not (match.argv or match.argv_any):
-                    self.fail(f"{k}.value_options", "needs argv or argv_any")
-                if not all(o.startswith("-") for o in options):
-                    self.fail(f"{k}.value_options", "each must be an option, starting with '-'")
-            rule = Rule(
-                value_options=options, id=rid, match=match, use=line(t["use"], f"{k}.use"), why=line(t["why"], f"{k}.why"), enforcers=("claude",),
-                placements=self.get(t, "placements", k, lambda x, kk: self.subset(x, kk, PLACEMENTS), PLACEMENTS),
-                blocks=self.get(t, "blocks", k, self.bool_, True),
-                allow_env=self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None))
-            (dropped if rid in taken else out).append(rid if rid in taken else rule)
-        return tuple(out), tuple(dropped)
+        return {
+            "id": self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'"),
+            "use": line(t["use"], f"{k}.use"), "why": line(t["why"], f"{k}.why"),
+            "placements": self.get(t, "placements", k, lambda x, kk: self.subset(x, kk, PLACEMENTS), PLACEMENTS),
+            "blocks": self.get(t, "blocks", k, self.bool_, True),
+            "allow_env": self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None)}
+
+    def command_rule(self, r, k: str) -> Rule:
+        from .guard.gen_filter import condition
+        t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements", "value_options"},
+                       ("id", "match", "use", "why"))
+        self.table(t["match"], f"{k}.match", _RULE_MATCH)
+        match = self.match(t["match"], f"{k}.match")
+        if condition(match) is None:  # it would make every command on the machine start the guard
+            self.fail(f"{k}.match", "the hook's pre-filter cannot narrow this: give argv or argv_any, "
+                                    "or a regex with 3 literal characters in a row")
+        options = ()
+        if "value_options" in t:
+            options = self.strlist(t["value_options"], f"{k}.value_options", nonempty=True)
+            if not (match.argv or match.argv_any):
+                self.fail(f"{k}.value_options", "needs argv or argv_any")
+            if not all(o.startswith("-") for o in options):
+                self.fail(f"{k}.value_options", "each must be an option, starting with '-'")
+        return Rule(match=match, enforcers=("claude",), value_options=options, **self.shared(t, k))
+
+    def write_rule(self, r, k: str) -> WriteRule:
+        t = self.table(r, k, {"id", "max_lines", "use", "why", "paths", "allow_env", "blocks", "placements"},
+                       ("id", "max_lines", "use", "why"))
+        paths = ()
+        if "paths" in t:
+            paths = self.strlist(t["paths"], f"{k}.paths", nonempty=True)
+            for i, g in enumerate(paths):
+                if why := pathglob.problem(g):
+                    self.fail(f"{k}.paths[{i}]", f"{g!r} {why}")
+        return WriteRule(max_lines=self.int_(t["max_lines"], f"{k}.max_lines", 1), paths=paths, **self.shared(t, k))
 
     def modes(self, v) -> dict[str, tuple[str, ...]]:
         build = self.table(v, "build", {"modes", "outputs", "data", "incremental"})

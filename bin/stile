@@ -13,14 +13,17 @@ Linux)
         [ -e "$1" ] || { echo '{}'; exit 0; }
         set -- hook pre-invocation --format agy
     fi
-    # The Claude hook runs before every shell command of every agent: start no Python for one that no guard rule can
-    # match. Only a filter built from the machine file as it is now may skip; any doubt runs the guard.
+    # The PreToolUse hook runs before every shell command and whole-file write of every agent: start no Python for one
+    # that no guard rule can match. Only a filter built from the machine file as it is now may skip; any doubt runs the guard.
     f=$d/guard-filter.awk
-    if [ "$*" = "hook pre-tool-use" ] && [ -f "$f" ] && cmp -s "$d/guard-filter.toml" "$HOME/.config/stile/machine.toml" \
+    if { [ "$*" = "hook pre-tool-use" ] || [ "$*" = "hook pre-tool-use --format agy" ]; } && [ -f "$f" ] && cmp -s "$d/guard-filter.toml" "$HOME/.config/stile/machine.toml" \
         && ! [ "$HOME/.local/state/stile/manifests" -nt "$f" ]; then
         input=$(cat)
         printf '%s\n' "$input" | LC_ALL=C awk -f "$f"
-        [ $? -eq 10 ] && exit 0
+        if [ $? -eq 10 ]; then  # agy wants an object, one without a decision
+            case "$*" in *agy) echo '{}' ;; esac
+            exit 0
+        fi
         printf '%s\n' "$input" | PYTHONPATH="$HOME/.local/share/stile/app/current" "${STILE_PYTHON:-/usr/bin/python3}" -P -m stile "$@"
         exit
     fi

@@ -2,6 +2,7 @@
 of commands, run through the Claude and the agy hook formats with the same decision, and a row for every shipped rule."""
 import argparse
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from unittest import mock
 
 from stile import doctor, manifest, run, runclass
 from stile.errors import MachineError
-from stile.guard import gen_agy, gen_claude, hook, polling
+from stile.guard import gen_agy, gen_claude, hook, polling, writes
 from stile.paths import paths_for
 from tests.test_guard_rules import M, FakeFacts
 
@@ -109,12 +110,16 @@ TABLE = (
 
 def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash", facts=None):
     """The decision and message of one PreToolUse event, as `fmt` sends and reads it."""
+    if fmt == "agy":
+        event = {"conversationId": "s", "cwd": cwd, "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+    else:
+        event = {"session_id": "s", "cwd": cwd, "tool_name": tool, "tool_input": {"command": command}}
+    return send(event, fmt, m, env, p, facts)
+
+
+def send(event, fmt, m, env=None, p="wsl", facts=None):
     with tempfile.TemporaryDirectory() as home:
         paths = paths_for("wsl", {"HOME": home})
-        if fmt == "agy":
-            event = {"conversationId": "s", "cwd": cwd, "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
-        else:
-            event = {"session_id": "s", "cwd": cwd, "tool_name": tool, "tool_input": {"command": command}}
         with mock.patch.object(hook, "GitFacts", lambda *_: facts) if facts else contextlib.nullcontext():
             out, code = hook.pre_tool_use(json.dumps(event), m=m, p=p, paths=paths,
                                           env={"HOME": "/home/you", **(env or {})}, fmt=fmt)
@@ -182,7 +187,8 @@ def shipped_rule_ids() -> set[str]:
     for name in ("machine.example.toml", "manifest.example.toml"):
         with open(os.path.join(examples, name), "rb") as f:
             data = tomllib.load(f)
-        ids |= {r["id"] for r in data.get("guardrails", data.get("guard"))["rules"]}
+        guard = data.get("guardrails", data.get("guard"))
+        ids |= {r["id"] for r in (*guard["rules"], *guard.get("write_rules", ()))}
     return ids | {r.id for r in APP.repo("example-app").manifest.rules}
 
 
@@ -200,6 +206,15 @@ class EveryRuleTest(unittest.TestCase):
                 self.assertEqual((claude[0], agy[0]), (expected, expected))
                 if rule not in differ:
                     self.assertEqual(claude[1], agy[1])
+        with open(EXAMPLE, encoding="utf-8") as f:
+            example = f.read()
+        with write_tree() as root:
+            m = machine_at(root, {"example-app": example})
+            big = lines(root, "example-app/big.py", 2000)
+            claude, agy = (write(big, root, fmt, m=m) for fmt in ("claude", "agy"))
+            self.assertEqual(claude, agy)
+            self.assertEqual(claude[0], DENY)
+            named.add(re.search(r"\[[\w-]+:(G-[A-Z0-9-]+)\]", claude[1]).group(1))
         self.assertEqual(shipped_rule_ids() - named, set(), "rules with no refused or warned row in EVERY_RULE")
 
     def test_the_programs_differ_only_in_the_hook_events_the_list_declares(self):
@@ -270,13 +285,6 @@ class SchemaTest(unittest.TestCase):
         self.bad(rule(extra='enforcers = ["shim"]\n'), "enforcers")
         self.bad(rule(extra='allow_env = "a b"\n'), "allow_env")
         self.bad("schema = 1\n[guard]\nx = 1\n", "guard.x")
-
-    def test_bad_value_options_name_the_key(self):
-        def rule(extra, match='{ argv = ["x", "y"] }'):
-            return f'schema = 1\n[[guard.rules]]\nid = "G-X"\nmatch = {match}\nuse = "u"\nwhy = "w"\n{extra}\n'
-        self.bad(rule('value_options = ["color"]'), "value_options")
-        self.bad(rule("value_options = []"), "value_options")
-        self.bad(rule('value_options = ["-Z"]', "{ regex = 'abc' }"), "value_options")
 
     def test_a_rule_the_filter_can_narrow_is_accepted(self):
         for match in ("{ argv = ['x'], regex = 'a.b' }", "{ regex = 'abc' }", "{ argv = ['x'], flags_any = ['-f'] }"):
@@ -366,6 +374,190 @@ class WindowsTest(unittest.TestCase):
                 self.assertEqual(decide(command, cwd, "agy", p="windows")[0], expected)
 
 
+HOST = "windows" if os.name == "nt" else "wsl"
+EXAMPLE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "manifest.example.toml")
+WRITE_RULES = """schema = 1
+[[guard.write_rules]]
+id = "G-BIG"
+max_lines = 3
+use = "edit the part that changes"
+why = "A whole-file write drops code."
+allow_env = "EXAMPLE_ALLOW_BIG"
+"""
+
+
+@contextlib.contextmanager
+def write_tree():
+    """A real repos root: example-app with a linked worktree, and example-lib."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.realpath(tmp)
+        for folder in ("example-app/.git", "example-app/src", "example-app.worktrees/topic/src", "example-lib/.git"):
+            os.makedirs(os.path.join(root, folder))
+        with open(os.path.join(root, "example-app.worktrees/topic/.git"), "w") as f:
+            f.write(f"gitdir: {root}/example-app/.git/worktrees/topic\n")
+        yield root
+
+
+def lines(root, name, n, end="\n"):
+    path = os.path.join(root, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(("\n".join("x" for _ in range(n)) + end).encode())
+    return path
+
+
+def machine_at(root, texts):
+    """M with its repos under `root`, carrying these manifests."""
+    repos = tuple(dataclasses.replace(r, worktrees={**r.worktrees, HOST: os.path.join(root, f"{r.name}.worktrees")})
+                  if r.name in ("example-app", "example-lib") else r for r in M.repos)
+    placements = {**M.placements, HOST: dataclasses.replace(M.placements[HOST], repos_root=root)}
+    return manifest.attach(dataclasses.replace(M, repos=repos, placements=placements), texts)
+
+
+def write(path, cwd, fmt, m, env=None, append=None, edit=False):
+    """The decision for one whole-file write (or, with `edit`, a part replacement)."""
+    if fmt == "agy":
+        args = {"Path": path, "Content": "new\n", **({} if append is None else {"Append": append})}
+        event = {"conversationId": "s", "cwd": cwd, "toolCall": {"name": "edit_file" if edit else "write_file", "args": args}}
+    else:
+        event = {"session_id": "s", "cwd": cwd, "tool_name": "Edit" if edit else "Write",
+                 "tool_input": {"file_path": path, "content": "new\n"}}
+    return send(event, fmt, m, env, HOST)
+
+
+class WriteRuleTest(unittest.TestCase):
+    def setUp(self):
+        tree = write_tree()
+        self.root = tree.__enter__()
+        self.addCleanup(tree.__exit__, None, None, None)
+        self.m = machine_at(self.root, {"example-app": WRITE_RULES})
+        self.big = lines(self.root, "example-app/src/big.py", 4)
+        lines(self.root, "example-app/src/at-limit.py", 3)
+        lines(self.root, "example-app.worktrees/topic/src/big.py", 4)
+        lines(self.root, "example-lib/big.py", 40)
+
+    def both(self, path, cwd=None, **kw):
+        cwd = cwd or self.root
+        claude, agy = (write(path, cwd, fmt, self.m, **kw) for fmt in ("claude", "agy"))
+        self.assertEqual(claude, agy)
+        return claude
+
+    def test_the_table(self):
+        app, other = os.path.join(self.root, "example-app"), os.path.join(self.root, "example-lib")
+        for path, cwd, expected in (
+                (self.big, None, DENY),
+                ("src/big.py", app, DENY),
+                ("big.py", os.path.join(app, "src"), DENY),
+                (os.path.join(self.root, "example-app.worktrees/topic/src/big.py"), None, DENY),
+                (os.path.join(app, "src/at-limit.py"), None, ALLOW),
+                (os.path.join(app, "src/new.py"), None, ALLOW),
+                (os.path.join(app, "src"), None, ALLOW),
+                (os.path.join(other, "big.py"), app, ALLOW),
+                (os.path.join(other, "../example-app/src/big.py"), None, DENY),
+                ("../example-app/src/big.py", other, DENY),
+                (os.path.join(app, "../example-lib/big.py"), None, ALLOW)):
+            with self.subTest(path=path, cwd=cwd):
+                self.assertEqual(self.both(path, cwd)[0], expected)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+    def test_a_link_is_judged_by_the_file_it_would_write(self):
+        into = os.path.join(self.root, "example-lib", "link.py")
+        os.symlink(self.big, into)
+        self.assertEqual(self.both(into)[0], DENY)
+        out = os.path.join(self.root, "example-app", "out.py")
+        os.symlink(os.path.join(self.root, "example-lib", "big.py"), out)
+        self.assertEqual(self.both(out)[0], ALLOW)
+
+    def test_an_edit_replaces_a_part_and_passes(self):
+        self.assertEqual(self.both(self.big, edit=True)[0], ALLOW)
+
+    def test_an_append_in_agy_is_not_an_overwrite(self):
+        for append, expected in ((True, ALLOW), ("true", ALLOW), (False, DENY), ("false", DENY)):
+            with self.subTest(append=append):
+                self.assertEqual(write(self.big, self.root, "agy", self.m, append=append)[0], expected)
+
+    def test_the_message_names_the_rule_the_reason_and_what_to_use(self):
+        _, why = self.both(self.big)
+        for part in ("[example-app:G-BIG]", "A whole-file write drops code.", "Use: edit the part that changes"):
+            self.assertIn(part, why)
+
+    def test_allow_env_turns_the_rule_off_and_blocks_false_only_warns(self):
+        self.assertEqual(self.both(self.big, env={"EXAMPLE_ALLOW_BIG": "1"})[0], ALLOW)
+        self.m = machine_at(self.root, {"example-app": WRITE_RULES + "blocks = false\n"})
+        self.assertEqual(self.both(self.big)[0], WARN)
+
+    def test_placements_and_stile_allow(self):
+        self.assertEqual(self.both(self.big, env={"STILE_ALLOW": "1"})[0], DENY)
+        away = "windows" if HOST == "wsl" else "wsl"
+        self.m = machine_at(self.root, {"example-app": WRITE_RULES + f'placements = ["{away}"]\n'})
+        self.assertEqual(self.both(self.big)[0], ALLOW)
+
+    def test_paths_are_globs_from_the_root_of_the_clone_or_worktree(self):
+        self.m = machine_at(self.root, {"example-app": WRITE_RULES + 'paths = ["src/*.py"]\n'})
+        for name, expected in (("example-app/src/big.py", DENY), ("example-app.worktrees/topic/src/big.py", DENY),
+                               ("example-app/big.py", ALLOW), ("example-app/lib/src/big.py", ALLOW),
+                               ("example-app.worktrees/fix/a/src/big.py", ALLOW),
+                               ("example-app.worktrees/fix/src/big.py", DENY)):
+            with self.subTest(name):
+                self.assertEqual(self.both(lines(self.root, name, 4))[0], expected)
+
+    def test_a_linked_worktree_inside_the_clone_is_a_root_of_its_own(self):
+        self.m = machine_at(self.root, {"example-app": WRITE_RULES + 'paths = ["src/*.py"]\n'})
+        path = lines(self.root, "example-app/.claude/worktrees/x/src/big.py", 4)
+        with open(os.path.join(self.root, "example-app/.claude/worktrees/x/.git"), "w") as f:
+            f.write(f"gitdir: {self.root}/example-app/.git/worktrees/x\n")
+        self.assertEqual(self.both(path)[0], DENY)
+
+
+class LineCountTest(unittest.TestCase):
+    def test_lines_are_counted_up_to_the_limit_and_a_bounded_number_of_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n, end, longer in ((3, "\n", False), (3, "", False), (4, "\n", True), (4, "", True)):
+                self.assertEqual(writes.longer_than(lines(tmp, "f", n, end), 3), longer, (n, end))
+            long_line = os.path.join(tmp, "long")
+            with open(long_line, "wb") as f:
+                f.write(b"x" * (writes.MAX_BYTES + 10) + b"\n" * 10)
+            self.assertFalse(writes.longer_than(long_line, 3))
+            self.assertFalse(writes.longer_than(os.path.join(tmp, "none"), 3))
+            self.assertFalse(writes.longer_than(tmp, 3))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no named pipes")
+    def test_a_named_pipe_is_not_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkfifo(os.path.join(tmp, "p"))
+            self.assertFalse(writes.longer_than(os.path.join(tmp, "p"), 0))
+
+
+class WriteSchemaTest(unittest.TestCase):
+    bad = SchemaTest.bad
+
+    def test_bad_write_rules_name_the_key(self):
+        def rule(rid="G-X", limit="max_lines = 3", extra=""):
+            return f'schema = 1\n[[guard.write_rules]]\nid = "{rid}"\n{limit}\nuse = "u"\nwhy = "w"\n{extra}'
+        self.bad(rule(limit=""), "max_lines")
+        self.bad(rule(limit="max_lines = 0"), "max_lines")
+        self.bad(rule(limit='max_lines = "3"'), "max_lines")
+        self.bad(rule(extra='match = { argv = ["x"] }\n'), "match")
+        self.bad(rule(extra='paths = ["/abs"]\n'), "paths")
+        self.bad(rule(extra="paths = []\n"), "paths")
+        self.bad(rule() + rule()[len("schema = 1\n"):], "guard.write_rules[1].id")
+        command = '[[guard.rules]]\nid = "G-X"\nmatch = { argv = ["y"] }\nuse = "u"\nwhy = "w"\n'
+        self.bad(rule() + command, "guard.write_rules[0].id")
+
+    def test_a_write_rule_with_a_machine_rules_id_is_dropped(self):
+        text = WRITE_RULES.replace("G-BIG", "G-PRUNE")
+        m = manifest.attach(M, {"example-app": text})
+        mf = m.repo("example-app").manifest
+        self.assertEqual((mf.write_rules, mf.dropped_rules), ((), ("G-PRUNE",)))
+
+    def test_bad_value_options_name_the_key(self):
+        def rule(extra, match='{ argv = ["x", "y"] }'):
+            return f'schema = 1\n[[guard.rules]]\nid = "G-X"\nmatch = {match}\nuse = "u"\nwhy = "w"\n{extra}\n'
+        self.bad(rule('value_options = ["color"]'), "value_options")
+        self.bad(rule("value_options = []"), "value_options")
+        self.bad(rule('value_options = ["-Z"]', "{ regex = 'abc' }"), "value_options")
+
+
 class ValueOptionsTest(unittest.TestCase):
     def test_the_value_of_a_listed_option_is_stepped_over_and_no_other(self):
         text = ('schema = 1\n[[guard.rules]]\nid = "G-C"\nmatch = { argv = ["cargo", "test"] }\n'
@@ -382,7 +574,8 @@ class ValueOptionsTest(unittest.TestCase):
 class ExampleTest(unittest.TestCase):
     def test_the_example_manifest_parses(self):
         with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "manifest.example.toml"), encoding="utf-8") as f:
-            self.assertEqual([r.id for r in manifest.parse(f.read(), M.repo("example-app")).rules], ["G-CARGO"])
+            mf = manifest.parse(f.read(), M.repo("example-app"))
+        self.assertEqual(([r.id for r in mf.rules], [r.id for r in mf.write_rules]), (["G-CARGO"], ["G-LARGE-WRITE"]))
 
 
 class LabelTest(unittest.TestCase):
