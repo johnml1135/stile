@@ -246,6 +246,17 @@ def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> Non
            ended=time.time())
 
 
+def void_outer(state_dir: str, rid: str, environ: Mapping[str, str]) -> None:
+    """A voided run also voids the keyed run it is inside: that one's pass covers what this one checked."""
+    outer = environ.get(VOID_ENV)
+    if outer and voided(state_dir, rid):
+        try:
+            with open(outer, "a", encoding="utf-8"):
+                pass
+        except OSError as e:
+            print(f"stile run: the outer run could not be voided: {e}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- reuse, join or run
 
 def clean_pass(rec: dict) -> bool:
@@ -307,7 +318,9 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
             warn(f"stile run: results unavailable, running without one: {e}")
             return run(None), "run", None
         if other is None:
-            return run(rid), "run", rid
+            code = run(rid)
+            void_outer(state_dir, rid, environ)
+            return code, "run", rid
         note(how, other)
         while other and other["state"] != "finished" and alive(other, now=now(), start_fn=start_fn):
             sleep(JOIN_POLL_S)

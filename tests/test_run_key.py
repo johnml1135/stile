@@ -280,6 +280,59 @@ class OrderTests(Base):
         self.assertEqual(self.call()[1], "run")
 
 
+class InheritedVoidTests(Base):
+    """A keyed run inside a keyed run: what voids the inner one voids the outer one."""
+
+    def setUp(self):
+        super().setUp()
+        self.outer = os.path.join(self.dir, "outer.void")
+
+    def inner(self, **kw):
+        return self.call(environ={results.VOID_ENV: self.outer}, **kw)
+
+    def voiding(self, rid):
+        open(results.void_path(self.state, rid), "w").close()
+        results.finish(self.state, rid, 0)
+        return 0
+
+    def test_a_voided_inner_run_voids_the_outer_run(self):
+        self.inner(run=self.voiding)
+        self.assertTrue(os.path.exists(self.outer))
+
+    def test_an_inner_pass_that_is_not_voided_or_is_reused_leaves_the_outer_run_alone(self):
+        self.clock[0] = time.time()
+        self.assertEqual(self.inner()[1], "run")
+        self.clock[0] = time.time() + 1
+        self.assertEqual(self.inner()[1], "reused")
+        self.assertFalse(os.path.exists(self.outer))
+
+    def test_an_inner_run_that_joined_leaves_the_outer_run_alone_unless_it_had_to_run_and_voided(self):
+        def running():
+            with results.locked(self.state):
+                return results.create(self.state, key="app:check:1",
+                                      identity=results.identity_of("app:check:1", ARGV, "example-app"), claimed=True,
+                                      top=self.dir, detached=False, now=self.clock[0], pid=os.getpid())["id"]
+        first = running()
+        self.assertEqual(self.inner(sleep=lambda s: results.finish(self.state, first, 0))[1], "joined")
+        self.assertFalse(os.path.exists(self.outer))
+        self.clock[0] += 7200
+        second = running()
+
+        def void_it(s):
+            open(results.void_path(self.state, second), "w").close()
+            results.finish(self.state, second, 0)
+        self.assertEqual(self.inner(sleep=void_it)[1], "run")
+        self.assertFalse(os.path.exists(self.outer))  # the other run's void is not this check's
+        self.clock[0] += 7200
+        third = running()
+
+        def void_both(s):
+            open(results.void_path(self.state, third), "w").close()
+            results.finish(self.state, third, 0)
+        self.assertEqual(self.inner(sleep=void_both, run=self.voiding)[1], "run")
+        self.assertTrue(os.path.exists(self.outer))
+
+
 class EvictionTests(Base):
     def test_old_and_surplus_records_go_and_running_ones_stay(self):
         _, _, old = self.call(key="old")
