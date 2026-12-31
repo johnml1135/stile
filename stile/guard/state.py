@@ -28,7 +28,7 @@ ERRORS_MAX = 1024 * 1024
 DAY_S = 86400
 ADMIN_LOCK_S = 5.0
 WARNINGS_DIR = "agy-warnings"  # bin/stile and bin/stile.cmd name it too: no Python starts while it holds nothing
-WARNING_TTL_S = 3600
+WARNING_TTL_S = DAY_S  # a permission prompt may hold the next model call overnight
 WARNINGS_MAX = 16 * 1024  # per conversation; further warnings are dropped until the next model call takes these
 
 
