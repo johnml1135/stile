@@ -183,7 +183,7 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
     detached.sweep(state_dir, os.environ)
     cwd = admit.safe_cwd()
     job = {"argv": cmd, "klass": args.klass, "label": args.name, "memory_max": memory_max, "key": key, "ttl": ttl,
-           "repo": runclass.labels(m, p, cmd, cwd)[0], "cwd": cwd, "textfile_dir": textfile_dir}
+           "repo": admit.repo_of(cwd), "cwd": cwd, "textfile_dir": textfile_dir}
     if detach:
         rid = detached.launch(state_dir, job, environ=os.environ)
         return {"id": rid} if args.json else {"text": rid}
@@ -228,7 +228,8 @@ def execute(m: Machine, p: Placement, job: dict, state_dir: str, *, rid: str | N
                                       rid=rid, note=note)
     if how != "run":
         try:
-            runclass.record_reuse(state_dir, job["textfile_dir"], klass, job["repo"],
+            repo = runclass.labels(m, p, job["argv"], job["cwd"])[0]  # the metric only; job["repo"] is the reuse scope
+            runclass.record_reuse(state_dir, job["textfile_dir"], klass, repo,
                                   runclass.kind_of(job["label"], job["argv"]), how)
         except Exception as e:  # noqa: BLE001 - a count is never a reason to change the exit code
             print(f"stile run: {how} call not counted: {e}", file=sys.stderr)
