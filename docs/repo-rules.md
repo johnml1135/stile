@@ -23,6 +23,7 @@ allow_env = "EXAMPLE_APP_ALLOW_CARGO"
 | `allow_env` | the rule is off when the hook's own environment has this variable set to `1`; setting it in the command does nothing |
 | `blocks` | default true; false only ever warns |
 | `placements` | default both |
+| `value_options` | options whose next word is stepped over with them, such as `["--color", "-Z"]`; needs `argv` or `argv_any` ([below](#how-a-rule-meets-a-command)) |
 
 Events and messages call the rule `<repo>:<id>`; `stile guard fix <repo>:<id>` is not supported, so use `allow_env` or
 change the manifest and refresh. A manifest that cannot be read gives no rules, and doctor D-M1 says why.
@@ -36,7 +37,8 @@ Every field must hold on one command of the line that acts on the repo.
 
 - `argv`, `argv_any`: between the program and the next word, words starting with `-` or `+` are stepped over, and one word
   straight after such a word when it contains `/`, `\`, `.` or `=`. So `["cargo", "test"]` refuses `cargo +nightly test`,
-  `cargo --locked test` and `cargo --manifest-path a/Cargo.toml test`.
+  `cargo --locked test` and `cargo --manifest-path a/Cargo.toml test`. An option listed in `value_options` takes the next
+  word with it, whatever that holds: with `["--color"]`, `cargo --color always test` is refused too.
 - `regex`: matched from the start of the command's words joined by one space, the program as its bare name in lower case,
   wrappers removed. `cargo (build|test)` refuses `/usr/bin/cargo test`, not `grep "cargo test" notes.md` or a commit
   message. A line that cannot be parsed meets no repo rule. In `machine.toml` a `regex` searches the whole line.
@@ -64,7 +66,8 @@ also rebuild the WSL pre-filter ([ADR 0004](adr/0004-guard-is-shim-and-hooks.md)
 
 This catches honest mistakes, not a determined caller.
 
-- An option value without `/`, `\`, `.` or `=` ends the stepping over: `cargo --color never test` is not `["cargo", "test"]`.
+- An option value without `/`, `\`, `.` or `=` ends the stepping over unless `value_options` lists the option:
+  `cargo --color never test` is not `["cargo", "test"]` without it.
 - A path held in a variable, or printed by a substitution, names no repo (`$PWD` is followed).
 - A script, alias, `make` target or program that runs the command is not opened.
 - `stile run --placement <other>` is judged by neither side's repo rules.

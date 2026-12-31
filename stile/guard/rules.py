@@ -1324,15 +1324,19 @@ def _targets_worktree(s: Simple, call: Call, facts: GitFacts) -> bool:
     return False
 
 
-def _past_options(argv: Sequence[str], prefix: Sequence[str]) -> Sequence[str]:
+def _past_options(argv: Sequence[str], prefix: Sequence[str], value_options: Sequence[str] = ()) -> Sequence[str]:
     """`argv` with the options between the program and the prefix's first literal word moved behind its literal words:
     each word starting with - or +, and the one word straight after such a word when it holds / \\ . or = (a value,
-    not a subcommand)."""
+    not a subcommand). An option in `value_options` takes the next word with it, whatever it holds."""
     lits = [t for t in prefix[1:] if not t.startswith("-")]
     if not lits:
         return argv
     i, after_option = 1, False
     while i < len(argv) and argv[i] != lits[0]:
+        if argv[i] in value_options:
+            after_option = False
+            i += 2
+            continue
         if argv[i].startswith(("-", "+")):
             after_option = True
         elif after_option and any(c in argv[i] for c in "/\\.="):
@@ -1344,13 +1348,15 @@ def _past_options(argv: Sequence[str], prefix: Sequence[str]) -> Sequence[str]:
     return (argv[0], *argv[i:end], *argv[1:i], *argv[end:])
 
 
-def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts, *, skip_options: bool = False) -> bool:
+def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts, *, value_options: Sequence[str] | None = None) -> bool:
+    """`value_options` given: options before a prefix's next word are stepped over (repo rules only)."""
     if not s.argv:
         return False
     prefixes = ([m.argv] if m.argv else []) + list(m.argv_any)
     is_git = norm0(s.argv[0]) == "git"
     argv, dirs = _git_split(s.argv) if is_git else (s.argv, [])
-    if prefixes and not any(_prefix(_past_options(argv, pre) if skip_options else argv, pre) for pre in prefixes):
+    if prefixes and not any(_prefix(argv if value_options is None else _past_options(argv, pre, value_options), pre)
+                            for pre in prefixes):
         return False
     region = _option_region(argv, 1)
     if m.flags_any and not any(has_flag(region, f) for f in m.flags_any):
@@ -1505,7 +1511,7 @@ def repo_hits(rule: Rule, call: Call, simples: list[Simple], facts: GitFacts) ->
     command; `regex` is matched from the start of its words joined by one space, the program as its bare name, so a
     mention inside an argument is not the command. Options before the prefix's next word are stepped over."""
     m = rule.match
-    return any(_simple_match(m, s, call, facts, skip_options=True)
+    return any(_simple_match(m, s, call, facts, value_options=rule.value_options)
                and (not m.regex or re.match(m.regex, " ".join([norm0(s.argv[0]), *s.argv[1:]])) is not None)
                for s in simples)
 

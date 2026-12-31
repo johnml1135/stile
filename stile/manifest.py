@@ -53,7 +53,8 @@ class _ManifestValidator(_Validator):
         line = lambda x, kk: self.str_(x, kk, _NOTE, "one line, at most 300 characters")
         for i, r in enumerate(raw):
             k = f"guard.rules[{i}]"
-            t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements"}, ("id", "match", "use", "why"))
+            t = self.table(r, k, {"id", "match", "use", "why", "allow_env", "blocks", "placements", "value_options"},
+                           ("id", "match", "use", "why"))
             rid = self.str_(t["id"], f"{k}.id", _RULE_ID, "G- followed by capitals, digits and '-'")
             if rid in seen:
                 self.fail(f"{k}.id", f"duplicate rule id {rid}")
@@ -63,8 +64,15 @@ class _ManifestValidator(_Validator):
             if condition(match) is None:  # it would make every command on the machine start the guard
                 self.fail(f"{k}.match", "the hook's pre-filter cannot narrow this: give argv or argv_any, "
                                         "or a regex with 3 literal characters in a row")
+            options = ()
+            if "value_options" in t:
+                options = self.strlist(t["value_options"], f"{k}.value_options", nonempty=True)
+                if not (match.argv or match.argv_any):
+                    self.fail(f"{k}.value_options", "needs argv or argv_any")
+                if not all(o.startswith("-") for o in options):
+                    self.fail(f"{k}.value_options", "each must be an option, starting with '-'")
             rule = Rule(
-                id=rid, match=match, use=line(t["use"], f"{k}.use"), why=line(t["why"], f"{k}.why"), enforcers=("claude",),
+                value_options=options, id=rid, match=match, use=line(t["use"], f"{k}.use"), why=line(t["why"], f"{k}.why"), enforcers=("claude",),
                 placements=self.get(t, "placements", k, lambda x, kk: self.subset(x, kk, PLACEMENTS), PLACEMENTS),
                 blocks=self.get(t, "blocks", k, self.bool_, True),
                 allow_env=self.get(t, "allow_env", k, lambda x, kk: self.str_(x, kk, _ENV_KEY, "an environment variable name"), None))
