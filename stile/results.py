@@ -221,7 +221,7 @@ def update(state_dir: str, rid: str, *, only_waiting: bool = False, **fields) ->
 
 
 def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> None:
-    update(state_dir, rid, state="finished", exit_code=code, stopped=stopped, reusable=not voided(state_dir, rid),
+    update(state_dir, rid, state="finished", exit_code=code, stopped=stopped, reusable=not stopped and not voided(state_dir, rid),
            ended=time.time())
 
 
@@ -281,7 +281,7 @@ def keyed(state_dir: str, *, key: str | None, argv: list[str], repo: str, top: s
         if other and other["state"] != "finished":  # it may have finished between the read and the liveness check
             other = load(state_dir, other["id"])
         if other and other["state"] == "finished" and other.get("reusable") is not True:
-            warn("stile run: the run that was joined voided its result; running the command")
+            warn("stile run: the run that was joined was stopped or voided its result; running the command")
             continue
         if other and other["state"] == "finished":
             if rid:  # the detached caller's own record gets the answer

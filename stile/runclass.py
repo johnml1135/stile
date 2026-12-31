@@ -648,7 +648,7 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     if tee:  # after the stop handling, which ends the processes that would hold the pipes open
         tee.close()
-        results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int)
+        results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
     return code
 
 
@@ -796,12 +796,13 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
         tee = results.Tee(child, results.log_path(state_dir, run_id))
     try:
         fwd.attach(child)
-        code = exit_code_of(child.wait())
+        rc = child.wait()
+        code = exit_code_of(rc)
     finally:
         fwd.restore()
     if tee:
         tee.close()
-        results.finish(state_dir, run_id, code, stopped=fwd.stopped or fwd.tty_int)
+        results.finish(state_dir, run_id, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
     return code
 
 
