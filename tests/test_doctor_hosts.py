@@ -256,6 +256,8 @@ class WindowsChecks(unittest.TestCase):
             "stile": {
                 "SessionStart": [{"type": "command", "command": sess + " --format agy", "timeout": 10}],
                 "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": pre + " --format agy", "timeout": 10}]}],
+                "PreInvocation": [{"type": "command", "command": sess.replace("session-start", "pre-invocation") + " --format agy",
+                                   "timeout": 10}],
             },
         })
         files = {base + ".claude" + sep + "settings.json": settings, base + ".claude-personal" + sep + "settings.json": settings,
