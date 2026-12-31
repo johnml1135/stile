@@ -649,6 +649,8 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
     if tee:  # after the stop handling, which ends the processes that would hold the pipes open
         tee.close()
         results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
+    elif fwd.stopped or fwd.tty_int or rc < 0:
+        results.touch_outer(os.environ)  # a stopped run inside a keyed run leaves that one's check incomplete
     return code
 
 
@@ -741,6 +743,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     if tee:
         tee.close()
         results.finish(state_dir, run_id, 130 if interrupted else code, stopped=interrupted)
+    elif interrupted:
+        results.touch_outer(environ)
     return 130 if interrupted else code
 
 
@@ -803,6 +807,8 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
     if tee:
         tee.close()
         results.finish(state_dir, run_id, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
+    elif fwd.stopped or fwd.tty_int or rc < 0:
+        results.touch_outer(environ)
     return code
 
 

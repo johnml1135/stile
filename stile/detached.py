@@ -6,6 +6,7 @@ so neither shows in the unit or passes through systemd's `$` expansion. It is in
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -16,6 +17,8 @@ from collections.abc import Callable, Mapping
 
 from . import results, runclass, spawn
 from .errors import Refused
+
+UNSTARTED_S = 3600.0  # how long the job file of a unit that has not started is kept
 
 
 def jobs_dir(state_dir: str, environ: Mapping[str, str]) -> str:
@@ -35,8 +38,13 @@ def sweep(state_dir: str, environ: Mapping[str, str]) -> None:
         return
     for n in names:
         rec = results.load(state_dir, n.removesuffix(".job"))
+        path = os.path.join(folder, n)
+        if rec and rec["pid"] is None and rec["state"] == "waiting":  # a slow unit still has to read it
+            with contextlib.suppress(OSError):
+                if time.time() - os.path.getmtime(path) < UNSTARTED_S:
+                    continue
         if not rec or results.state_of(rec) in ("finished", "lost"):
-            results.remove(os.path.join(folder, n))
+            results.remove(path)
 
 
 def unit_argv(rid: str, job: str, entry: list[str]) -> list[str]:
@@ -53,6 +61,8 @@ def launch(state_dir: str, job: dict, *, environ: Mapping[str, str], entry: list
     textfile_dir."""
     if runclass.is_windows() or not runclass.systemd_available(environ=environ):
         raise Refused("--detach needs Linux with a systemd user manager")
+    if environ.get(results.VOID_ENV):  # it could end, and void, after the run around it had passed
+        raise Refused("--detach is refused inside a keyed run: the detached run could end after that run has passed")
     key, ttl = job["key"], job["ttl"]
     folder = jobs_dir(state_dir, environ)
     sweep(state_dir, environ)
@@ -78,7 +88,7 @@ def launch(state_dir: str, job: dict, *, environ: Mapping[str, str], entry: list
         raise
     if why:
         results.remove(path)
-        results.remove(results.record_path(state_dir, rid))
+        results.remove(results.record_path(state_dir, rid) or "")
         raise Refused(f"--detach: the unit did not start: {why}")
     return rid
 

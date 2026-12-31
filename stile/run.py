@@ -258,7 +258,8 @@ def _configure_result(p: argparse.ArgumentParser) -> None:
 def cmd_result(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     state_dir = _dirs(p)[0]
     detached.sweep(state_dir, os.environ)
-    rec = results.find(state_dir, args.what)
+    with results.locked(state_dir):
+        rec = results.find(state_dir, args.what)
     if not rec:
         raise Refused(f"no result recorded for {args.what}")
     state = results.state_of(rec, now=time.time())
@@ -266,7 +267,7 @@ def cmd_result(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
         results.update(state_dir, rec["id"], read=True)
     out = {"id": rec["id"], "key": rec.get("key"), "state": state,
            "command_exit_code": rec["exit_code"] if state == "finished" else None,
-           "reusable": rec.get("reusable") if state == "finished" else None, "started": rec.get("started"), "ended": rec.get("ended"), "log": rec["log"]}
+           "reusable": rec["reusable"] and not results.voided(state_dir, rec["id"]) if state == "finished" else None, "started": rec.get("started"), "ended": rec.get("ended"), "log": rec["log"]}
     code = {"finished": 0, "lost": RESULT_LOST}.get(state, RESULT_PENDING)
     if args.json:
         return {**out, "_exit": code}
