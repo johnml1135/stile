@@ -6,5 +6,6 @@ Description=stile cpu report: write today's CPU digest under the state dir
 Type=oneshot
 Slice=stile-background.slice
 ExecStart=@@STILE@@ cpu report --since 24h --write --json
+ExecStart=@@STILE@@ scorecard collect
 Nice=19
 IOSchedulingClass=idle
