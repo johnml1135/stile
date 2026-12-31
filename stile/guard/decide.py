@@ -70,22 +70,16 @@ def message(rule: Rule, action: str, *, owner_only: bool = False) -> str:
     return f"stile: warning [{rule.id}] {why} Use: {rule.use} {WARN_SUFFIX}"
 
 
-def _repo_rules(m: Machine | None, call: Call, simples) -> Iterator[tuple[Rule, object]]:
-    """Each manifest rule to try, named `repo:id`, with the simple commands that act on its repo. A command that does
-    not parse acts on its working directory's repo."""
-    if m is None or call.enforcer != "claude" or not any(r.manifest and r.manifest.rules for r in m.repos):
+def _repo_rules(m: Machine | None, call: Call, simples) -> Iterator[tuple[Rule, list]]:
+    """Each manifest rule to try, named `repo:id`, with the simple commands that act on its repo. A line that does not
+    parse has none, so no manifest rule fires on it."""
+    if m is None or simples is None or call.enforcer != "claude" \
+            or not any(r.manifest and r.manifest.rules for r in m.repos):
         return
-    acted: dict[str, rules_mod.Simples | None] = {}
-    if simples is None:
-        if repo := m.repo_at(call.cwd, call.placement):
-            acted[repo.name] = None
-    else:
-        for s in simples:
-            for repo in actson.repos_of(m, s, call.placement, call.env):
-                if repo.name not in acted:
-                    sub = acted[repo.name] = rules_mod.Simples()
-                    sub.scripts, sub.raw = simples.scripts, simples.raw
-                acted[repo.name].append(s)
+    acted: dict[str, list] = {}
+    for s in simples:
+        for repo in actson.repos_of(m, s, call.placement, call.env):
+            acted.setdefault(repo.name, []).append(s)
     for r in m.repos:
         if r.name in acted and r.manifest:
             for rule in r.manifest.rules:
@@ -107,16 +101,16 @@ def evaluate(call: Call, rules: tuple[Rule, ...], state: GuardState, *, facts: G
     except Exception:  # noqa: BLE001 - fail open to the raw-text rules
         simples = None
     fired: list[Rule] = []
-    candidates = [(rule, simples) for rule in rules]
+    candidates = [(rule, simples, rules_mod.hits) for rule in rules]
     try:
-        candidates += _repo_rules(machine, call, simples)
+        candidates += [(rule, meets, rules_mod.repo_hits) for rule, meets in _repo_rules(machine, call, simples)]
     except Exception:  # noqa: BLE001 - fail open
         pass
-    for rule, meets in candidates:
+    for rule, meets, matches in candidates:
         if call.enforcer not in rule.enforcers or call.placement not in rule.placements:
             continue
         try:
-            if rules_mod.hits(rule, call, meets, facts):
+            if matches(rule, call, meets, facts):
                 fired.append(rule)
         except Exception:  # noqa: BLE001 - fail open
             continue

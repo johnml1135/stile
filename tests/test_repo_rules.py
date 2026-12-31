@@ -1,12 +1,13 @@
 """Refusal rules a repo declares in .stile/manifest.toml (docs/adr/0007, 0014) and the repo a command acts on: one table
 of commands, run through the Claude and the agy hook formats with the same decision."""
+import argparse
 import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from stile import manifest, runclass
+from stile import doctor, manifest, run, runclass
 from stile.errors import MachineError
 from stile.guard import hook
 from stile.paths import paths_for
@@ -20,7 +21,7 @@ OTHER = f"{ROOT}/example-lib"
 RULES = """schema = 1
 [[guard.rules]]
 id = "G-CARGO"
-match = { argv_any = [["cargo", "build"], ["cargo", "test"]] }
+match = { argv_any = [["cargo", "build"], ["cargo", "test"], ["cargo", "run"]] }
 use = "pwsh -File ./pg.ps1 -Mode test"
 why = "Plain cargo builds use every core."
 allow_env = "EXAMPLE_ALLOW_CARGO"
@@ -30,6 +31,13 @@ id = "G-FIND-ROOT"
 match = { argv = ["find", "/"] }
 use = "find ."
 why = "A search of the whole disk."
+
+[[guard.rules]]
+id = "G-BY-REGEX"
+match = { regex = 'cargo (build|test|clippy)' }
+use = "pwsh -File ./pg.ps1 -Mode test"
+why = "Plain cargo builds use every core."
+allow_env = "EXAMPLE_ALLOW_CARGO"
 """
 APP = manifest.attach(M, {"example-app": RULES})
 
@@ -68,18 +76,43 @@ TABLE = (
     ("find / -name x", CLONE, DENY),
     ("find . -name x", CLONE, ALLOW),
     ("EXAMPLE_ALLOW_CARGO=1 cargo test", CLONE, DENY),  # only the hook's own environment turns a rule off
+    # a regex meets each command that acts on the repo, from its start: a mention is not the command
+    ("cargo clippy", CLONE, DENY),
+    ("/usr/bin/cargo clippy", CLONE, DENY),
+    ("bash -c 'cargo clippy'", CLONE, DENY),
+    ('cargo clippy "', CLONE, ALLOW),  # a line that does not parse
+    ('grep "cargo test" notes.md', CLONE, ALLOW),
+    ('git commit -m "cargo build is refused"', CLONE, ALLOW),
+    ("cat > notes.md <<'EOF'\nrun cargo test\nEOF", CLONE, ALLOW),
+    (f"cd {OTHER} && cargo test && ls {CLONE}", ROOT, ALLOW),
+    (f'gh pr comment 1 --body "do not cargo test" ; ls {CLONE}/x', ROOT, ALLOW),
+    # options before the rule's next word
+    ("cargo +nightly test", CLONE, DENY),
+    ("cargo --locked test", CLONE, DENY),
+    ("cargo --manifest-path a/Cargo.toml test", CLONE, DENY),
+    ("cargo --config k=v test", CLONE, DENY),
+    ("find -L / -name x", CLONE, DENY),
+    ("cargo --offline nextest run", CLONE, ALLOW),
+    ("cargo fmt -- test", CLONE, ALLOW),
+    # wrappers
+    (f"stile run --class normal -- env -C {CLONE} cargo test", ROOT, DENY),
+    (f"stile run --class normal -- env --chdir={CLONE} cargo test", ROOT, DENY),
+    (f"env -C {ROOT} stile run --class normal --cwd example-app -- cargo test", OTHER, DENY),
+    ("timeout --kill-after 5 100 cargo test", CLONE, DENY),
+    ('pwsh -NoProfile -Command "cargo test"', CLONE, DENY),
+    (f"pwsh -Command 'Set-Location {CLONE}; cargo test'", ROOT, DENY),
 )
 
 
-def decide(command, cwd, fmt, m=APP, env=None):
+def decide(command, cwd, fmt, m=APP, env=None, p="wsl", tool="Bash"):
     """The decision and message of one PreToolUse event, as `fmt` sends and reads it."""
     with tempfile.TemporaryDirectory() as home:
         paths = paths_for("wsl", {"HOME": home})
         if fmt == "agy":
             event = {"conversationId": "s", "cwd": cwd, "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
         else:
-            event = {"session_id": "s", "cwd": cwd, "tool_name": "Bash", "tool_input": {"command": command}}
-        out, code = hook.pre_tool_use(json.dumps(event), m=m, p="wsl", paths=paths, env={"HOME": "/home/you", **(env or {})}, fmt=fmt)
+            event = {"session_id": "s", "cwd": cwd, "tool_name": tool, "tool_input": {"command": command}}
+        out, code = hook.pre_tool_use(json.dumps(event), m=m, p=p, paths=paths, env={"HOME": "/home/you", **(env or {})}, fmt=fmt)
         assert code == 0
         errors = os.path.join(paths.state, "guard", "errors.log")
         assert not os.path.exists(errors), open(errors).read()
@@ -102,6 +135,14 @@ class HookTableTest(unittest.TestCase):
         _, why = decide("cargo test", CLONE, "claude")
         self.assertIn("[example-app:G-CARGO]", why)
         self.assertIn("Use: pwsh -File ./pg.ps1 -Mode test", why)
+
+    def test_an_option_the_prefix_names_still_counts_when_it_is_stepped_over(self):
+        text = 'schema = 1\n[[guard.rules]]\nid = "G-R"\nmatch = { argv = ["cargo", "test", "--release"] }\nuse = "u"\nwhy = "w"\n'
+        m = manifest.attach(M, {"example-app": text})
+        for command, expected in (("cargo --release test", DENY), ("cargo +nightly test --release", DENY),
+                                  ("cargo test --release", DENY), ("cargo +nightly test", ALLOW)):
+            with self.subTest(command):
+                self.assertEqual(decide(command, CLONE, "claude", m=m)[0], expected)
 
     def test_allow_env_in_the_hooks_environment_turns_the_rule_off(self):
         env = {"EXAMPLE_ALLOW_CARGO": "1"}
@@ -133,11 +174,76 @@ class SchemaTest(unittest.TestCase):
             return f'schema = 1\n[[guard.rules]]\nid = "{rid}"\nmatch = {match}\nuse = "u"\nwhy = "w"\n{extra}'
         self.bad(rule('{ cwd_under = "/srv" }'), "guard.rules[0].match")
         self.bad(rule('{ argv = ["x"], reads = ["k"] }'), "reads")
-        self.bad(rule(rid="G-PRUNE"), "guard.rules[0].id")
+        self.bad(rule('{ flags_any = ["-f"] }'), "cannot narrow")
+        self.bad(rule("{ regex = 'a.b' }"), "cannot narrow")
         self.bad(rule() + '[[guard.rules]]\nid = "G-X"\nmatch = { argv = ["y"] }\nuse = "u"\nwhy = "w"\n', "guard.rules[1].id")
         self.bad(rule(extra='enforcers = ["shim"]\n'), "enforcers")
         self.bad(rule(extra='allow_env = "a b"\n'), "allow_env")
         self.bad("schema = 1\n[guard]\nx = 1\n", "guard.x")
+
+    def test_a_rule_the_filter_can_narrow_is_accepted(self):
+        for match in ("{ argv = ['x'], regex = 'a.b' }", "{ regex = 'abc' }", "{ argv = ['x'], flags_any = ['-f'] }"):
+            text = f'schema = 1\n[[guard.rules]]\nid = "G-X"\nmatch = {match}\nuse = "u"\nwhy = "w"\n'
+            self.assertEqual(len(manifest.parse(text, M.repo("example-app")).rules), 1, match)
+
+    def test_a_rule_with_a_machine_rules_id_is_the_only_thing_dropped(self):
+        text = RULES + '\n[[guard.rules]]\nid = "G-PRUNE"\nmatch = { argv = ["x"] }\nuse = "u"\nwhy = "w"\n'
+        m = manifest.attach(M, {"example-app": text})
+        mf = m.repo("example-app").manifest
+        self.assertEqual([r.id for r in mf.rules], ["G-CARGO", "G-FIND-ROOT", "G-BY-REGEX"])
+        self.assertEqual(mf.dropped_rules, ("G-PRUNE",))
+        self.assertEqual(decide("cargo test", CLONE, "claude", m=m)[0], DENY)
+        [result] = [r for r in doctor.check_dm1(m, "wsl", None) if r.detail["repo"] == "example-app"]
+        self.assertEqual(result.status, "warn")
+        self.assertIn("G-PRUNE", result.summary)
+
+
+# TOML and regex text that raises something other than a schema error
+BLOWS_UP = (
+    RULES.replace("cargo (build|test|clippy)", "a{99999999999}"),
+    RULES.replace("cargo (build|test|clippy)", "(" * 3000 + "abc" + ")" * 3000),
+    "schema = 1\nx = " + "[" * 100_000,
+)
+
+
+class BrokenManifestTest(unittest.TestCase):
+    def test_any_error_is_this_repos_manifest_error_and_a_refresh_recovers(self):
+        for i, text in enumerate(BLOWS_UP):
+            with self.subTest(i), tempfile.TemporaryDirectory() as state:
+                manifest.write_cache(state, "example-app", text, "0" * 40)
+                m = manifest.attach_cached(M, "wsl", state)
+                self.assertTrue(m.repo("example-app").manifest_error)
+                self.assertEqual(decide("git worktree prune", CLONE, "claude", m=m)[0], DENY)
+                head = mock.Mock(code=0, out="1" * 40 + "\n", err="")
+                listed = mock.Mock(code=0, out=manifest.MANIFEST_PATH, err="")
+                shown = mock.Mock(code=0, out=RULES, err="")
+                with mock.patch.object(manifest.gitx, "run_git", side_effect=[head, listed, shown]), \
+                        mock.patch.object(manifest.os.path, "isdir", return_value=True):
+                    repo, status = manifest.refresh_status(m, "wsl", m.repo("example-app"), state)
+                self.assertEqual((status, repo.manifest_error, len(repo.manifest.rules)), ("ok", "", 3))
+
+
+class MachineRulesBehindStileRunTest(unittest.TestCase):
+    def test_a_machine_rule_sees_the_command_on_this_placement_only(self):
+        for command, expected in (
+                ("stile run --class normal -- git worktree prune", DENY),
+                (f"stile run --class normal -- rm -rf {CLONE}", DENY),
+                ("stile run --placement wsl -- git worktree prune", DENY),
+                ("stile run --placement windows -- git worktree prune", ALLOW),
+                ("stile run --placement windows --cwd 'D:\\repos\\example-app' -- git worktree add 'D:\\repos\\x'", ALLOW)):
+            with self.subTest(command):
+                self.assertEqual(decide(command, CLONE, "claude", m=M)[0], expected)
+
+
+class WindowsTest(unittest.TestCase):
+    def test_powershell_on_windows_in_both_formats(self):
+        clone = "D:\\repos\\example-app"
+        for command, cwd, expected in (("cargo test", clone, DENY), (f"Set-Location {clone}; cargo test", "D:\\repos", DENY),
+                                       ("cargo +nightly test --manifest-path D:\\repos\\example-app\\Cargo.toml", "D:\\repos", DENY),
+                                       ('Select-String "cargo test" notes.md', clone, ALLOW)):
+            with self.subTest(command):
+                self.assertEqual(decide(command, cwd, "claude", p="windows", tool="PowerShell")[0], expected)
+                self.assertEqual(decide(command, cwd, "agy", p="windows")[0], expected)
 
 
 class ExampleTest(unittest.TestCase):
@@ -165,6 +271,18 @@ class LabelTest(unittest.TestCase):
 
     def test_a_start_folder_in_a_declared_repo_keeps_its_label(self):
         self.assertEqual(self.label(["cargo", "test", "--manifest-path", MP], cwd=OTHER), ("work", "-"))
+
+    def test_a_keyed_run_keeps_the_start_folders_reuse_scope_and_counts_for_the_named_repo(self):
+        args = argparse.Namespace(klass="normal", placement=None, timeout=None, cwd=None, memory_max=None, key="k",
+                                  reuse_pass="1h", detach=False, name=None, json=False)
+        for cwd in ("/srv/a", "/srv/b"):
+            with mock.patch.object(run.admit, "safe_cwd", return_value=cwd), mock.patch.object(run.detached, "sweep"), \
+                    mock.patch.object(run, "_dirs", return_value=("/nowhere", "/nowhere")), \
+                    mock.patch.object(run.results, "keyed", return_value=(0, "reused", None)) as keyed, \
+                    mock.patch.object(runclass, "record_reuse") as counted:
+                run._cmd_classed(M, "wsl", args, ["cargo", "test", "--manifest-path", MP])
+            self.assertEqual(keyed.call_args.kwargs["repo"], os.path.basename(cwd))
+            self.assertEqual(counted.call_args.args[3], "example-app")
 
     def test_two_worktrees_of_one_repo_give_the_repo_only(self):
         self.assertEqual(self.label(["diff", f"{WT}/a", f"{CLONE}/a"]), ("example-app", "-"))

@@ -637,7 +637,7 @@ _PS_CAST = re.compile(r"^\[[\w.]+\]$")
 _WRAPPERS = {"env", "sudo", "doas", "nohup", "command", "builtin", "exec", "nice", "ionice", "stdbuf", "timeout",
              "xargs"}
 _WRAPPER_ARGS = {"env": {"-u", "--unset", "-C", "--chdir", "-S"}, "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r",
-                 "-t", "-U", "-T"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-t", "-p"}, "timeout": {"-s", "-k"},
+                 "-t", "-U", "-T"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-t", "-p"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
                  "xargs": {"-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "--max-args", "--max-procs",
                            "--delimiter", "--arg-file"}}
 _GIT_OPT_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
@@ -674,20 +674,27 @@ def _stile_run(words: Sequence[str], p: Placement | None) -> tuple[int, str | No
     return (i, cwd) if i < len(words) else (0, None)
 
 
-def _wrapper_cwd(words: Sequence[str], p: Placement) -> str | None:
-    """The folder a wrapper before the command moves into: `env -C DIR` or `stile run --cwd DIR`."""
-    for i, w in enumerate(words):
-        name = norm0(w)
-        if name == "stile":
-            return _stile_run([*words[i:], "cmd"], p)[1]
-        if name == "env":
-            for j in range(i + 1, len(words)):
-                opt, eq, value = words[j].partition("=")
-                if opt in ("-C", "--chdir"):
-                    return value if eq else (words[j + 1] if j + 1 < len(words) else None)
-                if not (words[j].startswith("-") or _ASSIGN.match(words[j])):
-                    break
-    return None
+def _wrapper_cwds(words: Sequence[str], p: Placement) -> list[str]:
+    """The folders the wrappers before the command move into, outermost first: `env -C DIR`, `stile run --cwd DIR`."""
+    moves, i = [], 0
+    while i < len(words):
+        name = norm0(words[i])
+        if name == "stile" and (run := _stile_run([*words[i:], "cmd"], p))[0]:
+            moves += [run[1]] if run[1] else []
+            i += run[0]
+            continue
+        i += 1
+        if name != "env":
+            continue
+        while i < len(words) and (words[i].startswith("-") or _ASSIGN.match(words[i])):
+            opt, eq, value = words[i].partition("=")
+            takes = opt in _WRAPPER_ARGS["env"] and not eq
+            if takes:
+                value = words[i + 1] if i + 1 < len(words) else ""
+            if opt in ("-C", "--chdir") and value:
+                moves.append(value)
+            i += 2 if takes else 1
+    return moves
 
 
 def strip_wrappers(words: Sequence[str], p: Placement | None = None) -> list[str]:
@@ -1158,8 +1165,8 @@ def _walk(items: list, where: _Where, out: Simples, call: Call, depth: int) -> N
             continue
         argv = strip_wrappers(it.words, p)
         cwd = where.cwd
-        if argv and (moved := _wrapper_cwd(it.words[:len(it.words) - len(argv)], p)):
-            cwd = resolve(where.cwd, moved, p, env)
+        for moved in _wrapper_cwds(it.words[:len(it.words) - len(argv)], p) if argv else ():
+            cwd = resolve(cwd, moved, p, env)
         if not argv:
             if it.redirects:
                 out.append(Simple(tuple(it.words), (), cwd, tuple(it.redirects)))
@@ -1317,13 +1324,33 @@ def _targets_worktree(s: Simple, call: Call, facts: GitFacts) -> bool:
     return False
 
 
-def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts) -> bool:
+def _past_options(argv: Sequence[str], prefix: Sequence[str]) -> Sequence[str]:
+    """`argv` with the options between the program and the prefix's first literal word moved behind its literal words:
+    each word starting with - or +, and the one word straight after such a word when it holds / \\ . or = (a value,
+    not a subcommand)."""
+    lits = [t for t in prefix[1:] if not t.startswith("-")]
+    if not lits:
+        return argv
+    i, after_option = 1, False
+    while i < len(argv) and argv[i] != lits[0]:
+        if argv[i].startswith(("-", "+")):
+            after_option = True
+        elif after_option and any(c in argv[i] for c in "/\\.="):
+            after_option = False
+        else:
+            return argv
+        i += 1
+    end = i + len(lits)
+    return (argv[0], *argv[i:end], *argv[1:i], *argv[end:])
+
+
+def _simple_match(m: Match, s: Simple, call: Call, facts: GitFacts, *, skip_options: bool = False) -> bool:
     if not s.argv:
         return False
     prefixes = ([m.argv] if m.argv else []) + list(m.argv_any)
     is_git = norm0(s.argv[0]) == "git"
     argv, dirs = _git_split(s.argv) if is_git else (s.argv, [])
-    if prefixes and not any(_prefix(argv, pre) for pre in prefixes):
+    if prefixes and not any(_prefix(_past_options(argv, pre) if skip_options else argv, pre) for pre in prefixes):
         return False
     region = _option_region(argv, 1)
     if m.flags_any and not any(has_flag(region, f) for f in m.flags_any):
@@ -1471,6 +1498,16 @@ def hits(rule: Rule, call: Call, simples: list[Simple] | None, facts: GitFacts) 
     if _command_level(m):
         return any(_simple_match(m, s, call, facts) for s in simples or ())
     return True
+
+
+def repo_hits(rule: Rule, call: Call, simples: list[Simple], facts: GitFacts) -> bool:
+    """Whether a manifest rule matches one of the simple commands that act on its repo. Every field holds on that one
+    command; `regex` is matched from the start of its words joined by one space, the program as its bare name, so a
+    mention inside an argument is not the command. Options before the prefix's next word are stepped over."""
+    m = rule.match
+    return any(_simple_match(m, s, call, facts, skip_options=True)
+               and (not m.regex or re.match(m.regex, " ".join([norm0(s.argv[0]), *s.argv[1:]])) is not None)
+               for s in simples)
 
 
 def _under(path: str, base: str, p: Placement) -> bool:
