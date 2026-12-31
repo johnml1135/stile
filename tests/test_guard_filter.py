@@ -195,6 +195,10 @@ class FilterTest(unittest.TestCase):
             self.assertFalse(self.skips(event, path), event)
         agy_command = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}, separators=(",", ":"))
         self.assertFalse(self.skips(agy_command))
+        # an agy command reaches the guard even when another argument is named as Claude names the command
+        stray = json.dumps({"cwd": CWD, "toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -f x", "command": "ls"}}},
+                           separators=(",", ":"))
+        self.assertFalse(self.skips(stray))
         both = self.write_inputs()[1][:-1] + ',"name":"write_file"}'
         self.assertFalse(self.skips(both))
 

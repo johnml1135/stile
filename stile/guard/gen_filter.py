@@ -117,8 +117,7 @@ function verdict(    c, cwd, tool) {
     # a whole-file write: its content is not a command, and only a repo's write rule can refuse it
     if (s ~ /"toolCall"/) {  # agy
         tool = field("name")
-        if (!bad && tool == "write_file") return @@WRITE@@
-        bad = 0
+        return !bad && tool == "write_file" ? @@WRITE@@ : 1  # its command field has another name: the guard reads it
     } else {
         tool = field("tool_name")
         if (!bad && tool == "Write") return @@WRITE@@
