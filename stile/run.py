@@ -183,7 +183,7 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
     detached.sweep(state_dir, os.environ)
     cwd = admit.safe_cwd()
     job = {"argv": cmd, "klass": args.klass, "label": args.name, "memory_max": memory_max, "key": key, "ttl": ttl,
-           "repo": admit.repo_of(cwd), "cwd": cwd, "textfile_dir": textfile_dir}
+           "repo": runclass.labels(m, p, cmd, cwd)[0], "cwd": cwd, "textfile_dir": textfile_dir}
     if detach:
         rid = detached.launch(state_dir, job, environ=os.environ)
         return {"id": rid} if args.json else {"text": rid}

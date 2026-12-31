@@ -148,6 +148,33 @@ def worktree_of(cwd: str) -> str:
     return os.path.basename((out or cwd).rstrip("/\\")) or "x"
 
 
+def labels(m, p: str, cmd: list[str], cwd: str) -> tuple[str, str]:
+    """(repo, worktree) a run is labelled with: the start folder's. Started outside every declared repo, the repo and
+    worktree that the paths of the command name, when they all name one repo (stile#220)."""
+    from .actson import paths_of  # lazy: the wrapper in the scope needs none of the guard
+    from .guard.decide import Call
+    from .guard.rules import simple_commands
+    here = admit.repo_of(cwd), worktree_of(cwd)
+    try:
+        if m.repo_at(cwd, p):
+            return here
+        call = Call("claude", p, tuple(cmd), None, cwd, os.environ, None)
+        named = set()
+        for s in simple_commands(call) or ():
+            for path in ([s.cwd] if s.cwd else []) + paths_of(s, p, os.environ):
+                if repo := m.repo_at(path, p):
+                    base = repo.worktrees[p].rstrip("/\\") + "/"
+                    inside = path.replace("\\", "/")
+                    under = inside[len(base):].split("/")[0] if inside.startswith(base.replace("\\", "/")) else ""
+                    named.add((repo.name, under or repo.name))
+    except Exception:  # noqa: BLE001 - a label is never a reason to fail a run
+        return here
+    repos, trees = {r for r, _ in named}, {t for _, t in named}
+    if len(repos) != 1:
+        return here
+    return repos.pop(), trees.pop() if len(trees) == 1 else here[1]
+
+
 _SIZE = re.compile(r"^(\d+(?:\.\d+)?)([KMGT]?)B?$", re.I)
 
 
@@ -832,10 +859,10 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
                             run_id=run_id)
         return code, {"nested": True, "class": outer[0]}
     cwd = cwd or admit.safe_cwd()
-    repo = admit.repo_of(cwd)
+    repo, tree = labels(m, p, cmd, cwd)
     kind = kind_of(label, cmd)
     suffix = run_id or suffix or secrets.token_hex(3)
-    unit = unit_name(klass, repo, worktree_of(cwd), environ.get("HERDR_PANE_ID"), kind, suffix)
+    unit = unit_name(klass, repo, tree, environ.get("HERDR_PANE_ID"), kind, suffix)
     marked = {**environ, SCOPE_ENV: f"{klass}:{suffix}:{1 if memory_max else 0}"}
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
     if is_windows():  # no cgroups or slices: run directly at the class's process priority, accounted by a job object
