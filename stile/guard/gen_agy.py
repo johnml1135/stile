@@ -36,6 +36,10 @@ def hook_spec(p: Placement, paths: Paths) -> dict:
                 ],
             },
         ],
+        # before every model call: shows the warnings of the calls since the last one (stile#222)
+        "PreInvocation": [
+            {"type": "command", "command": _cmd(p, paths, "hook pre-invocation --format agy"), "timeout": 10},
+        ],
     }
 
 

@@ -160,7 +160,7 @@ folder without the marker, a plain file or a symlink, is yours and is skipped wi
 | `land` | Fast-forward the merge placement's main to a reviewed branch (refused for `direct` repos). |
 | `install` | Install launchers, hooks, shim and rules for a placement. |
 | `guard status\|events\|block\|fix\|check` | Manage guardrail rules. |
-| `hook session-start\|pre-tool-use` | Agent hook entry points. |
+| `hook session-start\|pre-tool-use\|pre-invocation` | Agent hook entry points. agy cannot be shown a warning with the answer to a tool call, so `pre-invocation` shows it before that conversation's next model call, once. |
 | `notice set\|clear` | Set or clear the profile notice. |
 | `manifest show\|refresh [repo]` | Print, or re-read from origin/main, a repo's `.stile/manifest.toml` ([ADR 0007](docs/adr/0007-repo-manifest.md)); its `[[guard.rules]]` are refused by the guard hook ([repo rules](docs/repo-rules.md)). |
 | `run [--class <c>] [--placement <p>] -- <cmd>` | Run a command in a priority class or on the other placement ([docs/run.md](docs/run.md), [docs/run-class.md](docs/run-class.md)). |

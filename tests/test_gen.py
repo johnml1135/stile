@@ -403,6 +403,10 @@ class AgyMergeTest(unittest.TestCase):
         l = self.spec("wsl")
         self.assertEqual(l["SessionStart"][0]["command"], "/usr/local/bin/stile hook session-start --format agy")
         self.assertEqual(l["PreToolUse"][0]["hooks"][0]["command"], "/usr/local/bin/stile hook pre-tool-use --format agy")
+        self.assertEqual(l["PreInvocation"], [{"type": "command", "timeout": 10,
+                                               "command": "/usr/local/bin/stile hook pre-invocation --format agy"}])
+        self.assertEqual(w["PreInvocation"][0]["command"],
+                         '"C:\\u\\AppData\\Local\\stile\\bin\\stile.cmd" hook pre-invocation --format agy')
 
     def test_merge_is_idempotent_keeps_foreign_bundles_and_backs_up_once(self):
         original = {

@@ -196,7 +196,7 @@ class RunOtherTest(unittest.TestCase):
 
 
 class HelpTest(unittest.TestCase):
-    HIDDEN = {"bridge-serve", "guard shim", "hook session-start", "hook pre-tool-use"}
+    HIDDEN = {"bridge-serve", "guard shim", "hook session-start", "hook pre-tool-use", "hook pre-invocation"}
 
     def test_top_level_help_lists_public_and_hides_internal(self):
         text = cli.build_parser().format_help()

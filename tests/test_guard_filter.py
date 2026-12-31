@@ -178,6 +178,26 @@ class FilterTest(unittest.TestCase):
             self.assertFalse(self.skips(hook_input(c), path), c)
         self.assertTrue(refused("/opt/bin/tool -xf a", (rule,)))
 
+    def test_the_launcher_starts_no_python_before_a_model_call_while_no_warning_waits(self):
+        home = tempfile.mkdtemp(dir=self.tmp.name)
+        folder = os.path.join(paths_for("wsl", {"HOME": home}).state, "guard", "agy-warnings")
+        python = os.path.join(home, "python")
+        self.write(python, "#!/bin/sh\necho ran\n")
+        os.chmod(python, 0o755)
+
+        def run():
+            r = subprocess.run(["/bin/sh", os.path.join(REPO, "bin", "stile"), "hook", "pre-invocation", "--format", "agy"],
+                               input='{"conversationId": "c"}', text=True, capture_output=True,
+                               env={"HOME": home, "PATH": os.environ["PATH"], "STILE_PYTHON": python})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout
+
+        self.assertEqual(run(), "{}\n")
+        os.makedirs(folder)
+        self.assertEqual(run(), "{}\n")
+        self.write(os.path.join(folder, "x.jsonl"), "{}\n")
+        self.assertEqual(run(), "ran\n")
+
     def launch(self, command, *, changed=False, filtered=True, between=False, cached=None, then=None):
         """Install the launcher and run it, with a stand-in python that records its input. None: no Python started.
         `cached`: a manifest text for example-app cached before the install; `then(m, paths)` runs after it."""

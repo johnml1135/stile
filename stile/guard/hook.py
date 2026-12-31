@@ -152,9 +152,15 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
         except Exception as e:  # noqa: BLE001
             state.log_error(paths, f"hook pre-tool-use bookkeeping: {type(e).__name__}: {e}")
         if fmt == "agy":
-            # In agy, returning {"decision": "allow"} can auto-approve risky commands (ADR 0004), so warn logs only.
+            # In agy, returning {"decision": "allow"} can auto-approve risky commands (ADR 0004), and this answer has no
+            # place for a message without a decision: a warning is shown before the next model call instead.
             if verdict.action == "block":
                 return json.dumps({"decision": "deny", "reason": verdict.message}), 0
+            if verdict.action == "warn" and call.session:
+                try:
+                    state.keep_warning(paths, call.session, verdict.message, now)
+                except Exception as e:  # noqa: BLE001 - never changes the answer
+                    state.log_error(paths, f"hook pre-tool-use: keeping a warning: {type(e).__name__}: {e}")
             return empty, 0
         if verdict.action == "warn":
             return json.dumps({"systemMessage": verdict.message}), 0
@@ -166,6 +172,26 @@ def pre_tool_use(stdin: str, *, m: Machine | None = None, p: Placement | None = 
     except Exception as e:  # noqa: BLE001 - fail open
         state.log_error(paths, f"hook pre-tool-use: {type(e).__name__}: {e}")
         return empty, 0
+
+
+def pre_invocation(stdin: str, *, paths: Paths | None = None, now: float | None = None) -> str:
+    """agy's PreInvocation, before every model call: the warnings its conversation has not yet seen, else `{}`."""
+    try:
+        paths = paths or _where(None, None)[1]
+    except Exception:  # noqa: BLE001 - nowhere to log
+        return "{}"
+    try:
+        data = json.loads(stdin)
+        conversation = data.get("conversationId") if isinstance(data, dict) else None
+        if not isinstance(conversation, str) or not conversation:
+            raise ValueError("the hook input has no conversationId")
+        texts = state.take_warnings(paths, conversation, time.time() if now is None else now)
+        if not texts:
+            return "{}"
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(texts)}}]})
+    except Exception as e:  # noqa: BLE001 - fail open
+        state.log_error(paths, f"hook pre-invocation: warnings: {type(e).__name__}: {e}")
+        return "{}"
 
 
 def _read_logged(what: str) -> str | None:
@@ -193,6 +219,11 @@ def cmd_hook_pre_tool_use(m, p, args) -> dict:
         return {"_stdout": "{}" if fmt == "agy" else ""}
     out, code = pre_tool_use(text, fmt=fmt)
     return {"_stdout": out, "_exit": code}
+
+
+def cmd_hook_pre_invocation(m, p, args) -> dict:
+    text = _read_logged("pre-invocation")
+    return {"_stdout": "{}" if text is None else pre_invocation(text)}
 
 
 # ---------------------------------------------------------------- helpers for the guard commands
@@ -393,3 +424,4 @@ def _hook_args(sub: argparse.ArgumentParser) -> None:
 cli.register("guard shim", _shim_args, cmd_guard_shim)
 cli.register("hook session-start", _hook_args, cmd_hook_session_start)
 cli.register("hook pre-tool-use", _hook_args, cmd_hook_pre_tool_use)
+cli.register("hook pre-invocation", _hook_args, cmd_hook_pre_invocation)

@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             raise Usage("a command is required (see stile --help)")
         json_mode = args.json
         hook = args._cmd.startswith("hook ") or bool(getattr(args, "hook", False))
-        if args._cmd in ("hook session-start", "hook pre-tool-use"):
+        if args._cmd in ("hook session-start", "hook pre-tool-use", "hook pre-invocation"):
             return _run_hook(args)
         if args._cmd == "guard shim":  # fails open itself: it loads the machine only for the real git
             return COMMANDS[args._cmd](None, None, args) and 0  # type: ignore[arg-type]

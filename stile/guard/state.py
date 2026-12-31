@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import time
@@ -26,6 +27,9 @@ EVENTS_MAX = 10 * 1024 * 1024
 ERRORS_MAX = 1024 * 1024
 DAY_S = 86400
 ADMIN_LOCK_S = 5.0
+WARNINGS_DIR = "agy-warnings"  # bin/stile and bin/stile.cmd name it too: no Python starts while it holds nothing
+WARNING_TTL_S = 3600
+WARNINGS_MAX = 16 * 1024  # per conversation; further warnings are dropped until the next model call takes these
 
 
 @dataclass(slots=True)
@@ -265,6 +269,48 @@ def read_jsonl(path: str) -> list[dict]:
     except OSError:
         pass
     return out
+
+
+# ---------------------------------------------------------------- warnings kept for agy (stile#222)
+
+def _warnings_file(paths: Paths, conversation: str) -> str:
+    name = hashlib.sha256(conversation.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return os.path.join(_file(paths, WARNINGS_DIR), name + ".jsonl")
+
+
+def _sweep_warnings(folder: str, now: float) -> None:
+    """Remove what no model call took in time: a conversation that ended never asks."""
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(folder):
+            with contextlib.suppress(OSError):
+                if now - entry.stat().st_mtime > WARNING_TTL_S:
+                    os.remove(entry.path)
+
+
+def keep_warning(paths: Paths, conversation: str, text: str, now: float) -> None:
+    """Keep a warning until this conversation's next model call. Raises OSError when it cannot be stored."""
+    path = _warnings_file(paths, conversation)
+    _sweep_warnings(os.path.dirname(path), now)
+    if os.path.exists(path) and os.path.getsize(path) >= WARNINGS_MAX:
+        return
+    _append(path, json.dumps({"at": now, "text": text}), rotate_at=None, rotated=None)
+
+
+def take_warnings(paths: Paths, conversation: str, now: float) -> list[str]:
+    """This conversation's kept warnings, each text once, and forget them. Raises OSError when they cannot be taken."""
+    path = _warnings_file(paths, conversation)
+    _sweep_warnings(os.path.dirname(path), now)
+    taken = f"{path}.{os.getpid()}.taken"
+    try:
+        os.replace(path, taken)  # two calls at once: one gets the file, so a warning is shown once
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    try:
+        rows = read_jsonl(taken)
+    finally:
+        os.remove(taken)
+    return list(dict.fromkeys(r["text"] for r in rows if isinstance(r.get("text"), str)
+                              and isinstance(r.get("at"), (int, float)) and now - r["at"] < WARNING_TTL_S))
 
 
 def _parents() -> list[str]:
