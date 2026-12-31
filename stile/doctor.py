@@ -816,7 +816,7 @@ def _hook_file(ctx: DoctorCtx, path: str) -> dict | None:
     """The JSON object in a hook file; {} when there is no file, None when it cannot be read as an object."""
     raw = ctx.read_file(path)
     if raw is None:
-        return {}
+        return None if ctx.exists(path) else {}
     try:
         doc = json.loads(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError):
@@ -870,23 +870,25 @@ def check_dx13(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     j = _mod(p).join
     warned, unread = [], []
 
-    def read(path: str) -> dict:
+    def read(path: str) -> dict | None:
         doc = _hook_file(ctx, path)
         if doc is None:
-            unread.append(_res("D-X13", p, "unknown", f"{path} is not a JSON object, so its hooks are not compared",
+            unread.append(_res("D-X13", p, "unknown", f"{path} cannot be read as a JSON object, so its hooks are not compared",
                                f"fix {path}", path=path))
-        return doc or {}
+        return doc
 
     if pp.agy_hooks:
         declared = {d.name for d in gen_agy.DIFFERENCES if d.kind == "event"}
 
-        def stile_events(program: str, path: str) -> set[str]:
-            return {event for event, _, command in _hooks(program, read(path)) if gen_claude.is_stile_command(command)}
+        def stile_events(program: str, path: str) -> set[str] | None:
+            doc = read(path)
+            return None if doc is None else {event for event, _, command in _hooks(program, doc)
+                                             if gen_claude.is_stile_command(command)}
 
         agy = stile_events("agy", pp.agy_hooks)
         for path in pp.claude_settings:
             claude = stile_events("claude", path)
-            if not claude and ctx.read_file(path) is None:
+            if claude is None or agy is None or not claude and not ctx.exists(path):
                 continue  # this Claude config folder is not in use; D-W10 and D-L10 say what install writes
             for lacking, events in ((pp.agy_hooks, claude - agy - declared), (path, agy - claude - declared)):
                 if events:
@@ -895,10 +897,7 @@ def check_dx13(m: Machine, p: Placement, ctx: DoctorCtx) -> list[CheckResult]:
     for repo in _repos_here(m, p):
         clone = repo.clone(m, p)
         files = {"claude": j(clone, ".claude", "settings.json"), "agy": j(clone, ".agents", "hooks.json")}
-        docs = {program: _hook_file(ctx, path) for program, path in files.items()}
-        for program, doc in docs.items():
-            if doc is None:
-                read(files[program])
+        docs = {program: read(path) for program, path in files.items()}
         if None in docs.values():
             continue
         kinds = {program: {kind for event, matcher, command in _hooks(program, doc)

@@ -628,10 +628,11 @@ def agy_doc(matcher, command, **bundle):
 class AgentHooksCheck(unittest.TestCase):
     """D-X13: Claude and agy have the same hooks (ADR 0014)."""
 
-    def check(self, **files):
+    def check(self, unreadable=(), **files):
         named = {"claude_user": CLAUDE_USER, "agy_user": AGY_USER, "claude_repo": CLAUDE_REPO, "agy_repo": AGY_REPO}
         fake = Fake(files={named[k]: v for k, v in files.items()})
-        return doctor.run_checks(M, "wsl", fake.ctx(env={"HOME": HOME}), {"D-X13"})
+        there = {named[k] for k in unreadable} | set(fake.files)
+        return doctor.run_checks(M, "wsl", fake.ctx(env={"HOME": HOME}, exists=there.__contains__), {"D-X13"})
 
     def warnings(self, **files):
         return [r.summary for r in self.check(**files) if r.status == "warn"]
@@ -678,6 +679,15 @@ class AgentHooksCheck(unittest.TestCase):
                       {"claude_repo": claude_doc("Bash", "stile hook pre-tool-use")},
                       {"agy_repo": agy_doc("run_command", "./deny.sh", enabled=False)}):
             self.assertEqual(self.warnings(**files), [], files)
+
+    def test_a_hook_file_that_is_empty_or_unreadable_is_unknown_and_nothing_is_said_about_its_hooks(self):
+        installed = self.installed()
+        for name in installed:
+            files = {k: v for k, v in installed.items() if k != name}
+            for kw in ({**files, name: b""}, {**files, "unreadable": (name,)}):
+                self.assertEqual([r.status for r in self.check(**kw)], ["unknown"], (name, kw.keys()))
+        wired = claude_doc("Bash", "./deny.sh")
+        self.assertEqual([r.status for r in self.check(claude_repo=wired, unreadable=("agy_repo",))], ["unknown"])
 
     def test_a_hook_file_that_does_not_parse_is_unknown_not_a_crash(self):
         statuses = [r.status for r in self.check(claude_repo=b"{nope", agy_repo=b"[1]")]
