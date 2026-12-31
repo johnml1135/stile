@@ -169,7 +169,9 @@ unknown.** stile never computes or guesses a key.
   process it leaves behind that still writes to them after the command ends gets a broken pipe.
 - `--detach` (Linux only) records the run, starts it as the user service `stile-detached-<id>.service`, prints the id and
   returns 0. The unit is admitted like any run and runs in the same class scope with the same `--memory-max`; stopping the
-  unit stops the run. With `--reuse-pass`, the unit does the reusing or joining.
+  unit stops the run. With `--reuse-pass`, the unit does the reusing or joining. The unit gets the argv and environment
+  from a job file (mode 0600) under `$XDG_RUNTIME_DIR`, removed once read or on any failure, and swept by a later keyed,
+  detached or result call when its run is dead. Without `XDG_RUNTIME_DIR`, `--detach` is refused.
 - `stile result` shows the state (`waiting`, `running`, `finished`, `lost`), the command's exit code, whether it is
   reusable, the times and the log. Its own exit code: 0 a finished result was found, 10 still waiting or running, 11 lost,
   1 no record.
