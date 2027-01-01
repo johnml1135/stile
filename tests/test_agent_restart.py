@@ -324,7 +324,8 @@ class RestartFlowTest(unittest.TestCase):
 
         run_calls = [c for c in calls if c[:3] == ["herdr", "pane", "run"]]
         self.assertEqual(len(run_calls), 1)
-        self.assertEqual(run_calls[0], ["herdr", "pane", "run", "w3:p84", "--", "cd /home/u/proj && agy --model gemini-pro"])
+        self.assertNotIn("--", run_calls[0])
+        self.assertEqual(run_calls[0], ["herdr", "pane", "run", "w3:p84", "cd /home/u/proj && agy --model gemini-pro"])
 
         prompt_calls = [c for c in calls if c[:3] == ["herdr", "agent", "prompt"]]
         self.assertEqual(len(prompt_calls), 1)
@@ -560,6 +561,39 @@ class RestartFlowTest(unittest.TestCase):
                              prompt_override=None, deps=deps)
         self.assertEqual([r["pane"] for r in res["restarted"]], ["w1:p1"])
         self.assertEqual([r["pane"] for r in res["skipped"]], ["w1:p2"])
+
+    def test_until_open_stops_immediately_on_error_and_refreshes_after(self):
+        procs = {
+            10: proc(comm="agy", argv=["agy"], cgroup=self._cg("w1:p1"), swap_mb=2000, rss_mb=500),
+            20: proc(comm="agy", argv=["agy"], cgroup=self._cg("w1:p2"), swap_mb=1500, rss_mb=500),
+        }
+        rd = FakeRamReader(make_meminfo(mem_total_gb=32, mem_avail_gb=8, swap_total_gb=16, swap_free_gb=8), procs=procs)
+        clock = FakeClock()
+        agents = {
+            "w1:p1": {"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"},
+            "w1:p2": {"pane_id": "w1:p2", "agent": "agy", "agent_status": "idle"},
+        }
+        killed = []
+
+        def on_kill(pid, sig):
+            killed.append(pid)
+            rd._procs.pop(pid, None)
+            # Memory improves after p1 dies even though launch fails -> `after` must reflect it.
+            rd._meminfo = make_meminfo(mem_total_gb=32, mem_avail_gb=10, swap_total_gb=16, swap_free_gb=12)
+
+        run, calls = self._make_run(agents, launch_rc=1)
+        deps = ar.RestartDeps(reader=rd, run=run, killer=on_kill, sleep=clock.sleep, clock=clock.now, environ={})
+        res = ar.run_restart(self.m, "wsl", panes=[], until_open=True, dry_run=False, force=False,
+                             prompt_override=None, deps=deps)
+        self.assertEqual(res["_exit"], 1)
+        self.assertEqual(res["status"], "error")
+        self.assertEqual([e["pane"] for e in res["errors"]], ["w1:p1"])
+        self.assertEqual(killed, [10])
+        self.assertIn(20, rd._procs)
+        run_calls = [c for c in calls if c[:3] == ["herdr", "pane", "run"]]
+        self.assertEqual([c[3] for c in run_calls], ["w1:p1"])
+        self.assertNotEqual(res["after"]["host"]["swap_used_mb"], res["before"]["host"]["swap_used_mb"])
+        self.assertTrue(res["gate_opened"])
 
     def test_restart_aborts_if_argv_vanishes(self):
         cg = self._cg("w1:p10")
