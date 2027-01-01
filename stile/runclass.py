@@ -194,22 +194,34 @@ def format_size(n: int) -> str:
     return f"{n / 1024 ** 3:.1f}G"
 
 
-def cap_hit_line(cap: int) -> str:
-    return (f"stile run: the run hit its memory cap of {format_size(cap)}; --memory-max SIZE raises it, "
-            "--memory-max none removes it")
+CAP_OPTIONS = "--memory-max SIZE raises it, --memory-max none removes it"
 
 
-def hit_cap(d: str) -> int | None:
-    """The memory cap of scope cgroup `d` when the kernel killed a process in it for reaching that cap, else None. `oom`
-    counts the scope reaching its own limit, so a kill because the whole machine ran out does not count."""
+def cap_hit_line(cap: int, code: int = 1) -> str:
+    what = (f"a process in the run was killed at the memory cap of {format_size(cap)}; the run itself exited 0" if code == 0
+            else f"the run hit its memory cap of {format_size(cap)}")
+    return f"stile run: {what}; {CAP_OPTIONS}"
+
+
+def near_cap_line(peak: int, cap: int) -> str:
+    """Windows: a job limit only makes allocations fail, so all that is known is how close the peak came."""
+    used = f"{peak / 1024 ** 3:.1f}G" if peak >= 1024 ** 3 else f"{peak // 1024 ** 2}M"
+    return f"stile run: peak memory was {used} of the cap {format_size(cap)}; {CAP_OPTIONS}"
+
+
+def cap_kills(d: str | None) -> tuple[int, int]:
+    """(memory cap, processes the kernel killed) of cgroup `d`; (0, 0) without a cap or when it cannot be read. `oom` counts
+    the cgroup reaching its own limit, so a kill only because the whole machine ran out does not count."""
+    if not d:
+        return 0, 0
     try:
         with open(os.path.join(d, "memory.max"), encoding="utf-8") as f:
             cap = int(f.read())  # "max" (no cap) is a ValueError
         with open(os.path.join(d, "memory.events"), encoding="utf-8") as f:
             events = dict(line.split() for line in f)
-        return cap if int(events["oom"]) and int(events["oom_kill"]) else None
+        return cap, int(events["oom_kill"]) if int(events["oom"]) else 0
     except (OSError, ValueError, KeyError):
-        return None
+        return 0, 0
 
 
 def caller_service(proc_cgroup: str = "/proc/self/cgroup") -> str | None:
@@ -239,7 +251,8 @@ def scope_argv(unit: str, klass: str, inner: list[str], memory_max: int | None =
     dollar = chr(36)
     return ["systemd-run", "--user", "--scope", f"--slice=stile-{klass}.slice", f"--unit={unit}", "--collect", "--quiet",
             *([f"--property=PartOf={part_of.replace(chr(92), chr(92) * 2)}"] if part_of else []),
-            *([f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0"] if memory_max else []), "--", *(a.replace(dollar, dollar * 2) for a in inner)]
+            *([f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0", "--property=OOMPolicy=continue"] if memory_max else []),
+            "--", *(a.replace(dollar, dollar * 2) for a in inner)]
 
 
 def systemd_available(which: Callable[[str], str | None] = shutil.which, environ: Mapping[str, str] = os.environ,
@@ -686,9 +699,14 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         if not ended and (fwd.stopped or (fwd.tty_int and code == 128 + signal.SIGINT)):
             ended.append(leftover_io(own))
             end_scope(own)
-    cap = hit_cap(own) if own and code != 0 else None
-    if cap:
-        print(cap_hit_line(cap), file=sys.stderr)
+    cap, kills = cap_kills(own)
+    if kills:
+        print(cap_hit_line(cap, code), file=sys.stderr)
+        if code == 0:  # something in the run was cut short: its 0 is no pass to reuse
+            if rid:
+                results.void(opts["state"], rid)
+            else:
+                results.touch_outer(os.environ)
     if unscoped:
         cpu, peak = rusage_children()
     else:
@@ -709,8 +727,8 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     if tee:  # after the stop handling, which ends the processes that would hold the pipes open
         tee.close()
-        if cap:  # a detached run has no stderr: its log is what is left
-            log_line(results.log_path(opts["state"], rid), cap_hit_line(cap))
+        if kills:  # a detached run has no stderr: its log is what is left
+            log_line(results.log_path(opts["state"], rid), cap_hit_line(cap, code))
         results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
     elif fwd.stopped or fwd.tty_int or rc < 0:
         results.touch_outer(os.environ)  # a stopped run inside a keyed run leaves that one's check incomplete
@@ -800,7 +818,9 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     reason = "memory-max" if memory_max and peak is not None and peak >= MEMORY_HIT_FRACTION * memory_max and code != 0 else None
     if reason:
         info["exit_reason"] = reason
-        print(cap_hit_line(memory_max), file=sys.stderr)
+    near = near_cap_line(peak, memory_max) if reason and not interrupted else None
+    if near:
+        print(near, file=sys.stderr)
     try:
         record_exit(state_dir, textfile_dir, klass, repo, kind, exit_code=code, cpu_usec=cpu, mem_peak=peak,
                     scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None, exit_reason=reason)
@@ -808,8 +828,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     if tee:
         tee.close()
-        if reason:
-            log_line(results.log_path(state_dir, run_id), cap_hit_line(memory_max))
+        if near:
+            log_line(results.log_path(state_dir, run_id), near)
         results.finish(state_dir, run_id, 130 if interrupted else code, stopped=interrupted)
     elif interrupted:
         results.touch_outer(environ)
@@ -853,6 +873,8 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
     if memory_max or (memory_max == 0 and ocap):  # None: not given; 0 ("none") loses only to a cap
         print("stile run: note: --memory-max ignored inside an admitted run; "
               + ("the outer run's cap governs" if ocap else "the outer run has no cap"), file=sys.stderr)
+    scope = cgroup_dir() if run_id else None  # the outer run's: a kill in it while this command runs voids this pass
+    killed = cap_kills(scope)[1]
     fwd = Forwarder()
     try:
         child = popen(cmd, env=dict(environ), cwd=cwd, **(PIPED if run_id else {}))
@@ -874,6 +896,8 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
         fwd.restore()
     if tee:
         tee.close()
+        if code == 0 and cap_kills(scope)[1] > killed:
+            results.void(state_dir, run_id)
         results.finish(state_dir, run_id, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
     elif fwd.stopped or fwd.tty_int or rc < 0:
         results.touch_outer(environ)

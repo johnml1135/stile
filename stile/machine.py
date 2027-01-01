@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
-from .errors import MachineError, UnknownRepo
+from .errors import MachineError, UnknownRepo, Usage
 from .placement import detect, other
 
 Placement = Literal["windows", "wsl"]
@@ -893,7 +893,7 @@ class _Validator:
             bridge_port=self.get(t, "bridge_port", k, self.port, 9418),
             disks=self.disks(t.get("disks", {}), f"{k}.disks", "windows", None),
             build=build, admit=admit,
-            background_memory_max=self.background_memory(t, k),
+            background_memory_max=self.get(t, "background_memory_max", k, self.background_memory, BACKGROUND_MEMORY_MAX),
             machine_source=self.get(t, "machine_source", k, self.win_abs, None),
             defender_exclusions=self.get(t, "defender_exclusions", k,
                                          lambda v, key: self.strlist(v, key, self.win_abs), ()))
@@ -979,8 +979,8 @@ class _Validator:
                                                     build.sccache_port: "build.sccache_port"})
                      if "metrics" in t else MetricsFacts()),
             audit_script=self.get(t, "audit_script", k, posix, None),
-            pane_memory_max=self.get(t, "pane_memory_max", k, lambda v, key: self.memory_cap(v, key, 4, "12G"), PANE_MEMORY_MAX),
-            background_memory_max=self.background_memory(t, k),
+            pane_memory_max=self.get(t, "pane_memory_max", k, self.pane_memory, PANE_MEMORY_MAX),
+            background_memory_max=self.get(t, "background_memory_max", k, self.background_memory, BACKGROUND_MEMORY_MAX),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 
     def scratch(self, v, key: str) -> ScratchFacts:
@@ -1001,17 +1001,28 @@ class _Validator:
         report_only = self.get(t, "report_only", key, self.bool_, d.report_only)
         return AgyPruneFacts(root=root, keep_days=keep_days, report_only=report_only)
 
-    def background_memory(self, t: Mapping, k: str) -> int | None:
-        return self.get(t, "background_memory_max", k, lambda v, key: self.memory_cap(v, key, 1, "8G"), BACKGROUND_MEMORY_MAX)
-
-    def memory_cap(self, v, key: str, floor_gb: int, example: str) -> int | None:
+    def pane_memory(self, v, key: str) -> int | None:
         if v == "off":
             return None
-        what = f"'off' or a size of {floor_gb}G or more such as '{example}' (K, M, G or T)"
+        what = "'off' or a size of 4G or more such as '12G' (K, M, G or T)"
         size = self.str_(v, key, _CACHE_SIZE, what)
         n = int(size[:-1]) * 1024 ** ("KMGT".index(size[-1]) + 1)
-        if n < floor_gb * 1024 ** 3:  # a typo such as "120M" would kill every pane or run
+        if n < 4 * 1024 ** 3:  # a typo such as "120M" would kill every pane
             self.fail(key, f"must be {what}")
+        return n
+
+    def background_memory(self, v, key: str) -> int | None:
+        """As `stile run --memory-max` reads it: 'off' or 'none' in any case, else a size its parser takes, 1G or more."""
+        from .runclass import parse_size
+        text = self.str_(v, key)
+        if text.lower() in ("off", "none"):
+            return None
+        try:
+            n = parse_size(text)
+        except Usage:
+            n = 0
+        if n < 1024 ** 3:  # a typo such as "120M" would kill every background run
+            self.fail(key, "must be 'off' or a size of 1G or more such as '8G' (K, M, G or T)")
         return n
 
     # -- repos
