@@ -73,6 +73,8 @@ class NameTests(unittest.TestCase):
         self.assertIn("--property=MemoryMax=8589934592", a)
         self.assertLess(a.index("--property=MemoryMax=8589934592"), a.index("--"))
         self.assertIn("--property=MemorySwapMax=0", a)  # a hard cap: no swap
+        self.assertIn("--property=OOMPolicy=continue", a)  # one killed process does not stop the rest of the run
+        self.assertNotIn("OOMPolicy", " ".join(runclass.scope_argv("u", "normal", ["x"])))
 
     def test_scope_argv(self):
         a = runclass.scope_argv("u.scope", "background", ["echo", "hi"])
@@ -1067,7 +1069,7 @@ class MemoryCapTests(unittest.TestCase):
         return popped[0], "".join(str(c.args[0]) for c in err.write.call_args_list)
 
     def capped(self, argv):
-        return [a for a in argv if a.startswith("--property=Memory")]
+        return [a for a in argv if a.startswith("--property=Memory")]  # MemoryMax and MemorySwapMax
 
     def test_background_gets_the_machine_default_and_says_so(self):
         (argv, k), err = self.run_linux("background")
@@ -1100,12 +1102,14 @@ class MemoryCapTests(unittest.TestCase):
         self.assertIn("memory cap 8G needs a systemd scope and is not applied", err)
         self.assertNotIn("default for background", err)
 
-    def run_win(self, klass, rc, job, **kw):
+    def run_win(self, klass, rc, job, interrupt=False, **kw):
         class P:
             def __init__(self, argv, **k):
                 pass
 
             def wait(self, timeout=None):
+                if interrupt and timeout is None:
+                    raise KeyboardInterrupt
                 return rc
         with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch("sys.stderr") as err, \
                 mock.patch("stile.winjob.Job.open", return_value=job) as opened:
@@ -1117,10 +1121,13 @@ class MemoryCapTests(unittest.TestCase):
         hit = FakeJob(figures=(1, 8 * 1024 ** 3 - 1, 1, 2))
         cap, err = self.run_win("background", 1, hit)
         self.assertEqual(cap, 8 * 1024 ** 3)
-        self.assertIn("hit its memory cap of 8G", err)
+        self.assertIn("peak memory was 8.0G of the cap 8G", err)  # what is known: Windows does not say the cap was hit
+        self.assertNotIn("hit its memory cap", err)
         self.assertIn("--memory-max none", err)
         cap, err = self.run_win("background", 1, FakeJob(figures=(1, 100, 1, 2)))
-        self.assertNotIn("hit its memory cap", err)
+        self.assertNotIn("peak memory", err)
+        _, err = self.run_win("background", 1, hit, interrupt=True)
+        self.assertNotIn("peak memory", err)
         cap, err = self.run_win("background", 0, FakeJob(), memory_max=0)
         self.assertEqual((cap, err), (None, ""))
         cap, err = self.run_win("background", 0, None)
@@ -1155,9 +1162,55 @@ class MemoryCapTests(unittest.TestCase):
         self.assertIn("hit its memory cap of 2G", err)
         self.assertIn("--memory-max none", err)
         for rc, events, limit in ((1, "oom 0\noom_kill 1", "2147483648"),  # the machine ran out, not the cap
-                                  (1, "oom 0\noom_kill 0", "2147483648"), (0, "oom 1\noom_kill 1", "2147483648"),
+                                  (1, "oom 0\noom_kill 0", "2147483648"), (0, "oom 1\noom_kill 0", "2147483648"),
                                   (1, "oom 1\noom_kill 1", "max")):
             self.assertNotIn("memory cap", self.run_wrapper(rc, events, limit), (rc, events, limit))
+
+    @unittest.skipUnless(LINUX, "cgroups")
+    def test_a_run_that_exits_0_after_a_kill_at_the_cap_says_so_and_is_no_pass(self):
+        os.makedirs(results.results_dir(self.d + "/s"), exist_ok=True)
+        err = self.run_wrapper(0, "oom 1\noom_kill 1", rid="r1")
+        self.assertIn("a process in the run was killed at the memory cap of 2G; the run itself exited 0", err)
+        self.assertNotIn("the run hit", err)
+        self.assertTrue(results.voided(self.d + "/s", "r1"))
+        self.assertFalse(results.voided(self.d + "/s", "r2"))
+        outer = self.d + "/outer.void"
+        with mock.patch.dict(os.environ, {results.VOID_ENV: outer}):
+            self.run_wrapper(0, "oom 1\noom_kill 1")
+        self.assertTrue(os.path.exists(outer))  # a run without a key voids the keyed run around it
+
+    @unittest.skipUnless(LINUX, "cgroups")
+    def test_a_nested_keyed_run_with_a_kill_at_the_cap_is_no_pass(self):
+        scope = self.d + "/scope"
+        os.makedirs(scope)
+        os.makedirs(results.results_dir(self.d + "/s"))
+
+        def events(text):
+            with open(scope + "/memory.events", "w") as f:
+                f.write(text)
+        with open(scope + "/memory.max", "w") as f:
+            f.write("2147483648\n")
+
+        class P:
+            stdout = stderr = None
+            kill = True
+
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self):
+                if self.kill:
+                    events("oom 2\noom_kill 2\n")
+                return 0
+        for rid, kill in (("r1", True), ("r2", False)):
+            events("oom 1\noom_kill 1\n")  # an earlier stage's kill is not this one's
+            P.kill = kill
+            with mock.patch.object(runclass, "cgroup_dir", return_value=scope), mock.patch.object(results, "update"), \
+                    mock.patch.object(results.Tee, "__init__", return_value=None), mock.patch.object(results.Tee, "close"), \
+                    mock.patch.object(results, "finish"):
+                runclass.run_in_place(("normal", True), "normal", ["x"], None, cwd=None, environ={}, popen=P,
+                                      state_dir=self.d + "/s", run_id=rid)
+            self.assertEqual(results.voided(self.d + "/s", rid), kill, rid)
 
     @unittest.skipUnless(LINUX, "cgroups")
     def test_a_keyed_run_killed_at_its_cap_says_so_in_its_log(self):

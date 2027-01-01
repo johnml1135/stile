@@ -313,6 +313,11 @@ def update(state_dir: str, rid: str, *, only_waiting: bool = False, **fields) ->
         print(f"stile run: result not recorded: {e}", file=sys.stderr)
 
 
+def void(state_dir: str, rid: str) -> None:
+    """Void run `rid`: its result is not a pass to reuse."""
+    touch_outer({VOID_ENV: void_path(state_dir, rid)})
+
+
 def finish(state_dir: str, rid: str, code: int, *, stopped: bool = False) -> None:
     update(state_dir, rid, state="finished", exit_code=code, stopped=stopped, reusable=not stopped and not voided(state_dir, rid),
            ended=time.time())
@@ -370,7 +375,7 @@ def touch_outer(environ: Mapping[str, str]) -> None:
             with open(outer, "a", encoding="utf-8"):
                 pass
         except OSError as e:
-            print(f"stile run: the outer run could not be voided: {e}", file=sys.stderr)
+            print(f"stile run: the run could not be voided: {e}", file=sys.stderr)
 
 
 def _reread(state_dir: str, rec: dict) -> dict | None:

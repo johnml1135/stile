@@ -121,14 +121,17 @@ run that has a cap says so on stderr when it starts, for example
 `stile run: memory cap 8G (default for background; --memory-max to change)`.
 
 On Linux the cap is the scope's `MemoryMax` with `MemorySwapMax=0`, a hard cap: no swap (the kernel OOM-kills inside the scope
-when it is hit; without systemd it is not applied and a warning says so). On Windows it is the job's memory limit: the
-command's allocations fail past it.
+when it is hit; without systemd it is not applied and a warning says so). The scope gets `OOMPolicy=continue`, so the kill of
+one process leaves the rest of the run going. Files the run writes to `/dev/shm` or another tmpfs count against the cap, and
+without swap they cannot be reclaimed. On Windows it is the job's memory limit, which counts committed memory rather than
+resident memory: the command's allocations fail past it.
 
-A run that exits non-zero after reaching its cap says so on stderr, naming the cap and `--memory-max`; a keyed or detached run
-also gets that line in its log. Linux reads this from the scope's `memory.events` (`oom` and `oom_kill`), so a kill because the
-whole machine ran out of memory is not reported as the cap. Windows takes a job peak of at least 90% of the limit, and there
-the exit record also carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in `run-class.json`).
-Linux does not set the reason.
+On Linux, a run in which a process was killed at the cap says so on stderr, naming the cap and `--memory-max`; a keyed or
+detached run also gets that line in its log. This is read from the scope's `memory.events` (`oom` and `oom_kill`), so a kill
+only because the whole machine ran out of memory is not reported as the cap. The run's exit code is unchanged; if it is 0 the
+line says so and the result is not reusable. Linux does not set an exit reason. Windows cannot tell that the limit was hit: a
+run that exits non-zero, not interrupted, with the job's peak at 90% of the limit or more prints its peak and the cap, and its
+exit record carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in `run-class.json`).
 
 ## Nested runs
 

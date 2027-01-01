@@ -516,8 +516,11 @@ class BackgroundMemoryMaxTest(unittest.TestCase):
             self.assertEqual(load_(p), 8 * 2 ** 30, p)
             self.assertEqual(load_(p, "1G"), 2 ** 30)
             self.assertEqual(load_(p, "20G"), 20 * 2 ** 30)
-            self.assertIsNone(load_(p, "off"))
-            for value in ("8", "120M", "1023M", "none", 8, "infinity"):
+            for value in ("off", "OFF", "none", "None"):
+                self.assertIsNone(load_(p, value), value)
+            for value in ("8g", "8GB", "8192M"):
+                self.assertEqual(load_(p, value), 8 * 2 ** 30, value)
+            for value in ("8", "120M", "1023M", "0", 8, "infinity"):
                 bad(self, lambda raw: raw["placements"][p].update(background_memory_max=value),
                     needle=f"placements.{p}.background_memory_max")
 
