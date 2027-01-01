@@ -826,7 +826,7 @@ def execute(job):
     return run.execute(None, None, job, job["state_dir"], rid=job["id"], admit_wait_fn=lambda *a: None)[0]
 sys.exit(detached.main(sys.argv[1:], execute=execute))
 """)
-        job = {**DetachTests.JOB, "klass": "background", "memory_max": None, "cwd": self.dir,
+        job = {**DetachTests.JOB, "klass": "background", "memory_max": 0, "cwd": self.dir,
                "argv": ["sh", "-c", "sleep 2; echo survived; exit 4"], "textfile_dir": self.dir + "/t"}
         starter = (f"import os, time; from stile import detached\n"
                    f"print(detached.launch({self.state!r}, {job!r}, environ=os.environ, entry=[{sys.executable!r}, {driver!r}]),"

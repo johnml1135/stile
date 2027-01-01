@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from stile import run
 from stile.errors import Refused, Unreachable, Usage
@@ -83,6 +84,20 @@ class RunTests(unittest.TestCase):
                                   memory_max="1G", cmd=["x"])
         with self.assertRaises(Usage):
             run.cmd_run(None, "wsl", args)
+
+    def test_memory_max_none_or_off_means_no_cap_and_absent_leaves_the_default(self):
+        seen = []
+
+        def classed(m, p, klass, cmd, **kw):
+            seen.append(kw["memory_max"])
+            return 0, {}
+        with mock.patch.object(run.runclass, "run_classed", classed), \
+                mock.patch.object(run, "_dirs", return_value=("/nowhere", "/nowhere")):
+            for value in (None, "none", "off", "OFF", "2G"):
+                args = argparse.Namespace(klass="background", placement=None, timeout=None, cwd=None, name=None, json=False,
+                                          memory_max=value, cmd=["--", "x"], key=None, reuse_pass=None, detach=False)
+                run.cmd_run(None, "wsl", args)
+        self.assertEqual(seen, [None, 0, 0, 0, 2 * 1024 ** 3])
 
     def test_same_placement_runs_directly(self):
         run.run_on(self.m, "wsl", "wsl", ["echo", "1"], cwd="/tmp", runner=self.runner(done()))

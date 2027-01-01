@@ -121,7 +121,8 @@ def _configure(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", help="with --class: a short label for the unit name and the metrics kind")
     p.add_argument("--memory-max", dest="memory_max", metavar="SIZE",
                    help="with --class: cap the command's memory (K, M or G suffix, e.g. 8G): a hard cap (no swap) on Linux: systemd MemoryMax and MemorySwapMax=0, a job "
-                        "memory limit on Windows (default: none)")
+                        "memory limit on Windows. 'none' or 'off': no cap "
+                        "(default: the machine file's background_memory_max, 8G, for background; none for the other classes)")
     p.add_argument("--key", help="with --class: a name for these exact inputs, computed by the caller (stile never guesses it); "
                                  "the result is recorded for `stile result` (1 to 200 of A-Z a-z 0-9 . _ : / = -)")
     p.add_argument("--reuse-pass", dest="reuse_pass", metavar="TTL",
@@ -140,7 +141,7 @@ def cmd_run(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     cmd = list(args.cmd)
     if cmd[:1] == ["--"]:
         cmd = cmd[1:]
-    if getattr(args, "memory_max", None) and not args.klass:
+    if getattr(args, "memory_max", None) is not None and not args.klass:
         raise Usage("--memory-max needs --class (it caps the classed run)")
     if args.klass:
         return _cmd_classed(m, p, args, cmd)
@@ -164,7 +165,8 @@ def _cmd_classed(m: Machine, p: Placement, args: argparse.Namespace, cmd: list[s
             os.chdir(args.cwd)
         except OSError as e:
             raise Usage(f"--cwd {args.cwd}: {e}") from e
-    memory_max = runclass.parse_size(args.memory_max) if getattr(args, "memory_max", None) else None
+    text = getattr(args, "memory_max", None)  # None: not given (the class's default); 0: "none", no cap
+    memory_max = None if text is None else 0 if text.strip().lower() in ("none", "off") else runclass.parse_size(text)
     given = vars(args)
     raw_key, raw_ttl, detach = given.get("key"), given.get("reuse_pass"), given.get("detach")
     key = None if raw_key is None else results.check_key(raw_key)

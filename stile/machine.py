@@ -22,6 +22,7 @@ Merge = Literal["pr", "windows", "wsl", "direct"]
 PrStyle = Literal["batch", "single"]
 PLACEMENTS: tuple[Placement, ...] = ("windows", "wsl")
 PANE_MEMORY_MAX = 12 * 1024 ** 3
+BACKGROUND_MEMORY_MAX = 8 * 1024 ** 3
 ENFORCERS = ("shim", "claude", "codex")
 
 
@@ -200,6 +201,7 @@ class PlacementFacts(_Json):
     agy_prune: AgyPruneFacts | None = None  # wsl only; absent = `stile heal` deletes no Antigravity CLI brain/conversation data
     metrics: MetricsFacts = MetricsFacts()  # wsl only; the stack is on unless the machine file opts out
     pane_memory_max: int | None = PANE_MEMORY_MAX  # wsl only: MemoryMax of every agent pane scope; None ("off") = no limit
+    background_memory_max: int | None = BACKGROUND_MEMORY_MAX  # cap of a `stile run --class background` without --memory-max
 
 
 def _join(p: Placement, *parts: str) -> str:
@@ -490,9 +492,10 @@ _CACHE_SIZE = re.compile(r"^[1-9][0-9]*[KMGT]$")
 _REQUIRED = object()
 
 _W_KEYS = {"repos_root", "python", "git", "gh", "bridge_port",
-           "defender_exclusions", "machine_source", "disks", "build", "admit"}
+           "defender_exclusions", "machine_source", "disks", "build", "admit", "background_memory_max"}
 _L_KEYS = {"distro", "user", "repos_root", "python", "git", "gh", "bridge_port",
-           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "scratch", "agy_prune", "metrics", "pane_memory_max"}
+           "vhdx", "disk_gb", "work_vhdx", "work_gb", "work_fstype", "work_mount", "work_label", "networking", "audit_script", "shared_dirs", "disks", "build", "admit", "reclaim", "scratch", "agy_prune", "metrics", "pane_memory_max",
+           "background_memory_max"}
 _MATCH_KEYS = {"argv", "argv_any", "flags_any", "cwd_under", "git_head_is_main", "dest_on_other_fs",
                "repo_on_other_fs", "branch_is_other", "target_is_worktree", "regex", "reads", "flags_none"}
 _FS_PREDICATES = ("dest_on_other_fs", "repo_on_other_fs")
@@ -890,6 +893,7 @@ class _Validator:
             bridge_port=self.get(t, "bridge_port", k, self.port, 9418),
             disks=self.disks(t.get("disks", {}), f"{k}.disks", "windows", None),
             build=build, admit=admit,
+            background_memory_max=self.background_memory(t, k),
             machine_source=self.get(t, "machine_source", k, self.win_abs, None),
             defender_exclusions=self.get(t, "defender_exclusions", k,
                                          lambda v, key: self.strlist(v, key, self.win_abs), ()))
@@ -975,7 +979,8 @@ class _Validator:
                                                     build.sccache_port: "build.sccache_port"})
                      if "metrics" in t else MetricsFacts()),
             audit_script=self.get(t, "audit_script", k, posix, None),
-            pane_memory_max=self.get(t, "pane_memory_max", k, self.pane_memory, PANE_MEMORY_MAX),
+            pane_memory_max=self.get(t, "pane_memory_max", k, lambda v, key: self.memory_cap(v, key, 4, "12G"), PANE_MEMORY_MAX),
+            background_memory_max=self.background_memory(t, k),
             shared_dirs=self.get(t, "shared_dirs", k, lambda v, key: self.strlist(v, key, folder), ()))
 
     def scratch(self, v, key: str) -> ScratchFacts:
@@ -996,13 +1001,16 @@ class _Validator:
         report_only = self.get(t, "report_only", key, self.bool_, d.report_only)
         return AgyPruneFacts(root=root, keep_days=keep_days, report_only=report_only)
 
-    def pane_memory(self, v, key: str) -> int | None:
+    def background_memory(self, t: Mapping, k: str) -> int | None:
+        return self.get(t, "background_memory_max", k, lambda v, key: self.memory_cap(v, key, 1, "8G"), BACKGROUND_MEMORY_MAX)
+
+    def memory_cap(self, v, key: str, floor_gb: int, example: str) -> int | None:
         if v == "off":
             return None
-        what = "'off' or a size of 4G or more such as '12G' (K, M, G or T)"
+        what = f"'off' or a size of {floor_gb}G or more such as '{example}' (K, M, G or T)"
         size = self.str_(v, key, _CACHE_SIZE, what)
         n = int(size[:-1]) * 1024 ** ("KMGT".index(size[-1]) + 1)
-        if n < 4 * 1024 ** 3:  # a typo such as "120M" would kill every pane
+        if n < floor_gb * 1024 ** 3:  # a typo such as "120M" would kill every pane or run
             self.fail(key, f"must be {what}")
         return n
 

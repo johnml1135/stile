@@ -186,6 +186,32 @@ def parse_size(text: str) -> int:
     return int(float(m.group(1)) * 1024 ** ("KMGT".index(m.group(2).upper()) + 1 if m.group(2) else 0))
 
 
+def format_size(n: int) -> str:
+    """`8G`, `1536M`: the largest suffix that divides `n` exactly, else one decimal of G."""
+    for power, suffix in ((3, "G"), (2, "M"), (1, "K")):
+        if n % 1024 ** power == 0:
+            return f"{n // 1024 ** power}{suffix}"
+    return f"{n / 1024 ** 3:.1f}G"
+
+
+def cap_hit_line(cap: int) -> str:
+    return (f"stile run: the run hit its memory cap of {format_size(cap)}; --memory-max SIZE raises it, "
+            "--memory-max none removes it")
+
+
+def hit_cap(d: str) -> int | None:
+    """The memory cap of scope cgroup `d` when the kernel killed a process in it for reaching that cap, else None. `oom`
+    counts the scope reaching its own limit, so a kill because the whole machine ran out does not count."""
+    try:
+        with open(os.path.join(d, "memory.max"), encoding="utf-8") as f:
+            cap = int(f.read())  # "max" (no cap) is a ValueError
+        with open(os.path.join(d, "memory.events"), encoding="utf-8") as f:
+            events = dict(line.split() for line in f)
+        return cap if int(events["oom"]) and int(events["oom_kill"]) else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def caller_service(proc_cgroup: str = "/proc/self/cgroup") -> str | None:
     """The user-manager `.service` unit this process runs in (below user@<uid>.service), else None: a pane or other scope,
     a system service, the manager itself, or an unreadable cgroup. Sub-cgroups below the service count as the service."""
@@ -610,6 +636,11 @@ class Forwarder:
             signal.signal(sig, h)
 
 
+def log_line(path: str, line: str) -> None:
+    with contextlib.suppress(OSError), open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
 def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], str | None] = cgroup_dir) -> int:
     """argv: --class C --repo R --kind K --state DIR --textfile DIR [--run-id ID] [--unscoped] -- cmd...
     Start the command, pass signals on, return its exit code, write the exit record. With --run-id (a keyed or detached
@@ -655,6 +686,9 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         if not ended and (fwd.stopped or (fwd.tty_int and code == 128 + signal.SIGINT)):
             ended.append(leftover_io(own))
             end_scope(own)
+    cap = hit_cap(own) if own and code != 0 else None
+    if cap:
+        print(cap_hit_line(cap), file=sys.stderr)
     if unscoped:
         cpu, peak = rusage_children()
     else:
@@ -675,6 +709,8 @@ def scope_main(argv: list[str], *, popen=subprocess.Popen, cgroup: Callable[[], 
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     if tee:  # after the stop handling, which ends the processes that would hold the pipes open
         tee.close()
+        if cap:  # a detached run has no stderr: its log is what is left
+            log_line(results.log_path(opts["state"], rid), cap_hit_line(cap))
         results.finish(opts["state"], rid, code, stopped=fwd.stopped or fwd.tty_int or rc < 0)
     elif fwd.stopped or fwd.tty_int or rc < 0:
         results.touch_outer(os.environ)  # a stopped run inside a keyed run leaves that one's check incomplete
@@ -723,9 +759,11 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
         results.update(state_dir, run_id, state="running", started=time.time(), pid=os.getpid())
         tee = results.Tee(child, results.log_path(state_dir, run_id))
     accounted = bool(job and job.assign(child))
+    if memory_max and not accounted:
+        print(f"stile run: warning: the memory cap of {format_size(memory_max)} is not applied: no job object", file=sys.stderr)
     if job and not getattr(job, "limits_ok", True):
         info["limits_unapplied"] = True
-        print("stile run: warning: the job's priority class or --memory-max could not be set; the run is not capped", file=sys.stderr)
+        print("stile run: warning: the job's priority class or memory cap could not be set; the run is not capped", file=sys.stderr)
     if job:
         try:
             resumed = job.resume(child) is not False
@@ -762,6 +800,7 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     reason = "memory-max" if memory_max and peak is not None and peak >= MEMORY_HIT_FRACTION * memory_max and code != 0 else None
     if reason:
         info["exit_reason"] = reason
+        print(cap_hit_line(memory_max), file=sys.stderr)
     try:
         record_exit(state_dir, textfile_dir, klass, repo, kind, exit_code=code, cpu_usec=cpu, mem_peak=peak,
                     scoped=figures is not None, end=time.time(), io=(rd, wr, False) if figures else None, exit_reason=reason)
@@ -769,6 +808,8 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
         print(f"stile run: exit record not written: {e}", file=sys.stderr)
     if tee:
         tee.close()
+        if reason:
+            log_line(results.log_path(state_dir, run_id), cap_hit_line(memory_max))
         results.finish(state_dir, run_id, 130 if interrupted else code, stopped=interrupted)
     elif interrupted:
         results.touch_outer(environ)
@@ -809,7 +850,7 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
     oklass, ocap = outer
     if CLASSES.index(klass) < CLASSES.index(oklass):
         print(f"stile run: note: already inside an admitted {oklass} run; keeping {oklass} (not {klass})", file=sys.stderr)
-    if memory_max:
+    if memory_max or (memory_max == 0 and ocap):  # None: not given; 0 ("none") loses only to a cap
         print("stile run: note: --memory-max ignored inside an admitted run; "
               + ("the outer run's cap governs" if ocap else "the outer run has no cap"), file=sys.stderr)
     fwd = Forwarder()
@@ -862,6 +903,14 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
     repo, tree = labels(m, p, cmd, cwd)
     kind = kind_of(label, cmd)
     suffix = run_id or suffix or secrets.token_hex(3)
+    # memory_max: None = --memory-max not given, 0 = "none". Only a background run has a default.
+    cap_source = "--memory-max"
+    if memory_max is None and klass == "background":
+        memory_max = m.placements[p].background_memory_max
+        cap_source = "default for background; --memory-max to change"
+    memory_max = memory_max or None
+    cap_line = (f"stile run: memory cap {format_size(memory_max)} ({cap_source})"
+                if memory_max and klass == "background" else None)
     unit = unit_name(klass, repo, tree, environ.get("HERDR_PANE_ID"), kind, suffix)
     marked = {**environ, SCOPE_ENV: f"{klass}:{suffix}:{1 if memory_max else 0}"}
     info: dict = {"unit": unit, "class": klass, "repo": repo, "kind": kind}
@@ -876,6 +925,8 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
                     f.write(live_record(os.getpid()))
             except OSError:
                 pass
+            if cap_line:
+                print(cap_line, file=sys.stderr)
             code = run_windows(klass, repo, kind, cmd, state_dir=state_dir, textfile_dir=textfile_dir, cwd=cwd, environ=marked,
                                popen=popen, job_factory=job_factory, info=info, memory_max=memory_max, run_id=run_id)
         finally:
@@ -891,7 +942,10 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
     argv = scope_argv(unit, klass, inner, memory_max, caller_service(proc_cgroup)) if scoped else inner
     info["scoped"] = scoped
     if memory_max and not scoped:
-        print("stile run: warning: --memory-max needs a systemd scope and is not applied", file=sys.stderr)
+        print(f"stile run: warning: the memory cap {format_size(memory_max)} needs a systemd scope and is not applied",
+              file=sys.stderr)
+    elif cap_line:
+        print(cap_line, file=sys.stderr)
     if not scoped:
         info["fallback"] = "systemd-run or the user manager is unavailable: ran without a scope"
         print(f"stile run: warning: {info['fallback']}; the {klass} class does not apply (recorded as unscoped)", file=sys.stderr)
