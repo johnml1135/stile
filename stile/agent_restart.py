@@ -384,7 +384,7 @@ def herdr_pane_run(pane: str, cmd: str, *, run=subprocess.run) -> tuple[bool, st
     """Run a shell command in a `herdr` pane."""
     try:
         r = run(
-            ["herdr", "pane", "run", pane, "--", cmd],
+            ["herdr", "pane", "run", pane, cmd],
             capture_output=True,
             text=True,
             timeout=HERDR_TIMEOUT_S,
@@ -823,12 +823,16 @@ def run_restart(
         else:
             errors.append(outcome)
 
-        if until_open and not dry_run and st in ("restarted", "partial"):
-            after = _collect(m, p, d)
-            if after["gate"]["normal"]["status"] == "OPEN":
+        if until_open and not dry_run:
+            if st == "error":
+                after = _collect(m, p, d)
                 break
+            if st in ("restarted", "partial"):
+                after = _collect(m, p, d)
+                if after["gate"]["normal"]["status"] == "OPEN":
+                    break
 
-    if not dry_run and restarted and after is before:
+    if not dry_run and (restarted or errors) and after is before:
         after = _collect(m, p, d)
 
     gate_opened = after["gate"]["normal"]["status"] == "OPEN"
