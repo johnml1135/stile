@@ -1062,7 +1062,7 @@ class MemoryCapTests(unittest.TestCase):
             def wait(self):
                 return 0
         m = N(placements={"wsl": N(admit=FACTS, disks=(), background_memory_max=cap)})
-        with mock.patch("sys.stderr") as err:
+        with mock.patch.object(runclass, "is_windows", return_value=False), mock.patch("sys.stderr") as err:
             runclass.run_classed(m, "wsl", klass, ["echo", "hi"], state_dir=self.d + "/s", textfile_dir=self.d + "/t",
                                  cwd="/tmp", environ=environ or {}, popen=P, available=available, suffix="def456",
                                  admit_wait_fn=lambda *a, **k: None, **kw)
@@ -1102,7 +1102,7 @@ class MemoryCapTests(unittest.TestCase):
         self.assertIn("memory cap 8G needs a systemd scope and is not applied", err)
         self.assertNotIn("default for background", err)
 
-    def run_win(self, klass, rc, job, interrupt=False, **kw):
+    def run_win(self, klass, rc, job, interrupt=False, cap=8 * 1024 ** 3, **kw):
         class P:
             def __init__(self, argv, **k):
                 pass
@@ -1111,11 +1111,22 @@ class MemoryCapTests(unittest.TestCase):
                 if interrupt and timeout is None:
                     raise KeyboardInterrupt
                 return rc
+        m = N(placements={"wsl": N(admit=FACTS, disks=(), background_memory_max=cap)})
         with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch("sys.stderr") as err, \
                 mock.patch("stile.winjob.Job.open", return_value=job) as opened:
-            runclass.run_classed(M, "wsl", klass, ["tool"], state_dir=self.d + "/s", textfile_dir=self.d + "/t",
+            runclass.run_classed(m, "wsl", klass, ["tool"], state_dir=self.d + "/s", textfile_dir=self.d + "/t",
                                  cwd=os.getcwd(), environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, **kw)
         return opened.call_args.args[1], "".join(str(c.args[0]) for c in err.write.call_args_list)
+
+    def test_windows_gives_the_job_the_default_a_given_size_or_no_limit(self):
+        for klass, kw, limit, line in (
+                ("background", {}, 8 * 1024 ** 3, "memory cap 8G (default for background; --memory-max to change)"),
+                ("background", {"memory_max": 16 * 1024 ** 3}, 16 * 1024 ** 3, "memory cap 16G (--memory-max)"),
+                ("background", {"memory_max": 0}, None, ""), ("background", {"cap": None}, None, ""),
+                ("normal", {}, None, ""), ("normal", {"memory_max": 1 << 30}, 1 << 30, "")):
+            cap, err = self.run_win(klass, 0, FakeJob(), **kw)
+            self.assertEqual(cap, limit, (klass, kw))
+            self.assertEqual(err, f"stile run: {line}\n" if line else "", (klass, kw))
 
     def test_windows_caps_the_job_and_names_the_cap_when_the_run_dies_at_it(self):
         hit = FakeJob(figures=(1, 8 * 1024 ** 3 - 1, 1, 2))
