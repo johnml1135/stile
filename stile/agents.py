@@ -1274,8 +1274,13 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
     if p != "wsl":
         raise Usage("stile agents works on WSL only (it reads /proc)")
     if getattr(args, "action", None) == "adopt":
+        if getattr(args, "panes", None):
+            raise Usage("stile agents adopt takes no positional pane arguments")
         from . import agentscope
         return agentscope.cmd_adopt(m, p, args)
+    if getattr(args, "action", None) == "restart":
+        from . import agent_restart
+        return agent_restart.cmd_restart(m, p, args)
     now = time.time()
     result = survey(m, p, config_dirs=_resolve_roots(args), now=now)
     payload: dict = {"agents": result}
@@ -1301,8 +1306,11 @@ def cmd_agents(m: Machine, p: Placement, args: argparse.Namespace) -> dict:
 
 
 def _configure(sub: argparse.ArgumentParser) -> None:
-    from . import agentscope
-    agentscope.configure_adopt(sub)
+    from . import agent_restart, agentscope
+    sub.add_argument("action", nargs="?", choices=["adopt", "restart"],
+                     help="adopt: move the herdr server and panes into stile-agents.slice; restart: safely restart bloated agent panes with fresh context")
+    agent_restart.configure_restart(sub)
+    agentscope.configure_adopt(sub, add_action=False)
     sub.add_argument("--config-dir", action="append", metavar="DIR",
                      help="read this Claude config root instead of the machine file's [agents] config_dirs (repeat for more)")
     sub.add_argument("--reap-orphans", action="store_true",

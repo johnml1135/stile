@@ -670,9 +670,10 @@ def _auto_result(server: int, done: list[dict], nested: list[int], lim: dict, st
                       "limits": lim}, "text": text}
 
 
-def configure_adopt(sub: argparse.ArgumentParser) -> None:
+def configure_adopt(sub: argparse.ArgumentParser, *, add_action: bool = True) -> None:
     """The adopt options, added to the `agents` leaf (`stile agents adopt`): `--dry-run` is the leaf's own."""
-    sub.add_argument("action", nargs="?", choices=["adopt"], help="adopt: move the herdr server and panes into stile-agents.slice")
+    if add_action:
+        sub.add_argument("action", nargs="?", choices=["adopt"], help="adopt: move the herdr server and panes into stile-agents.slice")
     sub.add_argument("--apply", action="store_true", help="with adopt: move the processes (the default is a dry run that prints the plan)")
     sub.add_argument("--auto", action="store_true", help="with adopt: for the timer; one root herdr server is adopted; none or several is a quiet no-op, output only when pids move, always exit 0")
     sub.add_argument("--herdr-pid", type=int, metavar="P", help="with adopt: the herdr server to adopt (required when more than one runs)")
