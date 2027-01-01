@@ -12,7 +12,7 @@ from types import SimpleNamespace as N
 from unittest import mock
 
 from tests.fixtures import disk_tmp
-from stile import admit, runclass
+from stile import admit, results, runclass
 from stile.admit import AdmitReading
 from stile.errors import Usage
 from stile.machine import AdmitFacts, DiskFact
@@ -20,7 +20,7 @@ from stile.machine import AdmitFacts, DiskFact
 POSIX = os.name == "posix"
 LINUX = sys.platform.startswith("linux")
 FACTS = AdmitFacts(reserve_mem_gb=6.0, load_per_core=2.5)
-M = N(placements={"wsl": N(admit=FACTS, disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),))})
+M = N(placements={"wsl": N(admit=FACTS, disks=(DiskFact("root", "/", warn_gb=75, block_gb=25),), background_memory_max=8 * 1024 ** 3)})
 
 
 def reading(**kw):
@@ -625,7 +625,7 @@ class ServiceStopTests(unittest.TestCase):
         seen = os.path.join(self.dir, "cgroup")
         cmd = ["sh", "-c", f'cat /proc/self/cgroup > "{seen}.tmp" && mv "{seen}.tmp" "{seen}"; {script}']
         driver = ("from stile import runclass\n"
-                  f"runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r},\n"
+                  f"runclass.run_classed(None, None, 'background', {cmd!r}, memory_max=0, state_dir={self.dir!r},\n"
                   f"                     textfile_dir={self.dir!r}, cwd={self.dir!r}, admit_wait_fn=lambda *a: None)\n")
         self.addCleanup(self.systemctl, "stop", self.service)
         r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={self.service}",
@@ -674,7 +674,7 @@ class StopTests(unittest.TestCase):
                 "        i = argv.index('stile.runclass')\n"
                 f"        argv = [*argv[:i - 1], '-c', {short!r}, *argv[i + 1:]]\n"
                 "    return subprocess.Popen(argv, **k)\n"
-                f"sys.exit(runclass.run_classed(None, None, 'background', {cmd!r}, state_dir={self.dir!r}, popen=popen,\n"
+                f"sys.exit(runclass.run_classed(None, None, 'background', {cmd!r}, memory_max=0, state_dir={self.dir!r}, popen=popen,\n"
                 f"    textfile_dir={self.dir!r}, cwd={self.dir!r}, admit_wait_fn=lambda *a: None)[0])\n")
 
     def start(self, script):
@@ -954,6 +954,10 @@ class NestedRunTests(unittest.TestCase):
         self.assertIn("outer run has no cap", err)
         _, _, _, _, err = self.run_nested("normal", f"normal:{self.RID}:1", memory_max=1 << 30)
         self.assertIn("outer run's cap governs", err)
+        _, _, _, _, err = self.run_nested("background", f"normal:{self.RID}:0", memory_max=0)
+        self.assertEqual(err, "")  # --memory-max none where nothing caps: nothing was ignored
+        _, _, _, _, err = self.run_nested("background", f"normal:{self.RID}:1", memory_max=0)
+        self.assertIn("outer run's cap governs", err)
 
     def test_a_stale_marker_in_another_cgroup_gets_normal_admission(self):
         self.set_cgroup("some-daemon.service")
@@ -1031,6 +1035,136 @@ class NestedRunTests(unittest.TestCase):
         real = runclass.run_in_place(("normal", False), "background", ["sh", "-c", "echo out; exit 9"], None, cwd=None,
                                      environ=os.environ)
         self.assertEqual(real, 9)
+
+
+class MemoryCapTests(unittest.TestCase):
+    """A background run without --memory-max gets the machine file's background_memory_max (issue 233)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = self.tmp.name
+
+    def run_linux(self, klass, cap=8 * 1024 ** 3, available=True, environ=None, **kw):
+        popped = []
+
+        class P:
+            pid = 5
+
+            def __init__(self, argv, **k):
+                popped.append((argv, k))
+
+            def send_signal(self, n):
+                pass
+
+            def wait(self):
+                return 0
+        m = N(placements={"wsl": N(admit=FACTS, disks=(), background_memory_max=cap)})
+        with mock.patch("sys.stderr") as err:
+            runclass.run_classed(m, "wsl", klass, ["echo", "hi"], state_dir=self.d + "/s", textfile_dir=self.d + "/t",
+                                 cwd="/tmp", environ=environ or {}, popen=P, available=available, suffix="def456",
+                                 admit_wait_fn=lambda *a, **k: None, **kw)
+        return popped[0], "".join(str(c.args[0]) for c in err.write.call_args_list)
+
+    def capped(self, argv):
+        return [a for a in argv if a.startswith("--property=Memory")]
+
+    def test_background_gets_the_machine_default_and_says_so(self):
+        (argv, k), err = self.run_linux("background")
+        self.assertEqual(self.capped(argv), ["--property=MemoryMax=8589934592", "--property=MemorySwapMax=0"])
+        self.assertEqual(k["env"][runclass.SCOPE_ENV], "background:def456:1")
+        self.assertIn("memory cap 8G (default for background; --memory-max to change)", err)
+        (argv, _), err = self.run_linux("background", cap=1536 * 1024 ** 2)
+        self.assertEqual(self.capped(argv)[0], "--property=MemoryMax=1610612736")
+        self.assertIn("memory cap 1536M (default", err)
+
+    def test_other_classes_get_no_default_and_no_line(self):
+        for klass in ("urgent", "normal", "gpu"):
+            (argv, k), err = self.run_linux(klass)
+            self.assertEqual((self.capped(argv), err), ([], ""), klass)
+            self.assertEqual(k["env"][runclass.SCOPE_ENV], f"{klass}:def456:0")
+            (argv, _), err = self.run_linux(klass, memory_max=1 << 30)
+            self.assertEqual((len(self.capped(argv)), err), (2, ""), klass)
+
+    def test_a_given_size_overrides_and_none_removes_the_cap(self):
+        (argv, _), err = self.run_linux("background", memory_max=16 * 1024 ** 3)
+        self.assertEqual(self.capped(argv)[0], "--property=MemoryMax=17179869184")
+        self.assertIn("memory cap 16G (--memory-max)", err)
+        for kw in ({"memory_max": 0}, {"cap": None}):
+            (argv, k), err = self.run_linux("background", **kw)
+            self.assertEqual((self.capped(argv), err), ([], ""), kw)
+            self.assertEqual(k["env"][runclass.SCOPE_ENV], "background:def456:0")
+
+    def test_without_a_scope_the_default_is_reported_as_not_applied(self):
+        _, err = self.run_linux("background", available=False)
+        self.assertIn("memory cap 8G needs a systemd scope and is not applied", err)
+        self.assertNotIn("default for background", err)
+
+    def run_win(self, klass, rc, job, **kw):
+        class P:
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self, timeout=None):
+                return rc
+        with mock.patch.object(runclass, "is_windows", return_value=True), mock.patch("sys.stderr") as err, \
+                mock.patch("stile.winjob.Job.open", return_value=job) as opened:
+            runclass.run_classed(M, "wsl", klass, ["tool"], state_dir=self.d + "/s", textfile_dir=self.d + "/t",
+                                 cwd=os.getcwd(), environ={}, popen=P, admit_wait_fn=lambda *a, **k: None, **kw)
+        return opened.call_args.args[1], "".join(str(c.args[0]) for c in err.write.call_args_list)
+
+    def test_windows_caps_the_job_and_names_the_cap_when_the_run_dies_at_it(self):
+        hit = FakeJob(figures=(1, 8 * 1024 ** 3 - 1, 1, 2))
+        cap, err = self.run_win("background", 1, hit)
+        self.assertEqual(cap, 8 * 1024 ** 3)
+        self.assertIn("hit its memory cap of 8G", err)
+        self.assertIn("--memory-max none", err)
+        cap, err = self.run_win("background", 1, FakeJob(figures=(1, 100, 1, 2)))
+        self.assertNotIn("hit its memory cap", err)
+        cap, err = self.run_win("background", 0, FakeJob(), memory_max=0)
+        self.assertEqual((cap, err), (None, ""))
+        cap, err = self.run_win("background", 0, None)
+        self.assertIn("the memory cap of 8G is not applied", err)
+
+    def run_wrapper(self, rc, events, limit="2147483648", rid=None):
+        scope = self.d + "/stile-background-r-w-nopane-k-def456.scope"
+        os.makedirs(scope, exist_ok=True)
+        for name, text in (("memory.max", limit), ("memory.events", events)):
+            with open(os.path.join(scope, name), "w") as f:
+                f.write(text + "\n")
+
+        class P:
+            stdout = stderr = None
+
+            def __init__(self, argv, **k):
+                pass
+
+            def wait(self):
+                return rc
+        argv = ["--class", "background", "--repo", "r", "--kind", "k", "--state", self.d + "/s", "--textfile",
+                self.d + "/t", *(["--run-id", rid] if rid else []), "--", "x"]
+        with mock.patch.dict(os.environ, {runclass.SCOPE_ENV: "background:def456:1"}), mock.patch("sys.stderr") as err, \
+                mock.patch.object(results.Tee, "__init__", return_value=None), mock.patch.object(results.Tee, "close"), \
+                mock.patch.object(results, "update"), mock.patch.object(results, "finish"):
+            runclass.scope_main(argv, popen=P, cgroup=lambda: scope)
+        return "".join(str(c.args[0]) for c in err.write.call_args_list)
+
+    @unittest.skipUnless(LINUX, "cgroups")
+    def test_a_run_the_kernel_killed_at_its_cap_says_so(self):
+        err = self.run_wrapper(-9, "oom 1\noom_kill 1")
+        self.assertIn("hit its memory cap of 2G", err)
+        self.assertIn("--memory-max none", err)
+        for rc, events, limit in ((1, "oom 0\noom_kill 1", "2147483648"),  # the machine ran out, not the cap
+                                  (1, "oom 0\noom_kill 0", "2147483648"), (0, "oom 1\noom_kill 1", "2147483648"),
+                                  (1, "oom 1\noom_kill 1", "max")):
+            self.assertNotIn("memory cap", self.run_wrapper(rc, events, limit), (rc, events, limit))
+
+    @unittest.skipUnless(LINUX, "cgroups")
+    def test_a_keyed_run_killed_at_its_cap_says_so_in_its_log(self):
+        os.makedirs(os.path.dirname(results.log_path(self.d + "/s", "r1")), exist_ok=True)
+        self.run_wrapper(-9, "oom 1\noom_kill 1", rid="r1")
+        with open(results.log_path(self.d + "/s", "r1"), encoding="utf-8") as f:
+            self.assertIn("hit its memory cap of 2G", f.read())
 
 
 class FakeJob:

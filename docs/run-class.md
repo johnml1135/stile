@@ -114,18 +114,28 @@ killed the command keeps running, as a systemd scope outlives its wrapper on Lin
 
 ## Memory cap
 
-`--memory-max SIZE` (K, M or G suffix, powers of 1024; default none) caps the command's memory. On Linux it is the scope's
-`MemoryMax` with `MemorySwapMax=0`, a hard cap: no swap (the kernel OOM-kills inside the scope when it is hit; without systemd it is not applied and a warning says so).
-On Windows it is the job's memory limit: the command's allocations fail past it. If the command exits non-zero with the
-job's peak at the limit, the exit record carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in
-`run-class.json`). Linux does not set the reason.
+`--memory-max SIZE` (K, M or G suffix, powers of 1024) caps the command's memory; `--memory-max none` (or `off`) means no cap,
+in any class. Without the option a `background` run gets the machine file's `background_memory_max` for its placement
+(default `"8G"`; `"off"` for none; below `1G` is refused). `urgent`, `normal` and `gpu` runs have no default. A `background`
+run that has a cap says so on stderr when it starts, for example
+`stile run: memory cap 8G (default for background; --memory-max to change)`.
+
+On Linux the cap is the scope's `MemoryMax` with `MemorySwapMax=0`, a hard cap: no swap (the kernel OOM-kills inside the scope
+when it is hit; without systemd it is not applied and a warning says so). On Windows it is the job's memory limit: the
+command's allocations fail past it.
+
+A run that exits non-zero after reaching its cap says so on stderr, naming the cap and `--memory-max`; a keyed or detached run
+also gets that line in its log. Linux reads this from the scope's `memory.events` (`oom` and `oom_kill`), so a kill because the
+whole machine ran out of memory is not reported as the cap. Windows takes a job peak of at least 90% of the limit, and there
+the exit record also carries `exit_reason` `memory-max` (`last_exit_reason` and `exit_reasons` counts in `run-class.json`).
+Linux does not set the reason.
 
 ## Nested runs
 
 A `stile run --class X` started inside an admitted `stile run --class` (a gate that wraps each stage, a build that calls a
 wrapped tool) runs its command in place: no admission, no new scope or Job Object, and no second exit record or metric row. The command's exit code and output pass through unchanged. The outer run's class governs.
 
-The outer run puts `STILE_RUN_SCOPE=<class>:<run id>:<1 if it has --memory-max, else 0>` in its command's environment (Linux only
+The outer run puts `STILE_RUN_SCOPE=<class>:<run id>:<1 if it has a memory cap, given or default, else 0>` in its command's environment (Linux only
 when the run really got a scope). The marker alone is not trusted, because a daemon started from inside a run inherits it:
 
 - Linux: this process's cgroup (`/proc/self/cgroup`) must still be the outer run's `stile-<class>-...-<run id>.scope`. A daemon
@@ -134,8 +144,8 @@ when the run really got a scope). The marker alone is not trusted, because a dae
   membership is not checked.
 
 The inner class may be the same, lower or higher. A higher one (urgent inside background) also runs in place and prints one stderr
-note that the outer class is kept. `--memory-max` on the inner run is ignored with a stderr note: the outer run's cap governs when it
-has one, otherwise there is none.
+note that the outer class is kept. The inner run gets no default cap. `--memory-max` on the inner run is ignored with a stderr note: the outer run's cap governs
+when it has one, otherwise there is none (`--memory-max none` inside an uncapped run says nothing).
 
 ## Keys, results and detached runs
 
@@ -174,7 +184,7 @@ folder name, so two subfolders, or two repos of one name, otherwise share result
   the last 512 KiB are kept). The command therefore sees no terminal on them, and it goes on if the reader goes away. A
   process it leaves behind that still writes to them after the command ends gets a broken pipe.
 - `--detach` (Linux only) records the run, starts it as the user service `stile-detached-<id>.service`, prints the id and
-  returns 0. The unit is admitted like any run and runs in the same class scope with the same `--memory-max`; stopping the
+  returns 0. The unit is admitted like any run and runs in the same class scope with the same `--memory-max` (or, for `background`, the default cap); stopping the
   unit stops the run. With `--reuse-pass`, the unit does the reusing or joining. The unit gets the argv and environment
   from a job file (mode 0600) under `$XDG_RUNTIME_DIR`, removed once read or on any failure, and swept by a later keyed,
   detached or result call when its run is dead. Without `XDG_RUNTIME_DIR`, `--detach` is refused.

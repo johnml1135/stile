@@ -505,6 +505,23 @@ class FactsTest(unittest.TestCase):
         self.assertIn("\"merge\": \"wsl\"", text)
 
 
+class BackgroundMemoryMaxTest(unittest.TestCase):
+    def test_default_off_own_size_and_a_floor_of_1g_per_placement(self):
+        def load_(p, value=None):
+            raw = min_raw()
+            if value is not None:
+                raw["placements"][p]["background_memory_max"] = value
+            return validate(raw, source="t").placements[p].background_memory_max
+        for p in ("windows", "wsl"):
+            self.assertEqual(load_(p), 8 * 2 ** 30, p)
+            self.assertEqual(load_(p, "1G"), 2 ** 30)
+            self.assertEqual(load_(p, "20G"), 20 * 2 ** 30)
+            self.assertIsNone(load_(p, "off"))
+            for value in ("8", "120M", "1023M", "none", 8, "infinity"):
+                bad(self, lambda raw: raw["placements"][p].update(background_memory_max=value),
+                    needle=f"placements.{p}.background_memory_max")
+
+
 class AgyPruneConfigTest(unittest.TestCase):
     def test_defaults_and_overrides(self):
         from stile.machine import AgyPruneFacts
