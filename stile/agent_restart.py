@@ -32,7 +32,10 @@ READY_POLL_S = 0.5
 DEFAULT_TIMEOUT_S = 45.0
 HERDR_TIMEOUT_S = 15.0
 
-_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "--session-id"})
+_STRIP_VALUE_FLAGS = frozenset({
+    "-r", "--resume", "--conversation", "--session-id",
+    "-i", "--prompt-interactive", "-p", "--print", "--prompt",
+})
 _STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--fork-session"})
 _VALUE_FLAGS = frozenset({
     "--model",
@@ -62,6 +65,11 @@ _VALUE_FLAGS = frozenset({
     "--config",
     "--max-budget-usd",
     "--fallback-model",
+    "--project",
+    "--log-file",
+    "--json-schema",
+    "--print-timeout",
+    "--hub-port",
 })
 
 _RULE_RE = re.compile(r"^\s*[─━═-]{10,}\s*$")
@@ -71,6 +79,7 @@ _SUBAGENT_PANEL_RE = re.compile(r"^\s*●\s*Agent\(")
 _AGY_CONV_RE = re.compile(r"\bagy\s+--conversation[= ]([0-9a-fA-F-]{8,})")
 _MODAL_PATTERNS = (
     re.compile(r"\bdo you want to proceed\b", re.IGNORECASE),
+    re.compile(r"\btrust (this|the) (folder|directory|workspace)\b", re.IGNORECASE),
     re.compile(r"\ballow once\b", re.IGNORECASE),
     re.compile(r"\ballow always\b", re.IGNORECASE),
     re.compile(r"\bpermission required\b", re.IGNORECASE),
@@ -211,7 +220,11 @@ def build_fresh_command(
             i += 1
             continue
         if tok in _STRIP_VALUE_FLAGS:
-            i += 2
+            # Do not eat the next flag when a value flag such as `-r` or `--resume` is used bare.
+            if i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
             continue
         if any(tok.startswith(flag + "=") for flag in _STRIP_VALUE_FLAGS):
             i += 1
@@ -253,21 +266,34 @@ def default_handoff_prompt(kind: str, old_swap_mb: float, old_rss_mb: float, old
 
 # ---------------------------------------------------------------- safety checks
 
-def _composer_has_draft(lines: list[str]) -> bool:
-    """Return True if the bottom composer prompt (`>` or `❯`) contains non-empty user text."""
-    # Prefer the region between the last two horizontal box rules (both claude and agy frame the composer this way).
+def _find_composer_box(lines: list[str]) -> tuple[int, int, list[str]] | None:
+    """Scan horizontal-rule pairs bottom-up to locate the composer box containing a `_PROMPT_RE` line."""
     rules = [idx for idx, line in enumerate(lines) if _RULE_RE.match(line)]
-    if len(rules) >= 2:
-        box = lines[rules[-2] + 1:rules[-1]]
-        for idx, line in enumerate(box):
-            m = _PROMPT_RE.match(line)
-            if m:
-                if m.group(1).strip():
-                    return True
-                if any(extra.strip() for extra in box[idx + 1:]):
-                    return True
-                return False
-        # When the box is empty or has a footer between rules, fall through to checking the last few lines.
+    for j in range(len(rules) - 2, -1, -1):
+        top, bot = rules[j], rules[j + 1]
+        box = lines[top + 1:bot]
+        if any(_PROMPT_RE.match(line) for line in box):
+            return top, bot, box
+    return None
+
+
+def _box_has_draft(box: list[str]) -> bool:
+    for idx, line in enumerate(box):
+        m = _PROMPT_RE.match(line)
+        if m:
+            if m.group(1).strip():
+                return True
+            if any(extra.strip() for extra in box[idx + 1:]):
+                return True
+            return False
+    return False
+
+
+def _composer_has_draft(lines: list[str]) -> bool:
+    """Return True if the composer prompt (`>` or `❯`) contains non-empty user text."""
+    found = _find_composer_box(lines)
+    if found is not None:
+        return _box_has_draft(found[2])
     tail = lines[-12:]
     for line in reversed(tail):
         m = _PROMPT_RE.match(line)
@@ -276,15 +302,22 @@ def _composer_has_draft(lines: list[str]) -> bool:
     return False
 
 
-def _has_ready_prompt(text: str) -> bool:
-    """Return True when the pane shows an empty composer prompt (`>` or `❯`)."""
-    lines = text.splitlines()
-    tail = lines[-12:]
-    for line in reversed(tail):
-        m = _PROMPT_RE.match(line)
-        if m:
-            return not m.group(1).strip()
-    return False
+def _has_framed_empty_composer(text: str) -> bool:
+    """Return True when the pane shows a framed composer box with an empty prompt (`>` or `❯`)."""
+    found = _find_composer_box(text.splitlines())
+    if found is None:
+        return False
+    return not _box_has_draft(found[2])
+
+
+def _has_modal(lines: list[str]) -> bool:
+    """Return True if a modal/approval/question dialog is visible (skipping assistant prose above a composer box)."""
+    found = _find_composer_box(lines)
+    if found is not None:
+        zone_text = "\n".join(lines[found[0]:])
+    else:
+        zone_text = "\n".join(lines[-12:])
+    return any(pat.search(zone_text) for pat in _MODAL_PATTERNS)
 
 
 def check_screen_safety(text: str | None) -> list[str]:
@@ -304,19 +337,8 @@ def check_screen_safety(text: str | None) -> list[str]:
     elif any(_SUBAGENT_PANEL_RE.match(line) for line in lines[-8:]):
         reasons.append("active subagent panel visible")
 
-    modal_zone = lines[-12:]
-    # Narrow to below the last rule when present so old scrollback does not trigger false positives.
-    rules = [idx for idx, line in enumerate(modal_zone) if _RULE_RE.match(line)]
-    if rules and rules[-1] < len(modal_zone) - 1:
-        after_rule = modal_zone[rules[-1] + 1:]
-        # Keep lines above too if only a 1-line footer sits after the last rule.
-        zone_text = "\n".join(modal_zone if len(after_rule) <= 2 else after_rule)
-    else:
-        zone_text = "\n".join(modal_zone)
-    for pat in _MODAL_PATTERNS:
-        if pat.search(zone_text):
-            reasons.append("modal/approval/question dialog visible")
-            break
+    if _has_modal(lines):
+        reasons.append("modal/approval/question dialog visible")
 
     return reasons
 
@@ -476,8 +498,10 @@ def wait_for_agent_ready(
     pane_env: tuple[str, ...],
     timeout_s: float,
     deps: RestartDeps,
+    *,
+    old_session_id: str | None = None,
 ) -> tuple[int | None, bool]:
-    """Poll until a fresh agent PID (!= old_pid) appears in `pane_id` and reports ready."""
+    """Poll until a fresh agent PID (!= old_pid) appears in `pane_id` with a framed empty composer and no modal."""
     deadline = deps.clock() + timeout_s
     new_pid: int | None = None
     while True:
@@ -488,11 +512,19 @@ def wait_for_agent_ready(
         if new_pid is not None:
             h_agents = ram.fetch_herdr_map("agent", "agents", run=deps.run)
             entry = h_agents.get(pane_id)
-            if entry and entry.get("agent_status") in ("idle", "done"):
-                return new_pid, True
-            screen = herdr_pane_read(pane_id, lines=15, run=deps.run)
-            if screen and _has_ready_prompt(screen):
-                return new_pid, True
+            herdr_ok = True
+            if entry is not None:
+                status = entry.get("agent_status")
+                if status not in ("idle", "done"):
+                    herdr_ok = False
+                sess = entry.get("agent_session")
+                cur_sid = sess.get("value") if isinstance(sess, dict) else None
+                if old_session_id and isinstance(cur_sid, str) and cur_sid == old_session_id:
+                    herdr_ok = False
+            if herdr_ok:
+                screen = herdr_pane_read(pane_id, lines=30, run=deps.run)
+                if screen and _has_framed_empty_composer(screen) and not _has_modal(screen.splitlines()):
+                    return new_pid, True
         if deps.clock() >= deadline:
             return new_pid, False
         deps.sleep(READY_POLL_S)
@@ -536,6 +568,12 @@ def evaluate_pane(
     if pane_row is None or pane_row.get("kind") not in ("claude", "agy") or not pane_row.get("pid"):
         return [f"pane {pane_id} has no live claude/agy process"], True
 
+    old_pid = int(pane_row["pid"])
+    live_comm = deps.reader.comm(old_pid) or ""
+    live_argv = deps.reader.argv(old_pid)
+    if live_argv is None or ram.detect_agent_kind(live_comm, live_argv) not in ("claude", "agy"):
+        return [f"pid {old_pid} in pane {pane_id} is not a verified claude/agy process"], True
+
     reasons: list[str] = []
     h_agent = herdr_agents.get(pane_id) or {}
     state = h_agent.get("agent_status") or pane_row.get("state")
@@ -544,7 +582,10 @@ def evaluate_pane(
 
     if not force:
         screen = herdr_pane_read(pane_id, lines=30, run=deps.run)
-        reasons.extend(check_screen_safety(screen))
+        if screen is None:
+            reasons.append("cannot read pane screen to verify safety (pass --force to override)")
+        else:
+            reasons.extend(check_screen_safety(screen))
 
     if not force:
         children = find_live_children(pane_row["pid"], deps.reader)
@@ -590,7 +631,18 @@ def restart_one_pane(
     old_swap_mb = float(pane_row["swap_mb"])
     old_rss_mb = float(pane_row["rss_mb"])
     cwd = deps.reader.cwd(old_pid)
-    argv = deps.reader.argv(old_pid) or [kind]
+    argv = deps.reader.argv(old_pid)
+    if not argv:
+        return {
+            "pane": pane_id,
+            "status": "error",
+            "kind": kind,
+            "old_pid": old_pid,
+            "old_swap_mb": old_swap_mb,
+            "old_rss_mb": old_rss_mb,
+            "old_session_id": None,
+            "error": f"cannot read cmdline for pid {old_pid} (process may have exited)",
+        }
     env = deps.reader.environ(old_pid) or {}
     h_agent = herdr_agents.get(pane_id)
     old_session_id = find_old_session_id(
@@ -643,7 +695,9 @@ def restart_one_pane(
             "error": f"failed to launch fresh agent: {launch_err}",
         }
 
-    new_pid, ready = wait_for_agent_ready(pane_id, old_pid, m.agents.pane_env, timeout_s, deps)
+    new_pid, ready = wait_for_agent_ready(
+        pane_id, old_pid, m.agents.pane_env, timeout_s, deps, old_session_id=old_session_id,
+    )
     if not ready:
         return {
             "pane": pane_id,
@@ -736,7 +790,12 @@ def run_restart(
         targets = list(dict.fromkeys(normalize_pane_id(x) for x in panes))
 
     after = before
-    for pane_id in targets:
+    for idx, pane_id in enumerate(targets):
+        if idx > 0 and not dry_run:
+            herdr_agents = ram.fetch_herdr_map("agent", "agents", run=d.run)
+            herdr_panes = ram.fetch_herdr_map("pane", "panes", run=d.run)
+            fresh = _collect(m, p, d, herdr_agents=herdr_agents, herdr_panes=herdr_panes)
+            pane_map = {row["pane"]: row for row in fresh["panes"]}
         row = pane_map.get(pane_id)
         outcome = restart_one_pane(
             pane_id,

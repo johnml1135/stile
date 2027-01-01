@@ -167,19 +167,32 @@ class RamReader:
 
 # ---------------------------------------------------------------- host & gate math
 
-def parse_host_memory(meminfo_text: str) -> dict:
-    """Parse /proc/meminfo into host RAM/swap figures in MB."""
+def _parse_host_kb(meminfo_text: str) -> dict[str, int]:
+    """Extract unrounded RAM/swap kB counters from /proc/meminfo."""
     kb = admit._parse_meminfo_kb(meminfo_text)
     mem_total_kb = kb.get("MemTotal", 0)
     mem_avail_kb = kb.get("MemAvailable", 0)
     swap_total_kb = kb.get("SwapTotal", 0)
     swap_free_kb = kb.get("SwapFree", 0)
-    swap_used_kb = max(0, swap_total_kb - swap_free_kb)
     return {
-        "mem_total_mb": round(mem_total_kb / 1024.0, 1),
-        "mem_available_mb": round(mem_avail_kb / 1024.0, 1),
+        "mem_total_kb": mem_total_kb,
+        "mem_avail_kb": mem_avail_kb,
+        "swap_total_kb": swap_total_kb,
+        "swap_free_kb": swap_free_kb,
+        "swap_used_kb": max(0, swap_total_kb - swap_free_kb),
+    }
+
+
+def parse_host_memory(meminfo_text: str) -> dict:
+    """Parse /proc/meminfo into host RAM/swap figures in MB (rounded for display/JSON)."""
+    raw = _parse_host_kb(meminfo_text)
+    swap_total_kb = raw["swap_total_kb"]
+    swap_used_kb = raw["swap_used_kb"]
+    return {
+        "mem_total_mb": round(raw["mem_total_kb"] / 1024.0, 1),
+        "mem_available_mb": round(raw["mem_avail_kb"] / 1024.0, 1),
         "swap_total_mb": round(swap_total_kb / 1024.0, 1),
-        "swap_free_mb": round(swap_free_kb / 1024.0, 1),
+        "swap_free_mb": round(raw["swap_free_kb"] / 1024.0, 1),
         "swap_used_mb": round(swap_used_kb / 1024.0, 1),
         "swap_used_pct": round(100.0 * swap_used_kb / swap_total_kb, 1) if swap_total_kb > 0 else 0.0,
     }
@@ -189,35 +202,47 @@ def _mb_to_drop_strictly_below(current_mb: float, limit_mb: float) -> int:
     diff = current_mb - limit_mb
     if diff < 0:
         return 0
-    if diff == 0:
-        return 1
-    return int(math.ceil(diff))
+    return int(math.floor(diff)) + 1
 
 
-def _eval_tier(host: dict, reserve_mem_gb: float, swap_limit: float) -> dict:
-    mem_total_mb = host["mem_total_mb"]
-    mem_avail_mb = host["mem_available_mb"]
-    swap_total_mb = host["swap_total_mb"]
-    swap_used_mb = host["swap_used_mb"]
-    reserve_mb = reserve_mem_gb * 1024.0
-    short_below_mb = reserve_mb + admit.MEM_SHORT_SHARE * mem_total_mb
-    mem_short = mem_total_mb > 0 and mem_avail_mb < short_below_mb
+def _host_to_kb(host: dict, raw_kb: dict[str, int] | None) -> dict[str, float]:
+    if raw_kb is not None:
+        return {k: float(v) for k, v in raw_kb.items()}
+    return {
+        "mem_total_kb": host["mem_total_mb"] * 1024.0,
+        "mem_avail_kb": host["mem_available_mb"] * 1024.0,
+        "swap_total_kb": host["swap_total_mb"] * 1024.0,
+        "swap_free_kb": host["swap_free_mb"] * 1024.0,
+        "swap_used_kb": host["swap_used_mb"] * 1024.0,
+    }
+
+
+def _eval_tier(kb: dict[str, float], reserve_mem_gb: float, swap_limit: float) -> dict:
+    mem_total_kb = kb["mem_total_kb"]
+    mem_avail_kb = kb["mem_avail_kb"]
+    swap_total_kb = kb["swap_total_kb"]
+    swap_used_kb = kb["swap_used_kb"]
+    reserve_kb = reserve_mem_gb * 1024.0 * 1024.0
+    short_below_kb = reserve_kb + admit.MEM_SHORT_SHARE * mem_total_kb
+    mem_short = mem_total_kb > 0 and mem_avail_kb < short_below_kb
 
     reasons: list[str] = []
     ram_to_free_mb = 0
     swap_to_free_mb = 0
 
-    if mem_avail_mb < reserve_mb:
-        ram_to_free_mb = int(math.ceil(reserve_mb - mem_avail_mb))
-        reasons.append(f"RAM {mem_avail_mb / 1024:.1f} GB free < {reserve_mem_gb:g} GB reserve")
+    if mem_avail_kb < reserve_kb:
+        ram_to_free_mb = int(math.ceil((reserve_kb - mem_avail_kb) / 1024.0))
+        reasons.append(f"RAM {mem_avail_kb / (1024 * 1024):.1f} GB free < {reserve_mem_gb:g} GB reserve")
 
-    if mem_short and swap_total_mb > 0:
-        frac = swap_used_mb / swap_total_mb
+    if mem_short and swap_total_kb > 0:
+        frac = swap_used_kb / swap_total_kb
         if frac >= swap_limit:
-            swap_to_free_mb = _mb_to_drop_strictly_below(swap_used_mb, swap_limit * swap_total_mb)
+            swap_to_free_mb = _mb_to_drop_strictly_below(
+                swap_used_kb / 1024.0, (swap_limit * swap_total_kb) / 1024.0,
+            )
             reasons.append(
-                f"swap {swap_used_mb / 1024:.1f}/{swap_total_mb / 1024:.1f} GB "
-                f"({frac * 100:.0f}% >= {swap_limit * 100:.0f}%) while RAM short (< {short_below_mb / 1024:.1f} GB)"
+                f"swap {swap_used_kb / (1024 * 1024):.1f}/{swap_total_kb / (1024 * 1024):.1f} GB "
+                f"({frac * 100:.0f}% >= {swap_limit * 100:.0f}%) while RAM short (< {short_below_kb / (1024 * 1024):.1f} GB)"
             )
 
     return {
@@ -229,20 +254,21 @@ def _eval_tier(host: dict, reserve_mem_gb: float, swap_limit: float) -> dict:
     }
 
 
-def compute_gate(host: dict, reserve_mem_gb: float) -> dict:
-    """Evaluate normal and urgent RAM/swap admission gates using `stile.admit`'s constants."""
-    mem_total_mb = host["mem_total_mb"]
-    mem_avail_mb = host["mem_available_mb"]
-    short_below_mb = reserve_mem_gb * 1024.0 + admit.MEM_SHORT_SHARE * mem_total_mb
-    mem_short = mem_total_mb > 0 and mem_avail_mb < short_below_mb
-    ram_to_exit_short_mb = int(math.ceil(short_below_mb - mem_avail_mb)) if mem_short else 0
+def compute_gate(host: dict, reserve_mem_gb: float, *, raw_kb: dict[str, int] | None = None) -> dict:
+    """Evaluate normal and urgent RAM/swap admission gates using `stile.admit`'s constants and unrounded kB math."""
+    kb = _host_to_kb(host, raw_kb)
+    mem_total_kb = kb["mem_total_kb"]
+    mem_avail_kb = kb["mem_avail_kb"]
+    short_below_kb = reserve_mem_gb * 1024.0 * 1024.0 + admit.MEM_SHORT_SHARE * mem_total_kb
+    mem_short = mem_total_kb > 0 and mem_avail_kb < short_below_kb
+    ram_to_exit_short_mb = int(math.ceil((short_below_kb - mem_avail_kb) / 1024.0)) if mem_short else 0
     return {
         "reserve_mem_gb": reserve_mem_gb,
-        "short_below_gb": round(short_below_mb / 1024.0, 2),
+        "short_below_gb": round(short_below_kb / (1024.0 * 1024.0), 2),
         "mem_short": mem_short,
         "ram_to_exit_short_mb": ram_to_exit_short_mb,
-        "normal": _eval_tier(host, reserve_mem_gb, admit.SWAP_USED_NORMAL),
-        "urgent": _eval_tier(host, reserve_mem_gb, admit.SWAP_USED_URGENT),
+        "normal": _eval_tier(kb, reserve_mem_gb, admit.SWAP_USED_NORMAL),
+        "urgent": _eval_tier(kb, reserve_mem_gb, admit.SWAP_USED_URGENT),
     }
 
 
@@ -291,10 +317,11 @@ class ProcRow:
 def detect_agent_kind(comm: str, argv: Iterable[str]) -> str | None:
     """Return 'claude' or 'agy' if the process is one of those interactive CLIs, else None."""
     args = list(argv)
-    base0 = os.path.basename(args[0]) if args else ""
+    raw0 = args[0].replace("\\", "/") if args else ""
+    base0 = os.path.basename(raw0) if raw0 else ""
     if comm == "agy" or base0 == "agy":
         return "agy"
-    if comm == "claude" or base0 == "claude":
+    if comm == "claude" or base0 == "claude" or "/claude/versions/" in raw0:
         return "claude"
     if base0 in ("node", "nodejs") and len(args) >= 2:
         script = args[1].replace("\\", "/")
@@ -406,8 +433,10 @@ def collect_ram(
     pane_env = m.agents.pane_env
     reserve_mem_gb = m.placements[p].admit.reserve_mem_gb
 
-    host = parse_host_memory(rd.meminfo())
-    gate = compute_gate(host, reserve_mem_gb)
+    meminfo_text = rd.meminfo()
+    raw_kb = _parse_host_kb(meminfo_text)
+    host = parse_host_memory(meminfo_text)
+    gate = compute_gate(host, reserve_mem_gb, raw_kb=raw_kb)
     dev_shm = rd.shm_usage()
     uptime = rd.uptime_s()
     hz = rd.clk_tck() or 100
@@ -458,7 +487,7 @@ def collect_ram(
         primary = _pick_primary(rows)
         h_agent = herdr_agents.get(pane_id) or {}
         h_pane = herdr_panes.get(pane_id) or {}
-        kind = primary.kind or (h_agent.get("agent") if h_agent.get("agent") in ("claude", "agy") else None)
+        kind = primary.kind
         swap_mb = round(sum(r.swap_kb for r in rows) / 1024.0, 1)
         rss_mb = round(sum(r.rss_kb for r in rows) / 1024.0, 1)
         age_s = round(max(0.0, uptime - primary.start_ticks / hz), 1) if uptime is not None else None

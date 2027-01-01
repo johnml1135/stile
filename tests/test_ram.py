@@ -131,7 +131,7 @@ class GateMathTest(unittest.TestCase):
         gate = ram.compute_gate(host, reserve_mem_gb=6.0)
         self.assertTrue(gate["mem_short"])
         self.assertEqual(gate["normal"]["status"], "BLOCKED")
-        self.assertEqual(gate["normal"]["swap_to_free_mb"], 512)  # 4096 - 3584 = 512 MB
+        self.assertEqual(gate["normal"]["swap_to_free_mb"], 513)  # strictly below 3584 MB (4096 - 513 = 3583)
         self.assertEqual(gate["normal"]["ram_to_free_mb"], 0)
         self.assertEqual(gate["ram_to_exit_short_mb"], 6144)
         self.assertEqual(gate["urgent"]["status"], "OPEN")
@@ -152,6 +152,27 @@ class GateMathTest(unittest.TestCase):
         gate = ram.compute_gate(host, reserve_mem_gb=6.0)
         self.assertEqual(gate["normal"]["status"], "BLOCKED")
         self.assertEqual(gate["normal"]["swap_to_free_mb"], 1)
+
+    def test_unrounded_kb_math_matches_admit_without_rounding_drift(self):
+        # Swap used = 3670016 / 10485760 = 35.0% exactly (no drift from rounded MB).
+        # Offset by -1 kB: strictly below 35% -> OPEN, even though rounded MB would round to equal.
+        text = (
+            "MemTotal:       33554432 kB\n"
+            "MemAvailable:    8388608 kB\n"
+            "SwapTotal:      10485760 kB\n"
+            "SwapFree:        6815745 kB\n"
+        )
+        raw_kb = ram._parse_host_kb(text)
+        host = ram.parse_host_memory(text)
+        gate = ram.compute_gate(host, reserve_mem_gb=6.0, raw_kb=raw_kb)
+        self.assertEqual(gate["normal"]["status"], "OPEN")
+
+    def test_detect_agent_kind_native_claude_versions(self):
+        self.assertEqual(
+            ram.detect_agent_kind("2.1.12", ["/home/u/.local/share/claude/versions/2.1.12", "--model", "opus"]),
+            "claude",
+        )
+        self.assertIsNone(ram.detect_agent_kind("node", ["node", "mcp-server.js"]))
 
 
 class CollectAndRenderTest(unittest.TestCase):
@@ -236,6 +257,16 @@ class CollectAndRenderTest(unittest.TestCase):
         # Non-pane top: indexer (250 swap) then rustc (80 swap, 1200 rss); tiny excluded.
         self.assertEqual([r["pid"] for r in data["other_top"]], [70, 50])
         self.assertEqual(data["other_top"][1]["scope"], "run-999.scope")
+
+    def test_collect_ram_does_not_label_non_agent_from_stale_herdr(self):
+        cg = "/user.slice/user-1000.slice/user@1000.service/stile.slice/stile-agents.slice/pane-w9-p9.scope"
+        rd = FakeRamReader(
+            make_meminfo(),
+            procs={90: proc(comm="node", argv=["node", "mcp.js"], cgroup=cg, swap_mb=200, rss_mb=100)},
+        )
+        herdr_agents = {"w9:p9": {"pane_id": "w9:p9", "agent": "claude", "agent_status": "idle"}}
+        data = ram.collect_ram(self.m, "wsl", reader=rd, herdr_agents=herdr_agents, herdr_panes={})
+        self.assertIsNone(data["panes"][0]["kind"])
 
     def test_other_top_capped_at_8(self):
         procs = {

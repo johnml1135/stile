@@ -77,7 +77,7 @@ class HelperTest(unittest.TestCase):
 
     def test_find_old_session_id_claude_and_agy(self):
         def fake_json(path):
-            if path == "/home/u/.claude-alt/sessions/111.json":
+            if path.replace("\\", "/") == "/home/u/.claude-alt/sessions/111.json":
                 return {"sessionId": "claude-sess-42"}
             return None
 
@@ -102,6 +102,25 @@ class HelperTest(unittest.TestCase):
             ),
             "uuid-herdr",
         )
+
+    def test_build_fresh_command_agy_flags_and_bare_resume(self):
+        cmd = ar.build_fresh_command(
+            "agy",
+            [
+                "agy", "-i", "old interactive prompt", "--prompt-interactive=hi",
+                "-p", "oneshot", "--print", "other", "--prompt", "task",
+                "--project", "demo", "--log-file", "/tmp/agy.log",
+                "--json-schema", "schema.json", "--print-timeout", "60",
+                "--hub-port", "9999", "--model", "gemini-pro",
+            ],
+        )
+        self.assertEqual(
+            cmd,
+            "agy --project demo --log-file /tmp/agy.log --json-schema schema.json "
+            "--print-timeout 60 --hub-port 9999 --model gemini-pro",
+        )
+        bare = ar.build_fresh_command("claude", ["claude", "--resume", "--model", "opus", "-r", "--effort", "high"])
+        self.assertEqual(bare, "claude --model opus --effort high")
 
     def test_default_handoff_prompt_is_concise(self):
         text = ar.default_handoff_prompt("agy", 950.4, 1200.2, "abc-123")
@@ -153,9 +172,26 @@ class ScreenSafetyTest(unittest.TestCase):
         reasons = ar.check_screen_safety(screen)
         self.assertTrue(any("subagent" in r for r in reasons), reasons)
 
+    def test_panel_below_composer_still_detects_draft_and_prose_above_ignored(self):
+        screen = (
+            "Assistant prose: Do you want to proceed? Trust this folder.\n"
+            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "unfinished second line\n"
+            "────────────────────────────────────────\n"
+            "  Task panel row 1\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts\n"
+        )
+        reasons = ar.check_screen_safety(screen)
+        self.assertIn("unsent draft in composer", reasons)
+        self.assertFalse(any("modal" in r for r in reasons), reasons)
+
     def test_modal_dialogs_detected(self):
         for modal in (
             "Do you want to proceed?\n1. Yes\n2. No\n",
+            "Trust this folder?\n1. Yes\n2. No\n",
             "Run command?\nAllow once   Allow always   Deny\n",
             "Continue? [y/N]\n",
             "Select option  ↑/↓ to navigate  Esc to cancel\n",
@@ -175,22 +211,37 @@ class RestartFlowTest(unittest.TestCase):
     def _cg(self, pane):
         return f"/user.slice/user-1000.slice/user@1000.service/stile.slice/stile-agents.slice/pane-{pane.replace(':', '-')}.scope"
 
-    def _make_run(self, herdr_agents, *, screen="", exit_text="", launch_rc=0, prompt_rc=0, calls=None,
-                  on_launch=None, post_launch_status="idle"):
+    IDLE_SCREEN = "────────────────────────\n>\n────────────────────────\n? for shortcuts\n"
+
+    def _make_run(self, herdr_agents, *, screen=IDLE_SCREEN, exit_text="", launch_rc=0, prompt_rc=0, calls=None,
+                  on_launch=None, post_launch_status="idle", read_rc=0, post_session_id=None,
+                  agents_fn=None):
         calls = calls if calls is not None else []
         launched = {"done": False}
 
         def fake_run(argv, **kw):
             calls.append(list(argv))
             if argv[:3] == ["herdr", "agent", "list"]:
-                agents = list(herdr_agents.values())
-                if launched["done"]:
-                    agents = [{**a, "agent_status": post_launch_status} for a in agents]
+                if agents_fn is not None:
+                    agents = agents_fn(launched["done"])
+                else:
+                    agents = list(herdr_agents.values())
+                    if launched["done"]:
+                        agents = [
+                            {
+                                **a,
+                                "agent_status": post_launch_status,
+                                **({"agent_session": {"value": post_session_id}} if post_session_id else {}),
+                            }
+                            for a in agents
+                        ]
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": {"agents": agents}}), stderr="")
             if argv[:3] == ["herdr", "pane", "list"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": {"panes": []}}), stderr="")
             if argv[:3] == ["herdr", "pane", "read"]:
                 src = argv[argv.index("--source") + 1] if "--source" in argv else "visible"
+                if src == "visible" and read_rc != 0:
+                    return subprocess.CompletedProcess(argv, read_rc, stdout="", stderr="pane read failed")
                 return subprocess.CompletedProcess(argv, 0, stdout=exit_text if src == "recent" else screen, stderr="")
             if argv[:3] == ["herdr", "pane", "run"]:
                 launched["done"] = True
@@ -418,6 +469,119 @@ class RestartFlowTest(unittest.TestCase):
         self.assertEqual(captured["prompt_override"], "Custom handoff instructions.")
         self.assertEqual(captured["panes"], ["w1:p1"])
         self.assertTrue(json.loads(out.getvalue())["ok"])
+
+    def test_screen_read_failure_fails_closed_without_force(self):
+        cg = self._cg("w1:p7")
+        procs = {70: proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=800, rss_mb=400)}
+        rd = FakeRamReader(make_meminfo(), procs=procs)
+        agents = {"w1:p7": {"pane_id": "w1:p7", "agent": "agy", "agent_status": "idle"}}
+        run, _ = self._make_run(agents, read_rc=1)
+        deps = ar.RestartDeps(reader=rd, run=run, killer=mock.Mock(), environ={})
+        res = ar.run_restart(self.m, "wsl", panes=["w1:p7"], until_open=False, dry_run=False, force=False,
+                             prompt_override=None, deps=deps)
+        self.assertEqual(res["_exit"], 1)
+        self.assertTrue(any("cannot read pane screen" in r for r in res["skipped"][0]["reasons"]))
+        deps.killer.assert_not_called()
+
+    def test_non_agent_pid_is_hard_blocked_even_with_force(self):
+        cg = self._cg("w1:p8")
+        procs = {80: proc(comm="node", argv=["node", "mcp-server.js"], cgroup=cg, swap_mb=900, rss_mb=500)}
+        rd = FakeRamReader(make_meminfo(), procs=procs)
+        agents = {"w1:p8": {"pane_id": "w1:p8", "agent": "claude", "agent_status": "idle"}}
+        run, _ = self._make_run(agents)
+        deps = ar.RestartDeps(reader=rd, run=run, killer=mock.Mock(), environ={})
+        pane_row = {"pane": "w1:p8", "pid": 80, "kind": "claude", "swap_mb": 900.0, "rss_mb": 500.0, "state": "idle"}
+        reasons, hard = ar.evaluate_pane("w1:p8", pane_row, agents, {}, force=True, deps=deps)
+        self.assertTrue(hard)
+        self.assertTrue(any("not a verified claude/agy process" in r for r in reasons), reasons)
+
+    def test_wait_for_agent_ready_rejects_stale_session_bare_prompt_and_trust_modal(self):
+        cg = self._cg("w1:p9")
+        procs = {91: proc(comm="agy", argv=["agy"], cgroup=cg)}
+        rd = FakeRamReader(make_meminfo(), procs=procs)
+        agents = {"w1:p9": {"pane_id": "w1:p9", "agent": "agy", "agent_status": "idle",
+                            "agent_session": {"value": "old-sid"}}}
+        # Stale session id still reported by herdr -> times out.
+        clock = FakeClock()
+        run_stale, _ = self._make_run(agents, screen=self.IDLE_SCREEN)
+        deps = ar.RestartDeps(reader=rd, run=run_stale, sleep=clock.sleep, clock=clock.now, environ={})
+        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        self.assertFalse(ready)
+
+        # Bare '>' in scrollback (not framed) -> times out.
+        clock = FakeClock()
+        agents_new = {"w1:p9": {"pane_id": "w1:p9", "agent": "agy", "agent_status": "idle",
+                                "agent_session": {"value": "new-sid"}}}
+        run_bare, _ = self._make_run(agents_new, screen="quoted text\n>\n")
+        deps = ar.RestartDeps(reader=rd, run=run_bare, sleep=clock.sleep, clock=clock.now, environ={})
+        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        self.assertFalse(ready)
+
+        # Startup trust modal -> times out.
+        clock = FakeClock()
+        run_modal, _ = self._make_run(agents_new, screen="Trust this folder?\n1. Yes\n2. No\n")
+        deps = ar.RestartDeps(reader=rd, run=run_modal, sleep=clock.sleep, clock=clock.now, environ={})
+        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        self.assertFalse(ready)
+
+        # Fresh session + framed empty composer + no modal -> ready!
+        clock = FakeClock()
+        run_ok, _ = self._make_run(agents_new, screen=self.IDLE_SCREEN)
+        deps = ar.RestartDeps(reader=rd, run=run_ok, sleep=clock.sleep, clock=clock.now, environ={})
+        new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        self.assertEqual((new_pid, ready), (91, True))
+
+    def test_until_open_refreshes_herdr_state_between_panes(self):
+        procs = {
+            10: proc(comm="agy", argv=["agy"], cgroup=self._cg("w1:p1"), swap_mb=2000, rss_mb=500),
+            20: proc(comm="agy", argv=["agy"], cgroup=self._cg("w1:p2"), swap_mb=1500, rss_mb=500),
+        }
+        rd = FakeRamReader(make_meminfo(mem_total_gb=32, mem_avail_gb=8, swap_total_gb=16, swap_free_gb=8), procs=procs)
+        clock = FakeClock()
+        p2_busy = {"flag": False}
+
+        def agents_fn(launched_done):
+            return [
+                {"pane_id": "w1:p1", "agent": "agy", "agent_status": "idle"},
+                {"pane_id": "w1:p2", "agent": "agy", "agent_status": "working" if p2_busy["flag"] else "idle"},
+            ]
+
+        def on_kill(pid, sig):
+            rd._procs.pop(pid, None)
+            # While p1 restarts, p2 starts working!
+            p2_busy["flag"] = True
+
+        def on_launch():
+            rd._procs[100] = proc(comm="agy", argv=["agy"], cgroup=self._cg("w1:p1"), swap_mb=0, rss_mb=100)
+
+        run, _ = self._make_run({}, agents_fn=agents_fn, on_launch=on_launch)
+        deps = ar.RestartDeps(reader=rd, run=run, killer=on_kill, sleep=clock.sleep, clock=clock.now, environ={})
+        res = ar.run_restart(self.m, "wsl", panes=[], until_open=True, dry_run=False, force=False,
+                             prompt_override=None, deps=deps)
+        self.assertEqual([r["pane"] for r in res["restarted"]], ["w1:p1"])
+        self.assertEqual([r["pane"] for r in res["skipped"]], ["w1:p2"])
+
+    def test_restart_aborts_if_argv_vanishes(self):
+        cg = self._cg("w1:p10")
+        procs = {100: proc(comm="claude", argv=["claude"], cgroup=cg, swap_mb=500, rss_mb=300)}
+        rd = FakeRamReader(make_meminfo(), procs=procs)
+        agents = {"w1:p10": {"pane_id": "w1:p10", "agent": "claude", "agent_status": "idle"}}
+        run, _ = self._make_run(agents)
+        deps = ar.RestartDeps(reader=rd, run=run, killer=mock.Mock(), environ={})
+        pane_row = {"pane": "w1:p10", "pid": 100, "kind": "claude", "swap_mb": 500.0, "rss_mb": 300.0, "state": "idle"}
+        calls = {"n": 0}
+        orig_argv = rd.argv
+
+        def disappearing_argv(pid):
+            calls["n"] += 1
+            return orig_argv(pid) if calls["n"] == 1 else None
+
+        rd.argv = disappearing_argv
+        out = ar.restart_one_pane("w1:p10", pane_row, agents, {}, self.m, "wsl",
+                                  dry_run=False, force=False, prompt_override=None, timeout_s=5.0, deps=deps)
+        self.assertEqual(out["status"], "error")
+        self.assertIn("cmdline", out["error"])
+        deps.killer.assert_not_called()
 
     def test_requires_pane_or_until_open(self):
         with self.assertRaises(Usage):
