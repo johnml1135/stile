@@ -268,6 +268,39 @@ class CollectAndRenderTest(unittest.TestCase):
         data = ram.collect_ram(self.m, "wsl", reader=rd, herdr_agents=herdr_agents, herdr_panes={})
         self.assertIsNone(data["panes"][0]["kind"])
 
+    def test_collect_ram_matches_alphanumeric_workspace_and_pane_scopes(self):
+        base = "/user.slice/user-1000.slice/user@1000.service/stile.slice/stile-agents.slice"
+        cases = (
+            ("wK:p8", f"{base}/pane-wK-p8-1001.scope", 101, "lead-k"),
+            ("wK:pB", f"{base}/pane-wK-pB-1002.scope", 102, "worker-b"),
+            ("wK:pS", f"{base}/pane-wK-pS-1003.scope", 103, "worker-s"),
+            ("wK:pX", f"{base}/pane-wK-pX-1004.scope", 104, "worker-x"),
+            ("wK:p27", f"{base}/pane-wK-p27-1005.scope", 105, "worker-27"),
+            ("wK:p28", f"{base}/pane-wK-p28-1006.scope", 106, "worker-28"),
+            ("w1:pKK", f"{base}/pane-w1-pKK-1007.scope", 107, "worker-kk"),
+            ("w3:p82", f"{base}/pane-w3-p82-1008.scope", 108, "worker-82"),
+        )
+        procs = {
+            pid: proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=100.0 + pid, rss_mb=200.0)
+            for _, cg, pid, _ in cases
+        }
+        herdr_panes = {
+            pane_id: {"pane_id": pane_id, "agent_status": "idle", "name": label}
+            for pane_id, _, _, label in cases
+        }
+        cgroups = {cg: (300 * MIB, 4096 * MIB) for _, cg, _, _ in cases}
+        rd = FakeRamReader(make_meminfo(), procs=procs, cgroups=cgroups)
+        data = ram.collect_ram(self.m, "wsl", reader=rd, herdr_agents={}, herdr_panes=herdr_panes)
+        by_pane = {r["pane"]: r for r in data["panes"]}
+        self.assertEqual(set(by_pane), {pane_id for pane_id, _, _, _ in cases})
+        for pane_id, cg, pid, label in cases:
+            row = by_pane[pane_id]
+            self.assertEqual(row["pid"], pid)
+            self.assertEqual(row["label"], label)
+            self.assertEqual(row["state"], "idle")
+            self.assertEqual(row["cgroup"], cg.rsplit("/", 1)[1])
+            self.assertEqual(row["cgroup_current_mb"], 300.0)
+
     def test_other_top_capped_at_8(self):
         procs = {
             100 + i: proc(comm=f"p{i}", rss_mb=100, swap_mb=60 + i, cgroup="/system.slice/x.service")

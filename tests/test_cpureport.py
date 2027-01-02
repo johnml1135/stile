@@ -32,7 +32,8 @@ class PaneOfTest(unittest.TestCase):
         self.assertIsNone(c.pane_of("/x/stile-agents.slice/herdr-server.scope"))
 
     def test_letter_ids_map_too(self):
-        for pane in ("w1:p2", "w1:pJZ", "w3:p7P", "w3:p7W", "w4:p3", "w1:pK2", "w1:pKD"):
+        for pane in ("w1:p2", "w1:pJZ", "w3:p7P", "w3:p7W", "w4:p3", "w1:pK2", "w1:pKD",
+                     "wK:p8", "wK:pB", "wK:pS", "wK:pX", "wK:p27", "wK:p28", "w1:pKK", "w3:p82"):
             base = "pane-" + pane.replace(":", "-")
             for suffix in ("", "-1", "-23456"):
                 self.assertEqual(c.pane_of(f"/x/stile-agents.slice/{base}{suffix}.scope"), pane, base + suffix)
