@@ -796,7 +796,7 @@ class RunClassedTests(unittest.TestCase):
 
     def test_scoped_run_builds_the_systemd_run_command_and_passes_the_exit_code(self):
         code, info, popped, released, waits = self.run_it("background", 5, label="probe")
-        argv = popped[0][0]
+        argv, kw = popped[0]
         self.assertEqual(code, 5)
         self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--slice=stile-background.slice"])
         self.assertTrue(info["unit"].startswith("stile-background-") and info["unit"].endswith("-w1_p2-probe-abc123.scope"))
@@ -805,6 +805,56 @@ class RunClassedTests(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "echo", "hi"][-3:])
         self.assertNotIn("--unscoped", argv)
         self.assertEqual(waits[0][2], "background")
+        for key, val in runclass.DEFAULT_CHILD_ENV.items():
+            self.assertEqual(kw["env"][key], val)
+
+    def test_dotnet_daemon_env_defaults_and_overrides(self):
+        class P:
+            pid = 777
+
+            def __init__(self, argv, **k):
+                popped.append(k.get("env", {}))
+
+            def send_signal(self, n):
+                pass
+
+            def wait(self):
+                return 0
+
+        overrides = {
+            "MSBUILDDISABLENODEREUSE": "0",
+            "UseSharedCompilation": "true",
+            "DOTNET_CLI_USE_MSBUILD_SERVER": "1",
+        }
+        with mock.patch.object(runclass, "is_windows", return_value=False):
+            for available in (True, False):
+                for caller_env, expected in (
+                    ({"PATH": "/usr/bin"}, runclass.DEFAULT_CHILD_ENV),
+                    ({"PATH": "/usr/bin", **overrides}, overrides),
+                ):
+                    popped = []
+                    with mock.patch("sys.stderr"):
+                        runclass.run_classed(
+                            M, "wsl", "normal", ["echo", "hi"],
+                            state_dir="/s", textfile_dir="/t", cwd="/tmp",
+                            environ=caller_env, popen=P, available=available,
+                            admit_wait_fn=lambda *a, **k: None,
+                        )
+                    for key, val in expected.items():
+                        self.assertEqual(popped[0][key], val, (available, key, caller_env))
+                    if expected is runclass.DEFAULT_CHILD_ENV:
+                        for key in runclass.DEFAULT_CHILD_ENV:
+                            self.assertNotIn(key, caller_env)
+
+        # Nested run_in_place also defaults dotnet daemon env vars and preserves overrides.
+        for caller_env, expected in (({}, runclass.DEFAULT_CHILD_ENV), (overrides, overrides)):
+            popped = []
+            runclass.run_in_place(
+                ("normal", False), "normal", ["echo", "hi"], None,
+                cwd=None, environ=caller_env, popen=P,
+            )
+            for key, val in expected.items():
+                self.assertEqual(popped[0][key], val, (key, caller_env))
 
     def test_gpu_class_uses_stile_gpu_slice(self):
         code, info, popped, _, waits = self.run_it("gpu", 0, label="infer")
@@ -1446,7 +1496,31 @@ class WindowsPathTests(unittest.TestCase):
     def test_environment_and_cwd_pass_through(self):
         _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"A": "1"}, cwd="/some/where")
         env = {k: v for k, v in popped[0][1]["env"].items() if k != runclass.SCOPE_ENV}
-        self.assertEqual((env, popped[0][1]["cwd"]), ({"A": "1"}, "/some/where"))
+        self.assertEqual((env, popped[0][1]["cwd"]), ({"A": "1", **runclass.DEFAULT_CHILD_ENV}, "/some/where"))
+
+        overrides = {
+            "MSBUILDDISABLENODEREUSE": "0",
+            "UseSharedCompilation": "true",
+            "DOTNET_CLI_USE_MSBUILD_SERVER": "1",
+        }
+        _, _, popped_override, _, _, _, _ = self.run_win(
+            "normal", 0, environ={"A": "1", **overrides}, cwd="/some/where",
+        )
+        for key, val in overrides.items():
+            self.assertEqual(popped_override[0][1]["env"][key], val)
+
+    def test_windows_env_overrides_match_case_insensitively_without_duplicates(self):
+        _, _, popped, _, _, _, _ = self.run_win(
+            "normal", 0,
+            environ={"USESHAREDCOMPILATION": "true", "msbuilddisablenodereuse": "0"},
+            cwd="/some/where",
+        )
+        env = popped[0][1]["env"]
+        self.assertEqual(env["USESHAREDCOMPILATION"], "true")
+        self.assertNotIn("UseSharedCompilation", env)
+        self.assertEqual(env["msbuilddisablenodereuse"], "0")
+        self.assertNotIn("MSBUILDDISABLENODEREUSE", env)
+        self.assertEqual(env["DOTNET_CLI_USE_MSBUILD_SERVER"], "0")
 
     def test_job_figures_are_recorded_like_a_scope(self):
         code, info, _, _, _, d, job = self.run_win("background", 3)

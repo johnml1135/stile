@@ -141,6 +141,42 @@ class ScreenSafetyTest(unittest.TestCase):
         )
         self.assertEqual(ar.check_screen_safety(screen), [])
 
+    def test_agy_mode_placeholder_treated_as_empty_composer(self):
+        rule = "────────────────────────────────────────\n"
+        for body in (
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n",
+            "❯ Plan mode: read-only planning (shift+tab to cycle)\n",
+            "> Accept edits mode: edits auto-approved (shift+tab to cycle)\n",
+            ">\n  Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n",
+            "> Auto mode: edits & safe commands\n  auto-approved (shift+tab to cycle)\n",
+        ):
+            screen = rule + body + rule + "? for shortcuts\n"
+            with self.subTest(body=body):
+                self.assertEqual(ar.check_screen_safety(screen), [])
+                self.assertTrue(ar._has_framed_empty_composer(screen))
+
+    def test_unframed_agy_placeholder_is_safe_but_user_prompts_are_drafts(self):
+        self.assertEqual(
+            ar.check_screen_safety("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"),
+            [],
+        )
+        long_prompt = "> Auto mode: " + ("please keep this real user draft " * 4) + "(shift+tab to cycle)\n"
+        rule = "────────────────────────────────────────\n"
+        for draft in (
+            "> explain what Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n",
+            "> hello (shift+tab to cycle)\n",
+            "> Fix the mode hint \"(shift+tab to cycle)\"\n",
+            "> Auto mode: let's ship this\n",
+            "> Auto mode: edits\n> more text (shift+tab to cycle)\n",
+            long_prompt,
+        ):
+            with self.subTest(draft=draft):
+                reasons = ar.check_screen_safety(draft)
+                self.assertIn("unsent draft in composer", reasons)
+                framed = rule + draft + rule
+                self.assertIn("unsent draft in composer", ar.check_screen_safety(framed))
+                self.assertFalse(ar._has_framed_empty_composer(framed))
+
     def test_unsent_draft_detected(self):
         screen = (
             "────────────────────────────────────────\n"
@@ -290,6 +326,27 @@ class RestartFlowTest(unittest.TestCase):
         self.assertTrue(any("python3(21)" in r for r in reasons), reasons)
         self.assertFalse(any("rustc" in r for r in reasons), reasons)
         deps.killer.assert_not_called()
+
+    def test_refuses_blocked_state_unless_force(self):
+        cg = self._cg("w1:p2b")
+        procs = {25: proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=500, rss_mb=500)}
+        rd = FakeRamReader(make_meminfo(), procs=procs)
+        agents = {"w1:p2b": {"pane_id": "w1:p2b", "agent": "agy", "agent_status": "blocked"}}
+        run, _ = self._make_run(agents)
+        deps = ar.RestartDeps(reader=rd, run=run, environ={}, killer=mock.Mock())
+        res = ar.run_restart(self.m, "wsl", panes=["w1:p2b"], until_open=False, dry_run=False, force=False,
+                             prompt_override=None, deps=deps)
+        self.assertEqual(res["_exit"], 1)
+        self.assertTrue(any("state" in r and "blocked" in r for r in res["skipped"][0]["reasons"]))
+        deps.killer.assert_not_called()
+
+        # --force overrides blocked (it is not a hard block).
+        reasons, hard = ar.evaluate_pane(
+            "w1:p2b",
+            {"pane": "w1:p2b", "pid": 25, "kind": "agy", "swap_mb": 500.0, "rss_mb": 500.0, "state": "blocked"},
+            agents, {}, force=True, deps=deps,
+        )
+        self.assertEqual((reasons, hard), ([], False))
 
     def test_happy_path_agy_captures_exit_conversation_and_prompts_once(self):
         cg = self._cg("w3:p84")
@@ -496,18 +553,18 @@ class RestartFlowTest(unittest.TestCase):
         self.assertTrue(hard)
         self.assertTrue(any("not a verified claude/agy process" in r for r in reasons), reasons)
 
-    def test_wait_for_agent_ready_rejects_stale_session_bare_prompt_and_trust_modal(self):
+    def test_wait_for_agent_ready_allows_retained_session_and_rejects_bare_prompt_and_trust_modal(self):
         cg = self._cg("w1:p9")
         procs = {91: proc(comm="agy", argv=["agy"], cgroup=cg)}
         rd = FakeRamReader(make_meminfo(), procs=procs)
-        agents = {"w1:p9": {"pane_id": "w1:p9", "agent": "agy", "agent_status": "idle",
-                            "agent_session": {"value": "old-sid"}}}
-        # Stale session id still reported by herdr -> times out.
+        agents_stale_sid = {"w1:p9": {"pane_id": "w1:p9", "agent": "agy", "agent_status": "idle",
+                                      "agent_session": {"value": "old-sid"}}}
+        # Fresh agy retains old session id in herdr until first prompt -> still ready!
         clock = FakeClock()
-        run_stale, _ = self._make_run(agents, screen=self.IDLE_SCREEN)
+        run_stale, _ = self._make_run(agents_stale_sid, screen=self.IDLE_SCREEN)
         deps = ar.RestartDeps(reader=rd, run=run_stale, sleep=clock.sleep, clock=clock.now, environ={})
-        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
-        self.assertFalse(ready)
+        new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
+        self.assertEqual((new_pid, ready), (91, True))
 
         # Bare '>' in scrollback (not framed) -> times out.
         clock = FakeClock()
@@ -515,21 +572,33 @@ class RestartFlowTest(unittest.TestCase):
                                 "agent_session": {"value": "new-sid"}}}
         run_bare, _ = self._make_run(agents_new, screen="quoted text\n>\n")
         deps = ar.RestartDeps(reader=rd, run=run_bare, sleep=clock.sleep, clock=clock.now, environ={})
-        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
         self.assertFalse(ready)
 
         # Startup trust modal -> times out.
         clock = FakeClock()
         run_modal, _ = self._make_run(agents_new, screen="Trust this folder?\n1. Yes\n2. No\n")
         deps = ar.RestartDeps(reader=rd, run=run_modal, sleep=clock.sleep, clock=clock.now, environ={})
-        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        _, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
         self.assertFalse(ready)
 
         # Fresh session + framed empty composer + no modal -> ready!
         clock = FakeClock()
         run_ok, _ = self._make_run(agents_new, screen=self.IDLE_SCREEN)
         deps = ar.RestartDeps(reader=rd, run=run_ok, sleep=clock.sleep, clock=clock.now, environ={})
-        new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps, old_session_id="old-sid")
+        new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
+        self.assertEqual((new_pid, ready), (91, True))
+
+        # Fresh agy session showing Auto mode placeholder -> ready even with retained old session id!
+        clock = FakeClock()
+        placeholder_screen = (
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+        )
+        run_ph, _ = self._make_run(agents_stale_sid, screen=placeholder_screen)
+        deps = ar.RestartDeps(reader=rd, run=run_ph, sleep=clock.sleep, clock=clock.now, environ={})
+        new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
         self.assertEqual((new_pid, ready), (91, True))
 
     def test_until_open_refreshes_herdr_state_between_panes(self):
@@ -616,6 +685,42 @@ class RestartFlowTest(unittest.TestCase):
         self.assertEqual(out["status"], "error")
         self.assertIn("cmdline", out["error"])
         deps.killer.assert_not_called()
+
+    def test_render_until_open_error_prints_after_and_not_no_safe_candidates(self):
+        snap_before = {
+            "host": {"swap_used_mb": 8192.0, "swap_total_mb": 16384.0, "swap_used_pct": 50.0, "mem_available_mb": 8192.0},
+            "gate": {"normal": {"status": "BLOCKED"}},
+        }
+        snap_after = {
+            "host": {"swap_used_mb": 6144.0, "swap_total_mb": 16384.0, "swap_used_pct": 37.5, "mem_available_mb": 9216.0},
+            "gate": {"normal": {"status": "BLOCKED"}},
+        }
+        err_result = {
+            "status": "error",
+            "mode": "until-open",
+            "dry_run": False,
+            "before": snap_before,
+            "after": snap_after,
+            "restarted": [],
+            "planned": [],
+            "skipped": [],
+            "errors": [{"pane": "w1:p1", "status": "error", "error": "timed out"}],
+            "gate_opened": False,
+        }
+        text = ar.render(err_result)
+        self.assertIn("error w1:p1: timed out", text)
+        self.assertIn("After:  swap 6,144.0/16,384.0 MB (37.5%)", text)
+        self.assertNotIn("No safe candidates remain", text)
+
+        # Even if `after` is missing on an error result, do not falsely say no safe candidates remain.
+        no_after = {**err_result, "after": None}
+        text_no_after = ar.render(no_after)
+        self.assertNotIn("After:", text_no_after)
+        self.assertNotIn("No safe candidates remain", text_no_after)
+
+        # Genuine exhaustion (no errors) still reports no safe candidates remain.
+        exhausted = {**err_result, "status": "exhausted", "errors": []}
+        self.assertIn("No safe candidates remain", ar.render(exhausted))
 
     def test_requires_pane_or_until_open(self):
         with self.assertRaises(Usage):

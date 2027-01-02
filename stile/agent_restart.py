@@ -24,7 +24,7 @@ from . import ram, spawn
 from .errors import Usage
 from .machine import Machine, Placement
 
-SAFE_STATES = frozenset({"idle", "done", "blocked"})
+SAFE_STATES = frozenset({"idle", "done"})
 STOP_GRACE_S = 10.0
 KILL_GRACE_S = 5.0
 STOP_POLL_S = 0.2
@@ -74,6 +74,12 @@ _VALUE_FLAGS = frozenset({
 
 _RULE_RE = re.compile(r"^\s*[─━═-]{10,}\s*$")
 _PROMPT_RE = re.compile(r"^\s*[>❯](.*)$")
+# Fresh `agy` shows a short mode-hint placeholder in the composer box until the user types.
+_PLACEHOLDER_MAX_LEN = 120
+_PLACEHOLDER_RE = re.compile(
+    r"^[A-Za-z-]+(?:\s+[A-Za-z-]+)?\s+mode:\s+[^>\u276f]*\(shift\+tab to cycle\)$",
+    re.IGNORECASE,
+)
 _SUBAGENT_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+subagents?\b", re.IGNORECASE)
 _SUBAGENT_PANEL_RE = re.compile(r"^\s*●\s*Agent\(")
 _AGY_CONV_RE = re.compile(r"\bagy\s+--conversation[= ]([0-9a-fA-F-]{8,})")
@@ -277,15 +283,21 @@ def _find_composer_box(lines: list[str]) -> tuple[int, int, list[str]] | None:
     return None
 
 
+def _is_placeholder(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or len(stripped) > _PLACEHOLDER_MAX_LEN or ">" in stripped or "❯" in stripped:
+        return False
+    return bool(_PLACEHOLDER_RE.match(stripped))
+
+
 def _box_has_draft(box: list[str]) -> bool:
     for idx, line in enumerate(box):
         m = _PROMPT_RE.match(line)
         if m:
-            if m.group(1).strip():
-                return True
-            if any(extra.strip() for extra in box[idx + 1:]):
-                return True
-            return False
+            parts = [p for p in (m.group(1).strip(), *(extra.strip() for extra in box[idx + 1:])) if p]
+            if not parts:
+                return False
+            return not _is_placeholder(" ".join(parts))
     return False
 
 
@@ -298,7 +310,8 @@ def _composer_has_draft(lines: list[str]) -> bool:
     for line in reversed(tail):
         m = _PROMPT_RE.match(line)
         if m:
-            return bool(m.group(1).strip())
+            text = m.group(1).strip()
+            return bool(text) and not _is_placeholder(text)
     return False
 
 
@@ -498,10 +511,12 @@ def wait_for_agent_ready(
     pane_env: tuple[str, ...],
     timeout_s: float,
     deps: RestartDeps,
-    *,
-    old_session_id: str | None = None,
 ) -> tuple[int | None, bool]:
-    """Poll until a fresh agent PID (!= old_pid) appears in `pane_id` with a framed empty composer and no modal."""
+    """Poll until a fresh agent PID (!= old_pid) appears in `pane_id` with a framed empty composer and no modal.
+
+    Does not gate on `agent_session.value`: `herdr` keeps the old session ID until the fresh agent receives its first
+    prompt and starts a new conversation.
+    """
     deadline = deps.clock() + timeout_s
     new_pid: int | None = None
     while True:
@@ -512,15 +527,7 @@ def wait_for_agent_ready(
         if new_pid is not None:
             h_agents = ram.fetch_herdr_map("agent", "agents", run=deps.run)
             entry = h_agents.get(pane_id)
-            herdr_ok = True
-            if entry is not None:
-                status = entry.get("agent_status")
-                if status not in ("idle", "done"):
-                    herdr_ok = False
-                sess = entry.get("agent_session")
-                cur_sid = sess.get("value") if isinstance(sess, dict) else None
-                if old_session_id and isinstance(cur_sid, str) and cur_sid == old_session_id:
-                    herdr_ok = False
+            herdr_ok = entry is None or entry.get("agent_status") in ("idle", "done")
             if herdr_ok:
                 screen = herdr_pane_read(pane_id, lines=30, run=deps.run)
                 if screen and _has_framed_empty_composer(screen) and not _has_modal(screen.splitlines()):
@@ -695,9 +702,7 @@ def restart_one_pane(
             "error": f"failed to launch fresh agent: {launch_err}",
         }
 
-    new_pid, ready = wait_for_agent_ready(
-        pane_id, old_pid, m.agents.pane_env, timeout_s, deps, old_session_id=old_session_id,
-    )
+    new_pid, ready = wait_for_agent_ready(pane_id, old_pid, m.agents.pane_env, timeout_s, deps)
     if not ready:
         return {
             "pane": pane_id,
@@ -893,14 +898,14 @@ def render(result: dict) -> str:
         if r.get("status") != "partial":
             lines.append(f"  error {r['pane']}: {r.get('error', 'unknown error')}")
 
-    if not result["dry_run"] and result["restarted"]:
+    if not result["dry_run"] and (result["restarted"] or result["errors"]) and result.get("after"):
         ah = result["after"]["host"]
         ag = result["after"]["gate"]["normal"]
         lines.append(
             f"After:  swap {ah['swap_used_mb']:,.1f}/{ah['swap_total_mb']:,.1f} MB ({ah['swap_used_pct']:.1f}%), "
             f"RAM {ah['mem_available_mb']:,.1f} MB free, normal gate {ag['status']}"
         )
-    elif result["mode"] == "until-open" and not result["dry_run"] and not result["gate_opened"]:
+    elif result["mode"] == "until-open" and not result["dry_run"] and not result["gate_opened"] and not result["errors"]:
         lines.append("No safe candidates remain; normal gate is still BLOCKED.")
 
     return "\n".join(lines) + "\n"
