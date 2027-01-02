@@ -37,6 +37,8 @@ PIPED = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}  # a keyed or det
 STOP_GRACE_S = 10.0  # after a stop signal: how long the command gets before the whole scope is ended
 STOP_KILL_S = 10.0  # after TERM to what is left in the scope: how long until KILL
 SCOPE_ENV = "STILE_RUN_SCOPE"  # <class>:<run id>:<1 if the outer run has a memory cap, else 0>, set for the outer run's command
+# `dotnet build` defaults to /nodeReuse:true, leaving MSBuild workers alive in scopes after exit (stile#239).
+MSBUILD_NO_REUSE_ENV = "MSBUILDDISABLENODEREUSE"
 
 
 def is_windows() -> bool:
@@ -763,8 +765,10 @@ def run_windows(klass: str, repo: str, kind: str, cmd: list[str], *, state_dir: 
     if exe:
         cmd = [exe, *cmd[1:]]
     flags = WIN_PRIORITY[klass] | (CREATE_SUSPENDED if job else 0)  # suspended until it is in the job
+    child_env = dict(environ)
+    child_env.setdefault(MSBUILD_NO_REUSE_ENV, "1")
     try:
-        child = popen(cmd, creationflags=flags, cwd=cwd, env=dict(environ), **(PIPED if run_id else {}))
+        child = popen(cmd, creationflags=flags, cwd=cwd, env=child_env, **(PIPED if run_id else {}))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         if job:
@@ -876,8 +880,10 @@ def run_in_place(outer: tuple[str, bool], klass: str, cmd: list[str], memory_max
     scope = cgroup_dir() if run_id else None  # the outer run's: a kill in it while this command runs voids this pass
     killed = cap_kills(scope)[1]
     fwd = Forwarder()
+    child_env = dict(environ)
+    child_env.setdefault(MSBUILD_NO_REUSE_ENV, "1")
     try:
-        child = popen(cmd, env=dict(environ), cwd=cwd, **(PIPED if run_id else {}))
+        child = popen(cmd, env=child_env, cwd=cwd, **(PIPED if run_id else {}))
     except OSError as e:
         print(f"stile run: {e}", file=sys.stderr)
         fwd.restore()
@@ -959,6 +965,7 @@ def run_classed(m, p, klass: str, cmd: list[str], *, label: str | None = None, s
     (admit_wait_fn or admit_wait)(m, p, klass, f"stile run --class {klass} {kind}")
     scoped = systemd_available(environ=environ) if available is None else available
     env = dict(marked if scoped else environ)  # no marker without a scope: the cgroup check could never pass
+    env.setdefault(MSBUILD_NO_REUSE_ENV, "1")
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     inner = [sys.executable, "-m", "stile.runclass", "--class", klass, "--repo", repo, "--kind", kind, "--state", state_dir,

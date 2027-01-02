@@ -796,7 +796,7 @@ class RunClassedTests(unittest.TestCase):
 
     def test_scoped_run_builds_the_systemd_run_command_and_passes_the_exit_code(self):
         code, info, popped, released, waits = self.run_it("background", 5, label="probe")
-        argv = popped[0][0]
+        argv, kw = popped[0]
         self.assertEqual(code, 5)
         self.assertEqual(argv[:4], ["systemd-run", "--user", "--scope", "--slice=stile-background.slice"])
         self.assertTrue(info["unit"].startswith("stile-background-") and info["unit"].endswith("-w1_p2-probe-abc123.scope"))
@@ -805,6 +805,47 @@ class RunClassedTests(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "echo", "hi"][-3:])
         self.assertNotIn("--unscoped", argv)
         self.assertEqual(waits[0][2], "background")
+        self.assertEqual(kw["env"]["MSBUILDDISABLENODEREUSE"], "1")
+
+    def test_msbuild_disable_node_reuse_default_and_override(self):
+        class P:
+            pid = 777
+
+            def __init__(self, argv, **k):
+                popped.append(k.get("env", {}))
+
+            def send_signal(self, n):
+                pass
+
+            def wait(self):
+                return 0
+
+        with mock.patch.object(runclass, "is_windows", return_value=False):
+            for available in (True, False):
+                for caller_env, expected in (
+                    ({"PATH": "/usr/bin"}, "1"),
+                    ({"PATH": "/usr/bin", "MSBUILDDISABLENODEREUSE": "0"}, "0"),
+                ):
+                    popped = []
+                    with mock.patch("sys.stderr"):
+                        runclass.run_classed(
+                            M, "wsl", "normal", ["echo", "hi"],
+                            state_dir="/s", textfile_dir="/t", cwd="/tmp",
+                            environ=caller_env, popen=P, available=available,
+                            admit_wait_fn=lambda *a, **k: None,
+                        )
+                    self.assertEqual(popped[0]["MSBUILDDISABLENODEREUSE"], expected, (available, caller_env))
+                    if expected == "1":
+                        self.assertNotIn("MSBUILDDISABLENODEREUSE", caller_env)
+
+        # Nested run_in_place also defaults MSBUILDDISABLENODEREUSE=1 and preserves override.
+        for caller_env, expected in (({}, "1"), ({"MSBUILDDISABLENODEREUSE": "0"}, "0")):
+            popped = []
+            runclass.run_in_place(
+                ("normal", False), "normal", ["echo", "hi"], None,
+                cwd=None, environ=caller_env, popen=P,
+            )
+            self.assertEqual(popped[0]["MSBUILDDISABLENODEREUSE"], expected, caller_env)
 
     def test_gpu_class_uses_stile_gpu_slice(self):
         code, info, popped, _, waits = self.run_it("gpu", 0, label="infer")
@@ -1446,7 +1487,12 @@ class WindowsPathTests(unittest.TestCase):
     def test_environment_and_cwd_pass_through(self):
         _, _, popped, _, _, _, _ = self.run_win("normal", 0, environ={"A": "1"}, cwd="/some/where")
         env = {k: v for k, v in popped[0][1]["env"].items() if k != runclass.SCOPE_ENV}
-        self.assertEqual((env, popped[0][1]["cwd"]), ({"A": "1"}, "/some/where"))
+        self.assertEqual((env, popped[0][1]["cwd"]), ({"A": "1", "MSBUILDDISABLENODEREUSE": "1"}, "/some/where"))
+
+        _, _, popped_override, _, _, _, _ = self.run_win(
+            "normal", 0, environ={"A": "1", "MSBUILDDISABLENODEREUSE": "0"}, cwd="/some/where",
+        )
+        self.assertEqual(popped_override[0][1]["env"]["MSBUILDDISABLENODEREUSE"], "0")
 
     def test_job_figures_are_recorded_like_a_scope(self):
         code, info, _, _, _, d, job = self.run_win("background", 3)
