@@ -645,10 +645,10 @@ def evaluate_pane(
 
 
 def _prompt_stuck_in_composer(pane_id: str, deps: RestartDeps) -> bool:
-    """Return True if the pane is still idle/done with non-placeholder text sitting in its composer."""
+    """Return True if the pane is confirmed idle/done with non-placeholder text in its framed composer box."""
     h_agents = ram.fetch_herdr_map("agent", "agents", run=deps.run)
     entry = h_agents.get(pane_id)
-    if entry is not None and entry.get("agent_status") not in SAFE_STATES:
+    if entry is None or entry.get("agent_status") not in SAFE_STATES:
         return False
     screen = herdr_pane_read(pane_id, lines=30, run=deps.run)
     if not screen:
@@ -656,7 +656,10 @@ def _prompt_stuck_in_composer(pane_id: str, deps: RestartDeps) -> bool:
     lines = screen.splitlines()
     if _has_modal(lines):
         return False
-    return _composer_has_draft(lines)
+    found = _find_composer_box(lines)
+    if found is None:
+        return False
+    return _box_has_draft(found[2])
 
 
 def restart_one_pane(
@@ -788,7 +791,7 @@ def restart_one_pane(
             deps.sleep(submit_verify_s)
         if _prompt_stuck_in_composer(pane_id, deps):
             enter_retried = True
-            key_ok, key_err = herdr_pane_send_keys(pane_id, "Enter", run=deps.run)
+            key_ok, key_err = herdr_pane_send_keys(pane_id, "enter", run=deps.run)
             if not key_ok:
                 prompt_ok = False
                 prompt_err = f"prompt left unsubmitted in composer; Enter retry failed: {key_err}"

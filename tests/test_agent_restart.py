@@ -668,6 +668,8 @@ class RestartFlowTest(unittest.TestCase):
             ("empty-after-send", "idle", narrow_idle),
             ("already-working", "working", stuck_draft),
             ("modal-visible", "idle", modal_screen),
+            ("herdr-entry-missing", None, stuck_draft),
+            ("unframed-quote", "idle", "reply\n> quoted text from previous turn\n"),
         ):
             with self.subTest(case=label):
                 cg = self._cg("w1:p11")
@@ -686,10 +688,14 @@ class RestartFlowTest(unittest.TestCase):
 
                 def fake_run(argv, **kw):
                     if argv[:3] == ["herdr", "agent", "list"]:
-                        st = post_status if state["prompted"] else "idle"
+                        if state["prompted"] and post_status is None:
+                            agents = []
+                        else:
+                            st = post_status if state["prompted"] else "idle"
+                            agents = [{"pane_id": "w1:p11", "agent": "agy", "agent_status": st}]
                         return subprocess.CompletedProcess(
                             argv, 0,
-                            stdout=json.dumps({"result": {"agents": [{"pane_id": "w1:p11", "agent": "agy", "agent_status": st}]}}),
+                            stdout=json.dumps({"result": {"agents": agents}}),
                             stderr="",
                         )
                     if argv[:3] == ["herdr", "pane", "list"]:
@@ -779,7 +785,7 @@ class RestartFlowTest(unittest.TestCase):
                 res = ar.run_restart(self.m, "wsl", panes=["w1:p12"], until_open=False, dry_run=False, force=False,
                                      prompt_override="hello", deps=deps)
                 r = res["restarted"][0]
-                self.assertEqual(send_keys_calls, [["herdr", "pane", "send-keys", "w1:p12", "Enter"]])
+                self.assertEqual(send_keys_calls, [["herdr", "pane", "send-keys", "w1:p12", "enter"]])
                 self.assertEqual(r["status"], expect_status)
                 self.assertEqual(r["prompt_sent"], expect_sent)
                 self.assertTrue(r["enter_retried"])
@@ -910,6 +916,41 @@ class RestartFlowTest(unittest.TestCase):
         # Genuine exhaustion (no errors) still reports no safe candidates remain.
         exhausted = {**err_result, "status": "exhausted", "errors": []}
         self.assertIn("No safe candidates remain", ar.render(exhausted))
+
+    def test_render_partial_prompt_failure(self):
+        snap = {
+            "host": {"swap_used_mb": 4096.0, "swap_total_mb": 16384.0, "swap_used_pct": 25.0, "mem_available_mb": 12288.0},
+            "gate": {"normal": {"status": "OPEN"}},
+        }
+        partial = {
+            "pane": "w1:p12",
+            "status": "partial",
+            "kind": "agy",
+            "old_pid": 120,
+            "new_pid": 121,
+            "old_swap_mb": 900.0,
+            "old_rss_mb": 500.0,
+            "old_session_id": "old-sid",
+            "prompt_sent": False,
+            "enter_retried": True,
+            "prompt_error": "prompt remained unsubmitted in composer after pressing Enter",
+        }
+        result = {
+            "status": "error",
+            "mode": "explicit",
+            "dry_run": False,
+            "before": snap,
+            "after": snap,
+            "restarted": [partial],
+            "planned": [],
+            "skipped": [],
+            "errors": [partial],
+            "gate_opened": True,
+        }
+        text = ar.render(result)
+        self.assertIn("restarted w1:p12", text)
+        self.assertIn("prompt FAILED: prompt remained unsubmitted in composer after pressing Enter", text)
+        self.assertNotIn("error w1:p12:", text)
 
     def test_requires_pane_or_until_open(self):
         with self.assertRaises(Usage):
