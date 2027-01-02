@@ -625,7 +625,7 @@ class Cli(Base):
                 return 0
         runclass.run_in_place(("normal", False), "normal", ["x"], None, cwd=None, environ={results.VOID_ENV: "/v"},
                               popen=P)
-        self.assertEqual(seen, [{results.VOID_ENV: "/v", runclass.MSBUILD_NO_REUSE_ENV: "1"}])
+        self.assertEqual(seen, [{results.VOID_ENV: "/v", **runclass.DEFAULT_CHILD_ENV}])
 
     def test_without_a_record_the_command_still_gets_a_void_path(self):
         with open(self.state, "w"):
