@@ -29,6 +29,8 @@ STOP_GRACE_S = 10.0
 KILL_GRACE_S = 5.0
 STOP_POLL_S = 0.2
 READY_POLL_S = 0.5
+READY_SETTLE_S = 1.5
+SUBMIT_VERIFY_S = 1.5
 DEFAULT_TIMEOUT_S = 45.0
 HERDR_TIMEOUT_S = 15.0
 
@@ -75,10 +77,18 @@ _VALUE_FLAGS = frozenset({
 _RULE_RE = re.compile(r"^\s*[─━═-]{10,}\s*$")
 _PROMPT_RE = re.compile(r"^\s*[>❯](.*)$")
 # Fresh `agy` shows a short mode-hint placeholder in the composer box until the user types.
+# Narrow panes truncate it with `...` or `…` before `(shift+tab to cycle)`.
 _PLACEHOLDER_MAX_LEN = 120
 _PLACEHOLDER_RE = re.compile(
     r"^[A-Za-z-]+(?:\s+[A-Za-z-]+)?\s+mode:\s+[^>\u276f]*\(shift\+tab to cycle\)$",
     re.IGNORECASE,
+)
+_ELLIPSIS_RE = re.compile(r"^(.*?)(?:\u2026|\.{3})$")
+_TRUNCATED_PLACEHOLDER_MIN_BODY = 5
+_KNOWN_MODE_PLACEHOLDERS = (
+    "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "accept edits mode: edits auto-approved (shift+tab to cycle)",
+    "plan mode: read-only planning (shift+tab to cycle)",
 )
 _SUBAGENT_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+subagents?\b", re.IGNORECASE)
 _SUBAGENT_PANEL_RE = re.compile(r"^\s*●\s*Agent\(")
@@ -287,7 +297,18 @@ def _is_placeholder(text: str) -> bool:
     stripped = text.strip()
     if not stripped or len(stripped) > _PLACEHOLDER_MAX_LEN or ">" in stripped or "❯" in stripped:
         return False
-    return bool(_PLACEHOLDER_RE.match(stripped))
+    if _PLACEHOLDER_RE.match(stripped):
+        return True
+    m = _ELLIPSIS_RE.match(stripped)
+    if not m:
+        return False
+    prefix = m.group(1).rstrip().lower()
+    if "mode:" not in prefix:
+        return False
+    body = prefix.split("mode:", 1)[1].strip()
+    if len(body) < _TRUNCATED_PLACEHOLDER_MIN_BODY:
+        return False
+    return any(full.startswith(prefix) for full in _KNOWN_MODE_PLACEHOLDERS)
 
 
 def _box_has_draft(box: list[str]) -> bool:
@@ -417,6 +438,25 @@ def herdr_agent_prompt(pane: str, text: str, *, run=subprocess.run) -> tuple[boo
     try:
         r = run(
             ["herdr", "agent", "prompt", pane, text],
+            capture_output=True,
+            text=True,
+            timeout=HERDR_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            **spawn.kw(),
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"{type(e).__name__}: {e}"
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip()
+        return False, f"exit {r.returncode}" + (f": {err[:200]}" if err else "")
+    return True, ""
+
+
+def herdr_pane_send_keys(pane: str, *keys: str, run=subprocess.run) -> tuple[bool, str]:
+    """Send one or more key presses to a `herdr` pane."""
+    try:
+        r = run(
+            ["herdr", "pane", "send-keys", pane, *keys],
             capture_output=True,
             text=True,
             timeout=HERDR_TIMEOUT_S,
@@ -604,6 +644,24 @@ def evaluate_pane(
     return reasons, False
 
 
+def _prompt_stuck_in_composer(pane_id: str, deps: RestartDeps) -> bool:
+    """Return True if the pane is confirmed idle/done with non-placeholder text in its framed composer box."""
+    h_agents = ram.fetch_herdr_map("agent", "agents", run=deps.run)
+    entry = h_agents.get(pane_id)
+    if entry is None or entry.get("agent_status") not in SAFE_STATES:
+        return False
+    screen = herdr_pane_read(pane_id, lines=30, run=deps.run)
+    if not screen:
+        return False
+    lines = screen.splitlines()
+    if _has_modal(lines):
+        return False
+    found = _find_composer_box(lines)
+    if found is None:
+        return False
+    return _box_has_draft(found[2])
+
+
 def restart_one_pane(
     pane_id: str,
     pane_row: dict | None,
@@ -617,6 +675,8 @@ def restart_one_pane(
     prompt_override: str | None,
     timeout_s: float,
     deps: RestartDeps,
+    settle_s: float = READY_SETTLE_S,
+    submit_verify_s: float = SUBMIT_VERIFY_S,
 ) -> dict:
     """Validate safety checks and (unless dry_run) restart one pane with a fresh context."""
     reasons, hard_block = evaluate_pane(
@@ -718,10 +778,29 @@ def restart_one_pane(
             "error": f"timed out after {timeout_s:g}s waiting for fresh agent to become ready",
         }
 
+    if settle_s > 0:
+        deps.sleep(settle_s)
+
     prompt_text = prompt_override if prompt_override is not None else default_handoff_prompt(
         kind, old_swap_mb, old_rss_mb, old_session_id,
     )
     prompt_ok, prompt_err = herdr_agent_prompt(pane_id, prompt_text, run=deps.run)
+    enter_retried = False
+    if prompt_ok:
+        if submit_verify_s > 0:
+            deps.sleep(submit_verify_s)
+        if _prompt_stuck_in_composer(pane_id, deps):
+            enter_retried = True
+            key_ok, key_err = herdr_pane_send_keys(pane_id, "enter", run=deps.run)
+            if not key_ok:
+                prompt_ok = False
+                prompt_err = f"prompt left unsubmitted in composer; Enter retry failed: {key_err}"
+            else:
+                if submit_verify_s > 0:
+                    deps.sleep(submit_verify_s)
+                if _prompt_stuck_in_composer(pane_id, deps):
+                    prompt_ok = False
+                    prompt_err = "prompt remained unsubmitted in composer after pressing Enter"
     result = {
         "pane": pane_id,
         "status": "restarted" if prompt_ok else "partial",
@@ -734,6 +813,8 @@ def restart_one_pane(
         "stop_detail": stop_detail,
         "prompt_sent": prompt_ok,
     }
+    if enter_retried:
+        result["enter_retried"] = True
     if not prompt_ok:
         result["prompt_error"] = prompt_err
     return result
