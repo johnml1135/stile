@@ -177,6 +177,49 @@ class ScreenSafetyTest(unittest.TestCase):
                 self.assertIn("unsent draft in composer", ar.check_screen_safety(framed))
                 self.assertFalse(ar._has_framed_empty_composer(framed))
 
+    def test_narrow_truncated_agy_mode_placeholder_treated_as_empty_composer(self):
+        rule = "────────────────────────────────────────────────────\n"
+        for body in (
+            "> Auto mode: edits & safe commands auto-approved...\n",
+            "> Auto mode: edits & safe commands auto-approved…\n",
+            "> Auto mode: edits & safe commands...\n",
+            "> Auto mode: edits & safe commands ...\n",
+            "> Auto mode: edits & safe commands auto-approved (shift+t...\n",
+            "> Auto mode: edits & safe\n  commands auto-approved...\n",
+            "❯ Plan mode: read-only planning...\n",
+            "❯ Plan mode: read-only plann…\n",
+            "> Accept edits mode: edits auto-approved...\n",
+        ):
+            screen = rule + body + rule + "? for shortcuts          auto · medium\n"
+            with self.subTest(body=body):
+                self.assertEqual(ar.check_screen_safety(screen), [])
+                self.assertTrue(ar._has_framed_empty_composer(screen))
+        self.assertEqual(
+            ar.check_screen_safety("> Auto mode: edits & safe commands auto-approved...\n"),
+            [],
+        )
+
+    def test_user_draft_ending_in_ellipsis_still_blocked(self):
+        rule = "────────────────────────────────────────────────────\n"
+        for draft in (
+            "> fix the bug...\n",
+            "> fix the bug…\n",
+            "> Auto mode: fix the bug...\n",
+            "> Plan mode: review the PR...\n",
+            "> Accept edits mode: accept my patch...\n",
+            "> Ask mode: fix the login bug...\n",
+            "> Auto mode: ...\n",
+            "> Auto mode: e...\n",
+            "> Auto mode: edits & safe commands auto-approved....\n",
+            "> Auto mode: edits\n> more text...\n",
+        ):
+            with self.subTest(draft=draft):
+                reasons = ar.check_screen_safety(draft)
+                self.assertIn("unsent draft in composer", reasons)
+                framed = rule + draft + rule
+                self.assertIn("unsent draft in composer", ar.check_screen_safety(framed))
+                self.assertFalse(ar._has_framed_empty_composer(framed))
+
     def test_unsent_draft_detected(self):
         screen = (
             "────────────────────────────────────────\n"
@@ -600,6 +643,152 @@ class RestartFlowTest(unittest.TestCase):
         deps = ar.RestartDeps(reader=rd, run=run_ph, sleep=clock.sleep, clock=clock.now, environ={})
         new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
         self.assertEqual((new_pid, ready), (91, True))
+
+        # Narrow-pane truncated placeholder (... and …) -> ready even with retained old session id!
+        for tail in ("...", "…"):
+            with self.subTest(tail=tail):
+                clock = FakeClock()
+                narrow_screen = (
+                    "────────────────────────────────────────────────────\n"
+                    f"> Auto mode: edits & safe commands auto-approved{tail}\n"
+                    "────────────────────────────────────────────────────\n"
+                )
+                run_narrow, _ = self._make_run(agents_stale_sid, screen=narrow_screen)
+                deps = ar.RestartDeps(reader=rd, run=run_narrow, sleep=clock.sleep, clock=clock.now, environ={})
+                new_pid, ready = ar.wait_for_agent_ready("w1:p9", 90, ("HERDR_PANE_ID",), 1.0, deps)
+                self.assertEqual((new_pid, ready), (91, True))
+
+    def test_restart_settle_delay_and_post_send_no_enter_when_submitted_or_busy(self):
+        rule = "────────────────────────────────────────────────────\n"
+        narrow_idle = rule + "> Auto mode: edits & safe commands auto-approved...\n" + rule + "? for shortcuts\n"
+        stuck_draft = rule + "> ontext RAM-reclaim restart in this pane...\n" + rule
+        modal_screen = rule + "Do you want to proceed?\n1. Yes\n2. No\n" + rule
+
+        for label, post_status, post_screen in (
+            ("empty-after-send", "idle", narrow_idle),
+            ("already-working", "working", stuck_draft),
+            ("modal-visible", "idle", modal_screen),
+        ):
+            with self.subTest(case=label):
+                cg = self._cg("w1:p11")
+                procs = {110: proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=900, rss_mb=500)}
+                rd = FakeRamReader(make_meminfo(), procs=procs)
+                clock = FakeClock()
+                events = []
+                state = {"launched": False, "prompted": False}
+
+                def sleep_rec(dt):
+                    events.append(("sleep", dt))
+                    clock.sleep(dt)
+
+                def on_kill(pid, sig):
+                    rd._procs.pop(pid, None)
+
+                def fake_run(argv, **kw):
+                    if argv[:3] == ["herdr", "agent", "list"]:
+                        st = post_status if state["prompted"] else "idle"
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            stdout=json.dumps({"result": {"agents": [{"pane_id": "w1:p11", "agent": "agy", "agent_status": st}]}}),
+                            stderr="",
+                        )
+                    if argv[:3] == ["herdr", "pane", "list"]:
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": {"panes": []}}), stderr="")
+                    if argv[:3] == ["herdr", "pane", "read"]:
+                        scr = post_screen if state["prompted"] else narrow_idle
+                        return subprocess.CompletedProcess(argv, 0, stdout=scr, stderr="")
+                    if argv[:3] == ["herdr", "pane", "run"]:
+                        state["launched"] = True
+                        rd._procs[111] = proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=0, rss_mb=150)
+                        events.append(("launch",))
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    if argv[:3] == ["herdr", "agent", "prompt"]:
+                        state["prompted"] = True
+                        events.append(("prompt",))
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    if argv[:3] == ["herdr", "pane", "send-keys"]:
+                        events.append(("send-keys", tuple(argv[3:])))
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    raise AssertionError(f"unexpected command: {argv}")
+
+                deps = ar.RestartDeps(reader=rd, run=fake_run, killer=on_kill, sleep=sleep_rec, clock=clock.now, environ={})
+                res = ar.run_restart(self.m, "wsl", panes=["w1:p11"], until_open=False, dry_run=False, force=False,
+                                     prompt_override="hello", deps=deps)
+                self.assertEqual(res["_exit"], 0, res)
+                self.assertEqual(res["restarted"][0]["status"], "restarted")
+                self.assertTrue(res["restarted"][0]["prompt_sent"])
+                self.assertNotIn("enter_retried", res["restarted"][0])
+                prompt_idx = events.index(("prompt",))
+                self.assertEqual(events[prompt_idx - 1], ("sleep", ar.READY_SETTLE_S))
+                self.assertEqual(events[prompt_idx + 1], ("sleep", ar.SUBMIT_VERIFY_S))
+                self.assertFalse(any(e[0] == "send-keys" for e in events), events)
+
+    def test_post_send_verification_retries_enter_once_and_reports_stuck_or_key_error(self):
+        rule = "────────────────────────────────────────────────────\n"
+        idle_screen = rule + "> Auto mode: edits & safe commands auto-approved...\n" + rule
+        stuck_screen = rule + "> ontext RAM-reclaim restart in this pane...\n" + rule
+
+        for label, clear_after_enter, key_rc, expect_status, expect_sent, expect_err_substr in (
+            ("clears-on-enter", True, 0, "restarted", True, None),
+            ("still-stuck", False, 0, "partial", False, "remained unsubmitted"),
+            ("send-keys-fails", False, 1, "partial", False, "Enter retry failed"),
+        ):
+            with self.subTest(case=label):
+                cg = self._cg("w1:p12")
+                procs = {120: proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=900, rss_mb=500)}
+                rd = FakeRamReader(make_meminfo(), procs=procs)
+                clock = FakeClock()
+                send_keys_calls = []
+                state = {"prompted": False, "entered": False}
+
+                def on_kill(pid, sig):
+                    rd._procs.pop(pid, None)
+
+                def fake_run(argv, **kw):
+                    if argv[:3] == ["herdr", "agent", "list"]:
+                        st = "working" if (state["entered"] and clear_after_enter) else "idle"
+                        return subprocess.CompletedProcess(
+                            argv, 0,
+                            stdout=json.dumps({"result": {"agents": [{"pane_id": "w1:p12", "agent": "agy", "agent_status": st}]}}),
+                            stderr="",
+                        )
+                    if argv[:3] == ["herdr", "pane", "list"]:
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": {"panes": []}}), stderr="")
+                    if argv[:3] == ["herdr", "pane", "read"]:
+                        if state["entered"] and clear_after_enter:
+                            scr = idle_screen
+                        elif state["prompted"]:
+                            scr = stuck_screen
+                        else:
+                            scr = idle_screen
+                        return subprocess.CompletedProcess(argv, 0, stdout=scr, stderr="")
+                    if argv[:3] == ["herdr", "pane", "run"]:
+                        rd._procs[121] = proc(comm="agy", argv=["agy"], cgroup=cg, swap_mb=0, rss_mb=150)
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    if argv[:3] == ["herdr", "agent", "prompt"]:
+                        state["prompted"] = True
+                        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                    if argv[:3] == ["herdr", "pane", "send-keys"]:
+                        send_keys_calls.append(list(argv))
+                        if key_rc == 0:
+                            state["entered"] = True
+                        return subprocess.CompletedProcess(argv, key_rc, stdout="", stderr="keys err" if key_rc else "")
+                    raise AssertionError(f"unexpected command: {argv}")
+
+                deps = ar.RestartDeps(reader=rd, run=fake_run, killer=on_kill, sleep=clock.sleep, clock=clock.now, environ={})
+                res = ar.run_restart(self.m, "wsl", panes=["w1:p12"], until_open=False, dry_run=False, force=False,
+                                     prompt_override="hello", deps=deps)
+                r = res["restarted"][0]
+                self.assertEqual(send_keys_calls, [["herdr", "pane", "send-keys", "w1:p12", "Enter"]])
+                self.assertEqual(r["status"], expect_status)
+                self.assertEqual(r["prompt_sent"], expect_sent)
+                self.assertTrue(r["enter_retried"])
+                if expect_err_substr is None:
+                    self.assertEqual(res["_exit"], 0, res)
+                    self.assertNotIn("prompt_error", r)
+                else:
+                    self.assertEqual(res["_exit"], 1, res)
+                    self.assertIn(expect_err_substr, r["prompt_error"])
 
     def test_until_open_refreshes_herdr_state_between_panes(self):
         procs = {
