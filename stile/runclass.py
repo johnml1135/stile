@@ -48,8 +48,14 @@ DEFAULT_CHILD_ENV = {
 
 def _child_env(environ: Mapping[str, str]) -> dict[str, str]:
     env = dict(environ)
-    for k, v in DEFAULT_CHILD_ENV.items():
-        env.setdefault(k, v)
+    if is_windows():
+        present = {k.upper() for k in env}
+        for k, v in DEFAULT_CHILD_ENV.items():
+            if k.upper() not in present:
+                env[k] = v
+    else:
+        for k, v in DEFAULT_CHILD_ENV.items():
+            env.setdefault(k, v)
     return env
 
 

@@ -1509,6 +1509,19 @@ class WindowsPathTests(unittest.TestCase):
         for key, val in overrides.items():
             self.assertEqual(popped_override[0][1]["env"][key], val)
 
+    def test_windows_env_overrides_match_case_insensitively_without_duplicates(self):
+        _, _, popped, _, _, _, _ = self.run_win(
+            "normal", 0,
+            environ={"USESHAREDCOMPILATION": "true", "msbuilddisablenodereuse": "0"},
+            cwd="/some/where",
+        )
+        env = popped[0][1]["env"]
+        self.assertEqual(env["USESHAREDCOMPILATION"], "true")
+        self.assertNotIn("UseSharedCompilation", env)
+        self.assertEqual(env["msbuilddisablenodereuse"], "0")
+        self.assertNotIn("MSBUILDDISABLENODEREUSE", env)
+        self.assertEqual(env["DOTNET_CLI_USE_MSBUILD_SERVER"], "0")
+
     def test_job_figures_are_recorded_like_a_scope(self):
         code, info, _, _, _, d, job = self.run_win("background", 3)
         self.assertTrue(info["scoped"])
